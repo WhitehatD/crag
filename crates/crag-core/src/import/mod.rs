@@ -9,8 +9,8 @@
 //! under one import that can be taken back whole.
 //!
 //! A reader only ever reads. A database another program may be writing is
-//! copied, with its write-ahead log, into crag's own folder and read there
-//! ([`store::Stores`]).
+//! copied, with its write-ahead log, into crag's own folder, read there and
+//! deleted ([`store::Stores`]).
 //!
 //! What is kept is what live recording keeps: the prompts and who wrote
 //! them, each tool call with what it returned, and the agent's last words of
@@ -28,6 +28,7 @@ pub mod factory_droid;
 pub mod gemini_cli;
 pub mod grok_build;
 pub mod kiro;
+pub mod kiro_editor;
 pub mod ledger;
 pub mod lines;
 pub mod opencode;
@@ -52,6 +53,36 @@ pub const NO_FOLDER: &str = "(no folder)";
 /// [`Observation::said_by`] for a prompt another agent wrote.
 pub const SUBAGENT: &str = "subagent";
 
+/// What an entry was read from. More than one thing can hold the same
+/// session, each with keys of its own, so what is in two of them is told by
+/// the session and the time ([`ledger::add`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Record {
+    /// The agent's own record of the session. Never doubted.
+    #[default]
+    Own,
+    /// The agent's own, of a stretch of the session and with the same keys:
+    /// what a compaction left.
+    Stretch,
+    /// The words and calls, copied by another program or written beside the
+    /// agent's own record.
+    Copy,
+    /// The prompts alone, in one log for all sessions.
+    Log,
+}
+
+impl Record {
+    pub fn is_own(&self) -> bool {
+        *self == Record::Own
+    }
+
+    /// Counts only where no other record has the same stretch.
+    pub fn is_second(self) -> bool {
+        matches!(self, Record::Copy | Record::Log)
+    }
+}
+
 /// One thing a session saw or said, as an agent's own history holds it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
@@ -59,11 +90,9 @@ pub struct Entry {
     pub key: String,
     /// When it was seen, as [`crate::store::stamp::iso_from_micros`] spells it.
     pub at: String,
-    /// It comes from a second record of a session (a prompt log, a copy
-    /// another program made), and counts only while no first record of that
-    /// session was brought in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fallback: bool,
+    /// Which record of its session it is from.
+    #[serde(default, skip_serializing_if = "Record::is_own")]
+    pub record: Record,
     #[serde(flatten)]
     pub seen: Observation,
 }
@@ -87,7 +116,8 @@ pub struct Source {
     pub id: String,
     /// What it looks like now: its size and time, or its last update.
     pub stamp: String,
-    /// The session it is the record of.
+    /// The session it is the record of. `None` for a log of many sessions'
+    /// prompts.
     pub session: Option<String>,
     /// Counted as a session: not a subagent's file, not a second copy.
     pub counted: bool,
@@ -95,6 +125,15 @@ pub struct Source {
     pub from: Option<u64>,
     /// The folder it was in, where that is kept apart from it.
     pub folder: Option<String>,
+}
+
+impl Source {
+    /// A log of many sessions. Read after every agent's sessions: another
+    /// agent's copy of one of them holds the answers and calls too, and with
+    /// it there the log adds only what the copy lacks.
+    pub fn of_many(&self) -> bool {
+        self.session.is_none()
+    }
 }
 
 /// History found and not brought in, with the reason.
@@ -115,6 +154,9 @@ pub struct Found {
     /// Beside the sessions: `the prompts of 40 sessions whose transcript is
     /// gone`.
     pub also: Vec<String>,
+    /// Databases whose program has them open, looked at without what it wrote
+    /// last: `OpenCode's opencode.db`. They may hold more than was counted.
+    pub in_use: Vec<String>,
 }
 
 impl Found {
@@ -134,7 +176,27 @@ impl Found {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sources.is_empty() && self.unread.is_empty()
+        self.sources.is_empty() && self.unread.is_empty() && self.in_use.is_empty()
+    }
+
+    /// The sessions looking into the database `db` came to, which a person
+    /// knows as `what`. An error is a reason it cannot be read, unless it was
+    /// looked at without its log: what is missing may be in there.
+    pub(crate) fn looked_into(
+        &mut self,
+        stores: &Stores,
+        db: &std::path::Path,
+        what: impl Into<String>,
+        got: Result<Vec<Source>>,
+    ) -> Vec<Source> {
+        if stores.without_log(db) {
+            self.in_use.push(what.into());
+            return got.unwrap_or_default();
+        }
+        got.unwrap_or_else(|e| {
+            self.cannot(what, format!("{e:#}"));
+            Vec::new()
+        })
     }
 
     pub(crate) fn cannot(&mut self, what: impl Into<String>, why: impl std::fmt::Display) {
@@ -290,14 +352,59 @@ pub(crate) fn uri_path(uri: &str) -> String {
         };
     };
     let path = percent_decoded(rest);
+    match path.split_once('/') {
+        // file://server/share
+        Some((server, share)) if !server.is_empty() => file_path(server, &format!("/{share}")),
+        _ => file_path("", &path),
+    }
+}
+
+/// The same of an address kept in its parts, as VS Code and the editors made
+/// from it write one into JSON: nothing in it is escaped, and `fsPath` is
+/// there only when the program had used it.
+pub(crate) fn uri_parts(uri: &Value) -> Option<String> {
+    let scheme = text(uri, "scheme").unwrap_or("file");
+    let authority = text(uri, "authority").unwrap_or_default();
+    let path = match text(uri, "path") {
+        Some(p) => p.to_string(),
+        None => {
+            let p = crate::paths::slash(text(uri, "fsPath")?);
+            if p.starts_with('/') {
+                p
+            } else {
+                format!("/{p}")
+            }
+        }
+    };
+    Some(if scheme == "file" {
+        file_path(authority, &path)
+    } else {
+        format!("{scheme}://{authority}{path}")
+    })
+}
+
+/// The path of a `file` address on `server`, or on this computer.
+fn file_path(server: &str, path: &str) -> String {
+    if !server.is_empty() {
+        return format!("//{server}{path}");
+    }
     let b = path.as_bytes();
     if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        path[1..2].to_ascii_uppercase() + &path[2..]
-    } else if path.starts_with('/') {
-        path
+        local_path(&path[1..])
     } else {
-        // file://server/share
-        format!("//{path}")
+        path.to_string()
+    }
+}
+
+/// A path of this computer as the ledger spells it: `d:\work\shop`, as
+/// editors made from VS Code keep one, is `D:/work/shop`.
+pub(crate) fn local_path(path: &str) -> String {
+    let path = crate::paths::slash(path);
+    let b = path.as_bytes();
+    if b.len() > 1 && b[0].is_ascii_lowercase() && b[1] == b':' {
+        path[..1].to_ascii_uppercase() + &path[1..]
+    } else {
+        path
     }
 }
 

@@ -17,8 +17,8 @@
 use super::places::{above, changed, entries, files, name, stamp, stem};
 use super::talk::Moment;
 use super::{
-    lines, parts_text, text, when, Found, Places, Reader, Readout, Sink, Source, Stores, Talk,
-    SUBAGENT,
+    lines, parts_text, text, when, Found, Places, Reader, Readout, Record, Sink, Source, Stores,
+    Talk, SUBAGENT,
 };
 use crate::observe::records::CLAUDE_CODE_RECORD;
 use crate::observe::{author::line_turns, OPERATOR};
@@ -31,7 +31,7 @@ pub struct ClaudeCode;
 
 /// [`crate::observe::Observation::said_by`] for a slash or shell command the
 /// person ran, as Claude Code wrote it into the conversation.
-const COMMAND: &str = "command";
+pub(super) const COMMAND: &str = "command";
 
 fn config(at: &Places) -> PathBuf {
     // The tool itself does not expand a leading `~` here; a person who wrote
@@ -185,7 +185,12 @@ fn transcript(path: &Path, source: &Source, out: &mut Sink<'_>) -> Result<Readou
         .find(|p| name(p) == session)
         .map(|p| p.join("tool-results"))
         .unwrap_or_else(|| path.with_extension("").join("tool-results"));
-    let mut talk = Talk::new("claude-code", out);
+    let record = if is_compaction_copy(path) {
+        Record::Stretch
+    } else {
+        Record::Own
+    };
+    let mut talk = Talk::of(record, "claude-code", out);
     let mut calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut known = 0;
     let mut got = lines::each(path, &is_request, &mut |n, v| {
@@ -341,7 +346,7 @@ fn unspilled(shown: &str, folder: &Path) -> Option<String> {
 
 /// The prompts of `history.jsonl`, as a second record of each session.
 fn prompts(path: &Path, out: &mut Sink<'_>) -> Result<Readout> {
-    let mut talk = Talk::fallback("claude-code", out);
+    let mut talk = Talk::of(Record::Log, "claude-code", out);
     let mut known = 0;
     let mut got = lines::each(path, &|_| false, &mut |_, v| {
         let (Some(session), Some(at), Some(said)) = (

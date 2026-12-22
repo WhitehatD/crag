@@ -18,8 +18,8 @@
 use super::places::{files, name, stamp};
 use super::talk::Moment;
 use super::{
-    decoded, lines, parts_text, text, uri_path, when, Found, Places, Reader, Readout, Sink, Source,
-    Stores, Talk, SUBAGENT,
+    decoded, lines, parts_text, text, uri_path, when, Found, Places, Reader, Readout, Record, Sink,
+    Source, Stores, Talk, SUBAGENT,
 };
 use crate::observe::OPERATOR;
 use anyhow::Result;
@@ -623,7 +623,7 @@ fn copies(
 ) -> Result<()> {
     let from = original.and_then(copied_from);
     let (agent, session) = from.unwrap_or(("codex", r.thread.clone()));
-    let mut talk = Talk::fallback(agent, out);
+    let mut talk = Talk::of(Record::Copy, agent, out);
     let mut open: std::collections::VecDeque<(String, Value)> = Default::default();
     let mut turn_was = String::new();
     let mut n = 0;

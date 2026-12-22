@@ -56,10 +56,9 @@ impl Reader for Devin {
                 if !db.is_file() {
                     continue;
                 }
-                match in_database(&db, stores) {
-                    Ok(s) => found.sources.extend(s),
-                    Err(e) => found.cannot(format!("Devin's {file}"), format!("{e:#}")),
-                }
+                let got = in_database(&db, stores);
+                let got = found.looked_into(stores, &db, format!("Devin's {file}"), got);
+                found.sources.extend(got);
             }
             for s in entries(&dir.join("sessions")) {
                 let log = s.join("log.jsonl");

@@ -16,7 +16,7 @@
 use super::places::{above, changed, entries, files, name, stamp};
 use super::talk::Moment;
 use super::{
-    lines, text, when, Found, Places, Reader, Readout, Sink, Source, Stores, Talk, SUBAGENT,
+    lines, text, when, Found, Places, Reader, Readout, Record, Sink, Source, Stores, Talk, SUBAGENT,
 };
 use crate::observe::OPERATOR;
 use anyhow::Result;
@@ -63,16 +63,16 @@ impl Reader for GeminiCli {
                     .len();
                 }
                 for f in chats {
-                    // One object over many lines before 0.39, else a line.
-                    let head = lines::head(&f, 1).into_iter().next();
-                    let head = head.or_else(|| lines::json(&f)).unwrap_or(Value::Null);
+                    let head = lines::first(&f);
                     let sub = above(&f, 1) != "chats" || head["kind"] == "subagent";
                     let session = if above(&f, 1) != "chats" {
                         Some(above(&f, 1).to_string())
                     } else {
                         text(&head, "sessionId").map(str::to_string)
                     };
-                    held.extend(session.clone());
+                    // A subagent's file is under its parent's session and holds
+                    // none of what the person typed there.
+                    held.extend(session.clone().filter(|_| !sub));
                     found.sources.push(Source {
                         id: crate::paths::slash(&f),
                         stamp: stamp(&[&f]),
@@ -416,7 +416,7 @@ fn prompts(path: &Path, out: &mut Sink<'_>) -> Result<Readout> {
         return Ok(got);
     };
     let folder = project_root(project_of(path)).unwrap_or_default();
-    let mut talk = Talk::fallback("gemini-cli", out);
+    let mut talk = Talk::of(Record::Log, "gemini-cli", out);
     for e in all.as_array().into_iter().flatten() {
         got.records += 1;
         let (Some(session), Some(at), Some(said)) = (

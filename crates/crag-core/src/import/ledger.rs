@@ -5,21 +5,77 @@
 //! what it had and the next one carries on under the same number. Three
 //! things keep an event from being recorded twice: its key, held for good in
 //! `import_keys`; what crag itself saw of the session live; and, for a second
-//! record of a session, whether the first was brought in.
+//! record of a session ([`super::Record`]), which stretch of it another
+//! record gave (`import_records`).
 //!
 //! Taking an import back deletes everything that carries its number and
 //! forgets its keys, so the same history can be brought in again.
 
-use super::Entry;
-use crate::observe::{insert, Batch};
+use super::claude_code::COMMAND;
+use super::{Entry, Record, Source};
+use crate::observe::{insert, Batch, Seen, OPERATOR};
 use crate::store::stamp::{iso_from_micros, parse_iso_micros, utcnow_iso};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
-/// Around what crag saw of a session live, events this close belong to it:
-/// an agent stamps a turn a moment before or after its hook runs.
-const AROUND_LIVE: u64 = 15_000_000;
+/// Two records of one session put the same event at times this close. An
+/// agent stamps a turn a moment before or after its hook runs, and a copy
+/// keeps a turn's time to the second.
+const AROUND: u64 = 15_000_000;
+
+/// A stretch of time in a session, in microseconds since the epoch.
+type Stretch = (u64, u64);
+
+fn within((from, until): Stretch, at: u64) -> bool {
+    (from.saturating_sub(AROUND)..=until.saturating_add(AROUND)).contains(&at)
+}
+
+/// What another source gave of a session.
+#[derive(Clone, Copy)]
+struct Given {
+    record: Record,
+    /// `None` for all of it.
+    stretch: Option<Stretch>,
+}
+
+impl Given {
+    /// Whether it holds `e`, which happened at `at`. A log holds only what
+    /// the person typed: a copy still has the answers and calls to add.
+    fn holds(&self, e: &Entry, at: u64) -> bool {
+        self.stretch.is_none_or(|s| within(s, at)) && (self.record != Record::Log || typed(e))
+    }
+}
+
+/// Something the person typed, a command among it.
+fn typed(e: &Entry) -> bool {
+    e.seen.seen == Seen::Message && matches!(e.seen.said_by.as_deref(), Some(OPERATOR | COMMAND))
+}
+
+/// What sources other than `source` gave of `session`.
+fn given(conn: &Connection, agent: &str, session: &str, source: &str) -> Result<Vec<Given>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT record, since, until FROM import_records
+              WHERE harness = ?1 AND session_id = ?2 AND source != ?3",
+        )?
+        .query_map(params![agent, session, source], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(record, since, until)| {
+            Ok(Given {
+                record: serde_json::from_value(record.into())?,
+                stretch: since.zip(until).map(|(a, b)| (a as u64, b as u64)),
+            })
+        })
+        .collect()
+}
 
 /// One import, as listed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -40,20 +96,22 @@ pub struct Done {
     pub agent: String,
     pub source: String,
     pub stamp: String,
-    #[serde(default)]
+    /// The session it holds all of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
 
 impl Done {
     /// The mark of `source`, which gave `entries`. One that gave none (a
-    /// session opened and closed) is no record of its session: the prompts
-    /// a second record has of it still count.
-    pub fn of(agent: &str, source: &super::Source, entries: usize) -> Self {
+    /// session opened and closed) is no record of its session, and neither is
+    /// a subagent's file: the prompts a second record has of it still count.
+    pub fn of(agent: &str, source: &Source, entries: usize) -> Self {
+        let whole = source.counted && entries > 0;
         Done {
             agent: agent.into(),
             source: source.id.clone(),
             stamp: source.stamp.clone(),
-            session: source.session.clone().filter(|_| entries > 0),
+            session: source.session.clone().filter(|_| whole),
         }
     }
 }
@@ -66,7 +124,7 @@ pub struct Added {
     pub known: usize,
     /// Of a stretch crag recorded live.
     pub live: usize,
-    /// Of a second record of a session already brought in.
+    /// Of a second record, where another one had it.
     pub second: usize,
 }
 
@@ -110,13 +168,13 @@ pub fn begin(conn: &Connection) -> Result<(i64, Vec<Done>)> {
         }
     };
     let done = conn
-        .prepare("SELECT harness, source, stamp, session_id FROM import_sources")?
+        .prepare("SELECT harness, source, stamp FROM import_sources")?
         .query_map([], |r| {
             Ok(Done {
                 agent: r.get(0)?,
                 source: r.get(1)?,
                 stamp: r.get(2)?,
-                session: r.get(3)?,
+                session: None,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -145,8 +203,9 @@ pub fn add(
     }
     let tx = conn.unchecked_transaction()?;
     let mut out = Added::default();
-    let mut live: HashMap<(String, String), Option<(u64, u64)>> = HashMap::new();
-    let mut first: HashMap<(String, String), bool> = HashMap::new();
+    let mut live: HashMap<(String, String), Option<Stretch>> = HashMap::new();
+    let mut others: HashMap<(String, String), Vec<Given>> = HashMap::new();
+    let mut gave: HashMap<(String, String), (Record, Stretch)> = HashMap::new();
     for e in entries {
         let agent = e.seen.harness.clone().unwrap_or_default();
         let session = e.seen.session_id.clone().unwrap_or_default();
@@ -157,32 +216,34 @@ pub fn add(
         let known: bool = tx
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM import_keys WHERE key = ?1)")?
             .query_row([&key[..]], |r| r.get(0))?;
+        let at = parse_iso_micros(&e.at);
+        // Only a whole record says of itself, when it is done, what it gave.
+        let mut had = |who: &(String, String), at: u64| {
+            if !e.record.is_own() {
+                let g = gave.entry(who.clone()).or_insert((e.record, (at, at)));
+                g.1 = (g.1 .0.min(at), g.1 .1.max(at));
+            }
+        };
         if known {
+            if let Some(at) = at {
+                had(&who, at);
+            }
             out.known += 1;
             continue;
         }
-        if e.fallback {
-            let taken = match first.get(&who) {
-                Some(t) => *t,
-                None => {
-                    let t: bool = tx
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM import_sources
-                              WHERE harness = ?1 AND session_id = ?2 AND source != ?3)",
-                        )?
-                        .query_row(params![who.0, who.1, source], |r| r.get(0))?;
-                    first.insert(who.clone(), t);
-                    t
-                }
-            };
-            if taken {
+        let Some(at) = at else {
+            continue;
+        };
+        if e.record.is_second() {
+            if !others.contains_key(&who) {
+                let all = given(&tx, &who.0, &who.1, source)?;
+                others.insert(who.clone(), all);
+            }
+            if others[&who].iter().any(|g| g.holds(e, at)) {
                 out.second += 1;
                 continue;
             }
         }
-        let Some(at) = parse_iso_micros(&e.at) else {
-            continue;
-        };
         let seen_live = match live.get(&who) {
             Some(w) => *w,
             None => {
@@ -191,9 +252,7 @@ pub fn add(
                 w
             }
         };
-        if seen_live.is_some_and(|(a, b)| {
-            (a.saturating_sub(AROUND_LIVE)..=b.saturating_add(AROUND_LIVE)).contains(&at)
-        }) {
+        if seen_live.is_some_and(|w| within(w, at)) {
             out.live += 1;
             continue;
         }
@@ -207,17 +266,43 @@ pub fn add(
         if insert(&tx, &o, &iso_from_micros(at), Some(batch))?.is_some() {
             tx.prepare_cached("INSERT INTO import_keys (key, import_id) VALUES (?1, ?2)")?
                 .execute(params![&key[..], id])?;
+            had(&who, at);
             out.added += 1;
         }
     }
+    let gave = gave
+        .iter()
+        .map(|((agent, session), (record, s))| (agent, session, *record, Some(*s)));
+    let whole = done
+        .and_then(|d| Some((&d.agent, d.session.as_ref()?)))
+        .map(|(agent, session)| (agent, session, Record::Own, None));
+    for (agent, session, record, stretch) in gave.chain(whole) {
+        let record = serde_json::to_value(record)?;
+        // A whole record's row has no times, and MIN and MAX keep it so.
+        tx.prepare_cached(
+            "INSERT INTO import_records (harness, session_id, source, import_id, record, since, until)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (harness, session_id, source, import_id) DO UPDATE
+                SET record = excluded.record,
+                    since = MIN(since, excluded.since), until = MAX(until, excluded.until)",
+        )?
+        .execute(params![
+            agent,
+            session,
+            source,
+            id,
+            record.as_str(),
+            stretch.map(|s| s.0 as i64),
+            stretch.map(|s| s.1 as i64),
+        ])?;
+    }
     if let Some(d) = done {
         tx.execute(
-            "INSERT INTO import_sources (harness, source, stamp, session_id, import_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO import_sources (harness, source, stamp, import_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (harness, source) DO UPDATE
-                SET stamp = excluded.stamp, session_id = excluded.session_id,
-                    import_id = excluded.import_id",
-            params![d.agent, d.source, d.stamp, d.session, id],
+                SET stamp = excluded.stamp, import_id = excluded.import_id",
+            params![d.agent, d.source, d.stamp, id],
         )?;
     }
     tx.commit()?;
@@ -233,7 +318,7 @@ fn digest(agent: &str, key: &str) -> [u8; 16] {
 }
 
 /// When crag first and last saw `session` of `agent` itself.
-fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<(u64, u64)>> {
+fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<Stretch>> {
     let (a, b): (Option<String>, Option<String>) = conn
         .prepare_cached(
             "SELECT MIN(seen_at), MAX(seen_at) FROM observations
@@ -353,6 +438,7 @@ pub fn undo(conn: &Connection, id: i64, n: usize) -> Result<Removed> {
             // back here would never be brought in again. Reading a source
             // once more costs time and adds nothing twice.
             tx.execute("DELETE FROM import_sources WHERE import_id >= ?1", [id])?;
+            tx.execute("DELETE FROM import_records WHERE import_id = ?1", [id])?;
             tx.execute("DELETE FROM imports WHERE id = ?1", [id])?;
             out.done = true;
         }
@@ -364,7 +450,7 @@ pub fn undo(conn: &Connection, id: i64, n: usize) -> Result<Removed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observe::{record_at, Observation, Seen, OPERATOR};
+    use crate::observe::{record_at, Observation};
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -390,7 +476,7 @@ mod tests {
         Entry {
             key: key.into(),
             at: at.into(),
-            fallback: false,
+            record: Record::Own,
             seen: said(session, text),
         }
     }
@@ -448,7 +534,10 @@ mod tests {
         .unwrap();
         let (again, sources) = begin(&conn).unwrap();
         assert_eq!(again, id);
-        assert_eq!(sources, [done]);
+        assert_eq!(
+            (&sources[0].source, &sources[0].stamp),
+            (&done.source, &done.stamp)
+        );
     }
 
     #[test]
@@ -502,10 +591,146 @@ mod tests {
             entry("log:1", "kept", "2026-03-01T10:00:00Z", "a copy"),
             entry("log:2", "gone", "2026-03-01T10:00:00Z", "all there is"),
         ];
-        copies.iter_mut().for_each(|e| e.fallback = true);
+        copies.iter_mut().for_each(|e| e.record = Record::Log);
         let got = put(&conn, id, &copies);
         assert_eq!((got.added, got.second), (1, 1));
         assert_eq!(texts(&conn), ["all there is"]);
+    }
+
+    /// `entry` as another record of its session holds it.
+    fn from(record: Record, mut e: Entry) -> Entry {
+        e.record = record;
+        e
+    }
+
+    fn put_from(conn: &Connection, id: i64, source: &str, entries: &[Entry]) -> Added {
+        add(conn, id, source, entries, None, &|_| None).unwrap()
+    }
+
+    #[test]
+    fn two_second_records_of_one_session_give_each_event_once_whichever_is_first() {
+        // As the two are kept: the log to the millisecond, from before the
+        // copy was made until after it; the copy to the second.
+        let log: Vec<Entry> = [
+            ("09:00:00.500", "before the copy begins"),
+            ("10:00:00.900", "first"),
+            ("10:05:00.900", "second"),
+            ("11:00:00.900", "after the copy was made"),
+        ]
+        .iter()
+        .map(|(at, t)| {
+            let e = entry(&format!("log:{at}"), "s", &format!("2026-03-01T{at}Z"), t);
+            from(Record::Log, e)
+        })
+        .collect();
+        let mut copy = vec![
+            entry("copy:0", "s", "2026-03-01T10:00:00.001Z", "first"),
+            entry("copy:1", "s", "2026-03-01T10:00:00.002Z", "its answer"),
+            entry("copy:2", "s", "2026-03-01T10:05:00.001Z", "second"),
+            entry("copy:3", "s", "2026-03-01T10:05:00.002Z", "its answer too"),
+        ];
+        for (i, e) in copy.iter_mut().enumerate() {
+            e.record = Record::Copy;
+            if i % 2 == 1 {
+                e.seen.seen = Seen::Reply;
+                e.seen.said_by = None;
+            }
+        }
+        for copy_first in [true, false] {
+            let conn = ledger();
+            let (id, _) = begin(&conn).unwrap();
+            // In two batches each, as the command sends them.
+            let two = |source: &str, all: &[Entry]| {
+                let (a, b) = all.split_at(2);
+                put_from(&conn, id, source, a);
+                put_from(&conn, id, source, b);
+            };
+            if copy_first {
+                two("copy", &copy);
+                two("log", &log);
+            } else {
+                two("log", &log);
+                two("copy", &copy);
+            }
+            let mut got = texts(&conn);
+            got.sort();
+            assert_eq!(
+                got,
+                [
+                    "after the copy was made",
+                    "before the copy begins",
+                    "first",
+                    "its answer",
+                    "its answer too",
+                    "second"
+                ],
+                "copy first: {copy_first}"
+            );
+            // And again, in either order, nothing more.
+            two("log", &log);
+            two("copy", &copy);
+            assert_eq!(texts(&conn).len(), 6);
+        }
+    }
+
+    #[test]
+    fn a_stretch_of_the_agents_own_leaves_the_rest_to_the_log() {
+        let conn = ledger();
+        let (id, _) = begin(&conn).unwrap();
+        let kept = [
+            entry("u1", "s", "2026-03-01T10:00:00Z", "asked"),
+            entry("u2", "s", "2026-03-01T10:30:00Z", "asked again"),
+        ]
+        .map(|e| from(Record::Stretch, e));
+        put_from(&conn, id, "compaction", &kept);
+        let log = [
+            entry("log:1", "s", "2026-03-01T10:00:00.4Z", "asked"),
+            entry(
+                "log:2",
+                "s",
+                "2026-03-01T12:00:00Z",
+                "asked after the compaction",
+            ),
+        ]
+        .map(|e| from(Record::Log, e));
+        let got = put_from(&conn, id, "log", &log);
+        assert_eq!((got.added, got.second), (1, 1));
+        // The agent's own file, found later, is never held back by any of it.
+        let own = [entry("u3", "s", "2026-03-01T10:10:00Z", "in between")];
+        assert_eq!(put_from(&conn, id, "own", &own).added, 1);
+    }
+
+    #[test]
+    fn an_import_taken_back_no_longer_holds_back_another_record() {
+        let conn = ledger();
+        let (one, _) = begin(&conn).unwrap();
+        let at = "2026-03-01T10:00:00Z";
+        let copy = [from(Record::Copy, entry("copy:0", "s", at, "asked"))];
+        let log = [from(Record::Log, entry("log:0", "s", at, "asked"))];
+        put_from(&conn, one, "copy", &copy);
+        finish(&conn, one).unwrap();
+        while !undo(&conn, one, 10).unwrap().done {}
+        let (two, _) = begin(&conn).unwrap();
+        assert_eq!(put_from(&conn, two, "log", &log).added, 1);
+        assert_eq!(put_from(&conn, two, "copy", &copy).second, 1);
+    }
+
+    #[test]
+    fn a_subagents_file_is_no_record_of_what_the_person_typed() {
+        let source = |counted: bool| Source {
+            id: "f".into(),
+            stamp: "1".into(),
+            session: Some("s".into()),
+            counted,
+            from: None,
+            folder: None,
+        };
+        assert_eq!(Done::of("a", &source(false), 3).session, None);
+        assert_eq!(Done::of("a", &source(true), 0).session, None);
+        assert_eq!(
+            Done::of("a", &source(true), 3).session.as_deref(),
+            Some("s")
+        );
     }
 
     #[test]

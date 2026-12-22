@@ -4,49 +4,68 @@
 //! database keeps a write-ahead log; and opened as unchanging, it leaves out
 //! what is only in that log. So a database whose log is empty is opened in
 //! place as unchanging, and any other is copied with its log into crag's own
-//! folder and opened there. The copies are deleted when reading is done:
-//! these files can hold an agent's sign-in beside its conversations.
+//! folder and opened there.
+//!
+//! These files can hold an agent's sign-in beside its conversations, so a
+//! copy is there for as long as one agent is read and no longer. The folder
+//! is locked while its run lives: what a run that was killed left behind is
+//! told from what another is reading now ([`clear_left`]).
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The agent databases of one run, each opened once.
+/// The most that is copied to count what a database holds. A larger one is
+/// looked at in place, without its log.
+const LOOK_MAX: u64 = 256 * 1024 * 1024;
+
+/// The file in a folder of copies that is locked while its run lives.
+const LOCK: &str = "in-use";
+
+/// The databases of one agent, each opened once.
 pub struct Stores {
-    /// Where copies go. `None` only looks: a database is opened in place as
-    /// it was last settled, which is enough to count what it holds.
-    copies: Option<PathBuf>,
+    /// Where copies go, made with the first of them.
+    copies: PathBuf,
+    lock: RefCell<Option<File>>,
+    /// The largest database that is copied, its log included.
+    most: u64,
+    made: Cell<usize>,
     open: RefCell<HashMap<PathBuf, Rc<Connection>>>,
+    without_log: RefCell<HashSet<PathBuf>>,
 }
 
 impl Stores {
-    /// To count what is there; nothing is copied.
-    pub fn look() -> Self {
+    /// To read everything, copying into `copies`, a folder of this run's own
+    /// that is removed when this is dropped.
+    pub fn reading(copies: &Path) -> Self {
+        Self::up_to(copies, u64::MAX)
+    }
+
+    /// To count what is there. What is too much to copy for that is looked
+    /// at as it was last settled ([`Stores::without_log`]).
+    pub fn looking(copies: &Path) -> Self {
+        Self::up_to(copies, LOOK_MAX)
+    }
+
+    pub(super) fn up_to(copies: &Path, most: u64) -> Self {
         Stores {
-            copies: None,
+            copies: copies.to_path_buf(),
+            lock: RefCell::new(None),
+            most,
+            made: Cell::new(0),
             open: Default::default(),
+            without_log: Default::default(),
         }
     }
 
-    /// To read everything, copying into `copies`, a folder of crag's own: it
-    /// is emptied first (a run that was killed leaves its copies) and
-    /// removed after.
-    pub fn copying_to(copies: &Path) -> Result<Self> {
-        let _ = std::fs::remove_dir_all(copies);
-        std::fs::create_dir_all(copies)
-            .with_context(|| format!("creating {}", copies.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(copies, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Stores {
-            copies: Some(copies.to_path_buf()),
-            open: Default::default(),
-        })
+    /// Whether the database at `path` was looked at without its log, which
+    /// may hold sessions, or the tables themselves.
+    pub fn without_log(&self, path: &Path) -> bool {
+        self.without_log.borrow().contains(path)
     }
 
     /// The database at `path`, open for reading.
@@ -63,29 +82,83 @@ impl Stores {
 
     fn connect(&self, path: &Path) -> Result<Connection> {
         let wal = beside(path, "-wal");
-        let settled = std::fs::metadata(&wal).map_or(true, |m| m.len() == 0);
-        let conn = match &self.copies {
-            Some(dir) if !settled => {
-                let copy = dir.join(format!("{}.db", self.open.borrow().len()));
-                copied(path, &wal, &copy)?;
-                Connection::open(&copy)?
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let log = size(&wal);
+        let conn = if log == 0 {
+            unchanging(path)?
+        } else if self.most == u64::MAX {
+            Connection::open(self.copy(path, &wal)?)?
+        } else {
+            // To count, a copy that cannot be made is no reason to stop.
+            let copy = (size(path) + log <= self.most)
+                .then(|| self.copy(path, &wal).ok())
+                .flatten();
+            match copy {
+                Some(c) => Connection::open(c)?,
+                None => {
+                    self.without_log.borrow_mut().insert(path.to_path_buf());
+                    unchanging(path)?
+                }
             }
-            _ => unchanging(path)?,
         };
         // A file that is no database is only found out by reading it.
         conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
             .with_context(|| format!("{} is not a readable database", path.display()))?;
         Ok(conn)
     }
+
+    fn copy(&self, path: &Path, wal: &Path) -> Result<PathBuf> {
+        if self.lock.borrow().is_none() {
+            *self.lock.borrow_mut() = Some(own_folder(&self.copies)?);
+        }
+        let to = self.copies.join(format!("{}.db", self.made.get()));
+        self.made.set(self.made.get() + 1);
+        copied(path, wal, &to)?;
+        Ok(to)
+    }
 }
 
 impl Drop for Stores {
     fn drop(&mut self) {
         self.open.borrow_mut().clear();
-        if let Some(dir) = &self.copies {
-            let _ = std::fs::remove_dir_all(dir);
+        if self.lock.borrow_mut().take().is_some() {
+            let _ = std::fs::remove_dir_all(&self.copies);
         }
     }
+}
+
+/// Make `dir` for this run alone, readable by this account alone, and lock it.
+fn own_folder(dir: &Path) -> Result<File> {
+    let made = || -> Result<File> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let lock = File::create(dir.join(LOCK))?;
+        lock.lock()?;
+        Ok(lock)
+    };
+    made().with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Remove the copies under `base` that no run is reading: one that was killed,
+/// or a machine that lost power, removed nothing itself.
+pub fn clear_left(base: &Path) {
+    for old in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let old = old.path();
+        // Asked for by opening what is there: one without the file was left
+        // before it was made.
+        let read_now = File::open(old.join(LOCK))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if !read_now {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+    }
+    // Only when it is empty.
+    let _ = std::fs::remove_dir(base);
 }
 
 /// `path` opened in place, promising SQLite it does not change: nothing is
@@ -192,4 +265,41 @@ pub fn json(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<serde_json::Val
     Ok(column(r, i)?
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_a_killed_run_left_are_removed_and_those_being_read_are_not() {
+        let base = std::env::temp_dir().join(format!("crag-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let db = theirs.join("a.db");
+        let agent = Connection::open(&db).unwrap();
+        agent.pragma_update(None, "journal_mode", "WAL").unwrap();
+        agent.execute_batch("CREATE TABLE t (x)").unwrap();
+
+        let ours = base.join("ours");
+        let now = Stores::reading(&ours.join("1"));
+        assert!(!ours.exists(), "nothing is made before it is needed");
+        now.open(&db).unwrap();
+        // As a process killed while it read leaves it: no lock is held.
+        let killed = ours.join("2");
+        std::fs::create_dir_all(&killed).unwrap();
+        for f in [LOCK, "0.db"] {
+            std::fs::write(killed.join(f), "sign-in").unwrap();
+        }
+        clear_left(&ours);
+        assert!(!killed.exists());
+        assert!(ours.join("1/0.db").is_file(), "it is being read");
+        drop(now);
+        assert!(!ours.join("1").exists());
+        clear_left(&ours);
+        assert!(!ours.exists());
+        drop(agent);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

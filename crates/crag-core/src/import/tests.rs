@@ -62,6 +62,15 @@ impl Drop for Home {
     }
 }
 
+/// Stores that read everything, with a folder of their own for copies.
+fn stores() -> Stores {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let dir = format!("crag-history-copies-{}-{n}", std::process::id());
+    Stores::reading(&std::env::temp_dir().join(dir))
+}
+
 fn reader(agent: &str) -> &'static dyn Reader {
     *READERS.iter().find(|r| r.agent() == agent).unwrap()
 }
@@ -74,7 +83,7 @@ struct Got {
 
 fn all(agent: &str, at: &Places) -> Got {
     let r = reader(agent);
-    let stores = Stores::look();
+    let stores = stores();
     let found = r.find(at, &stores);
     let mut entries = Vec::new();
     let mut readouts = Vec::new();
@@ -123,10 +132,10 @@ impl Got {
     }
 
     fn one(&self, text: &str) -> &Entry {
-        let holding = |fallback: bool| -> Vec<&Entry> {
+        let holding = |second: bool| -> Vec<&Entry> {
             self.entries
                 .iter()
-                .filter(|e| e.fallback == fallback && e.seen.text.contains(text))
+                .filter(|e| e.record.is_second() == second && e.seen.text.contains(text))
                 .collect()
         };
         // A second record's own only where the first has it not.
@@ -155,7 +164,7 @@ fn sound(agent: &str, got: &Got) {
             "{e:?}"
         );
         assert!(
-            ("2025-01-01".."2027-01-01").contains(&e.at.as_str()),
+            ("2024-09-01".."2027-01-01").contains(&e.at.as_str()),
             "{agent}: a time no agent wrote: {}",
             e.at
         );
@@ -184,12 +193,29 @@ fn bring(
     batch: usize,
     stop: Option<usize>,
 ) -> ledger::Added {
-    let r = reader(agent);
-    let stores = Stores::look();
+    bring_all(conn, &[agent], at, batch, stop)
+}
+
+/// The same of several agents in one import: their sessions in the order of
+/// [`READERS`], then their logs.
+fn bring_all(
+    conn: &Connection,
+    agents: &[&str],
+    at: &Places,
+    batch: usize,
+    stop: Option<usize>,
+) -> ledger::Added {
+    let stores = stores();
     let (id, done) = ledger::begin(conn).unwrap();
     let mut total = ledger::Added::default();
     let mut sent = 0;
-    for s in r.find(at, &stores).sources {
+    let mut all: Vec<(&dyn Reader, Source)> = Vec::new();
+    for r in READERS.into_iter().filter(|r| agents.contains(&r.agent())) {
+        all.extend(r.find(at, &stores).sources.into_iter().map(|s| (r, s)));
+    }
+    let (late, now): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, s)| s.of_many());
+    for (r, s) in now.into_iter().chain(late) {
+        let agent = r.agent();
         if done.iter().any(|d| d.source == s.id && d.stamp == s.stamp) {
             continue;
         }
@@ -312,7 +338,7 @@ fn claude_code() {
     assert_eq!(sub.len(), 1, "{sub:#?}");
     // The prompt log counts only for sessions with no transcript, pastes in.
     let paste = got.one("copper\nviolet");
-    assert!(paste.fallback && paste.seen.text.starts_with("look at copper"));
+    assert!(paste.record == Record::Log && paste.seen.text.starts_with("look at copper"));
 }
 
 #[test]
@@ -329,7 +355,11 @@ fn codex() {
     assert!(got.texts(asked.seen.session_id.as_deref().unwrap()).len() > 3);
     // A copy whose original is gone is that agent's session; one whose
     // original is here is not read.
-    let copied: Vec<_> = got.entries.iter().filter(|e| e.fallback).collect();
+    let copied: Vec<_> = got
+        .entries
+        .iter()
+        .filter(|e| e.record == Record::Copy)
+        .collect();
     assert_eq!(copied.len(), 3, "{copied:#?}");
     assert!(copied
         .iter()
@@ -361,9 +391,29 @@ fn codex() {
 fn cursor() {
     let home = Home::of("cursor", "read");
     let got = all("cursor", &home.places());
-    // Five of the editor, the oldest form, the command line's, a transcript;
-    // the draft and the deleted one are none.
-    assert_eq!(got.found.sessions(), 8, "{:#?}", got.found.sources);
+    // Five of the editor, the oldest form, three of its third version, a tab
+    // of the chat panel before it, the command line's, a transcript; the
+    // draft, the deleted one and an empty tab are none.
+    assert_eq!(got.found.sessions(), 12, "{:#?}", got.found.sources);
+    // Its list of sessions names the folder as the editor holds it: a small
+    // drive letter, no `fsPath` when it was not used, or another computer.
+    for (said, folder) in [
+        ("seal the jars", "D:/work/jars"),
+        ("trim the wicks", "D:/work/wicks"),
+        (
+            "warm the wax",
+            "vscode-remote://ssh-remote+box/workspaces/wax",
+        ),
+    ] {
+        assert_eq!(got.one(said).seen.folder, folder);
+    }
+    // The chat panel: only its last message has a time.
+    let burn = got.one("how long does beeswax\nburn");
+    assert_eq!(burn.seen.folder, "C:/work/candles");
+    assert_eq!(burn.seen.said_by.as_deref(), Some(OPERATOR));
+    let four = got.one("About four.");
+    assert_eq!(four.at, "2024-09-22T10:13:20.000000+00:00");
+    assert!(burn.at < got.one("About six hours.").at && burn.at < four.at);
     let nine = got.one("Nine candles.");
     assert_eq!(nine.seen.folder, "C:/work/candles");
     let ran = got
@@ -390,7 +440,7 @@ fn cursor() {
     assert_eq!(got.one("painted").seen.tool.as_deref(), Some("Shell"));
     let plain = got.one("where are the lanterns");
     assert!(
-        plain.fallback && plain.seen.folder == "C:/work/candles",
+        plain.record == Record::Copy && plain.seen.folder == "C:/work/candles",
         "{plain:?}"
     );
     assert!(!got.entries.iter().any(|e| e.seen.text.contains("never")));
@@ -450,7 +500,16 @@ fn gemini_cli() {
             .as_deref(),
         Some(SUBAGENT)
     );
-    assert!(got.one("what is a kettle").fallback);
+    assert_eq!(got.one("what is a kettle").record, Record::Log);
+    // An old session is one object over many lines, and a list of plain
+    // strings in it has a line that is a value by itself.
+    let read = |text: &str| -> Vec<Option<&str>> {
+        let all = got.entries.iter().filter(|e| e.seen.text == text);
+        all.map(|e| e.seen.session_id.as_deref()).collect()
+    };
+    // The same session is kept in two folders, one of each name a project had.
+    let session = Some("11111111-aaaa-4bbb-8ccc-000000000001");
+    assert_eq!(read("two plain files"), [session; 2]);
 }
 
 #[test]
@@ -485,9 +544,35 @@ fn devin() {
 fn opencode() {
     let home = Home::of("opencode", "read");
     let got = all("opencode", &home.places());
-    // Three of the person's and one only in the files of before 1.2; the
-    // subagent's is not counted.
-    assert_eq!(got.found.sessions(), 5, "{:#?}", got.found.sources);
+    // Four of the database, one only in the files of before 1.2 and two only
+    // in the first files; the subagent's is not counted.
+    assert_eq!(got.found.sessions(), 7, "{:#?}", got.found.sources);
+    for (said, folder, by) in [
+        ("how hot is the oven", "/home/sam/oven", Some(OPERATOR)),
+        ("It is at 220.", "/home/sam/oven", None),
+        ("is the bread done", "/home/sam/bread", Some(OPERATOR)),
+        ("It sounds hollow, so yes.", "/home/sam/bread", None),
+    ] {
+        let e = got.one(said);
+        assert_eq!(
+            (e.seen.folder.as_str(), e.seen.said_by.as_deref()),
+            (folder, by)
+        );
+    }
+    let ran = |what: &str| {
+        let all = got.entries.iter();
+        all.filter(|e| e.seen.subject.as_deref() == Some(what))
+            .map(|e| (e.seen.text.as_str(), e.at.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ran("dial"), [("220", "2025-07-08T18:40:02.100000+00:00")]);
+    assert_eq!(
+        ran("knock loaf"),
+        [("hollow", "2025-06-15T15:06:42.500000+00:00")]
+    );
+    // Never finished, or copied by an update and read from there.
+    assert!(ran("never ended").is_empty());
+    assert!(!got.entries.iter().any(|e| e.seen.text.contains("never")));
     let recipe = got.one("water\ntea");
     assert_eq!(recipe.seen.text, "water\ntea");
     assert_eq!(recipe.seen.folder, "/home/sam/kettle");
@@ -555,7 +640,66 @@ fn factory_droid() {
 fn kiro() {
     let home = Home::of("kiro", "read");
     let got = all("kiro", &home.places());
-    assert_eq!(got.found.sessions(), 3);
+    // The terminal's, the editor's and the database's; and of the editor
+    // before 1.0 a session, a run whose session is gone, and a conversation
+    // of the first form.
+    assert_eq!(got.found.sessions(), 6, "{:#?}", got.found.sources);
+    let of = |session: &str| -> Vec<(&str, &str, &str)> {
+        let all = got.entries.iter();
+        all.filter(|e| e.seen.session_id.as_deref() == Some(session))
+            .inspect(|e| assert_eq!(e.seen.folder, "C:/work/field"))
+            .map(|e| {
+                let who = e.seen.tool.as_deref().or(e.seen.said_by.as_deref());
+                (&e.at[..19], who.unwrap_or("reply"), e.seen.text.as_str())
+            })
+            .collect()
+    };
+    // Prompts at the time their run began, the run in its place, and the
+    // words that stand where there is no run.
+    assert_eq!(
+        of("5e000000-0000-4000-8000-000000000001"),
+        [
+            ("2025-12-29T09:21:00", OPERATOR, "plough the north field"),
+            ("2025-12-29T09:21:02", "runCommand", "twelve furrows"),
+            ("2025-12-29T09:21:03", "replace", "north field ploughed"),
+            ("2025-12-29T09:21:04", "readFiles", "soil.md is not there"),
+            (
+                "2025-12-29T09:21:05",
+                "reply",
+                "The north field is ploughed."
+            ),
+            ("2025-12-29T09:21:05", OPERATOR, "and the south one"),
+            (
+                "2025-12-29T09:21:05",
+                "reply",
+                "The south field is too wet."
+            ),
+            ("2025-12-29T09:21:05", OPERATOR, "then wait"),
+            (
+                "2025-12-29T09:21:05",
+                "reply",
+                "I will wait for a dry week."
+            ),
+        ]
+    );
+    assert_eq!(
+        of("5e000000-0000-4000-8000-000000000002"),
+        [("2025-12-30T13:06:41", "reply", "The fence is mended.")]
+    );
+    // Written again at every run: the second time only what is new counts.
+    let first: std::collections::HashSet<_> = got
+        .entries
+        .iter()
+        .filter(|e| e.seen.session_id.as_deref() == Some("wf-1"))
+        .map(|e| (&e.key, &e.seen.text))
+        .collect();
+    let mut first: Vec<_> = first.into_iter().map(|(_, t)| t.as_str()).collect();
+    first.sort();
+    assert_eq!(
+        first,
+        ["Sown again.", "Sown.", "sow the barley", "sow the barley"]
+    );
+    assert!(!got.entries.iter().any(|e| e.seen.text.contains("never")));
     assert_eq!(
         got.one("The garden is").seen.text,
         "The garden is\nwatered."
@@ -642,10 +786,10 @@ fn damaged_files_are_passed_over_and_the_rest_is_read() {
         assert!(got.entries.len() <= whole, "{agent}");
         // And files that are nothing at all.
         change(&home, &|p| {
-            (p.extension().is_some_and(|e| e != "yaml")).then(|| b"\x00\x01garbage".to_vec())
+            (p.extension().is_none_or(|e| e != "yaml")).then(|| b"\x00\x01garbage".to_vec())
         });
         let r = reader(agent);
-        let stores = Stores::look();
+        let stores = stores();
         let found = r.find(&home.places(), &stores);
         for s in &found.sources {
             let _ = r.read(&home.places(), &stores, s, &mut |e| {
@@ -708,7 +852,7 @@ fn a_form_no_reader_knows_is_told_apart_from_an_empty_one() {
             .unwrap()
             .execute_batch("CREATE TABLE conversations_v9 (x)")
             .unwrap();
-        let found = reader(agent).find(&home.places(), &Stores::look());
+        let found = reader(agent).find(&home.places(), &stores());
         assert!(
             found.unread.iter().any(|u| u.why.contains(says)),
             "{agent}: {:?}",
@@ -768,7 +912,7 @@ fn a_database_in_use_is_read_with_what_is_only_in_its_log() {
         )
         .unwrap();
     let copies = home.0.join("crag-own-folder");
-    let stores = Stores::copying_to(&copies).unwrap();
+    let stores = Stores::reading(&copies);
     let r = reader("opencode");
     let found = r.find(&home.places(), &stores);
     let s = found
@@ -785,6 +929,211 @@ fn a_database_in_use_is_read_with_what_is_only_in_its_log() {
     assert_eq!(said, ["only in the log"]);
     drop(stores);
     assert!(!copies.exists(), "the copies are gone when reading is done");
+}
+
+#[test]
+fn a_database_whose_program_just_made_it_is_counted_or_said_to_be_in_use() {
+    for (agent, db) in [
+        ("opencode", ".local/share/opencode/opencode.db"),
+        ("devin", ".local/share/devin/cli/sessions.db"),
+        ("cursor", ".config/Cursor/User/globalStorage/state.vscdb"),
+        ("kiro", ".local/share/kiro-cli/data.sqlite3"),
+    ] {
+        // The fixture's own database, with all of it in the log alone.
+        let home = Home::of(agent, "in-use");
+        let db = home.0.join(db);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/import/fixtures")
+            .join(agent)
+            .join(db.strip_prefix(&home.0).unwrap());
+        let sql = std::fs::read_to_string(format!("{}.sql", from.display())).unwrap();
+        let settled = all(agent, &home.places()).found;
+        std::fs::remove_file(&db).unwrap();
+        let theirs = Connection::open(&db).unwrap();
+        theirs.pragma_update(None, "journal_mode", "WAL").unwrap();
+        theirs.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        theirs
+            .execute_batch(&format!("BEGIN; {sql} COMMIT;"))
+            .unwrap();
+
+        let copies = home.0.join("crag-own-folder");
+        let look = |stores: Stores| reader(agent).find(&home.places(), &stores);
+        let found = look(Stores::looking(&copies));
+        assert_eq!(found.sessions(), settled.sessions(), "{agent}");
+        assert_eq!(found.unread, settled.unread, "{agent}");
+        assert!(found.in_use.is_empty(), "{agent}: all of it was seen");
+        assert!(!copies.exists());
+
+        // Too large to copy for a count: never a reason it cannot be read.
+        let found = look(Stores::up_to(&copies, 1));
+        assert_eq!(found.in_use.len(), 1, "{agent}: {found:#?}");
+        assert_eq!(found.unread, settled.unread, "{agent}");
+        assert!(!copies.exists());
+    }
+}
+
+/// The prompts, replies and calls of `session`, by what they say, sorted.
+fn said_in(conn: &Connection, session: &str) -> Vec<String> {
+    let mut all: Vec<String> = conn
+        .prepare("SELECT text FROM observations WHERE session_id = ?1")
+        .unwrap()
+        .query_map([session], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_session_kept_by_two_programs_is_brought_in_once() {
+    // Codex's copy of a Claude Code session whose own file is gone, and the
+    // prompt log Claude Code kept: before the copy begins, in it, after it.
+    let session = "e07da34b-e05b-4a2b-8f8f-69598f2808a8";
+    let home = Home::of("codex", "two-programs");
+    let line = |at: u64, said: &str| {
+        let v = serde_json::json!({
+            "display": said, "timestamp": at, "project": "C:\\work\\shop", "sessionId": session,
+        });
+        format!("{v}\n")
+    };
+    std::fs::write(
+        home.0.join(".claude/history.jsonl"),
+        line(1_797_880_000_000, "asked an hour before")
+            + &line(1_797_888_656_380, "Violet ladder ginger: drawer")
+            + &line(1_797_899_000_000, "asked after the copy"),
+    )
+    .unwrap();
+    let at = home.places();
+    let want = [
+        "One lantern, of brass.",
+        "Violet ladder ginger: drawer",
+        "asked after the copy",
+        "asked an hour before",
+        "brass.txt",
+    ];
+    let both = ["claude-code", "codex"];
+    for batch in [1, 64] {
+        let conn = ledger();
+        bring_all(&conn, &both, &at, batch, None);
+        assert_eq!(said_in(&conn, session), want, "in batches of {batch}");
+        assert_eq!(bring_all(&conn, &both, &at, batch, None).added, 0);
+    }
+    // One agent at a time, either first.
+    for order in [both, ["codex", "claude-code"]] {
+        let conn = ledger();
+        for agent in order {
+            bring(&conn, agent, &at, 64, None);
+        }
+        assert_eq!(said_in(&conn, session), want, "{order:?}");
+    }
+    // Stopped anywhere between the two, and carried on.
+    for stop in 0..6 {
+        let conn = ledger();
+        bring_all(&conn, &both, &at, 2, Some(stop));
+        bring_all(&conn, &both, &at, 2, None);
+        assert_eq!(said_in(&conn, session), want, "stopped after {stop}");
+    }
+}
+
+/// A home with the one file at `rel`.
+fn write(home: &Path, rel: &str, text: &str) {
+    let p = home.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+#[test]
+fn what_is_left_of_a_gone_session_does_not_hide_its_prompts() {
+    let dir = std::env::temp_dir().join(format!("crag-history-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (task, compacted) = (
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+    );
+    let turn = |id: &str, at: &str, said: &str| {
+        let v = serde_json::json!({
+            "type": "user", "uuid": id, "timestamp": at, "cwd": "/w",
+            "permissionMode": "default", "message": { "content": said },
+        });
+        format!("{v}\n")
+    };
+    let sub = |session: &str, file: &str| format!(".claude/projects/p/{session}/subagents/{file}");
+    // Of one session a subagent's file is left, of the other the copy a
+    // compaction made of it.
+    write(
+        &dir,
+        &sub(task, "agent-a1.jsonl"),
+        &turn("t1", "2026-09-26T02:05:00Z", "count the kettles"),
+    );
+    write(
+        &dir,
+        &sub(compacted, "agent-acompact-1.jsonl"),
+        &(turn("c1", "2026-09-26T02:00:00Z", "first")
+            + &turn("c2", "2026-09-26T02:10:00Z", "second")),
+    );
+    let typed: String = [
+        (task, "2026-09-26T02:04:50Z", "how many kettles are there"),
+        (compacted, "2026-09-26T02:00:00.3Z", "first"),
+        (compacted, "2026-09-26T02:09:59.7Z", "second"),
+        (compacted, "2026-09-26T03:00:00Z", "third, after it"),
+    ]
+    .iter()
+    .map(|(s, at, said)| {
+        let at = when(&serde_json::json!(at)).unwrap() / 1000;
+        let v = serde_json::json!({
+            "display": said, "timestamp": at, "project": "/w", "sessionId": s,
+        });
+        format!("{v}\n")
+    })
+    .collect();
+    write(&dir, ".claude/history.jsonl", &typed);
+    let conn = ledger();
+    let at = Places::new(&dir, Os::Linux, []);
+    bring(&conn, "claude-code", &at, 64, None);
+    assert_eq!(
+        said_in(&conn, task),
+        ["count the kettles", "how many kettles are there"]
+    );
+    assert_eq!(
+        said_in(&conn, compacted),
+        ["first", "second", "third, after it"]
+    );
+
+    // The same of Gemini CLI: a subagent's chat, and the log of the rest.
+    let chat = serde_json::json!({
+        "sessionId": "sub", "projectHash": "h", "startTime": "2026-09-26T02:05:00Z",
+        "kind": "subagent", "messages": [{ "id": "1", "type": "user",
+            "timestamp": "2026-09-26T02:05:00Z", "content": "count the kettles" }],
+    });
+    write(
+        &dir,
+        &format!(".gemini/tmp/w/chats/{task}/counter-1.json"),
+        &chat.to_string(),
+    );
+    let log = serde_json::json!([{ "sessionId": task, "messageId": 0, "type": "user",
+        "message": "how many kettles are there", "timestamp": "2026-09-26T02:04:50Z" }]);
+    write(&dir, ".gemini/tmp/w/logs.json", &log.to_string());
+    let conn = ledger();
+    bring(&conn, "gemini-cli", &at, 64, None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        said_in(&conn, task),
+        ["count the kettles", "how many kettles are there"]
+    );
+}
+
+#[test]
+fn a_transcript_waits_for_the_database_it_may_be_a_copy_from() {
+    let home = Home::of("cursor", "unopened");
+    let db = home.0.join(".config/Cursor/User/globalStorage/state.vscdb");
+    std::fs::write(&db, "no database").unwrap();
+    let found = reader("cursor").find(&home.places(), &stores());
+    assert!(
+        !found.sources.iter().any(|s| s.id.ends_with(".jsonl")),
+        "{found:#?}"
+    );
+    assert!(found.unread.iter().any(|u| u.what.contains("transcript")));
 }
 
 #[test]
@@ -834,6 +1183,21 @@ fn a_folder_is_read_out_of_the_address_an_editor_keeps() {
     ] {
         assert_eq!(uri_path(uri), want);
     }
+    for (uri, want) in [
+        (
+            serde_json::json!({"scheme":"file","path":"/d:/work/100%/a%20b"}),
+            "D:/work/100%/a%20b",
+        ),
+        (
+            serde_json::json!({"scheme":"file","authority":"server","path":"/share/x"}),
+            "//server/share/x",
+        ),
+        (serde_json::json!({"fsPath":"d:\\work"}), "D:/work"),
+        (serde_json::json!({"fsPath":"/home/sam"}), "/home/sam"),
+    ] {
+        assert_eq!(uri_parts(&uri).as_deref(), Some(want), "{uri}");
+    }
+    assert_eq!(uri_parts(&serde_json::json!({})), None);
 }
 
 #[test]

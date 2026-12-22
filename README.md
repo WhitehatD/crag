@@ -56,7 +56,7 @@ Your agents kept their sessions before crag was there. `crag init` counts them
 March 2026") and asks once whether to bring them in. Every agent crag connects
 is covered: Claude Code, Codex, Cursor, GitHub Copilot (VS Code and the command
 line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok
-Build.
+Build. The answer is kept per agent: one you add later is asked about then.
 
 - Each prompt, reply and tool result goes in at the time it happened, with the
   same replacing of passwords and keys as live recording.
@@ -68,7 +68,8 @@ Build.
 - `crag import --undo` takes the whole import back. `crag import --dry-run`
   says what is there and brings in nothing.
 - What it cannot read it names, with the reason: Copilot's chats in JetBrains
-  and the encrypted chats of the old Windsurf Cascade.
+  and its command line's sessions from before October 2025, what Gemini CLI
+  saved with `/chat save`, and the encrypted chats of the old Windsurf Cascade.
 
 A script answers beforehand with `crag init --import` or `crag init
 --no-import`. Without either, and with nobody at the terminal, nothing is

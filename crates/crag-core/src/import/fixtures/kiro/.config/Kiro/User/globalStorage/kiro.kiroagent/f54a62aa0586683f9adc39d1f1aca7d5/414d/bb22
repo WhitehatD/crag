@@ -1,0 +1,20 @@
+{
+  "executionId": "run-2",
+  "workflowType": "chat-agent",
+  "status": "succeed",
+  "startTime": 1767100000000,
+  "endTime": 1767100060000,
+  "input": {},
+  "actions": [
+    {
+      "actionId": "b1",
+      "actionType": "say",
+      "output": {
+        "message": "The fence is mended."
+      },
+      "emittedAt": 1767100001000
+    }
+  ],
+  "autonomyMode": "x",
+  "chatSessionId": "5e000000-0000-4000-8000-000000000002"
+}

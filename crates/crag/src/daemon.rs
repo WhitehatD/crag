@@ -476,6 +476,8 @@ pub fn serve(
 ) -> Result<()> {
     normal_priority();
     raise_open_files();
+    // Copies of agents' databases that an import killed midway left.
+    crate::import::clear_copies();
     let mut engine = engine(db, roots)?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")
@@ -712,23 +714,30 @@ async fn maintain(app: App) {
     let Some(sem) = app.semantic.get().cloned() else {
         return;
     };
+    // Before this, no imported history is embedded. A time and not a sleep:
+    // whatever wakes this loop meanwhile, the rest is still the whole rest.
+    let mut imported_from = std::time::Instant::now();
     loop {
         if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let started = std::time::Instant::now();
-        let step = maintain_step(&app, &sem).await;
+        let step = maintain_step(&app, &sem, started >= imported_from).await;
         match step {
             Ok(Step::Idle) => {
-                let _ = tokio::time::timeout(MAINTAIN_IDLE, app.work.notified()).await;
+                let rest = imported_from.saturating_duration_since(std::time::Instant::now());
+                let wait = if rest.is_zero() {
+                    MAINTAIN_IDLE
+                } else {
+                    rest.min(MAINTAIN_IDLE)
+                };
+                let _ = tokio::time::timeout(wait, app.work.notified()).await;
             }
             Ok(Step::Wrote) => {}
             // Background work takes at most half of what the engine gives it.
             Ok(Step::Background) => tokio::time::sleep(started.elapsed()).await,
-            // A write meanwhile goes first, as soon as it is there.
             Ok(Step::Imported) => {
-                let rest = started.elapsed() * IMPORTED_REST;
-                let _ = tokio::time::timeout(rest, app.work.notified()).await;
+                imported_from = std::time::Instant::now() + started.elapsed() * IMPORTED_REST;
             }
             Err(e) => {
                 eprintln!("crag: maintaining {}: {e:#}", app.db.display());
@@ -764,7 +773,9 @@ enum Step {
 /// that are found by their words already. This keeps it under one core.
 const IMPORTED_REST: u32 = 15;
 
-async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
+/// One step of [`maintain`]: the first kind of work there is any of. With
+/// `imported`, history brought in is one of them.
+async fn maintain_step(app: &App, sem: &Arc<Semantic>, imported: bool) -> Result<Step> {
     let model = sem.model().to_string();
     // What was said, first: a passage without a vector cannot be recalled.
     let passages = on_ledger(app, |a| {
@@ -803,6 +814,9 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
     .await?;
     if old.is_empty() {
         // Imported history, last: nothing waits for it.
+        if !imported {
+            return Ok(Step::Idle);
+        }
         let imported = on_ledger(app, |a| {
             crag_core::observe::passages::pending_imported(a.reader()?.conn(), PASSAGE_BATCH)
         })
@@ -3390,6 +3404,93 @@ refs: builds on #{mine}") }),
         )
         .await;
         assert_eq!(resp["recorded"], false, "{resp}");
+    }
+
+    /// An embedder that takes `CALL_TOOK` per call and keeps what each call was
+    /// given and when it began.
+    struct Timed(Arc<Mutex<Vec<EmbedCall>>>);
+
+    type EmbedCall = (std::time::Instant, Vec<String>);
+
+    const CALL_TOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+    impl embed::TextEmbedder for Timed {
+        fn model(&self) -> &str {
+            "timed"
+        }
+
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let now = std::time::Instant::now();
+            self.0.lock().unwrap().push((now, texts.to_vec()));
+            std::thread::sleep(CALL_TOOK);
+            embed::Hashed.embed(texts)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_agent_does_not_cut_short_the_rest_between_batches_of_imported_history() {
+        let Bed { db, .. } = bed("import-rest");
+        let app = engine(db, None).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let timed = Timed(calls.clone());
+        attach(&app, EmbedEngine::new(vec![Box::new(timed)]).unwrap()).unwrap();
+        {
+            let conn = app.write.lock().unwrap();
+            let (id, _) = crag_core::import::ledger::begin(&conn).unwrap();
+            let entries: Vec<crag_core::import::Entry> = (0..PASSAGE_BATCH * 3)
+                .map(|i| {
+                    // A session each, so each is a passage of its own.
+                    serde_json::from_value(serde_json::json!({
+                        "key": i.to_string(), "at": "2026-03-01T10:00:00.000000+00:00",
+                        "folder": "D:/w/notes", "seen": "message", "harness": "codex",
+                        "text": format!("history number {i}"), "said_by": "operator",
+                        "session_id": format!("old-{i}"),
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            for (i, e) in entries.iter().enumerate() {
+                let source = format!("f{i}");
+                let one = std::slice::from_ref(e);
+                crag_core::import::ledger::add(&conn, id, &source, one, None, &|_| None).unwrap();
+            }
+        }
+        // When each imported passage and the live one were given to the model.
+        let given = |what: &str| -> Vec<std::time::Instant> {
+            let calls = calls.lock().unwrap();
+            let all = calls.iter().flat_map(|(at, texts)| {
+                let of = texts.iter().filter(|t| t.contains(what));
+                of.map(|_| *at).collect::<Vec<_>>()
+            });
+            all.collect()
+        };
+        let running = tokio::spawn(maintain(app.clone()));
+        // Agents at work: a call every few milliseconds, and one prompt.
+        let began = std::time::Instant::now();
+        let mut asked = false;
+        while given("history number").len() <= PASSAGE_BATCH {
+            assert!(began.elapsed().as_secs() < 60, "it goes on after the rest");
+            if !asked && given("history number").len() == PASSAGE_BATCH {
+                asked = true;
+                let said = serde_json::from_value(serde_json::json!({
+                    "folder": "D:/w/notes", "seen": "message", "text": "asked just now",
+                    "harness": "codex", "session_id": "live"
+                }))
+                .unwrap();
+                let conn = app.write.lock().unwrap();
+                crag_core::observe::record(&conn, &said).unwrap();
+            }
+            app.work.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.work.notify_one();
+        running.await.unwrap();
+        let imported = given("history number");
+        let rested = imported[PASSAGE_BATCH] - imported[PASSAGE_BATCH - 1];
+        assert!(rested >= CALL_TOOK * IMPORTED_REST, "{rested:?}");
+        // What was said meanwhile did not wait for the rest to end.
+        assert!(given("asked just now")[0] < imported[PASSAGE_BATCH]);
     }
 
     #[tokio::test]

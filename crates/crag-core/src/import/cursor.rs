@@ -14,6 +14,10 @@
 //! without times or results and deleted after a month: read only for a
 //! session the databases do not hold.
 //!
+//! Before there were sessions there was a chat panel, whose tabs are in each
+//! window's own settings (`workspaceStorage/<window>/state.vscdb`) with the
+//! time of the last message and words only.
+//!
 //! The global database holds sign-in tokens too, in another table. Only
 //! rows of conversations are ever asked for.
 
@@ -21,8 +25,8 @@ use super::places::{above, changed, entries, files, name, stamp, stem};
 use super::store::{column, has_table, json};
 use super::talk::Moment;
 use super::{
-    decoded, get, lines, parts_text, text, uri_path, when, without_blocks, Found, Places, Reader,
-    Readout, Sink, Source, Stores, Talk, SUBAGENT,
+    decoded, get, lines, parts_text, text, uri_parts, uri_path, when, without_blocks, Found,
+    Places, Reader, Readout, Record, Sink, Source, Stores, Talk, SUBAGENT,
 };
 use crate::observe::call::response_text;
 use crate::observe::OPERATOR;
@@ -55,20 +59,20 @@ impl Reader for Cursor {
         let user = user(at);
         let global = user.join("globalStorage").join("state.vscdb");
         let mut held = HashSet::new();
-        let mut folders = Folders::default();
+        let (mut folders, chats) = windows(&user, stores, &mut found);
+        let mut opened = true;
         if global.is_file() {
-            let read = stores.open(&global).and_then(|conn| {
-                folders = Folders::read(&user, &conn, stores);
+            let conn = stores.open(&global);
+            opened = conn.is_ok();
+            let read = conn.and_then(|conn| {
+                folders.add(&conn);
                 editor_sessions(&conn, &global, &folders)
             });
-            match read {
-                Ok(s) => {
-                    held.extend(s.iter().filter_map(|s| s.session.clone()));
-                    found.sources.extend(s);
-                }
-                Err(e) => found.cannot("Cursor's editor history", format!("{e:#}")),
-            }
+            let s = found.looked_into(stores, &global, "Cursor's editor history", read);
+            held.extend(s.iter().filter_map(|s| s.session.clone()));
+            found.sources.extend(s);
         }
+        found.sources.extend(chats);
         let config = command_line(at);
         for db in files(&config.join("chats"), 2, &is_store)
             .into_iter()
@@ -89,11 +93,16 @@ impl Reader for Cursor {
         let data = at
             .var_dir("CURSOR_DATA_DIR")
             .unwrap_or_else(|| at.home(".cursor"));
+        let mut left = 0;
         for project in entries(&data.join("projects")) {
             for f in files(&project.join("agent-transcripts"), 3, &|f| {
                 f.extension().is_some_and(|e| e == "jsonl")
             }) {
                 if held.contains(stem(&f)) {
+                    continue;
+                }
+                if !opened {
+                    left += 1;
                     continue;
                 }
                 found.sources.push(Source {
@@ -105,6 +114,12 @@ impl Reader for Cursor {
                     folder: folders.slugged(name(&project)),
                 });
             }
+        }
+        if left > 0 {
+            found.cannot(
+                crate::words::plural(left, "plain transcript") + " of Cursor",
+                "each may be a copy of a session in the database that could not be opened",
+            );
         }
         found
     }
@@ -119,7 +134,10 @@ impl Reader for Cursor {
         match source.id.split_once("state.vscdb#") {
             Some((dir, session)) => {
                 let conn = stores.open(&Path::new(dir).join("state.vscdb"))?;
-                editor(&conn, source, session, out)
+                match session.strip_prefix(CHAT) {
+                    Some(tab) => panel(&conn, source, tab, out),
+                    None => editor(&conn, source, session, out),
+                }
             }
             None if source.id.ends_with("store.db") => {
                 let conn = stores.open(Path::new(&source.id))?;
@@ -140,43 +158,90 @@ fn is_store(f: &Path) -> bool {
 #[derive(Default)]
 struct Folders {
     of: HashMap<String, String>,
+    /// By the name of the window's own folder.
+    windows: HashMap<String, String>,
     all: HashSet<String>,
 }
 
-impl Folders {
-    fn read(user: &Path, global: &Connection, stores: &Stores) -> Self {
-        let mut f = Folders::default();
-        let mut windows = HashMap::new();
-        for w in entries(&user.join("workspaceStorage")) {
-            let Some(j) = lines::json(&w.join("workspace.json")) else {
-                continue;
-            };
-            let Some(uri) = text(&j, "folder").or_else(|| text(&j, "workspace")) else {
-                continue;
-            };
-            let folder = uri_path(uri);
-            windows.insert(name(&w).to_string(), folder.clone());
+/// Every window: which folder it was of, which sessions it lists, and the
+/// tabs of its chat panel.
+fn windows(user: &Path, stores: &Stores, found: &mut Found) -> (Folders, Vec<Source>) {
+    let mut f = Folders::default();
+    let mut chats = Vec::new();
+    let mut broken = 0;
+    for w in entries(&user.join("workspaceStorage")) {
+        let j = lines::json(&w.join("workspace.json")).unwrap_or(Value::Null);
+        let uri = text(&j, "folder").or_else(|| text(&j, "workspace"));
+        let folder = uri.map(uri_path);
+        if let Some(folder) = &folder {
+            f.windows.insert(name(&w).to_string(), folder.clone());
             f.all.insert(folder.clone());
-            let db = w.join("state.vscdb");
-            if !db.is_file() {
-                continue;
-            }
-            let Ok(conn) = stores.open(&db) else { continue };
+        }
+        let db = w.join("state.vscdb");
+        if !db.is_file() {
+            continue;
+        }
+        let Ok(conn) = stores.open(&db) else {
+            broken += 1;
+            continue;
+        };
+        if let Some(folder) = &folder {
             for id in composers(&conn, "composer.composerData") {
                 if let Some(id) = text(&id, "composerId") {
                     f.of.entry(id.into()).or_insert_with(|| folder.clone());
                 }
             }
         }
+        for tab in tabs(&conn) {
+            let said = tab["bubbles"].as_array().map_or(0, Vec::len);
+            let Some(id) = text(&tab, "tabId").filter(|_| said > 0) else {
+                continue;
+            };
+            let last = when(&tab["lastSendTime"]);
+            chats.push(Source {
+                id: format!("{}#{CHAT}{id}", crate::paths::slash(&db)),
+                stamp: format!("{}:{said}", last.unwrap_or(0)),
+                session: Some(id.to_string()),
+                counted: true,
+                from: last.or_else(|| changed(&db)),
+                folder: folder.clone(),
+            });
+        }
+    }
+    if broken > 0 {
+        found.cannot(
+            crate::words::plural(broken, "window") + " of Cursor",
+            "their own database cannot be read, so chats of 2024 and before are not looked for there",
+        );
+    }
+    (f, chats)
+}
+
+/// What marks a tab of the chat panel in a [`Source::id`].
+const CHAT: &str = "chat:";
+
+/// The tabs of a window's chat panel.
+fn tabs(conn: &Connection) -> Vec<Value> {
+    settings(conn, "workbench.panel.aichat.view.aichat.chatdata")["tabs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+impl Folders {
+    /// The sessions the editor's one database names a window or a folder for.
+    fn add(&mut self, global: &Connection) {
+        let Folders { of, windows, .. } = self;
         let mut place = |c: &Value, id: Option<&str>| {
             let w = &c["workspaceIdentifier"];
-            let folder = text(w, "uri.fsPath")
-                .or_else(|| text(w, "uri.path"))
-                .map(str::to_string)
-                .or_else(|| windows.get(text(w, "id")?).cloned())
-                .or_else(|| text(w, "configPath.fsPath").map(str::to_string));
+            // The window's own file says it best. The address in the list is
+            // the window's as the program held it then.
+            let folder = text(w, "id")
+                .and_then(|id| windows.get(id).cloned())
+                .or_else(|| uri_parts(&w["uri"]))
+                .or_else(|| uri_parts(&w["configPath"]));
             if let (Some(id), Some(folder)) = (id.or_else(|| text(c, "composerId")), folder) {
-                f.of.entry(id.into()).or_insert(folder);
+                of.entry(id.into()).or_insert(folder);
             }
         };
         for c in composers(global, "composer.composerHeaders") {
@@ -193,7 +258,6 @@ impl Folders {
                 place(&value, id.as_deref());
             }
         }
-        f
     }
 
     /// The folder Cursor names `slug`: every character but letters and
@@ -213,14 +277,20 @@ impl Folders {
     }
 }
 
-/// The sessions listed under `key` of a window's settings table.
-fn composers(conn: &Connection, key: &str) -> Vec<Value> {
+/// The value at `key` of a settings table.
+fn settings(conn: &Connection, key: &str) -> Value {
     conn.query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |r| {
         json(r, 0)
     })
-    .ok()
-    .and_then(|v| v["allComposers"].as_array().cloned())
-    .unwrap_or_default()
+    .unwrap_or(Value::Null)
+}
+
+/// The sessions listed under `key` of a window's settings table.
+fn composers(conn: &Connection, key: &str) -> Vec<Value> {
+    settings(conn, key)["allComposers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn editor_sessions(conn: &Connection, db: &Path, folders: &Folders) -> Result<Vec<Source>> {
@@ -271,6 +341,76 @@ fn row(conn: &Connection, key: &str) -> rusqlite::Result<Option<Value>> {
     conn.prepare_cached("SELECT value FROM cursorDiskKV WHERE key = ?1 AND value IS NOT NULL")?
         .query_row([key], |r| json(r, 0))
         .optional()
+}
+
+/// One tab of the chat panel. Only its last message has a time; the others
+/// come before it, a moment apart.
+fn panel(conn: &Connection, source: &Source, tab: &str, out: &mut Sink<'_>) -> Result<Readout> {
+    let mut got = Readout::default();
+    let all = tabs(conn);
+    let Some(chat) = all.iter().find(|t| text(t, "tabId") == Some(tab)) else {
+        return Ok(got);
+    };
+    let folder = source.folder.clone().unwrap_or_default();
+    let bubbles = chat["bubbles"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut now = source
+        .from
+        .unwrap_or(0)
+        .saturating_sub(bubbles.len() as u64 * 1000);
+    let mut talk = Talk::new("cursor", out);
+    for (i, b) in bubbles.iter().enumerate() {
+        got.records += 1;
+        now = when(&b["timestamp"]).unwrap_or(now + 1000);
+        let id = text(b, "id").map_or_else(|| i.to_string(), str::to_string);
+        let m = Moment {
+            key: format!("{tab}:{id}"),
+            at: now,
+            session: tab,
+            folder: &folder,
+        };
+        match b["type"].as_str() {
+            Some("user") => {
+                got.known += 1;
+                talk.prompt(m, Some(OPERATOR), &panel_prompt(b))?;
+            }
+            Some("ai") => {
+                got.known += 1;
+                let said = text(b, "rawText").or_else(|| text(b, "text"));
+                talk.reply(m, &id, said.unwrap_or_default())?;
+            }
+            _ => {}
+        }
+    }
+    talk.end()?;
+    Ok(got)
+}
+
+/// What the person typed into the chat panel: as it was sent, or out of the
+/// input field's own document.
+fn panel_prompt(b: &Value) -> String {
+    fn words(v: &Value, out: &mut Vec<String>) {
+        out.extend(text(v, "text").map(str::to_string));
+        for c in v["children"].as_array().into_iter().flatten() {
+            words(c, out);
+        }
+    }
+    if let Some(t) = text(b, "delegate.a").or_else(|| text(b, "text")) {
+        return t.to_string();
+    }
+    let mut typed = Vec::new();
+    for line in decoded(&b["initText"])["root"]["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let mut of_line = Vec::new();
+        words(line, &mut of_line);
+        typed.push(of_line.concat());
+    }
+    if typed.concat().trim().is_empty() {
+        return text(b, "rawText").unwrap_or_default().to_string();
+    }
+    typed.join("\n")
 }
 
 /// One session of the editor.
@@ -543,7 +683,7 @@ fn transcript(source: &Source, out: &mut Sink<'_>) -> Result<Readout> {
     let path = Path::new(&source.id);
     let session = source.session.clone().unwrap_or_default();
     let folder = source.folder.clone().unwrap_or_default();
-    let mut talk = Talk::fallback("cursor", out);
+    let mut talk = Talk::of(Record::Copy, "cursor", out);
     let mut known = 0;
     let mut got = lines::each(path, &|_| false, &mut |n, v| {
         let m = |part: String| Moment {

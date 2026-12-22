@@ -1,0 +1,32 @@
+{
+  "executionId": "old-3",
+  "actionId": "act",
+  "context": [],
+  "validations": {},
+  "chat": [
+    {
+      "role": "human",
+      "content": "<identity>\nnever kept\n</identity>"
+    },
+    {
+      "role": "bot",
+      "content": "I will follow these instructions."
+    },
+    {
+      "role": "human",
+      "content": "plough the north field"
+    },
+    {
+      "role": "bot",
+      "content": "never read twice"
+    }
+  ],
+  "metadata": {
+    "modelId": "m",
+    "modelProvider": "p",
+    "workflow": "act",
+    "workflowId": "wf-3",
+    "startTime": 1767000060000,
+    "endTime": 1767000065000
+  }
+}

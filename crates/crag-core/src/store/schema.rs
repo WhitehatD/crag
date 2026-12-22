@@ -15,11 +15,14 @@
 //!
 //! A change the batch cannot express — a column added to a table that already
 //! exists, a rewrite of rows — is a numbered migration in [`MIGRATIONS`].
-//! `PRAGMA user_version` records the last one applied; `ensure` runs every
-//! migration above it, each in its own transaction, after the batch.
+//! `ensure` runs every one a ledger has not had, each in its own transaction,
+//! after the batch. Which those are is kept by name in `migrations_run`, not
+//! read off the highest number: two changes made side by side can reach a
+//! ledger in either order, and the lower number must still run when it comes
+//! second. `PRAGMA user_version` is the highest applied.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
@@ -30,10 +33,9 @@ pub fn ensure(conn: &Connection) -> Result<()> {
 /// One migration: its version, its name, and what it does.
 pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 
-/// Every migration ever shipped, in order, each applied once above the
-/// ledger's recorded version. A number is never reused and an entry is never
-/// edited after it ships: a ledger at version N has run exactly entries 1..=N
-/// as they were when it ran them.
+/// Every migration ever shipped, in order, each applied once. A number and a
+/// name are never reused and an entry is never edited after it ships: a
+/// ledger has run each entry as it was when it ran it.
 const MIGRATIONS: &[Migration] = &[
     (1, "sources", sources),
     (2, "holds", holds),
@@ -107,7 +109,8 @@ const MIGRATIONS: &[Migration] = &[
     (54, "subject_lookup", subject_lookup),
     (55, "usage_counts", usage_counts),
     (56, "who_said_it", who_said_it),
-    // 57 to 63 are reserved for a concurrent change; 64 keeps its number.
+    // 57 to 63 are reserved for a concurrent change. Where it comes to a
+    // ledger after this one, it runs then.
     (64, "imports", imports),
 ];
 
@@ -1147,7 +1150,9 @@ fn who_said_it(conn: &Connection) -> Result<()> {
 /// holds a digest of every event ever brought in, so the same event is never
 /// brought in twice, and `import_sources` each file or stored session read to
 /// its end, with what it looked like then, so an unchanged one is not read
-/// again.
+/// again. `import_records` says which source gave which stretch of a session
+/// (microseconds since the epoch; no times for all of it), so what a second
+/// record of it holds too is not brought in from there.
 fn imports(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "observations", "import_id", "INTEGER")?;
     add_column_if_missing(conn, "passages", "import_id", "INTEGER")?;
@@ -1167,12 +1172,19 @@ fn imports(conn: &Connection) -> Result<()> {
              harness    TEXT    NOT NULL,
              source     TEXT    NOT NULL,
              stamp      TEXT    NOT NULL,
-             session_id TEXT,
              import_id  INTEGER NOT NULL,
              PRIMARY KEY (harness, source)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_import_sources_session
-             ON import_sources (harness, session_id);
+         CREATE TABLE IF NOT EXISTS import_records (
+             harness    TEXT    NOT NULL,
+             session_id TEXT    NOT NULL,
+             source     TEXT    NOT NULL,
+             import_id  INTEGER NOT NULL,
+             record     TEXT    NOT NULL,
+             since      INTEGER,
+             until      INTEGER,
+             PRIMARY KEY (harness, session_id, source, import_id)
+         ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS idx_observations_import
              ON observations (import_id) WHERE import_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_passages_import
@@ -1203,24 +1215,57 @@ pub fn latest() -> u32 {
     MIGRATIONS.last().map_or(0, |m| m.0)
 }
 
-/// `PRAGMA user_version`: the last migration applied, 0 for a ledger that has
-/// only ever seen the base batch.
+/// `PRAGMA user_version`: the highest migration applied, 0 for a ledger that
+/// has only ever seen the base batch.
 pub fn user_version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as u32)
 }
 
-/// Apply every migration in `migrations` above the ledger's version, each in
-/// its own transaction with the version bump inside it, so a migration that
-/// fails leaves the ledger exactly at the version before it.
+/// The name `migrations_run` has for everything up to the version a ledger
+/// was at when the table came to it.
+const BEFORE_NAMES: &str = "(all up to here)";
+
+/// Apply every migration in `migrations` the ledger has not had, each in its
+/// own transaction with its name and the version inside it, so a migration
+/// that fails leaves the ledger exactly as it was before it.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
-    let current = user_version(conn)?;
+    if !has_table(conn, "migrations_run")? {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS migrations_run (
+                 name    TEXT    PRIMARY KEY,
+                 version INTEGER NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)",
+            params![BEFORE_NAMES, user_version(&tx)?],
+        )?;
+        tx.commit()?;
+    }
+    let had = |conn: &Connection, version: u32, name: &str| -> Result<bool> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM migrations_run
+                  WHERE name = ?1 OR (name = ?2 AND version >= ?3))",
+            )?
+            .query_row(params![name, BEFORE_NAMES, version], |r| r.get(0))?)
+    };
     for (version, name, apply) in migrations {
-        if *version <= current {
+        if had(conn, *version, name)? {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        // Another process may have opened this ledger at the same moment.
+        if had(&tx, *version, name)? {
+            continue;
+        }
         apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
-        tx.pragma_update(None, "user_version", version)?;
+        tx.execute(
+            "INSERT INTO migrations_run (name, version) VALUES (?1, ?2)",
+            params![name, version],
+        )?;
+        tx.pragma_update(None, "user_version", user_version(&tx)?.max(*version))?;
         tx.commit()?;
     }
     Ok(())
@@ -1555,11 +1600,13 @@ mod tests {
                 "git_watermarks",
                 "harness_sightings",
                 "import_keys",
+                "import_records",
                 "import_sources",
                 "imports",
                 "insights",
                 "insights_fts",
                 "line_reasons",
+                "migrations_run",
                 "note_edits",
                 "note_files",
                 "note_refs",
@@ -1811,6 +1858,48 @@ mod tests {
         migrate(&conn, list).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 2);
         assert_eq!(columns(&conn, "insights").len(), cols.len());
+    }
+
+    #[test]
+    fn a_number_that_comes_after_a_higher_one_still_runs() {
+        // Two changes made side by side: the one with the higher number
+        // reaches this ledger first.
+        let conn = version_zero_ledger();
+        let first: &[Migration] = &[(1, "marker", add_marker), (3, "usage_counts", usage_counts)];
+        migrate(&conn, first).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 3);
+        let both: &[Migration] = &[
+            (1, "marker", add_marker),
+            (2, "second", add_second_marker),
+            (3, "usage_counts", usage_counts),
+        ];
+        migrate(&conn, both).unwrap();
+        assert!(columns(&conn, "insights").contains(&"second_marker".to_string()));
+        assert_eq!(user_version(&conn).unwrap(), 3, "never back down");
+    }
+
+    #[test]
+    fn a_ledger_from_before_names_were_kept_runs_only_what_is_above_its_version() {
+        let conn = version_zero_ledger();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        // The second would fail: it is not run again.
+        let list: &[Migration] = &[
+            (1, "marker", add_marker),
+            (2, "broken", fails),
+            (3, "second", add_second_marker),
+        ];
+        migrate(&conn, list).unwrap();
+        let cols = columns(&conn, "insights");
+        assert!(!cols.contains(&"marker".to_string()));
+        assert!(cols.contains(&"second_marker".to_string()));
+    }
+
+    #[test]
+    fn no_two_migrations_share_a_number_or_a_name() {
+        let numbers: Vec<u32> = MIGRATIONS.iter().map(|m| m.0).collect();
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        let names: std::collections::HashSet<_> = MIGRATIONS.iter().map(|m| m.1).collect();
+        assert_eq!(names.len(), MIGRATIONS.len());
     }
 
     #[test]

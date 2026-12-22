@@ -10,12 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `crag init` finds the sessions your agents kept before crag was attached,
-  says how many and how far back they go, and asks once whether to bring them
-  in. It covers every agent crag connects: Claude Code, Codex, Cursor, GitHub
-  Copilot (VS Code and the command line), Gemini CLI, Devin, OpenCode, Kiro,
-  Qwen Code, Factory Droid and Grok Build. `--import` and `--no-import` answer
-  beforehand; without either, nothing is brought in when nobody is at the
-  terminal.
+  says how many and how far back they go, and asks once about each agent
+  whether to bring them in. It covers every agent crag connects: Claude Code,
+  Codex, Cursor, GitHub Copilot (VS Code and the command line), Gemini CLI,
+  Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok Build. `--import`
+  and `--no-import` answer beforehand; without either, nothing is brought in
+  when nobody is at the terminal.
 - `crag import` does the same any time. It can be stopped and run again
   without recording anything twice, `--dry-run` only counts, `--list` shows
   the imports made, and `--undo` takes one back whole.

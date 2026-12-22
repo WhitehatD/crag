@@ -4,7 +4,7 @@
 //! one tool entry, and of what the agent wrote in a turn its last words are
 //! the reply. What it said between two calls is not kept live either.
 
-use super::{Entry, Sink};
+use super::{Entry, Record, Sink};
 use crate::observe::call::{apply_patch_paths, canonical, APPLY_PATCH};
 use crate::observe::{Observation, Seen};
 use crate::store::stamp::iso_from_micros;
@@ -25,7 +25,7 @@ pub struct Moment<'a> {
 /// One conversation being read.
 pub struct Talk<'a, 'b> {
     agent: String,
-    fallback: bool,
+    record: Record,
     out: &'a mut Sink<'b>,
     /// The agent's words so far this turn, and which message they are of:
     /// only the last message of a turn becomes the reply.
@@ -34,19 +34,16 @@ pub struct Talk<'a, 'b> {
 
 impl<'a, 'b> Talk<'a, 'b> {
     pub fn new(agent: &str, out: &'a mut Sink<'b>) -> Self {
-        Talk {
-            agent: agent.to_string(),
-            fallback: false,
-            out,
-            reply: None,
-        }
+        Self::of(Record::Own, agent, out)
     }
 
-    /// The same, for a second record of its sessions ([`Entry::fallback`]).
-    pub fn fallback(agent: &str, out: &'a mut Sink<'b>) -> Self {
+    /// The same, read from another record than the agent's own.
+    pub fn of(record: Record, agent: &str, out: &'a mut Sink<'b>) -> Self {
         Talk {
-            fallback: true,
-            ..Self::new(agent, out)
+            agent: agent.to_string(),
+            record,
+            out,
+            reply: None,
         }
     }
 
@@ -118,7 +115,7 @@ impl<'a, 'b> Talk<'a, 'b> {
         Entry {
             key: m.key,
             at: iso_from_micros(m.at),
-            fallback: self.fallback,
+            record: self.record,
             seen: Observation {
                 folder: crate::paths::slash(folder),
                 project: None,

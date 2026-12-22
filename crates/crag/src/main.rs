@@ -835,6 +835,7 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
             Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
+    let _ = import::forget(&agents);
     // crag's allow-list and trust entries, now that its hooks and server are gone.
     gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
     // The daemon serves every agent: it stays while any of them is attached.

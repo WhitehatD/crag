@@ -128,7 +128,19 @@ fn pass_line(from: &mut dyn BufRead) {
     }
 }
 
-/// The first `n` lines of `path` that parse, for a look at what it is.
+/// The object a session's file starts with: the whole of a `.json` file, which
+/// is one object over many lines, any of which may be a value by itself; the
+/// first line of any other. `Null` where there is none.
+pub fn first(path: &Path) -> Value {
+    let v = if path.extension().is_some_and(|e| e == "json") {
+        json(path)
+    } else {
+        head(path, 1).pop()
+    };
+    v.filter(Value::is_object).unwrap_or(Value::Null)
+}
+
+/// The first `n` lines of `path` that are objects, for a look at what it is.
 pub fn head(path: &Path, n: usize) -> Vec<Value> {
     let Ok(from) = open(path) else {
         return Vec::new();
@@ -142,8 +154,9 @@ pub fn head(path: &Path, n: usize) -> Vec<Value> {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if let Ok(v) = serde_json::from_slice(whole(&line)) {
-            out.push(v);
+        match serde_json::from_slice::<Value>(whole(&line)) {
+            Ok(v) if v.is_object() => out.push(v),
+            _ => {}
         }
     }
     out

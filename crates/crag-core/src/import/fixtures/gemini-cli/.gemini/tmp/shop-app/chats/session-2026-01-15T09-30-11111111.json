@@ -55,6 +55,29 @@
           "description": "config.toml",
           "resultDisplay": "",
           "renderOutputAsMarkdown": true
+        },
+        {
+          "id": "read_many_files-2",
+          "name": "read_many_files",
+          "args": {
+            "include": [
+              "src/a.ts",
+              "src/b.ts"
+            ]
+          },
+          "result": [
+            {
+              "functionResponse": {
+                "id": "read_many_files-2",
+                "name": "read_many_files",
+                "response": {
+                  "output": "two plain files"
+                }
+              }
+            }
+          ],
+          "status": "success",
+          "timestamp": "2026-01-15T09:30:26.000Z"
         }
       ]
     },

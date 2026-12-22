@@ -66,8 +66,7 @@ impl Reader for Copilot {
                     if old && f.with_extension("jsonl").is_file() || !was_used(&f) {
                         continue;
                     }
-                    let first = lines::head(&f, 1);
-                    let first = first.first().unwrap_or(&Value::Null);
+                    let first = lines::first(&f);
                     let began = when(&first["v"]["creationDate"])
                         .or_else(|| when(&first["creationDate"]))
                         .or_else(|| changed(&f));

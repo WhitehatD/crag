@@ -27,8 +27,8 @@ To connect or detach only some agents, name them: `crag init --agent opencode`,
 `crag agents` lists the names.
 
 Your agents kept their sessions before crag was there. `crag init` counts them
-and asks once whether to bring them in, for every agent it connects. `crag
-import` does it later, and `crag import --undo` takes it back.
+and asks once about each whether to bring them in, for every agent it connects.
+`crag import` does it later, and `crag import --undo` takes it back.
 
 The first run downloads the crag binary for your machine from
 [GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its

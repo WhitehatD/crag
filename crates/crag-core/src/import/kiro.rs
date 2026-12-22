@@ -1,8 +1,9 @@
-//! Kiro's three stores: the terminal's (`~/.kiro/sessions/cli/<session>.jsonl`
+//! Kiro's stores: the terminal's (`~/.kiro/sessions/cli/<session>.jsonl`
 //! with a header beside it), the editor's
 //! (`~/.kiro/sessions/<window>/sess_<id>/messages.jsonl`), and the database
 //! the terminal keeps chats without a screen in (`kiro-cli/data.sqlite3`,
-//! a row per conversation).
+//! a row per conversation). What the editor kept before 1.0 is elsewhere
+//! ([`super::kiro_editor`]).
 //!
 //! Only a prompt has a time in the first and the last: what follows it takes
 //! that time, a moment apart to keep the order.
@@ -11,8 +12,8 @@ use super::places::{above, changed, files, name, stamp, stem};
 use super::store::{column, has_table, json};
 use super::talk::Moment;
 use super::{
-    get, lines, parts_text, text, when, Found, Places, Reader, Readout, Sink, Source, Stores, Talk,
-    SUBAGENT,
+    get, kiro_editor, lines, local_path, parts_text, text, when, Found, Places, Reader, Readout,
+    Sink, Source, Stores, Talk, SUBAGENT,
 };
 use crate::observe::call::response_text;
 use crate::observe::OPERATOR;
@@ -61,16 +62,16 @@ impl Reader for Kiro {
                         })
                     })
                     .or_else(|| changed(&f)),
-                folder: folder.map(str::to_string),
+                folder: folder.map(local_path),
             });
         }
         let db = at.local().join("kiro-cli").join("data.sqlite3");
         if db.is_file() {
-            match in_database(&db, stores) {
-                Ok(s) => found.sources.extend(s),
-                Err(e) => found.cannot("Kiro's data.sqlite3", format!("{e:#}")),
-            }
+            let got = in_database(&db, stores);
+            let got = found.looked_into(stores, &db, "Kiro's data.sqlite3", got);
+            found.sources.extend(got);
         }
+        kiro_editor::find(at, &mut found);
         found
     }
 
@@ -81,6 +82,9 @@ impl Reader for Kiro {
         source: &Source,
         out: &mut Sink<'_>,
     ) -> Result<Readout> {
+        if kiro_editor::holds(source) {
+            return kiro_editor::read(source, out);
+        }
         if let Some((db, id)) = source.id.split_once("data.sqlite3#") {
             let conn = stores.open(&Path::new(db).join("data.sqlite3"))?;
             let history = conn.query_row(

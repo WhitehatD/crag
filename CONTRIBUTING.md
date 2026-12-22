@@ -39,10 +39,12 @@ migration** in `MIGRATIONS`:
 
 - the next unused number; a number is never reused, even one reserved and
   never shipped;
-- an entry is never edited once it has shipped — a ledger at version N has
-  run exactly entries 1..=N, as they were;
-- each runs in its own transaction with the version bump inside it, so a
-  migration that fails leaves the ledger where it was;
+- an entry is never edited or renamed once it has shipped. Which ones a
+  ledger has run is kept by name in its `migrations_run`, so of two changes
+  made side by side the lower number still runs when it is merged second. It
+  must not count on running before the higher one;
+- each runs in its own transaction with its name and the version inside it, so
+  a migration that fails leaves the ledger where it was;
 - it must be safe on a ledger an older engine already widened (use
   `add_column_if_missing`), and it comes with a test that runs it on a
   fixture ledger and checks the rows it touched.

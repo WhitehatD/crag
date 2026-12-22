@@ -1,0 +1,24 @@
+{
+  "executionId": "old-4",
+  "actionId": "act",
+  "context": [],
+  "validations": {},
+  "chat": [
+    {
+      "role": "human",
+      "content": "<identity>\nnever kept\n</identity>"
+    },
+    {
+      "role": "bot",
+      "content": "I will follow these instructions."
+    }
+  ],
+  "metadata": {
+    "modelId": "m",
+    "modelProvider": "p",
+    "workflow": "act",
+    "workflowId": "wf-4",
+    "startTime": 1767000060000,
+    "endTime": 1767000065000
+  }
+}

@@ -1,17 +1,20 @@
-//! OpenCode's sessions, in the three forms it has kept them in, all under
+//! OpenCode's sessions, in the forms it has kept them in, all under
 //! `~/.local/share/opencode` on every system.
 //!
 //! Since 2.0 `opencode.db` holds `session_v2`, `session_message` and
 //! `session_part`; from 1.2 to 1.19 the same file held `session`, `message`
-//! and `part`; before that each object was a JSON file under `storage/`. An
-//! update copied the old form into the new one once, so a session can be in
-//! two of them, and one an older version wrote afterwards only in the old.
-//! The newest form is read first and the others for what it lacks.
+//! and `part`; before that each object was a JSON file under `storage/`, and
+//! at first under a folder per project, `project/<name>/storage/session/`,
+//! where the parts of a message were once inside it. An update copied the old
+//! form into the new one once, so a session can be in two of them, and one an
+//! older version wrote afterwards only in the old. The first files were not
+//! copied for a folder that was gone or was no repository. The newest form is
+//! read first and the others for what it lacks.
 //!
 //! The database also has tables of accounts and credentials. None of them
 //! is ever asked for.
 
-use super::places::{entries, files, name, stamp, stem};
+use super::places::{above, changed, entries, files, name, stamp, stem};
 use super::store::{column, has_column, has_table, json};
 use super::talk::Moment;
 use super::{
@@ -58,15 +61,12 @@ impl Reader for OpenCode {
         let mut found = Found::default();
         let mut held = HashSet::new();
         for db in databases(at) {
-            match in_database(&db, stores) {
-                Ok(all) => {
-                    for s in all {
-                        if held.insert(s.session.clone()) {
-                            found.sources.push(s);
-                        }
-                    }
+            let got = in_database(&db, stores);
+            let what = format!("OpenCode's {}", name(&db));
+            for s in found.looked_into(stores, &db, what, got) {
+                if held.insert(s.session.clone()) {
+                    found.sources.push(s);
                 }
-                Err(e) => found.cannot(format!("OpenCode's {}", name(&db)), format!("{e:#}")),
             }
         }
         let storage = data(at).join("storage");
@@ -74,7 +74,7 @@ impl Reader for OpenCode {
             f.extension().is_some_and(|e| e == "json")
         }) {
             let id = Some(stem(&f).to_string());
-            if held.contains(&id) {
+            if !held.insert(id.clone()) {
                 continue;
             }
             let v = lines::json(&f).unwrap_or(Value::Null);
@@ -90,6 +90,31 @@ impl Reader for OpenCode {
                 from: when(get(&v, "time.created")),
                 folder: text(&v, "directory").map(str::to_string),
             });
+        }
+        for project in entries(&data(at).join("project")) {
+            let first = project.join("storage").join("session");
+            for f in files(&first.join("info"), 0, &|f| {
+                f.extension().is_some_and(|e| e == "json")
+            }) {
+                let id = Some(stem(&f).to_string());
+                if !held.insert(id.clone()) {
+                    continue;
+                }
+                let messages = entries(&first.join("message").join(stem(&f))).len();
+                // Opened and never used.
+                if messages == 0 {
+                    continue;
+                }
+                let v = lines::json(&f).unwrap_or(Value::Null);
+                found.sources.push(Source {
+                    id: crate::paths::slash(&f),
+                    stamp: format!("{}+{messages}", stamp(&[&f])),
+                    session: id,
+                    counted: text(&v, "parentID").is_none(),
+                    from: when(get(&v, "time.created")).or_else(|| changed(&f)),
+                    folder: None,
+                });
+            }
         }
         found
     }
@@ -469,13 +494,23 @@ impl Reading<'_, '_> {
 
     /// Before 1.2: the same messages and parts, a file each.
     fn files(&mut self, session: &Path) -> Result<()> {
-        let Some(storage) = session.ancestors().find(|p| name(p) == "storage") else {
+        // The first files had their sessions under `info`, beside the
+        // messages and the parts, and the parts of a session together.
+        let first = above(session, 1) == "info";
+        let Some(storage) = session.ancestors().nth(2 + usize::from(!first)) else {
             return Ok(());
+        };
+        let parts_of = storage.join("part");
+        let parts_of = if first {
+            parts_of.join(stem(session))
+        } else {
+            parts_of
         };
         let mut messages: Vec<(u64, String, Value)> = Vec::new();
         for f in entries(&storage.join("message").join(stem(session))) {
             match lines::json(&f) {
                 Some(v) => {
+                    let v = message_first_form(v);
                     let at = when(get(&v, "time.created")).unwrap_or(0);
                     messages.push((at, stem(&f).to_string(), v));
                 }
@@ -483,9 +518,18 @@ impl Reading<'_, '_> {
             }
         }
         messages.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // A session said no folder then; its answers did.
+        if self.folder.is_empty() {
+            let mut folders = messages.iter().filter_map(|m| text(&m.2, "path.cwd"));
+            self.folder = folders.next().unwrap_or_default().to_string();
+        }
         for (at, id, v) in messages {
-            let mut parts = Vec::new();
-            for f in entries(&storage.join("part").join(&id)) {
+            let inside = v["parts"].as_array().into_iter().flatten().cloned();
+            let mut parts: Vec<(String, Value)> = inside
+                .enumerate()
+                .map(|(i, p)| (format!("{id}:{i}"), p))
+                .collect();
+            for f in entries(&parts_of.join(&id)) {
                 match lines::json(&f) {
                     Some(p) => parts.push((stem(&f).to_string(), p)),
                     None => self.got.broken += 1,
@@ -495,6 +539,48 @@ impl Reading<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// A message of OpenCode's first weeks as the ones after it are: what was at
+/// `metadata` beside the role, and a call as a `tool` part.
+fn message_first_form(v: Value) -> Value {
+    let more = &v["metadata"];
+    if !more.is_object() {
+        return v;
+    }
+    let parts: Vec<Value> = v["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let c = &p["toolInvocation"];
+            if !c.is_object() {
+                return p.clone();
+            }
+            let id = c["toolCallId"].as_str().unwrap_or_default();
+            // One that returned nothing was never finished.
+            let status = if c["state"] == "result" {
+                "completed"
+            } else {
+                "running"
+            };
+            json!({
+                "type": "tool",
+                "tool": c["toolName"],
+                "state": {
+                    "status": status, "input": c["args"], "output": c["result"],
+                    "time": more["tool"][id]["time"],
+                },
+            })
+        })
+        .collect();
+    json!({
+        "role": v["role"],
+        "time": more["time"],
+        "path": more["assistant"]["path"],
+        "summary": more["assistant"]["summary"],
+        "parts": parts,
+    })
 }
 
 /// The whole of a result that was cut, while the file it went to is there.
