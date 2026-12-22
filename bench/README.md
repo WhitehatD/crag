@@ -41,6 +41,13 @@ the replay understates any system that delivers unasked, crag first.
 false premises) with crag as the memory: plain search over crag's notes against crag's delivery,
 same notes, same model.
 
+## perf: what crag costs, and a guard on what it finds
+
+[`perf/`](./perf) measures any crag binary against any copy of a ledger with one command: speed, weight,
+tokens, the size of what it leaves on disk, the same in a container with 64 MB and a tenth of a core,
+and a quality guard that compares two binaries question by question. Every change to crag's cost is
+judged by it.
+
 ## Results, 2026-11
 
 Current build (passages and the new ranking, 30 Nov 2026), needed note among the first 20
