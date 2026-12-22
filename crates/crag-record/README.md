@@ -578,8 +578,9 @@ replaced one is no longer live.
 An entry is sealed when it goes to a server, which stores it and cannot read
 it. A copy holds its entries unsealed. An export is not sealed.
 
-A core has one key at a time, 32 random bytes with a number, the **epoch**. It
-is changed when a member is removed. The first is epoch 0.
+A core has one key at a time, 32 bytes with a number, the **epoch**. The devices of
+its team work it out among themselves (crag-mls), and it changes whenever somebody
+comes to the team or leaves it. The first is epoch 0.
 
 ### 5.1 The envelope
 
@@ -659,17 +660,19 @@ own.
 
 ### 5.2 Handing an epoch key to a member
 
-The member and the owner share a secret of 32 bytes from the invite. The result
-is 60 bytes.
+Whoever is on the team has its keys from the team, also those from before they came.
+Somebody who was invited and whom no owner has let into the team yet gets each key
+wrapped. The member and the owner share a secret of 32 bytes from the invite. The
+result is 60 bytes.
 
 ```text
 key     = HKDF-SHA256(member's secret, no salt, info = message("epoch-key", core id, label, epoch))
 wrapped = nonce (12) ‖ AES-256-GCM(epoch key) with tag (16), bound to message("wrapped-epoch-key", core id, label, epoch)
 ```
 
-The owner wraps each new key for itself as well, under its own label. Only it
-makes the keys, so one restored from before a removal could otherwise read
-nothing that was sealed since, and nobody could help it.
+The owner wraps each new key for itself as well, under its own label and with a
+secret it never sent. Its place on the team is in no backup. One restored from before
+a removal could otherwise read nothing that was sealed since, and nobody could help it.
 
 ### 5.3 What the server still learns
 
@@ -684,6 +687,8 @@ nothing that was sealed since, and nobody could help it.
   empty payload part shows that an entry is not a note or an identity, or has
   lost its words. Otherwise its size gives the length of the words to the byte.
 - which entries had their words dropped, and who asked
+- who is on the core's team, who let them in or took them off, and when. It passes on
+  the messages that do this and can read none of them.
 - who pulls, and when
 - that two cores share a writer: a machine signs with one public key in every
   core. Anyone who is in two cores learns the same.
@@ -705,6 +710,10 @@ sent.
 
 A server that holds back the removal itself as well as the new key cannot be
 caught by this.
+
+A removal is sent before the team has the key it asks for, sealed with the last one:
+every copy has to know who is out before it is asked to follow. A copy that is on the
+team and finds somebody on it whose seat has ended sends nothing until they are off it.
 
 ## 6. What the record shows, and what it does not
 

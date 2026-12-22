@@ -933,6 +933,19 @@ pub fn take_seat(
     })
 }
 
+/// Gives the seat of this ledger to a new key. The one it had is in use on another
+/// machine, as the core's team shows, although no entry does yet.
+pub fn new_key(conn: &Connection, install: &Install, core: i64) -> Result<()> {
+    within(conn, |conn| {
+        let mut writer = writer(conn, install, core)?;
+        let mut keys = install.keys(conn)?;
+        install.make(&mut keys)?;
+        writer.hand_over(conn, keys.remove(0))?;
+        writer.ready(conn, install)?;
+        Ok(())
+    })
+}
+
 /// For every entry a key signed, the key it gave its seat to there, when it did.
 fn given_to(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Vec<Option<[u8; 32]>>> {
     let mut stmt = conn.prepare(
@@ -999,33 +1012,44 @@ pub fn remove(
         }
 
         for (n, id, _) in &seats {
-            let mut parents = branches(conn, core, *n)?;
-            if !last.is_empty() {
-                let has_entries = !parents.is_empty();
-                parents = of
-                    .iter()
-                    .filter(|(seat, _)| *seat == Some(*n))
-                    .map(|(_, id)| *id)
-                    .collect();
-                ensure!(
-                    !parents.is_empty() || !has_entries,
-                    "{label} has more than one seat in {name}: name the last entry to keep of each"
-                );
-            }
-            if parents.is_empty() {
-                parents.push(*id);
-            }
-            parents.sort_unstable();
-            parents.dedup();
-            let payload = Payload::WriterRemoved(Removed { seat: *id, epoch });
-            let next = Next {
-                parents,
-                ..Next::now(&payload)
-            };
-            writer(conn, install, core)?.write(conn, next)?;
+            let of = of.iter().filter(|(seat, _)| *seat == Some(*n));
+            let last_of: Vec<Id> = of.map(|(_, id)| *id).collect();
+            ensure!(
+                last.is_empty() || !last_of.is_empty() || branches(conn, core, *n)?.is_empty(),
+                "{label} has more than one seat in {name}: name the last entry to keep of each"
+            );
+            end(conn, install, core, (*n, *id), epoch, last_of)?;
         }
         Ok(seats.len())
     })
+}
+
+/// Ends one seat, by the number and the id of the entry that made it. What was signed
+/// from it counts up to the entries in `last`, or without any as far as it is here.
+pub(super) fn end(
+    conn: &Connection,
+    install: &Install,
+    core: i64,
+    (n, id): (i64, Id),
+    epoch: u32,
+    last: Vec<Id>,
+) -> Result<()> {
+    let mut parents = match last.is_empty() {
+        true => branches(conn, core, n)?,
+        false => last,
+    };
+    if parents.is_empty() {
+        parents.push(id);
+    }
+    parents.sort_unstable();
+    parents.dedup();
+    let payload = Payload::WriterRemoved(Removed { seat: id, epoch });
+    let next = Next {
+        parents,
+        ..Next::now(&payload)
+    };
+    writer(conn, install, core)?.write(conn, next)?;
+    Ok(())
 }
 
 /// The last entry of every branch of a seat, through every key it had.

@@ -32,6 +32,8 @@ struct Team {
     own_only: RwLock<Vec<&'static str>>,
     /// The latest epoch the owner's record speaks of, or an invitation.
     reached: RwLock<u64>,
+    /// What no device wants to do any more.
+    unwanted: RwLock<Vec<Op>>,
 }
 
 impl Team {
@@ -66,6 +68,10 @@ impl AuthenticationService for Team {
 
     fn reached(&self, _core: &str) -> u64 {
         *self.reached.read().unwrap()
+    }
+
+    fn wants(&self, _core: &str, _epoch: u64, op: &Op) -> bool {
+        !self.unwanted.read().unwrap().contains(op)
     }
 }
 
@@ -224,6 +230,10 @@ impl Device {
 
     fn remove(&self, old: &Device) -> Result<Vec<Change>, Error> {
         self.client().change(CORE, &Op::Remove(old.keys.member()))
+    }
+
+    fn renew(&self) -> Result<Vec<Change>, Error> {
+        self.client().change(CORE, &Op::Renew(self.keys.member()))
     }
 
     /// Someone new asks, this device adds them, and they join.
@@ -548,6 +558,201 @@ fn of_two_commits_at_once_one_wins_and_the_other_is_made_again() {
         device.sync();
     }
     assert_together(&server, &[&emily, &ben, &cat, &dan, &megan]);
+}
+
+/// Somebody who is not a member was given a key by other means, and must not have the
+/// next one.
+#[test]
+fn the_next_key_for_the_same_members() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let changes = ben.renew().unwrap();
+    assert_eq!((changes.len(), changes[0].epoch), (1, 3));
+    assert_eq!(changes[0].by, ben.keys.member());
+    assert_eq!((&changes[0].added, &changes[0].removed), (&vec![], &vec![]));
+    for device in [&emily, &cat] {
+        assert_eq!(device.sync(), changes);
+    }
+    assert_together(&server, &[&emily, &ben, &cat]);
+    assert_eq!(ben.wants(), []);
+    // He is still a member to the server, whose last commit about him this is.
+    let dan = server.device("dan/pc");
+    ben.lets_in(&dan);
+    emily.sync();
+    cat.sync();
+
+    // Another change comes first, and gives the core a new key as well.
+    let (emily, cat) = (Arc::new(emily), Arc::new(cat));
+    ben.line.meanwhile(Request::Post, {
+        let (emily, cat) = (emily.clone(), cat.clone());
+        move || assert_eq!(emily.remove(&cat).unwrap()[0].epoch, 5)
+    });
+    let changes = ben.renew().unwrap();
+    assert_eq!((changes.len(), server.epoch()), (1, Some(5)));
+    assert_eq!(ben.wants(), []);
+    dan.sync();
+    assert_together(&server, &[&emily, &ben, &dan]);
+
+    // The answer is lost, or the request.
+    for (trouble, epoch) in [(Trouble::AnswerLost, 6), (Trouble::Lost(Request::Post), 7)] {
+        ben.line.will(trouble);
+        assert!(matches!(ben.renew(), Err(Error::Server(_))));
+        ben.sync();
+        assert_eq!((server.epoch(), ben.epoch()), (Some(epoch), epoch));
+    }
+}
+
+/// A change is not made for somebody who does not want it any more by the time it could
+/// be: whoever was to be added has been removed since, say.
+#[test]
+fn a_change_nobody_wants_any_more_is_given_up() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    dan.sync();
+    let adds = Op::Add(dan.keys.member());
+    let unwanted = |is: bool| {
+        *server.team.unwanted.write().unwrap() = Vec::from_iter(is.then(|| adds.clone()));
+    };
+    let nothing = |device: &Device| {
+        assert_eq!(device.keys.pending(CORE).unwrap(), None);
+        assert_eq!((device.wants(), server.epoch()), (vec![], Some(2)));
+    };
+    unwanted(true);
+    assert!(matches!(ben.add(&dan), Err(Error::Overtaken)));
+    nothing(&ben);
+
+    // Its commit was made, and did not arrive.
+    unwanted(false);
+    ben.line.will(Trouble::Lost(Request::Post));
+    assert!(matches!(ben.add(&dan), Err(Error::Server(_))));
+    unwanted(true);
+    assert!(ben.sync().is_empty());
+    nothing(&ben);
+
+    // It arrived, and only the answer did not. That is where the core is now.
+    unwanted(false);
+    ben.line.will(Trouble::AnswerLost);
+    assert!(matches!(ben.add(&dan), Err(Error::Server(_))));
+    unwanted(true);
+    assert_eq!(ben.sync().len(), 1);
+    assert_eq!((ben.epoch(), ben.wants()), (3, vec![]));
+
+    // Somebody else's change comes between the commit and its turn.
+    let megan = server.device("megan/pc");
+    megan.sync();
+    let (emily, team) = (Arc::new(emily), server.team.clone());
+    emily.sync();
+    ben.line.meanwhile(Request::Post, {
+        let (emily, cat, op) = (emily.clone(), cat, Op::Add(megan.keys.member()));
+        move || {
+            emily.remove(&cat).unwrap();
+            team.unwanted.write().unwrap().push(op);
+        }
+    });
+    assert!(matches!(ben.add(&megan), Err(Error::Overtaken)));
+    assert_eq!((server.epoch(), ben.wants()), (Some(4), vec![]));
+    dan.sync();
+    assert_together(&server, &[&emily, &ben, &dan]);
+}
+
+/// The core's keys are made again under its name with something new after a `#`. What the
+/// members left to be added with is for the core, so nobody has to be there.
+#[test]
+fn a_core_made_again_adds_its_members_with_what_they_left() {
+    const AGAIN: &str = "acme/notes#7";
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let moves = |device: Device| Device {
+        line: Line {
+            core: AGAIN,
+            ..Line::new(&server, device.keys.member())
+        },
+        ..device
+    };
+    let requests = ben.line.requests();
+    let [emily, ben, cat] = [emily, ben, cat].map(moves);
+    emily.keys.create(AGAIN).unwrap();
+    emily.line.ask(|session, tx| session.start(tx)).unwrap();
+    let mut db = server.connect();
+    let tx = db.transaction().unwrap();
+    server::delete_group(&tx, CORE).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(server.epoch(), None);
+    for new in [&ben, &cat] {
+        let op = Op::Add(new.keys.member());
+        assert_eq!(emily.client().change(AGAIN, &op).unwrap().len(), 1);
+    }
+    for (device, changes) in [(&ben, 2), (&cat, 1)] {
+        assert_eq!(device.client().sync(AGAIN).unwrap().len(), changes);
+        assert_eq!(device.keys.epoch(AGAIN).unwrap(), 2);
+    }
+    assert_eq!(ben.line.requests()[1], 0, "he left nothing new");
+    assert_eq!(requests[1], 1);
+    let key =
+        |device: &Device, core: &str, epoch| *device.keys.core_key(core, epoch).unwrap().expose();
+    assert_eq!(key(&ben, AGAIN, 0), key(&emily, AGAIN, 0));
+    // It is another group, with keys of its own, and the first is still to be read.
+    assert_ne!(key(&ben, AGAIN, 0), key(&ben, CORE, 0));
+    assert_eq!(key(&ben, CORE, 0), key(&emily, CORE, 0));
+
+    // A server that passes off the welcome of the one as the other's lets nobody in.
+    let dan = server.device("dan/pc");
+    dan.sync();
+    let op = Op::Add(dan.keys.member());
+    emily.client().change(AGAIN, &op).unwrap();
+    server
+        .connect()
+        .execute("UPDATE mls_commits SET core = ?1", [CORE])
+        .unwrap();
+    match dan.client().sync(CORE) {
+        Err(Error::Invalid(why)) => assert!(why.contains("to another core"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+
+    let count = |db: &Connection, table: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        db.query_row(&sql, [], |row| row.get(0)).unwrap()
+    };
+    server
+        .connect()
+        .execute("UPDATE mls_commits SET core = ?1", [AGAIN])
+        .unwrap();
+    let mut db = server.connect();
+    assert!(server::size(&db, AGAIN).unwrap() > 500);
+    let tx = db.transaction().unwrap();
+    server::delete_core(&tx, "acme/note").unwrap();
+    assert!(count(&tx, "mls_commits") > 0 && count(&tx, "mls_key_packages") > 0);
+    server::delete_core(&tx, CORE).unwrap();
+    assert_eq!(count(&tx, "mls_commits"), 0);
+    assert_eq!(count(&tx, "mls_key_packages"), 0);
+}
+
+/// Two copies of one device make a core at the same time. They have one name and one
+/// key, and each has made a first key of its own.
+#[test]
+fn a_core_is_made_once_also_by_copies_of_one_device() {
+    let server = Server::new();
+    let seed = *ed25519::SigningKey::generate().unwrap().expose_seed();
+    let key = || ed25519::SigningKey::from_seed(&seed).unwrap();
+    let copies = [0; 2].map(|_| server.device_with("emily/laptop", key()));
+    let starts = |device: &Device| {
+        let print = device.keys.fingerprint(CORE).unwrap();
+        device
+            .line
+            .ask(|session, tx| session.start_with(tx, &print))
+    };
+    for copy in &copies {
+        copy.keys.create(CORE).unwrap();
+    }
+    for _ in 0..2 {
+        starts(&copies[0]).unwrap();
+    }
+    let refused = starts(&copies[1]);
+    assert!(matches!(refused, Err(server::Error::Refused(_))));
+    let told = copies[1].client().sync(CORE);
+    assert!(matches!(told, Err(Error::OutOfStep)));
+    assert!(copies[0].sync().is_empty());
 }
 
 /// Four members, each on a connection of its own, add someone and remove them
@@ -1331,6 +1536,10 @@ fn what_is_not_a_commit_is_refused() {
             with(&|c| c.op = Op::Add(ben.keys.member())),
             "a member already",
         ),
+        (
+            with(&|c| c.op = Op::Renew(emily.keys.member())),
+            "a welcome goes with",
+        ),
     ];
     let removal = |member: &Device| {
         with(&|c| {
@@ -1338,9 +1547,16 @@ fn what_is_not_a_commit_is_refused() {
             c.welcome = None;
         })
     };
+    let renewal = |member: &Device| {
+        with(&|c| {
+            c.op = Op::Renew(member.keys.member());
+            c.welcome = None;
+        })
+    };
     let bad = bad.into_iter().chain([
         (removal(&emily), "cannot remove itself"),
         (removal(&dan), "no such member"),
+        (renewal(&ben), "another member renews the key"),
     ]);
     for (commit, reason) in bad {
         match emily.line.post(CORE, &commit).unwrap() {
@@ -1828,4 +2044,16 @@ fn a_long_absence_is_caught_up_with() {
     assert_eq!(ben.line.requests()[0], fetches + 2);
     cat.sync();
     assert_together(&server, &[&emily, &ben, &cat]);
+
+    // The later commits have more keys to pass on, and an answer ends before it is too
+    // long to be read.
+    let sql = "UPDATE mls_commits SET message = CAST(message || zeroblob(?1) AS BLOB)";
+    let before = server.epoch();
+    for _ in 0..5 {
+        emily.add(&dan).unwrap();
+        emily.remove(&dan).unwrap();
+    }
+    server.connect().execute(sql, [400 << 10]).unwrap();
+    let news = ben.line.fetch(CORE, before).unwrap();
+    assert_eq!(news.commits.len(), 3);
 }

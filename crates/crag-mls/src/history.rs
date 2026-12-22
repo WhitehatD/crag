@@ -65,6 +65,7 @@ fn place<'a>(core: &'a str, epoch: &'a [u8; 8], op: &'a Op) -> [&'a [u8]; 5] {
     let does: &[u8] = match op {
         Op::Add(_) => b"add",
         Op::Remove(_) => b"remove",
+        Op::Renew(_) => b"renew",
     };
     let Member { name, key } = op.member();
     [
@@ -110,6 +111,7 @@ mod tests {
             open("acme/notes", 3, key(3), &adds, &sealed),
             open("acme/notes", 2, key(4), &adds, &sealed),
             open("acme/notes", 2, key(3), &Op::Remove(dan(1)), &sealed),
+            open("acme/notes", 2, key(3), &Op::Renew(dan(1)), &sealed),
             open("acme/notes", 2, key(3), &Op::Add(dan(2)), &sealed),
             open("acme/notes", 2, key(3), &Op::Add(dana), &sealed),
             open("acme/notes", 2, key(3), &adds, &sealed[1..]),

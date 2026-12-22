@@ -35,13 +35,16 @@
 //! }
 //! ```
 
-use crate::{AuthenticationService, Commit, KeyPackages, Member, News, Op, Posted};
+use crate::{without_team, AuthenticationService, Commit, KeyPackages, Member, News, Op, Posted};
 use crag_crypto::PublicKey;
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
-/// The most commits in one answer. A device asks again until it has all.
+/// The most commits in one answer, and the bytes with which it ends before that: a
+/// commit carries the keys of every epoch before it. A device asks again until it has
+/// all.
 const PAGE: u64 = 100;
+const PAGE_BYTES: usize = 1 << 20;
 
 /// The largest message kept, in bytes: enough for a core of 3,000. For each
 /// member a removal takes up to 125 and a welcome up to 270.
@@ -74,8 +77,9 @@ fn refused<T>(why: impl Into<String>) -> Result<T, Error> {
 /// `mls_`.
 pub fn create_tables(db: &Connection) -> rusqlite::Result<()> {
     // A core's members are what its commits say, read backwards: whoever the
-    // last commit about them added. Epoch 0 has no commit, only whoever made
-    // the core.
+    // last commit about them added, or who renewed the key with it. Epoch 0 has no
+    // commit, only whoever made the core. `adds` is what a commit does (`REMOVES`,
+    // `ADDS`, `RENEWS`).
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS mls_commits (
              core        TEXT NOT NULL,
@@ -103,6 +107,10 @@ pub fn create_tables(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+const REMOVES: i64 = 0;
+const ADDS: i64 = 1;
+const RENEWS: i64 = 2;
+
 /// The core's current epoch, or nothing if it has no keys here. An entry
 /// sealed under an earlier one is sent back: whoever was removed since can read
 /// it.
@@ -118,13 +126,27 @@ pub fn members(db: &Connection, core: &str) -> rusqlite::Result<Vec<Member>> {
                    SELECT 1 FROM mls_commits b
                    WHERE b.core = a.core AND b.key = a.key AND b.epoch > a.epoch)
                ORDER BY epoch";
-    let member = |row: &Row<'_>| {
-        Ok(Member {
-            name: row.get(0)?,
-            key: key(row, 1)?,
-        })
-    };
     db.prepare_cached(sql)?.query_map([core], member)?.collect()
+}
+
+/// Everyone who left key packages for the core and is not a member of it: they wait to
+/// be added.
+pub fn waiting(db: &Connection, core: &str) -> rusqlite::Result<Vec<Member>> {
+    let sql = "SELECT name, key FROM mls_key_packages
+               WHERE core = ?1 GROUP BY name, key ORDER BY MIN(id)";
+    let inside = members(db, core)?;
+    let mut stmt = db.prepare_cached(sql)?;
+    let left = stmt.query_map([without_team(core)], member)?;
+    let mut left = left.collect::<rusqlite::Result<Vec<_>>>()?;
+    left.retain(|member| !inside.contains(member));
+    Ok(left)
+}
+
+/// Deletes the key packages somebody left who has no business with the core any more.
+pub fn forget(tx: &Transaction<'_>, core: &str, key: &PublicKey) -> rusqlite::Result<()> {
+    let sql = "DELETE FROM mls_key_packages WHERE core = ?1 AND key = ?2";
+    tx.execute(sql, params![without_team(core), key.as_bytes()])
+        .map(|_| ())
 }
 
 /// Takes back every commit after `epoch`. For the owner of a core whose last
@@ -145,13 +167,30 @@ pub fn rewind(tx: &Transaction<'_>, core: &str, epoch: u64) -> rusqlite::Result<
     tx.execute(sql, params![core, epoch]).map(|_| ())
 }
 
-/// Deletes everything here of a core. One made again with its name has other
-/// keys.
+/// Deletes everything here of a core, with every group it had under its name and a `#`
+/// (see [`delete_group`]). One made again with its name has other keys.
 pub fn delete_core(tx: &Transaction<'_>, core: &str) -> rusqlite::Result<()> {
-    for table in ["mls_commits", "mls_key_packages"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [core])?;
-    }
-    Ok(())
+    let sql = "DELETE FROM mls_key_packages WHERE core = ?1";
+    tx.execute(sql, [without_team(core)])?;
+    delete_group(tx, core)?;
+    // `$` is the character after `#`.
+    let sql = "DELETE FROM mls_commits WHERE core > ?1 || '#' AND core < ?1 || '$'";
+    tx.execute(sql, [core]).map(|_| ())
+}
+
+/// Deletes the log of a core whose keys are made again under another name: its own, a
+/// `#` and something new. Key packages are for the core and stay, so its members can be
+/// added to the new group at once.
+pub fn delete_group(tx: &Transaction<'_>, core: &str) -> rusqlite::Result<()> {
+    let sql = "DELETE FROM mls_commits WHERE core = ?1";
+    tx.execute(sql, [core]).map(|_| ())
+}
+
+/// What a core's log takes, in bytes, without the welcomes: those go once they are read.
+pub fn size(db: &Connection, core: &str) -> rusqlite::Result<i64> {
+    let sql = "SELECT COALESCE(SUM(length(message) + length(history)), 0)
+                 FROM mls_commits WHERE core = ?1";
+    db.query_row(sql, [core], |row| row.get(0))
 }
 
 /// A member's device at work in one core, known to be the caller's.
@@ -188,16 +227,26 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
     /// has called [`create`](crate::GroupKeys::create) before; if the answer
     /// is lost, it asks again.
     pub fn start(&self, tx: &Transaction<'_>) -> Result<(), Error> {
+        self.start_with(tx, b"")
+    }
+
+    /// [`start`](Session::start) with the
+    /// [`fingerprint`](crate::GroupKeys::fingerprint) of the core's first key. Two
+    /// copies of one device can make the same core at the same time, each with a key of
+    /// its own. With this the second is refused, and otherwise it goes on with a key
+    /// that nobody else has.
+    pub fn start_with(&self, tx: &Transaction<'_>, fingerprint: &[u8]) -> Result<(), Error> {
         let Member { name, key } = self.member;
-        let key = key.as_bytes();
+        let row = params![self.core, name, key.as_bytes(), fingerprint];
         let sql = "INSERT INTO mls_commits
                    (core, epoch, adds, name, key, message, history, fingerprint)
-                   VALUES (?1, 0, 1, ?2, ?3, x'', x'', x'')
+                   VALUES (?1, 0, 1, ?2, ?3, x'', x'', ?4)
                    ON CONFLICT DO NOTHING";
-        tx.execute(sql, params![self.core, name, key])?;
+        tx.execute(sql, row)?;
         let first = "SELECT 1 FROM mls_commits
-                     WHERE core = ?1 AND epoch = 0 AND name = ?2 AND key = ?3";
-        let first = tx.query_row(first, params![self.core, name, key], |_| Ok(()));
+                     WHERE core = ?1 AND epoch = 0 AND name = ?2 AND key = ?3
+                       AND fingerprint = ?4";
+        let first = tx.query_row(first, row, |_| Ok(()));
         match first.optional()? {
             Some(()) => Ok(()),
             None => refused("another member made this core"),
@@ -255,7 +304,15 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
                    WHERE core = ?1 AND epoch BETWEEN ?2 AND ?3 ORDER BY epoch LIMIT ?5";
         let mut rows = tx.prepare_cached(sql)?;
         let commits = rows.query_map(params![self.core, first, last, since, PAGE], commit)?;
-        news.commits = commits.collect::<rusqlite::Result<_>>()?;
+        let mut size = 0;
+        for commit in commits {
+            let commit = commit?;
+            size += commit.commit.len() + commit.history.len();
+            news.commits.push(commit);
+            if size > PAGE_BYTES {
+                break;
+            }
+        }
         Ok(news)
     }
 
@@ -279,17 +336,17 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
             return Ok(());
         }
         let Member { name, key } = self.member;
-        let key = key.as_bytes();
+        let (core, key) = (without_team(self.core), key.as_bytes());
         let sql = "DELETE FROM mls_key_packages WHERE core = ?1 AND key = ?2";
-        tx.execute(sql, params![self.core, key])?;
+        tx.execute(sql, params![core, key])?;
         let mut insert = tx.prepare_cached(
             "INSERT INTO mls_key_packages (core, name, key, package, last_of)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for package in one_time {
-            insert.execute(params![self.core, name, key, package, None::<Vec<u8>>])?;
+            insert.execute(params![core, name, key, package, None::<Vec<u8>>])?;
         }
-        insert.execute(params![self.core, name, key, last_resort, set])?;
+        insert.execute(params![core, name, key, last_resort, set])?;
         Ok(())
     }
 
@@ -308,7 +365,8 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
         let next = epoch(tx, self.core)?.unwrap_or_default() + 1;
         self.allowed(next, &Op::Add(member.clone()))
             .map_err(Error::Refused)?;
-        let whose = params![self.core, member.name, member.key.as_bytes()];
+        let core = without_team(self.core);
+        let whose = params![core, member.name, member.key.as_bytes()];
         let one_time = "DELETE FROM mls_key_packages WHERE id = (
                             SELECT MIN(id) FROM mls_key_packages
                             WHERE core = ?1 AND name = ?2 AND key = ?3 AND last_of IS NULL)
@@ -352,7 +410,11 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
             params![
                 self.core,
                 commit.epoch,
-                matches!(commit.op, Op::Add(_)),
+                match commit.op {
+                    Op::Remove(_) => REMOVES,
+                    Op::Add(_) => ADDS,
+                    Op::Renew(_) => RENEWS,
+                },
                 name,
                 key,
                 commit.commit,
@@ -412,6 +474,8 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
             }
             (Op::Remove(_), None) if self.is_member(tx, member)? => Ok(None),
             (Op::Remove(_), None) => refused("no such member"),
+            (Op::Renew(_), None) if member == self.member => Ok(None),
+            (Op::Renew(_), None) => refused("another member renews the key"),
             _ => refused("a welcome goes with an addition, and only with one"),
         }
     }
@@ -462,7 +526,8 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
     fn packages(&self, tx: &Transaction<'_>) -> rusqlite::Result<(u64, Vec<u8>)> {
         let sql = "SELECT COUNT(*) - COUNT(last_of), COALESCE(MAX(last_of), x'')
                    FROM mls_key_packages WHERE core = ?1 AND name = ?2 AND key = ?3";
-        let whose = params![self.core, self.member.name, self.member.key.as_bytes()];
+        let core = without_team(self.core);
+        let whose = params![core, self.member.name, self.member.key.as_bytes()];
         tx.query_row(sql, whose, |row| Ok((row.get(0)?, row.get(1)?)))
     }
 }
@@ -480,6 +545,14 @@ fn key(row: &Row<'_>, column: usize) -> rusqlite::Result<PublicKey> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, Type::Blob, e.into()))
 }
 
+/// A member in the first two columns.
+fn member(row: &Row<'_>) -> rusqlite::Result<Member> {
+    Ok(Member {
+        name: row.get(0)?,
+        key: key(row, 1)?,
+    })
+}
+
 fn commit(row: &Row<'_>) -> rusqlite::Result<Commit> {
     let member = Member {
         name: row.get(2)?,
@@ -488,8 +561,9 @@ fn commit(row: &Row<'_>) -> rusqlite::Result<Commit> {
     Ok(Commit {
         epoch: row.get(0)?,
         op: match row.get(1)? {
-            true => Op::Add(member),
-            false => Op::Remove(member),
+            REMOVES => Op::Remove(member),
+            RENEWS => Op::Renew(member),
+            _ => Op::Add(member),
         },
         commit: row.get(4)?,
         history: row.get(5)?,

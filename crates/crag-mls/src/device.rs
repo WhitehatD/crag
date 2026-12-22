@@ -4,7 +4,7 @@ use crate::disk::{Dir, Lock};
 use crate::history::{self, KEY};
 use crate::provider::{Provider, Signing};
 use crate::storage::{pack, unpack, Store, StoreError};
-use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, Op, Wanted};
+use crate::{without_team, Change, Commit, Error, GroupKeys, KeyPackages, Member, Op, Wanted};
 use crag_crypto::encoding::hex;
 use crag_crypto::{ct_eq, sha256, Domain, KeyStore, PublicKey, Secret};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -150,7 +150,8 @@ impl OpenMls {
     /// that comes back with a new key leaves new ones.
     fn sets(&self, core: &str) -> String {
         let key = self.key.public_key();
-        let whose = [core.as_bytes(), self.name.as_bytes(), key.as_bytes()];
+        let core = without_team(core).as_bytes();
+        let whose = [core, self.name.as_bytes(), key.as_bytes()];
         format!("{SET}{}-", hex(&sha256(PACKAGES_FILE.over(&whose))))
     }
 
@@ -231,7 +232,8 @@ impl OpenMls {
         self.write(lock, &core_file(core), &saved)
     }
 
-    /// Makes a commit and saves it as pending, and next to it what it is for.
+    /// Makes a commit and saves it as pending, and next to it what it is for. One that
+    /// adds and removes nobody gives the members the next key.
     fn commit(
         &self,
         lock: &Lock,
@@ -243,12 +245,14 @@ impl OpenMls {
     ) -> Result<Commit, Error> {
         let op = wanted.op.clone();
         let (group, provider) = (&mut state.group, &state.provider);
+        let renews = add.is_none() && remove.is_none();
         // A removal always gives the members left a fresh secret (RFC 9420,
-        // section 12.4). An addition does not need one, and without it the
-        // commit does not grow with the group.
+        // section 12.4), and so does a commit that changes nobody. An addition does
+        // not need one, and without it the commit does not grow with the group.
         let made = on_one_thread(|| {
             group
                 .commit_builder()
+                .force_self_update(renews)
                 .propose_adds(add)
                 .propose_removals(remove)
                 .load_psks(provider.storage())
@@ -416,6 +420,17 @@ impl GroupKeys for OpenMls {
         self.commit(&lock, core, state, wanted, None, Some(leaf.index))
     }
 
+    fn renew(&self, core: &str, at: u64) -> Result<Commit, Error> {
+        let lock = self.dir.lock()?;
+        let state = self.free(core, at)?;
+        let wanted = Wanted {
+            op: Op::Renew(self.member()),
+            asked: at,
+            key_package: None,
+        };
+        self.commit(&lock, core, state, wanted, None, None)
+    }
+
     fn pending(&self, core: &str) -> Result<Option<Commit>, Error> {
         Ok(self.saved(core)?.place.ok_or(Error::Removed)?.pending)
     }
@@ -561,7 +576,9 @@ impl GroupKeys for OpenMls {
         let agreed = |change: &Change| {
             // The server decided whether to take the commit by what it was
             // told.
-            if change.added != commit.op.added() || change.removed != commit.op.removed() {
+            let op = &commit.op;
+            let by_another = matches!(op, Op::Renew(member) if *member != change.by);
+            if change.added != op.added() || change.removed != op.removed() || by_another {
                 return Err(invalid("a commit that does not do what it says"));
             }
             approve(change).then_some(()).ok_or(Error::Refused)
@@ -638,6 +655,12 @@ impl GroupKeys for OpenMls {
     fn core_key(&self, core: &str, epoch: u64) -> Result<Secret<[u8; 32]>, Error> {
         let keys = self.saved(core)?.keys;
         keys.of(epoch).ok_or(Error::NoKey(epoch))
+    }
+
+    fn fingerprint(&self, core: &str) -> Result<Vec<u8>, Error> {
+        let epoch = self.epoch(core)?;
+        let key = self.core_key(core, epoch)?;
+        Ok(history::fingerprint(core, epoch, &key))
     }
 
     fn members(&self, core: &str) -> Result<Vec<Member>, Error> {
@@ -1055,6 +1078,17 @@ mod tests {
             commit.propose_adds([cats.clone()])
         });
         refused(follow(&emily, &commit), "does not do what it says");
+        // It says that it is the next key for the same members.
+        let renews = |by: &Device| Op::Renew(by.keys.member());
+        let adds = forge(&ben, renews(&ben), None, |commit| {
+            commit.propose_adds([cats.clone()])
+        });
+        let another = forge(&ben, renews(&emily), None, |commit| {
+            commit.force_self_update(true)
+        });
+        for commit in [adds, another] {
+            refused(follow(&emily, &commit), "does not do what it says");
+        }
         assert_eq!(emily.keys.epoch(CORE).unwrap(), 1);
 
         let commit = forge(&ben, says(&cat), None, |commit| commit.propose_adds([cats]));

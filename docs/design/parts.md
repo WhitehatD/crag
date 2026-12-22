@@ -43,7 +43,7 @@ has them. 65 to 69 are feat/optimise's.
 |---|---|---|
 | **A** | 70: `public_logs`, `list_proofs`, `record_proofs` (built) | `log_leaves`, `log_checkpoints`, `log_list`, and the list's files in `<data>/list/`, with its key for witnesses in `<data>/list.pub` (built) |
 | **B** | 71: `core_sign_ins` | `member_accounts` (built), `sessions`, and what approving a device needs |
-| **C** | 72: `core_teams`, and the folder `<ledger>.team/<core id>/` | crag-mls's own (built), `team_cores` |
+| **C** | 72: `core_teams`, and the folder `<ledger>.team/<core id>/` with one folder in it for each key | crag-mls's own, `team_cores`, `team_out`, `team_lost` |
 | **D** | none | `entry_locks` (built), `audit`, `holds`, `core_orgs` (built), `account_ends`, and what the keys of companies and destroying need |
 
 `tables` runs at every start, so each statement is `IF NOT EXISTS`. The server's
@@ -66,7 +66,7 @@ Read them in `open` of your module with `Setup::setting`, and make a key with
 
 | When | Called | For |
 |---|---|---|
-| something happened to a core, in its transaction | `heard(tx, &Told)` of every part, through `tell` | A: `Did::Stored` gives the leaves. B: whose a member is. C: `Did::Made` has the header, and with it the key that made the core. D: every line of the feed |
+| something happened to a core, in its transaction | `heard(tx, &Told)` of every part, through `tell` | A: `Did::Stored` gives the leaves. B: whose a member is. C: `Did::Removed` says whose token ended. D: every line of the feed |
 | the database changed | `Parts::changed`: `subscribe()`, then `changed().await` in your `keep_up` | A: put on the list what is new. D: tell the account service |
 | a request, before its body is read | `identity::allows` | B |
 | a token that is no member's and no invite's | `identity::known` | B |
@@ -77,18 +77,17 @@ Read them in `open` of your module with `Setup::setting`, and make a key with
 | a request was refused | `audit::refused` | D |
 | a core is made with a grant | `account::takes` | D |
 
-**On a device,** in one sync, in this order: keys, pull, `team::follow`, pull again
-when that gave keys, `identity::sign_in`, sign what waits, push, forget,
-`public_log::check`. `Synced::team` and `Synced::list` are what C and A found, and
-their `text` is printed.
+**On a device,** in one sync, in this order: keys, pull, the key this ledger seals
+with is registered, `team::follow` (which pulls again after each key it gets),
+`identity::sign_in`, sign what waits, push, forget, `public_log::check`.
+`Synced::team` and `Synced::list` are what C and A found, and their `text` is printed.
 
-Today a pull that meets an entry under a key this machine has not got fails, and
-keeps nothing of that page (`take_page`). With a team that is the usual case after a
-change: C makes the first pull stop there instead, so that `team::follow` is reached.
-What a change is judged by is always under an earlier key. An owner signs and pushes
-who gets or loses a seat first, and changes the team after it. If it stops in
-between, the next `team::follow` finds a seat and no place on the team, or the other
-way round, and does the rest.
+A pull stops at an entry under a key this machine has not got. What comes before it on
+the page is taken in, because the next change of the team is judged by that. What a
+change is judged by is always under an earlier key. An owner signs and pushes who gets
+or loses a seat first, and changes the team after it. If it stops in between, the next
+`team::follow` finds a seat and no place on the team, or the other way round, and does
+the rest. Until it has, a device that knows somebody was removed sends nothing.
 
 An invite carries `public_log::about` and pins it with `public_log::pin`. A join
 sends `identity::account`. `crag core verify` prints `public_log::verified`.
@@ -129,11 +128,15 @@ Change one only with a reason, and say so.
    `team::follow` writes each new key there. So sealing, opening and
    `wrap_epoch` do not know where a key came from.
 5. **A key that only reads is not on the team.** feat/check makes one for a machine
-   that keeps nothing between two runs. An owner wraps each new key for it, as today,
-   so `/v2/keys` and `key_envelopes` stay.
+   that keeps nothing between two runs. An owner wraps each new key for it, as long as
+   its ledger has the secret in `core_members`, so `/v2/keys` and `key_envelopes`
+   stay. `/v2/rotate` passes such keys on, and makes none any more: the team does.
 6. **The number of a key is the team's epoch plus `first`.** 0 for a core shared for
    the first time, and one more than its last key for one that was shared before.
-   `cores.epoch` on the server is that number, as today.
+   `cores.epoch` on the server is that number, as today. A team is known by `first`,
+   which is in the name crag-mls has for it, so a server cannot say another one. An
+   owner makes a team, and makes it again when its own place on it is gone, with
+   `POST /v2/team/start`.
 7. **The team's folder is one for each core,** because a device has another label,
    and after a hand-over another key, in each. A ledger that hands over to a new key is
    a new member of the team, and the old one is taken out.
@@ -151,6 +154,7 @@ Change one only with a reason, and say so.
 12. **Who is taken out of their company loses the token at once**
     (`POST /v1/admin/revoke-account`, D). The core gets a new key when an owner's
     computer syncs next: it asks `wire::team::OUT` who that was and removes them (C).
+    `end_member` is all that takes: it tells `team::heard`.
 13. **When the company's key cannot be asked, nothing goes out.** 503 with
     `the key of <core> cannot be used now`, for a pull and for a push. Never a page
     with some of its entries.

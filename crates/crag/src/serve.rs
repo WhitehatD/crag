@@ -14,8 +14,8 @@
 //! public key): crag.sh signs one for an account allowed to make that core, with
 //! the core's storage quota. `--open` (anyone may make a core) is refused on any
 //! address but loopback. The member that made a core is its owner: it invites
-//! members, changes the core's key, which ends every member who does not get the
-//! new one, reads its audit log and deletes it.
+//! members, lets them into the core's team and takes them off it, each time with a
+//! new key for the core ([`team`]), reads its audit log and deletes it.
 //!
 //! Nobody registers what they do not hold. Core ids and public keys are no
 //! secret, so a core comes with a proof by the key that made it, and a key with
@@ -1195,11 +1195,8 @@ struct Told<'a> {
 }
 
 enum Did<'a> {
-    /// The core was put here. `header` is that of its first entry, and `token` the
-    /// hash of its owner's.
+    /// The core was put here. `token` is the hash of its owner's.
     Made {
-        #[allow(dead_code)] // For the team: the key that made the core is in it.
-        header: &'a [u8],
         token: &'a [u8; 32],
         grant: Option<&'a Grant>,
     },
@@ -1440,7 +1437,6 @@ async fn create(
         let core = tx.last_insert_rowid();
         add_member(&tx, core, &label, true, &b.token_hash)?;
         let made = Did::Made {
-            header: &b.header,
             token: &b.token_hash,
             grant: grant.as_ref(),
         };
@@ -1551,11 +1547,10 @@ async fn invite(
                 expires_at
             }
         };
-        // The owner can have made the next key and not have sent it yet.
-        let last = epoch(&tx, core)?.saturating_add(1);
+        let current = epoch(&tx, core)?;
         let mut given = HashSet::new();
         for Wrapped { epoch, key } in &b.envelopes {
-            if *epoch > last || !given.insert(*epoch) {
+            if *epoch > current || !given.insert(*epoch) {
                 return Err(bad(format!(
                     "{} has no key number {epoch}, or it was sent twice",
                     owner.name
@@ -1573,6 +1568,16 @@ async fn invite(
 /// Takes back every invite with this label, used or not, and the keys left for
 /// it.
 fn take_back(tx: &Connection, core: i64, label: &str) -> Answer<()> {
+    drop_keys(tx, core, label)?;
+    tx.execute(
+        "DELETE FROM invites WHERE core = ?1 AND label = ?2",
+        params![core, label],
+    )?;
+    Ok(())
+}
+
+/// Drops the keys that were wrapped for a member.
+fn drop_keys(tx: &Connection, core: i64, label: &str) -> Answer<()> {
     tx.execute(
         &format!(
             "UPDATE cores SET bytes = bytes -
@@ -1582,12 +1587,10 @@ fn take_back(tx: &Connection, core: i64, label: &str) -> Answer<()> {
         ),
         params![core, label],
     )?;
-    for table in ["invites", "key_envelopes"] {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE core = ?1 AND label = ?2"),
-            params![core, label],
-        )?;
-    }
+    tx.execute(
+        "DELETE FROM key_envelopes WHERE core = ?1 AND label = ?2",
+        params![core, label],
+    )?;
     Ok(())
 }
 
@@ -1765,10 +1768,9 @@ async fn add_writer(
     .await
 }
 
-/// The owner made the core's next key: from now on entries sealed with an older
-/// one are refused. Each member who stays finds the new key here, wrapped for
-/// that member alone. Everybody else is out from the same moment, with every key
-/// they registered.
+/// The team made new keys, and an owner passes them on to whoever is not on it, each
+/// wrapped for that member alone. It names those it cannot give one to because it has no
+/// secret of theirs, and who have no seat in the core either: they are out.
 async fn rotate(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
@@ -1781,49 +1783,43 @@ async fn rotate(
         let tx = begin(db)?;
         let core = owner.core;
         let current = epoch(&tx, core)?;
-        if Some(b.epoch) != current.checked_add(1) {
-            return refuse(
-                StatusCode::CONFLICT,
-                format!("the key of {} is number {current}", owner.name),
-            );
-        }
-        let holders: Vec<([u8; 32], String)> = tx
+        let holders: Vec<([u8; 32], String, bool)> = tx
             .prepare(
-                "SELECT token_hash, label FROM members WHERE core = ?1 AND revoked_at IS NULL
+                "SELECT token_hash, label, owner FROM members
+                  WHERE core = ?1 AND revoked_at IS NULL
                  UNION ALL
-                 SELECT token_hash, label FROM invites WHERE core = ?1 AND used_by IS NULL",
+                 SELECT token_hash, label, 0 FROM invites WHERE core = ?1 AND used_by IS NULL",
             )?
-            .query_map([core], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([core], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let stay: HashSet<&str> = b.envelopes.iter().map(|e| e.label.as_str()).collect();
         let mut removed: Vec<String> = Vec::new();
-        for (token, label) in &holders {
-            if *token == owner.who.token || stay.contains(label.as_str()) {
-                continue;
+        for (token, label, _) in holders.iter().filter(|(.., owns)| !owns) {
+            if b.end.contains(label) {
+                end_member(&tx, owner.core(), By::Member(&owner), token, label)?;
+                removed.push(label.clone());
             }
-            end_member(&tx, owner.core(), By::Member(&owner), token, label)?;
-            removed.push(label.clone());
         }
-        for ForMember { label, key } in &b.envelopes {
-            if holders.iter().any(|(_, held)| held == label) {
-                leave_key(&tx, core, label, b.epoch, key)?;
+        let team = team::on_it(&tx, core, &owner.id)?;
+        for ForMember { label, epoch, key } in &b.envelopes {
+            if *epoch > current {
+                return Err(bad(format!("{} has no key number {epoch}", owner.name)));
+            }
+            // Another command of this owner can have let them in since it looked.
+            let is_on = || team.iter().any(|device| device.name == *label);
+            let needs = |(_, held, owns): &(_, String, bool)| held == label && (*owns || !is_on());
+            if !removed.contains(label) && holders.iter().any(needs) {
+                leave_key(&tx, core, label, *epoch, key)?;
             }
         }
         within_quota(&tx, core, &owner.name, ROTATE_ROOM)?;
-        let sql = "UPDATE cores SET epoch = ?2 WHERE n = ?1";
-        tx.execute(sql, params![core, b.epoch])?;
-        owner.did(&tx, Did::KeyChanged { epoch: b.epoch })?;
         tx.commit()?;
-        Ok(Json(wire::Rotated {
-            epoch: b.epoch,
-            removed,
-        }))
+        Ok(Json(wire::Rotated { removed }))
     })
     .await
 }
 
-/// The keys left for the calling member, still wrapped, and the number of the
-/// core's current key.
+/// The keys left for the calling member, still wrapped, the number of the core's
+/// current key, and which team makes them.
 async fn keys(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
@@ -1843,6 +1839,7 @@ async fn keys(
         Ok(Json(wire::Keys {
             envelopes: rows.collect::<rusqlite::Result<_>>()?,
             epoch: epoch(db, member.core)?,
+            team: team::stand(db, &member)?,
             label: member.label,
         }))
     })
@@ -2377,6 +2374,8 @@ pub(crate) fn for_test(db: &Path) -> String {
 
 #[cfg(test)]
 pub(crate) use public_log::{for_test as for_test_with_list, Nearby};
+#[cfg(test)]
+pub(crate) use team::tests::end_for_test;
 
 #[cfg(test)]
 fn test_server(db: &Path) -> Server {
@@ -2687,17 +2686,20 @@ mod tests {
             record::newcomer(&conn, &install, core).unwrap()
         }
 
+        /// Gives the core key number `epoch`, which has to be the next, as the owner's
+        /// device does: it passes it on to those who stay, and everybody else is out.
         pub(super) fn rotate(&self, token: &str, epoch: u32, stay: &[&str]) -> (u16, Value) {
             let envelope = |label: &&str| ForMember {
                 label: label.to_string(),
+                epoch,
                 key: wrapped(label, epoch),
             };
             let body = wire::Rotate {
                 core: self.ana.id.0,
-                epoch,
                 envelopes: stay.iter().map(envelope).collect(),
+                end: Vec::new(),
             };
-            self.post("/v2/rotate", token, &body)
+            team::tests::rotate(self, token, epoch, stay, body)
         }
 
         pub(super) fn one(&self, sql: &str) -> i64 {
@@ -2714,7 +2716,8 @@ mod tests {
             });
             let kept = self.one("SELECT bytes FROM cores");
             let keys = format!("SELECT COALESCE(SUM({KEY_SIZE}), 0) FROM key_envelopes");
-            let keys = self.one(&keys);
+            let team = team::size(&self.db, 1, &self.ana.id.0);
+            let keys = self.one(&keys) + team.unwrap_or_else(|why| panic!("{}", why.1));
             assert_eq!(kept, self.one(&counted) + keys);
             assert_eq!(kept, sent.sum::<usize>() as i64 + keys);
         }
@@ -3393,8 +3396,8 @@ mod tests {
         let bed = Bed::new("wrapped");
         bed.member("ben", 2);
         bed.assert_counted();
-        // Only the numbers a core has had, or is about to have, each once.
-        for epochs in [&[2][..], &[0, 0], &[0, 1, 7]] {
+        // Only the numbers a core has had, each once.
+        for epochs in [&[1][..], &[0, 0], &[0, 7]] {
             let refused = bed.invite_with("cleo", "invite cleo", epochs);
             assert_eq!(refused.0, 400, "{epochs:?}: {refused:?}");
         }
@@ -3418,11 +3421,12 @@ mod tests {
         );
         // The same invite sent again adds nothing.
         for _ in 0..3 {
-            assert_eq!(bed.invite("cleo", "invite cleo", 2).0, 200);
+            assert_eq!(bed.invite("cleo", "invite cleo", 1).0, 200);
             bed.assert_counted();
         }
 
-        // A core that is full takes no more members, and can still remove one.
+        // A core that is full takes no more members, and can still remove one. The
+        // messages of its team count like everything else.
         let sql = "UPDATE cores SET quota_bytes = bytes + 10";
         bed.db.execute(sql, []).unwrap();
         let full = bed.invite("dan", "invite dan", 1);
@@ -3450,6 +3454,7 @@ mod tests {
     fn an_invite_is_exchanged_once_for_a_token_and_only_that_gets_the_keys() {
         let bed = Bed::new("invites");
         let ben = bed.key(2);
+        assert_eq!(bed.rotate(OWNER, 1, &[]).0, 200);
         let invited = bed.invite("ben", "invite 1", 2);
         assert_eq!(invited.0, 200);
         let until = invited.1["expires_at"].as_str().unwrap();
@@ -3509,7 +3514,7 @@ mod tests {
         assert!(why(&used).contains("was used already"));
         let (_, keys) = bed.get("/v2/keys", "ben", &[]);
         let keys: wire::Keys = serde_json::from_value(keys).unwrap();
-        assert_eq!((keys.label.as_str(), keys.epoch), ("ben", 0));
+        assert_eq!((keys.label.as_str(), keys.epoch), ("ben", 1));
         let keys: Vec<_> = keys
             .envelopes
             .iter()
@@ -3548,6 +3553,7 @@ mod tests {
             [
                 "laptop: created",
                 "laptop: writer key added 8a88e3dd",
+                "laptop: key changed 1",
                 "laptop: invited ben",
                 "ben: joined",
                 "ben: writer key added 8139770e",
@@ -3584,16 +3590,27 @@ mod tests {
         assert_eq!(bed.invite("dan", "invite dan", 1).0, 200);
         assert_eq!(bed.invite("eve", "invite eve", 1).0, 200);
         assert_eq!(bed.rotate("ben", 1, &["ben"]).0, 403);
-        for wrong in [0, 2] {
-            let refused = bed.rotate(OWNER, wrong, &["ben"]);
-            assert_eq!(refused.0, 409);
-            assert_eq!(why(&refused), "the key of acme/backend is number 0");
-        }
+        let key = |label: &str, epoch| ForMember {
+            label: label.into(),
+            epoch,
+            key: wrapped(label, epoch),
+        };
+        let passes = |envelopes, end: &[&str]| {
+            let body = wire::Rotate {
+                core: bed.ana.id.0,
+                envelopes,
+                end: end.iter().map(|label| label.to_string()).collect(),
+            };
+            bed.post("/v2/rotate", OWNER, &body)
+        };
+        let refused = passes(vec![key("ben", 1)], &[]);
+        assert_eq!(refused.0, 400);
+        assert_eq!(why(&refused), "acme/backend has no key number 1");
+        // The owner does not end itself, and gets keys like everybody else.
+        let done = passes(vec![key("laptop", 0)], &["laptop", "nobody"]);
+        assert_eq!(done, (200, json!({ "removed": [] })));
         let done = bed.rotate(OWNER, 1, &["ben", "dan", "nobody"]);
-        assert_eq!(
-            done,
-            (200, json!({ "epoch": 1, "removed": ["cleo", "eve"] }))
-        );
+        assert_eq!(done, (200, json!({ "removed": ["cleo", "eve"] })));
         for (token, status) in [("ben", 200), ("cleo", 401), (OWNER, 200)] {
             assert_eq!(bed.get("/v2/keys", token, &[]).0, status, "{token}");
         }
@@ -3611,16 +3628,16 @@ mod tests {
         assert_eq!(keys.epoch, 1);
         let epochs: Vec<u32> = keys.envelopes.iter().map(|key| key.epoch).collect();
         assert_eq!(epochs, [0, 1]);
-        let left = bed.one("SELECT COUNT(*) FROM key_envelopes WHERE label NOT IN ('ben', 'dan')");
-        assert_eq!(left, 0);
+        let left = "SELECT COUNT(*) FROM key_envelopes WHERE label NOT IN ('ben', 'dan', 'laptop')";
+        assert_eq!(bed.one(left), 0);
         let log = bed.log();
         let end = &log[log.len() - 5..];
         assert_eq!(
             end,
             [
                 "laptop: removed cleo",
-                "laptop: removed eve",
                 "laptop: key changed 1",
+                "laptop: removed eve",
                 "dan: joined",
                 "dan: writer key added ca93ac17",
             ]

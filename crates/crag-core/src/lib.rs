@@ -83,9 +83,3 @@ pub mod usage;
 
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};
-
-/// Why something was not done that a part of crag will do and does not yet. It goes
-/// with the last body that says it.
-pub fn not_built(part: &str, what: &str) -> anyhow::Error {
-    anyhow::anyhow!("not built yet: {what} ({part})")
-}

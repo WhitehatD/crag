@@ -72,6 +72,18 @@ pub trait AuthenticationService {
     /// If the owner makes the core again, or has it rewound, the record must
     /// say so.
     fn reached(&self, core: &str) -> u64;
+
+    /// Whether a change of this device's own is still to be made, as the one that
+    /// starts `epoch`. It is asked right before the commit is made or sent, and again
+    /// whenever another commit came first: whoever is to be added can have been removed
+    /// in the meantime, and what the others would allow is then not what anybody wants.
+    /// A change that is not wanted is given up with [`Error::Overtaken`].
+    ///
+    /// It is never asked about a change that is made. Whatever its answer, this device
+    /// goes where its commit led.
+    fn wants(&self, _core: &str, _epoch: u64, _op: &Op) -> bool {
+        true
+    }
 }
 
 /// One member's device, the server it talks to, and what it believes about
@@ -101,8 +113,8 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
         left.map(|()| changes)
     }
 
-    /// Adds a member to a core or removes one, and returns all the changes it
-    /// applied for that.
+    /// Adds a member to a core, removes one or renews its key, and returns all the
+    /// changes it applied for that.
     ///
     /// If another commit comes first, this device applies it and makes its own
     /// again on top. Each time that happens someone else's change was made, so
@@ -183,7 +195,12 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
         loop {
             // First of all: what is read after it is no older.
             let at = self.keys.epoch(core)?;
-            if self.keys.members(core)?.contains(member) == matches!(op, Op::Add(_)) {
+            let is_done = match op {
+                // Every change gives the core a new key, whoever makes it.
+                Op::Renew(_) => at > asked,
+                _ => self.keys.members(core)?.contains(member) == matches!(op, Op::Add(_)),
+            };
+            if is_done {
                 return self.keys.give_up(core, &op);
             }
             // Someone removed the member this device is adding again, or the
@@ -207,7 +224,12 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
                 Some(commit) => (commit.epoch, &commit.op),
                 None => (at + 1, &op),
             };
-            if let Err(refused) = self.allowed(core, epoch, &this, next.added(), next) {
+            let allowed = self.allowed(core, epoch, &this, next.added(), next);
+            let wanted = allowed.and_then(|()| match self.team.wants(core, epoch, next) {
+                true => Ok(()),
+                false => Err(Error::Overtaken),
+            });
+            if let Err(refused) = wanted {
                 if let Some(commit) = &pending {
                     changes.extend(self.catch_up(core, self.news(core)?)?);
                     if self.keys.pending(core)?.as_ref() != Some(commit) {
@@ -273,7 +295,7 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
                 }
                 let key = self.keys.core_key(core, commit.epoch)?;
                 history::open(core, commit.epoch, &key, &commit.op, &commit.history)?;
-                if commit.op.member() == member {
+                if commit.op.touches(member) {
                     return Ok(true);
                 }
                 seen = commit.epoch;
@@ -296,6 +318,7 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
     ) -> Result<Commit, Error> {
         match op {
             Op::Remove(member) => self.keys.remove_member(core, at, member),
+            Op::Renew(_) => self.keys.renew(core, at),
             Op::Add(member) => {
                 if package.is_none() {
                     *package = self.server.key_package(core, member)?;
