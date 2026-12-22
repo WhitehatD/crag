@@ -8,11 +8,15 @@
   "os": [
     "darwin",
     "linux",
-    "win32"
+    "win32",
+    "freebsd",
+    "android"
   ],
   "cpu": [
     "x64",
-    "arm64"
+    "arm64",
+    "arm",
+    "riscv64"
   ],
   "engines": {
     "node": ">=18"

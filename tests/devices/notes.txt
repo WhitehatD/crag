@@ -1,0 +1,43 @@
+// folder|subject|headline|story: made up for this test. Saved in this order, so the first is note #1.
+harbour|ferry.night-berth|The night ferry uses berth 7|From this week the night ferry moors at berth 7, because the crane blocks berth 4 after ten in the evening. Berth 4 stays the day berth.
+harbour|tide.table-source|Tide times come from the pilot office, not the website|The website's tide table is an hour off in summer. Take the times from the printed sheet of the pilot office and enter them by hand.
+harbour|crane.max-load|The old crane lifts 12 tonnes at most|The inspection of the old crane lowered its limit from 15 to 12 tonnes. Anything heavier goes to the mobile crane from the north quay.
+harbour|radio.channel|The harbour master listens on channel 12|All traffic calls the harbour master on channel 12. Channel 16 is for distress only and is answered by the coast guard.
+harbour|fuel.supplier|Diesel is ordered from Halvorsen on Mondays|Halvorsen delivers on Wednesday if the order is in by noon on Monday. The minimum is 2,000 litres.
+harbour|ice.breaker|The tug clears the ice before six|In frost the tug Marit makes two rounds of the inner basin before six in the morning, so the first ferry leaves on time.
+harbour|gate.code|The east gate opens with a key, not a code|The keypad of the east gate was removed after it froze twice. The key hangs in the porter's lodge beside the logbook.
+harbour|invoice.rounding|Harbour dues are rounded down to whole crowns|The auditor asked for harbour dues to be rounded down, never to the nearest crown. The old spreadsheet rounded to the nearest one and overcharged 312 boats.
+harbour|ferry.night-berth|The night ferry moved to berth 9|Berth 7 is closed for repairs of the fender until spring. Until then the night ferry moors at berth 9.
+harbour|café.öffnung|Das Hafencafé öffnet erst um neun|Seit Oktober öffnet das Hafencafé erst um neun Uhr, weil die Bäckerei später liefert. Am Sonntag bleibt es geschlossen.
+harbour|sounding.depth|The channel is 6.4 metres deep at the bend|The last sounding found 6.4 metres at the bend and 7.1 elsewhere. Ships drawing more than 5.9 metres wait for the flood.
+harbour|маяк.смена|Смена на маяке начинается в восемь|Смотритель маяка меняется в восемь утра и в восемь вечера. Журнал передают из рук в руки.
+harbour|pilot.booking|A pilot is booked a day ahead by telephone|The pilots do not read mail. Call them the day before, and once more an hour before arrival.
+harbour|storm.warning|At wind force 9 the outer quay is cleared|When the forecast says force 9 or more, everybody leaves the outer quay and the lamps are switched to red.
+orchard|spray.interval|The apple trees are sprayed every ten days|Against scab the apple trees get the sulphur mix every ten days from bud break to the end of June. Rain within two hours means doing it again.
+orchard|water.pump|The pump needs its filter washed every Friday|The pump loses pressure when its sand filter clogs. Wash it every Friday, and prime the pump before switching it on.
+orchard|frost.candles|Frost candles are lit at minus one|Light the frost candles in the lower rows when the thermometer by the gate shows minus one, not zero. Forty candles last one night.
+orchard|bees.arrival|The hives arrive in the second week of April|The beekeeper brings twelve hives in the second week of April. Nothing is sprayed while they stand in the rows.
+orchard|cider.press|Cider is pressed from three varieties|The cider is half Bramley, a third Dabinett and the rest crab apple. More crab apple made it too sharp last year.
+orchard|ladder.rule|Nobody climbs the tall ladder alone|After the fall in September a second person holds the tall ladder, always. The short one may be used alone.
+orchard|harvest.order|The early pears are picked first|Pick the early pears before the plums, even if the plums look ready: pears that ripen on the tree rot from the inside.
+orchard|storage.temperature|The apple store is kept at 3 degrees|The apples keep until March at 3 degrees and 90 percent humidity. At 5 degrees they were soft by January.
+orchard|spray.interval|The apple trees are now sprayed every fourteen days|The new mix holds longer, so the interval went from ten to fourteen days. The rule about rain within two hours stays.
+orchard|market.stall|The market stall stands by the fountain|The Saturday stall moved from the church to the fountain, where the power socket is. Set up before seven.
+orchard|リンゴ.収穫|リンゴの収穫は九月二十日から|今年のリンゴの収穫は九月二十日に始まります。雨の日は休みます。
+orchard|deer.fence|The deer fence has a gap by the stream|Deer come in where the fence crosses the stream. The gap is closed with two pallets until the new post is set.
+orchard|tractor.oil|The tractor takes 10W-30 and nothing else|The mechanic found 15W-40 in the tractor, which is why it would not start in frost. Only 10W-30 from now on.
+orchard|graft.source|The new grafts come from the old tree by the barn|The old tree by the barn has never had canker. All new grafts are cut from it, in February.
+press|paper.stock|The poster runs on 170 gram matt paper|The customer chose 170 gram matt after the gloss sample showed fingerprints. There are eleven reams left on the top shelf.
+press|ink.red|The red is mixed two to one with a little black|The house red is two parts magenta to one part yellow with three percent black. Without the black it dries orange.
+press|plate.wash|Plates are washed with the blue solvent only|The clear solvent ate the edge of four plates. Only the blue one is used, with the window open.
+press|deadline.gazette|The gazette goes to print on Thursday at four|The gazette's pages have to be locked by four on Thursday. Changes after that cost the customer a second plate.
+press|binding.glue|The glue needs twelve hours before trimming|Books trimmed after six hours came apart at the spine. The glue gets twelve hours, longer in damp weather.
+press|proof.sign-off|Nothing is printed without a signed proof|Since the wedding cards with the wrong date, every job waits for a proof with the customer's signature.
+press|guillotine.blade|The guillotine blade is changed every 40,000 cuts|The counter is on the left side of the guillotine. At 40,000 cuts the edges begin to tear.
+press|delivery.van|The van leaves at half past two|The van leaves at half past two and does not wait. Later parcels go by the evening post.
+press|paper.stock|The poster now runs on 200 gram matt paper|The 170 gram stock curled in the shop window. The customer pays for 200 gram matt instead.
+press|font.licence|The heading typeface may not be used on the web|The licence of the heading typeface covers print alone. The website uses the free one with the same widths.
+press|naïve.cliché|La gravure du cliché se fait à l'eau-forte|L'atelier grave le cliché à l'eau-forte, puis le rince deux fois. Ne jamais laisser la plaque tremper la nuit.
+press|humidity.room|The paper room is kept at 55 percent humidity|Below 50 percent the sheets stick together and two go through at once. The meter hangs beside the door.
+press|archive.years|Printed jobs are kept for seven years|One copy of every job goes into the flat drawers and stays seven years. After that the customer is asked.
+press|machine.noise|The folding machine runs only until eight|The neighbours complained, so the folding machine stops at eight in the evening. The press itself may run later.

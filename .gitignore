@@ -1,5 +1,7 @@
-# Build output.
+# Build output, and what tools/build makes of it.
 target/
+/made/
+/dist/
 
 # ops/ is a separate, private repository nested inside this one: the
 # deployment layer (launcher, scheduled tasks, backup targets, addresses,

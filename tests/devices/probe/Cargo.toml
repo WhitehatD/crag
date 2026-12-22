@@ -1,0 +1,18 @@
+# Uses crag the way an agent does, in places where nothing else can run: an
+# empty image, a machine with no system on it, an AWS Lambda function. No part
+# of crag, and no dependency but the C library's names.
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -27,7 +27,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
-      install: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.install == 'true' }}
+      ship: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ship == 'true' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dorny/paths-filter@v3
@@ -43,12 +43,15 @@ jobs:
               - 'agents.json'
               - '.github/e2e/same_bytes.sh'
               - '.github/workflows/test.yml'
-            install:
+            ship:
               - 'install.sh'
               - 'install.ps1'
               - 'npm/**'
+              - 'tools/build/**'
+              - 'tests/devices/**'
+              - 'tests/ship/**'
               - '.github/e2e/**'
-              - '.github/workflows/test.yml'
+              - '.github/workflows/**'
 
   rust:
     name: Rust (${{ matrix.os }})
@@ -108,30 +111,45 @@ jobs:
           sudo apt-get install -y qemu-user libc6-dev-arm64-cross libc6-dev-armhf-cross             libc6-dev-riscv64-cross gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-riscv64-linux-gnu
           .github/e2e/same_bytes.sh
 
-  # The installers and the npm shim are what every user runs first. The
-  # release workflow installs each release on ten machines; this catches a
-  # broken script on the commit that breaks it.
-  install:
-    name: Installers and npm shim
+  # Every program, made and tried the way a release makes and tries it.
+  programs:
+    name: Programs
     needs: changes
-    if: needs.changes.outputs.install == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ship == 'true'
+    uses: ./.github/workflows/programs.yml
+
+  # What reading the shipping scripts already shows. Running them is part of
+  # the programs' tests.
+  ship:
+    name: Shipping scripts
+    needs: changes
+    if: needs.changes.outputs.ship == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: install.sh (shellcheck, POSIX sh)
-        run: shellcheck -s sh install.sh
+      - name: Every target is named everywhere
+        run: python3 tests/ship/names.py
+      - name: Shell scripts (shellcheck, POSIX sh)
+        run: shellcheck -s sh install.sh tools/build/build.sh tests/devices/setup.sh .github/e2e/same_bytes.sh
       - name: install.ps1 (parses)
         shell: pwsh
         run: |
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() }; exit 1 }
-      - name: npm shim (parses, packs)
+      - name: npm package (parses, packs)
         run: |
           node --check npm/bin/crag.js
           cd npm && npm pack --dry-run
-      - name: e2e check script (compiles)
-        run: python3 -m py_compile .github/e2e/check.py
+      - name: Python scripts (compile)
+        run: python3 -m py_compile .github/e2e/check.py tools/build/pack.py tests/ship/*.py tests/devices/*.py
+      - name: The device tests catch a crag that loses notes
+        run: python3 tests/devices/test_run.py
+      - name: The probe (format, clippy)
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --manifest-path tests/devices/probe/Cargo.toml -- --check
+          cargo clippy --manifest-path tests/devices/probe/Cargo.toml --locked -- -D warnings
 
   author-identity:
     name: Author identity guard
