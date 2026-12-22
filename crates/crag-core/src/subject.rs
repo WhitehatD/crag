@@ -231,7 +231,7 @@ fn unresolved_among(conn: &Connection, all: &[Same]) -> Result<Vec<Unresolved>> 
     Ok(out)
 }
 
-/// An earlier note of a subject, with what it said.
+/// An earlier note of a subject, with what it said ([`crate::words::headed`]).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Earlier {
     pub id: i64,
@@ -254,16 +254,21 @@ pub fn slot(conn: &Connection, id: i64, n: usize) -> Result<Option<Slot>> {
     let all = live(conn, project.as_deref(), &subject, None)?;
     let others = || all.iter().filter(|s| s.id != id);
     let current = others().find(|s| s.newer_than(&at, id)).cloned();
-    let mut content = conn.prepare_cached("SELECT content FROM insights WHERE id = ?1")?;
+    let mut words = conn.prepare_cached("SELECT headline, content FROM insights WHERE id = ?1")?;
     let earlier = others()
         .filter(|s| !s.newer_than(&at, id))
         .take(n)
         .map(|s| Earlier {
             id: s.id,
             saved: s.saved.clone(),
-            said: content
-                .query_row([s.id], |r| r.get::<_, String>(0))
-                .map(|c| crate::words::clip(&crate::recall::sentences::flat_body(&c), 240))
+            said: words
+                .query_row([s.id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|(headline, story)| {
+                    let story = crate::recall::sentences::flat_body(&story);
+                    crate::words::clip(&crate::words::headed(headline.as_deref(), &story), 240)
+                })
                 .unwrap_or_default(),
         })
         .collect();
@@ -376,6 +381,33 @@ mod tests {
         assert_eq!((first.current.unwrap().id, first.earlier.len()), (2, 0));
         let second = slot(&conn, 2, 3).unwrap().unwrap();
         assert_eq!((second.current.is_none(), second.earlier[0].id), (true, 1));
+    }
+
+    #[test]
+    fn the_older_value_is_said_first_however_its_story_opens() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "When a van is loaded or a round is planned: at most 40 crates go in it.";
+        for (id, headline) in [
+            (1, None),
+            (2, Some("40 crates a van")),
+            (3, Some("36 a van")),
+        ] {
+            conn.execute(
+                "INSERT INTO insights (id, project, type, content, headline, subject, created_at)
+                 VALUES (?1, 'p', 'decision', ?2, ?3, 'van.load', '2026-01-01T00:00:00Z')",
+                params![id, story, headline],
+            )
+            .unwrap();
+        }
+        let said: Vec<String> = slot(&conn, 3, 3)
+            .unwrap()
+            .unwrap()
+            .earlier
+            .into_iter()
+            .map(|e| e.said)
+            .collect();
+        assert_eq!(said, [format!("40 crates a van. {story}"), story.into()]);
     }
 
     #[test]

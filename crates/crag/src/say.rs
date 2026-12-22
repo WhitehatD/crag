@@ -422,7 +422,7 @@ pub(crate) struct SubjectEarlier {
 
 /// What the server tells a client about itself at `initialize`: all the guidance
 /// there is for an agent whose harness has no instruction file.
-pub(crate) const INSTRUCTIONS: &str = "Shared memory: recall first, save what is decided.";
+pub(crate) const INSTRUCTIONS: &str = "Shared memory: recall first, save decisions.";
 
 /// Asks a client that defers tools behind a search step to load this one
 /// with the session instead. Claude Code defers every MCP tool by default and
@@ -442,7 +442,10 @@ pub(crate) const AGENT_TOOLS: [&str; 2] = ["save", "recall"];
 /// a call left out or got wrong is said in the refusal, once, to the agent it
 /// happened to, instead of to every session beforehand.
 ///
-/// A headline is asked for in twelve words because a prompt shows the first
+/// A story is asked to open with the moments it will be needed in, since what is
+/// asked for later seldom uses the words of what was decided: a rule about paying
+/// is needed by a prompt that says a bill came. What holds is said by the
+/// headline, asked for in twelve words because a prompt shows the first
 /// [`NOTE_CHARS`] characters of it.
 pub(crate) fn tool_defs() -> Vec<Value> {
     let text = || json!({ "type": "string" });
@@ -467,7 +470,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
     vec![
         tool(
             "save",
-            "Keep one decision, result or preference, with dates and numbers.",
+            "Keep one thing. Story: \"When X or Y: ...\", dates, numbers.",
             json!({
                 "story": text(),
                 "headline": said("in 12 words"),
@@ -857,6 +860,17 @@ mod tests {
             let one = json!([{ "note": 1, "rel": rel }]);
             assert!(crag_core::refs::structured(&one).is_ok(), "{rel}");
         }
+    }
+
+    #[test]
+    fn a_story_is_asked_to_open_with_when_it_is_needed() {
+        // What is asked later seldom has the words of what was decided. Without
+        // this no agent wrote the moment down; the headline still says what holds.
+        let save = &tool_defs()[0];
+        let what = save["description"].as_str().unwrap();
+        assert!(what.contains("Story: \"When X or Y: ...\""), "{what}");
+        let takes = &save["inputSchema"]["properties"];
+        assert_eq!(takes["headline"]["description"], "in 12 words");
     }
 
     #[test]
