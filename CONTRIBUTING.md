@@ -90,9 +90,11 @@ goes, or rows that are written again.
 
 ## Adding or changing an agent
 
-Everything that differs between agents is one `Dialect` in
-`crates/crag/src/harness.rs`. An agent also needs a reader in
-`crates/crag-core/src/import/`, and a test fails while it has none.
+An agent is one `Dialect` in `crates/crag/src/harness.rs`, with its settings files,
+its events and the names it uses. Its instruction file is named in
+`crates/crag/src/instructions.rs`, and what it has to allow in `gates.rs` beside that.
+It also needs a reader in `crates/crag-core/src/import/`, and a test fails while it has
+none.
 
 `agents.json` is made from that list, and the website reads it. When you change an
 agent, write it again.

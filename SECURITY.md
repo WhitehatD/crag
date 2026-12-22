@@ -124,8 +124,8 @@ server is crag.sh, or `crag serve` on a machine of your own. Both run the same
 program.
 
 Only the notes of that core go there. What your sessions saw stays on your
-computer. Each note is sealed with AES-256-GCM before it leaves, with a key that
-is made on your computer and that the server never gets.
+computer. Each note is sealed with AES-256-GCM before it leaves. The key is made on
+the computer that shared the core, and the server never gets it.
 
 The server cannot read
 
