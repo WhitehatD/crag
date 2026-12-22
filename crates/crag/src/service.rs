@@ -516,7 +516,15 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let found = daemons().into_iter().find(|d| d.pid == child.id());
+        // For an instant after it has started, the system lists no arguments.
+        let mut found = None;
+        for _ in 0..200 {
+            found = daemons().into_iter().find(|d| d.pid == child.id());
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         child.kill().unwrap();
         child.wait().unwrap();
         let args = found.expect("it runs").args;

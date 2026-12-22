@@ -79,6 +79,22 @@ pub(crate) fn may_pack(conn: &Connection, db: &Path) -> Result<bool> {
     Ok(stage(conn)? >= Stage::Packed || !daemon_left(db)?)
 }
 
+/// Do one `piece` of the work and then rest for as long as it took: it has held
+/// the writer's place for some of that time, and who waits for it asks again
+/// only every so often. Without this a hook may wait through many pieces.
+pub(crate) fn giving_way(piece: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    let began = Instant::now();
+    let more = piece()?;
+    if more {
+        std::thread::sleep(began.elapsed().clamp(LEAST_REST, MOST_REST));
+    }
+    Ok(more)
+}
+
+/// Longer than a hook lets pass before it asks again.
+const LEAST_REST: Duration = Duration::from_millis(2);
+const MOST_REST: Duration = Duration::from_millis(100);
+
 /// One piece of moving the ledger over, once nobody of old has it open, and at
 /// the end the model an older crag kept. Whether there is more.
 pub(crate) fn step(conn: &Connection, db: &Path, until: Deadline) -> Result<bool> {

@@ -63,11 +63,14 @@ fn read_said(w: &Work) -> Result<bool> {
 }
 
 fn fold_seen(w: &Work) -> Result<bool> {
-    Ok(crate::moving::may_pack(w.conn, w.db)? && seen::fold(w.conn, seen::WAITING)?)
+    if !crate::moving::may_pack(w.conn, w.db)? {
+        return Ok(false);
+    }
+    crate::moving::giving_way(|| seen::fold(w.conn, seen::WAITING))
 }
 
 fn move_over(w: &Work) -> Result<bool> {
-    crate::moving::step(w.conn, w.db, w.until)
+    crate::moving::giving_way(|| crate::moving::step(w.conn, w.db, w.until))
 }
 
 /// What the daemon does as it starts (`daemon::settle_authors`).

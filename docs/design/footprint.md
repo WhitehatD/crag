@@ -233,10 +233,10 @@ bridge, or the old service at the next login.
    that note is found by its own words.
 4. **Pack.** Old rows move into blocks a few hundred at a time. Each batch is unpacked again and
    compared before the originals are deleted, in the same transaction. Until this ends, the old
-   full-text index answers for the rows it still covers. Then the retired tables are packed into
-   `attic` the same way.
-5. **Give the space back.** The file is rebuilt once when nobody is using it and there is room. If not,
-   it stays larger and its free pages are used first.
+   full-text index answers for the rows it still covers. Then the old indexes and vectors go, and the
+   retired tables are packed into `attic` the same way.
+5. **Give the space back.** The file is rebuilt once when nobody has written for a second and there is
+   room for it twice. If not, it stays larger and its free pages are used first.
 6. **The model folder** `models--Xenova--bge-small-en-v1.5` is deleted from crag's own home. A folder
    named by `CRAG_MODELS` is left alone, since others may use it.
 
@@ -244,7 +244,7 @@ Hook and tool entries written by an older `crag init` keep working: `--url` is a
 
 **The way back.** An older crag cannot read a packed ledger. `crag unpack <new file>` writes a copy in
 the old format. The same command is the proof that nothing is lost: a test packs a ledger, unpacks it
-and compares every row of every table.
+and compares every row of every table but the vectors, which the older crag makes again.
 
 ## What becomes of each part
 
@@ -335,8 +335,6 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
   would silence 80% of real prompts with the other's.
 - **Ten prompts at once on a tenth of a core**: 400 to 450 ms against 100. They need about 30 ms of
   processor and get 10 ms in every 100.
-- **Peak memory while moving a ledger**: 65 MB against 40. It finished inside a 64 MB container.
-  Smaller batches should fix it; step 6 has to show that.
 
 ## Not settled
 
@@ -383,6 +381,48 @@ memory, takes 0.6 ms (p95 1.0).
 
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
+
+## What step 6 settled
+
+**What is kept, and what is made again.** The word indexes and the vectors are dropped, with only how their
+tables were made kept. Everything else a retired engine left is packed into `attic`: the rows of each table a
+megabyte at a time, column by column, and first of all its SQL, so `crag unpack` makes the very table again.
+Passages were to be made again from what was said. They are packed instead, without their vectors, because the
+code that grouped them goes with step 3. On the owner's ledger that costs 2.1 MB.
+
+**What does not come back.** The vectors, in `note_sentences`, `source_embeddings` and `passages.vector`. An
+older crag makes each again with its model, as it does for a new note, and finds by words until it has.
+
+**How far a ledger has come is not written down.** Its tables show it. So a move that is killed goes on where
+it was, and a ledger whose old tables an older crag has made again is moved again. Numbers go on from where
+they were, so no number ever stands for two rows.
+
+**Who is waited for.** The service an older `crag init` registered is ended first, by the first `crag tidy`, by
+`crag init`, or by itself at the next login. Any other `crag daemon` on the ledger is found among the
+processes or on port 8786, and nothing is packed until it is gone. The notes are read meanwhile.
+
+| Measured in a sandbox with 4 vCPU, on a synthetic ledger of 515 MB | |
+|---|---|
+| Peak memory while moving, the encoder's reading included | 33.7 MB (limit 40; the prototype took 65) |
+| Peak memory of `crag unpack` | under 25 MB |
+| The ledger afterwards | 116 MB, 22% |
+| Three writers and a reader beside it: writes that were given up after 3 s | 0 of 8,550 |
+| The longest a write waited | 1.1 s, while parts of the index of what was seen were joined; p99 90 ms |
+
+The move rests after each piece for as long as the piece took. Without that it takes 54 s instead of 83, and
+the p99 of a write is 155 ms.
+
+These were taken with step 3's packing as it stood that evening, joined to this step by hand. The owner's
+ledger may not leave the owner's machine. Its retired tables, 169 MB with their indexes, come to 10.5 MB,
+computed from a copy that was only read. What was seen and the index of the notes come on top, so whether it ends below
+a quarter has to be measured there once all steps are joined.
+
+**Checked on real systems.** With a real crag 1.0.8 and a user's systemd, the service was gone whether the login,
+`crag daemon` by hand or `crag tidy` came first. A 1.0.8 daemon somebody had started stayed, went on saving and
+finding on the ledger with the new tables in it, and packing waited. 1.0.8 then found notes and talk in what
+`crag unpack` wrote. The Windows build passed the tests of the move and of the kills under Wine; that Windows
+itself answers what the listing of processes asks was seen on a Windows 11. **Not checked:** the Task
+Scheduler and launchd themselves. `.github/e2e/old_service.py` does that, on a CI machine of each system.
 
 ## The steps
 
