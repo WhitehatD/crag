@@ -497,6 +497,48 @@ passage, packing included; peak memory 14.7 MB. Through today's daemon a recall 
 recording a turn 1.6, and the daemon holds 10 MB of memory of its own. With the model it held 1,500 on Windows.
 
 
+## What a search gives of what was said
+
+Two changes to the reply of `recall`, tried on 118 questions of LongMemEval_S that may be looked at and then
+run once on the other 382. Each question has a ledger of its own with about 48 chats and the notes a small
+model wrote of them. No model answers: the reply is read for the facts the answer needs, each by its numbers
+and names, or by its rarest words where it has fewer than three. That is a stand-in for a reader, and says
+nothing of whether an answer would be right.
+
+- **A turn that was said is found as a passage.** It is given as a row beside them only when the question
+  quotes it: nine tenths of what is asked, by weight, close together. Before, the same talk filled places twice.
+- **A passage is quoted up to 400 characters**, not 200. A prompt still quotes 200.
+
+| | n | Before | After | 95% interval |
+|---|---|---|---|---|
+| LongMemEval_S, untouched: every fact is in the reply | 367 | 73.6% | 78.7% | +2.5 to +8.2 |
+| the same: every chat that holds the answer is in it | 382 | 92.9% | 92.1% | -2.1 to +0.5 |
+| the same: tokens a reply | 382 | 909 | 1,055 | |
+| `past-tool` | 759 | 54.2% | 73.1% | +15.8 to +22.1 |
+| the same: tokens a reply | 759 | 302 | 569 | |
+| `past`, `locomo`, `locomo-tool`, `current`, `stranger` | | | no worse | |
+| eight words out of an old turn find it again (looked-at chats) | 590 | 588 | 587 | |
+
+- On `past-tool` each change alone is worth between 5 and 6 points, and both together 19.
+- **It finds no more chats, and costs tokens.** For the same tokens a sixth note and a sixth moment put every
+  chat in 94.0% of the replies and every fact in 76.6%. Asking for more finds chats, quoting more keeps what they say.
+- **Not run: `own`, `own-tool`, `seen` and the tokens of real replies**, which need the owner's ledger. The
+  order of the notes is untouched, so the first two cannot move. A real reply was estimated at about 1,600 tokens
+  against a limit of 1,700. Here, where all that was seen is talk, five moments cost 146 more.
+
+**The test itself asks for 20 notes and 30 passages, whole, and neither change touches that.** There the new
+finder is about as good as crag 1.0.8 with its model: every fact is handed over on 347 of the 367 untouched
+questions against 349 (12 gained, 14 lost). Of the 23 questions crag answered wrongly in December it now hands
+over what was missing in three. Three are still short (the 27th of a list of 100, a concert, a contract
+signed "four weeks ago"), and one is newly short.
+
+The measure is a little kind: on the contract it took a passage about contracts for the fact.
+
+**Tried and dropped, on the questions looked at:** a line for each chat not in the reply yet (more chats, but
+fewer of the facts than the next notes by rank), passages lifted or lowered by the chat they are of, notes
+lifted by a subject shared with the first ones (two questions of 112), other weights for passages (the shipped
+ones are at the best of the range).
+
 ## What step 7 settled
 
 What crag puts in front of an agent, counted with `o200k_base` as the scoreboard does.
