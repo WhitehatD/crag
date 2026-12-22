@@ -43,6 +43,31 @@ echo 'Use the "service" command to start services instead.'
 """
 
 
+# Programs that say an agent is installed. The computer this runs on may have
+# some (a sandbox image does); the one under test has none of them.
+AGENTS = {
+    "claude", "codex", "cursor", "cursor-agent", "agent", "grok", "copilot", "gemini", "kiro", "kiro-cli",
+    "devin", "qwen", "droid", "opencode",
+}  # fmt: skip
+
+
+def without_agents(path, instead):
+    """`path` with every folder that holds an agent's program left out, and
+    what else is in those folders reached through links in `instead`."""
+    instead.mkdir(parents=True, exist_ok=True)
+    kept = [str(instead)]
+    for folder in path.split(":"):
+        names = set(os.listdir(folder)) if os.path.isdir(folder) else set()
+        if not names & AGENTS:
+            kept.append(folder)
+            continue
+        for name in names - AGENTS:
+            link = instead / name
+            if not link.exists():
+                link.symlink_to(Path(folder, name).resolve())
+    return ":".join(kept)
+
+
 def port_answers():
     with socket.socket() as s:
         s.settimeout(0.5)
@@ -74,7 +99,7 @@ class Machine:
         self.home.mkdir(parents=True)
         self.crag = Path(crag)
         self.exe = self.home / ".crag/bin/crag"
-        path = os.environ.get("PATH", "/usr/bin:/bin")
+        path = without_agents(os.environ.get("PATH", "/usr/bin:/bin"), self.root / "tools")
         self.env = {
             "HOME": str(self.home),
             "USER": "ana",
@@ -127,7 +152,23 @@ class Machine:
                     kept[str(rel / name)] = path.read_bytes()
         return kept
 
+    def modes(self, rels):
+        """Who may read each file, and whether its name is a link."""
+        paths = {rel: self.home / rel for rel in rels}
+        return {rel: (oct(p.stat().st_mode & 0o777), p.is_symlink()) for rel, p in paths.items() if p.exists()}
+
+    def link(self, rel):
+        """Puts a file in a dotfiles folder, private, and a link in its place."""
+        path, kept = self.home / rel, self.home / "dotfiles" / rel.replace("/", "-").lstrip(".")
+        kept.parent.mkdir(exist_ok=True)
+        path.replace(kept)
+        kept.chmod(0o600)
+        path.symlink_to(kept)
+
     def make_project(self):
+        # Another repository of theirs, beside it.
+        self.other = self.home / "code/blog"
+        self.other.mkdir(parents=True)
         (self.project / "src").mkdir(parents=True)
         (self.project / "README.md").write_text("# shop\n\nA small shop.\n")
         (self.project / "src/refunds.py").write_text(
@@ -138,6 +179,7 @@ class Machine:
         git = ["git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com"]
         for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "A shop"]):
             subprocess.run([*git, *args], cwd=self.project, env=self.env, check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.other, env=self.env, check=True)
 
     # ── running things ─────────────────────────────────────────────────────
 
@@ -312,10 +354,10 @@ class Mcp:
     """An MCP server, started from an agent's own configuration and spoken to
     the way the agent does: one JSON-RPC message a line."""
 
-    def __init__(self, machine, argv, env, client):
+    def __init__(self, machine, argv, env, client, cwd=None):
         self.p = subprocess.Popen(
             argv,
-            cwd=machine.project,
+            cwd=cwd or machine.project,
             env={**machine.env, **env},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

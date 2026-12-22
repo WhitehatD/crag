@@ -18,9 +18,9 @@ embedding model is fetched once and shared by the homes (`CRAG_MODELS`).
 
 | Scene | What it is |
 |---|---|
-| `clean` | crag was never here, and nobody is at a terminal. Files, hooks, MCP, four sessions, a second install, uninstall |
+| `clean` | crag was never here, and nobody is at a terminal. Files, hooks, MCP, eight sessions, a second install, uninstall |
 | `terminal` | Somebody types the installer into a terminal, answers what it asks, and closes it |
-| `own` | The person already has hooks, servers and instructions of their own, in files they wrote by hand |
+| `own` | The person already has hooks, servers and instructions of their own, in files they wrote by hand, private, one of them a link into a dotfiles folder |
 | `commented` | Their settings file has comments. Only for agents that document they read them |
 | `real` | The agent's own program, with `--real` |
 | `codespace` | `systemctl` does nothing and ends with 0, as in GitHub Codespaces and Microsoft's dev container images. Only when asked for |
@@ -32,7 +32,8 @@ matches gets a yes if it offers one, else Enter. `run.sh -h` lists the rest.
 
 `install.sh` is run as it is, with a `curl` in front of it that serves the
 program under test as the latest release. `--no-install-sh` runs `crag init`
-alone.
+alone. The agents that are installed on the computer this runs on are kept out
+of the test: their programs are taken off its PATH.
 
 ## What is checked
 
@@ -58,7 +59,12 @@ What reached the model is read from the requests themselves, because the model
 is a script on the same machine (`fake_model.py`). No account is used: the key
 it is given is not one.
 
-`REAL` in `tools.py` says how to run each program. It has Claude Code, Codex,
-Gemini CLI, Qwen Code, OpenCode and GitHub Copilot. To add one, say how it runs
-a single prompt with no terminal, how it is pointed at another API address, and
-what its own tools to read, edit and save are called.
+`REAL` in `tools.py` says how to run each program, and where it comes from.
+Cursor and Devin run no prompt before a login, so of those two only what they
+make of crag's entries is asked. Kiro does not say even that. To add one, say
+how it runs a single prompt with no terminal, how it is pointed at another API
+address, and what its own tools to read, edit and save are called.
+
+Some programs run more than one way, chosen with a variable: `CODEX_MODEL`
+(whose settings to run with), `DROID_MODEL` (`scripted`, `script` or `gpt`: how
+it hands its tools to a model) and `GROK_MAJOR=1` for the 1.x line.

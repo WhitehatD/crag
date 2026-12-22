@@ -5,7 +5,8 @@ given, and keeps every request, so a test can read what reached the model.
         ...run the agent with model.url as its API address...
         model.main()   # the requests of the conversation, as text
 
-A step is a tool call (name, arguments) or a text, which ends the turn. Which
+A step is a tool call (name, arguments) or a text, which ends the turn; a call
+whose arguments are text is one of a tool that takes free text. Which
 step comes next is counted from the tool results already in the conversation,
 so a retry or a request on the side (a title, a summary) never uses one up.
 
@@ -89,6 +90,15 @@ def responses(body, step, stream):
             "status": "completed",
             "content": [part],
         }
+    elif isinstance(step[1], str):
+        item = {
+            "type": "custom_tool_call",
+            "id": "ctc_" + uuid.uuid4().hex[:20],
+            "call_id": "call_" + uuid.uuid4().hex[:20],
+            "name": step[0],
+            "input": step[1],
+            "status": "completed",
+        }
     else:
         item = {
             "type": "function_call",
@@ -98,8 +108,8 @@ def responses(body, step, stream):
             "arguments": json.dumps(step[1]),
             "status": "completed",
         }
-        if len(step) > 2:
-            item["namespace"] = step[2]
+    if len(step) > 2 and not isinstance(step, str):
+        item["namespace"] = step[2]
     usage = {
         "input_tokens": 10,
         "input_tokens_details": {"cached_tokens": 0},
@@ -153,6 +163,19 @@ def results(body):
     return n
 
 
+def main_request(body):
+    """Whether a request is the conversation's own: it carries the agent's
+    tools, in its own list or, as Codex's newer models have them, in the input.
+    Grok asks for a title with one tool of its own."""
+    tools = body.get("tools") or []
+    if tools:
+        names = [t.get("name") or (t.get("function") or {}).get("name") for t in tools if isinstance(t, dict)]
+        return names != ["session_title"]
+    items = body.get("input")
+    items = items if isinstance(items, list) else []
+    return any(i.get("type") == "additional_tools" for i in items if isinstance(i, dict))
+
+
 class FakeModel:
     def __init__(self, steps):
         self.steps = steps
@@ -162,7 +185,11 @@ class FakeModel:
     def main(self):
         """The requests that carried the agent's tools, each as readable JSON
         text: the conversation itself, without what was asked on the side."""
-        return [json.dumps(b, ensure_ascii=False) for b in self.requests if b.get("tools")]
+        return [json.dumps(b, ensure_ascii=False) for b in self.requests if main_request(b)]
+
+    def aside(self):
+        """The other requests, as text."""
+        return [json.dumps(b, ensure_ascii=False) for b in self.requests if not main_request(b)]
 
     def __enter__(self):
         model = self
@@ -205,8 +232,10 @@ class FakeModel:
                     return self.reply({})
                 with model.lock:
                     model.requests.append(body)
-                step = "ok"
-                if body.get("tools"):
+                # Qwen's classifier of whether a call may run wants its answer
+                # in this form; anything else reads as no answer.
+                step = json.dumps({"shouldBlock": False}) if b"shouldBlock" in raw else "ok"
+                if main_request(body):
                     step = model.steps[min(results(body), len(model.steps) - 1)]
                 stream = bool(body.get("stream")) or "stream" in path
                 self.reply(speak(body, step, stream))

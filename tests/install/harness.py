@@ -8,12 +8,14 @@ library only, Linux only. One line per check, a count at the end, and exit code
 """
 
 import argparse
+import contextlib
 import difflib
 import json
 import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -71,11 +73,18 @@ def once(pairs):
     return dict(pairs)
 
 
+def uncommented(text):
+    """JSON without the comments and trailing commas agents allow in it."""
+    string = r'"(?:\\.|[^"\\])*"'
+    text = re.sub(rf"({string})|//[^\n]*|/\*.*?\*/", lambda m: m[1] or "", text, flags=re.S)
+    return re.sub(rf"({string})|,(?=\s*[\]}}])", lambda m: m[1] or "", text, flags=re.S)
+
+
 def parse(kind, raw):
     """A file in its own format, or a ValueError that says why it is not."""
     text = raw.decode("utf-8")
     if kind == "json":
-        return json.loads(text, object_pairs_hook=once)
+        return json.loads(uncommented(text), object_pairs_hook=once)
     if kind == "toml":
         return tomllib.loads(text)
     if kind == "js":
@@ -233,7 +242,10 @@ def reading(tool, moment, event, ran, limit):
     given = wrong = ""
     if BROKEN.search(out):
         wrong = f"crag said: {short(out)}"
-    elif moment == REPLY or how in ("envelope", "context", "dropped-json"):
+    elif moment == REPLY or how in ("envelope", "context", "snake", "dropped-json"):
+        # Cursor counts a run that printed nothing as a failed one.
+        if not out and tool.reads_tool == "snake":
+            wrong = f"{tool.name} wants JSON here and it printed nothing"
         if out:
             try:
                 v = json.loads(out)
@@ -244,8 +256,11 @@ def reading(tool, moment, event, ran, limit):
                     given = inside.get("additionalContext", "")
                     if given and inside.get("hookEventName") != event:
                         wrong = f"hookEventName is {inside.get('hookEventName')!r}, not {event!r}"
-                elif how == "context":
-                    given = v.get("additionalContext", "")
+                elif moment == REPLY and set(v) - {"systemMessage"}:
+                    # Whatever it says there makes the agent go on.
+                    wrong = f"at a turn's end it says {short(out)}"
+                elif how in ("context", "snake"):
+                    given = v.get("additionalContext" if how == "context" else "additional_context", "")
             except ValueError as e:
                 wrong = f"{tool.name} reads JSON here ({e}): {short(out)}"
     elif how == "text":
@@ -263,10 +278,10 @@ class HookAgent:
         self.wrong = []
         self.fired = {}
 
-    def start(self, n):
-        return Session(self.tool, self.machine.home, self.machine.project, FILE, n)
+    def start(self, n, path=FILE):
+        return Session(self.tool, self.machine.home, self.machine.project, path, n)
 
-    def fire(self, s, payload, event):
+    def fire(self, s, payload, event, env=None):
         hook = self.hooks.get(event)
         if hook is None:
             return Answer()
@@ -276,7 +291,7 @@ class HookAgent:
             stdin=json.dumps(payload),
             timeout=limit,
             cwd=self.tool.hook_cwd(s),
-            env=self.tool.env(s),
+            env={**self.tool.env(s), **(env or {})},
         )
         answer = reading(self.tool, hook["moment"], event, ran, limit)
         self.fired.setdefault(event, []).append(answer)
@@ -294,6 +309,8 @@ class HookAgent:
     def send(self, s, payload, moment):
         if payload is None:
             return Answer()
+        if isinstance(payload, list):
+            return [self.send(s, p, moment) for p in payload][0]
         return self.fire(s, payload, self.event_of(payload, moment))
 
     def prompt(self, s, text):
@@ -310,11 +327,31 @@ class HookAgent:
     def saved(self, s, args, reply):
         return self.send(s, self.tool.saved(s, args, reply), POST)
 
-    def failed(self, s):
-        return self.send(s, self.tool.failed(s), POST)
+    def failed(self, s, payload=None):
+        payload = payload or self.tool.failed(s)
+        if payload and self.tool.failed_event:
+            return self.fire(s, payload, self.tool.failed_event)
+        return self.send(s, payload, POST)
+
+    def not_opened(self, s):
+        payload = self.tool.not_opened(s)
+        return self.failed(s, payload) if payload else None
 
     def ended(self, s, text):
         return self.send(s, self.tool.ended(s, text), REPLY)
+
+    def broken(self, s):
+        """The end of a turn with a ledger that cannot be read."""
+        payload = self.tool.ended(s, "Done.")
+        if payload is None or self.event_of(payload, REPLY) is None:
+            return None
+        ledger = self.machine.root / "not-a-ledger.db"
+        ledger.write_text("this is not a database, and it is longer than a header would be\n" * 40)
+        event = self.event_of(payload, REPLY)
+        fired = self.fired.pop(event, [])
+        answer = self.fire(s, payload, event, {"CRAG_DB": str(ledger)})
+        self.fired[event] = fired
+        return answer
 
     def close(self):
         pass
@@ -364,6 +401,17 @@ class PluginAgent(HookAgent):
         if answer.wrong:
             self.wrong.append(f"{request['do']}: {answer.wrong}")
         return answer
+
+    def not_opened(self, s):
+        return None
+
+    def broken(self, s):
+        return None
+
+    def by_script(self, s):
+        """A file its model opens from a script, OpenCode 2.x's Code Mode."""
+        args = {self.names["file"]: s.file}
+        return self.ask((PRE, POST), do="script", session=s.id, tool="read", args=args, result=s.text)
 
     def tool_call(self, s, tool, args, result):
         return self.ask((PRE, POST), do="tool", session=s.id, tool=tool, args=args, result=result)
@@ -434,7 +482,7 @@ class Test:
             for p, raw in m.files().items()
             if before.get(p) != raw
             and p not in ours
-            and not p.startswith((".claude/projects/", ".codex/sessions/"))
+            and not p.startswith((".claude/projects/", ".codex/sessions/", "dotfiles/"))
         ]
 
     # (b) every file and key, each file in its own format
@@ -510,7 +558,8 @@ class Test:
         name = "mcp.start"
         what = f"started as written, it lists save and recall to {self.tool.client}"
         try:
-            server = Mcp(m, argv, env, self.tool.client)
+            cwd, says = self.tool.mcp_from(m)
+            server = Mcp(m, argv, {**env, **says}, self.tool.client, cwd)
             tools = server.tools()
             if not quiet:
                 self.r.check(name, what, {"save", "recall"} <= set(tools), f"it lists {tools}")
@@ -528,9 +577,13 @@ class Test:
         note = {
             "headline": f"Refunds round half up to the cent ({token})",
             "subject": f"refunds.rounding-{token}",
+            # It lists no file: it is about the one this session changed.
             "story": f"Ana decided that refunds round half up to the cent, as the bank does. Token {token}.",
-            "files": [FILE],
         }
+
+        # Another repository crag knows, so a note can go to the wrong one.
+        elsewhere = {"session_id": "blog", "cwd": str(m.other), "hook_event_name": "UserPromptSubmit"}
+        m.run([m.exe, "hook", "prompt"], stdin=json.dumps({**elsewhere, "prompt": "Hello."}), cwd=m.other)
 
         # The first session: a question, a file read and changed, a decision saved.
         one = agent.start(1)
@@ -551,9 +604,18 @@ class Test:
             re.search(r"Saved #\d+", reply),
             reply or "no server",
         )
+        r.check("save.project" + at, "it goes to the project the agent works in", " in shop" in reply, reply)
         agent.saved(one, note, reply)
         agent.failed(one)
         agent.ended(one, "Refunds now round half up.")
+        answer = agent.broken(one)
+        if answer is not None:
+            r.check(
+                "hook.broken" + at,
+                "at a turn's end it says nothing, whatever went wrong",
+                not answer.wrong and not answer.given,
+                answer.wrong or answer.given,
+            )
         if server:
             r.check(
                 "mcp.stop" + at, "it ends when its input closes", server.close(), "still running after 10 s"
@@ -593,12 +655,21 @@ class Test:
         # brought the note would leave nothing to say here, so only an agent
         # that gets none with its prompts is given one first.
         acts = {"opened": agent.opened, "edited": agent.edited}
+        if api == "2.x":
+            acts["opened by a script"] = agent.by_script
         answers = {}
         for n, (what, act) in enumerate(acts.items(), 3):
             s = agent.start(n)
             if not tool.with_prompt:
                 agent.prompt(s, "Add a line to the changelog.")
             answers[what] = act(s)
+        # A file that is gone is when a note about it matters most.
+        s = agent.start(5)
+        if not tool.with_prompt:
+            agent.prompt(s, "Add a line to the changelog.")
+        answer = agent.not_opened(s)
+        if answer is not None:
+            answers["not there"] = answer
         for what, answer in answers.items():
             if answer is None:
                 r.note(
@@ -606,7 +677,7 @@ class Test:
                 )
             elif tool.after_tool:
                 r.check(
-                    f"note.{what}" + at,
+                    f"note.{what.split()[-1]}" + at,
                     f"in a new session the note comes when the file is {what}",
                     token in answer.given,
                     answer.wrong or f"the model is given: {short(answer.given) or 'nothing'}",
@@ -619,9 +690,52 @@ class Test:
                     answer.wrong or answer.given,
                 )
         if tool.after_tool and tool.key != "claude-code":
-            self.from_claude_code(m, agent, {w: acts[w] for w, a in answers.items() if a}, at)
+            self.from_claude_code(m, agent, {w: acts[w] for w, a in answers.items() if a and w in acts}, at)
+        if tool.after_tool:
+            self.listed(m, docs, agent, at)
+        self.recorded(m, at)
         self.hooks_fired(agent, at)
         agent.close()
+
+    def listed(self, m, docs, agent, at):
+        """A note that lists a file its session never changed is about it."""
+        token = "lst" + uuid.uuid4().hex[:6]
+        note = {
+            "headline": f"The readme is for customers ({token})",
+            "subject": f"readme.readers-{token}",
+            "story": f"Keep build steps out of it. Token {token}.",
+            "files": ["README.md"],
+        }
+        s = agent.start(6, "README.md")
+        server = self.mcp(m, docs, quiet=True)
+        if not server:
+            return
+        try:
+            reply = server.call("save", note)
+        except RuntimeError as e:
+            reply = str(e)
+        server.close()
+        agent.saved(s, note, reply)
+        s = agent.start(7, "README.md")
+        if not self.tool.with_prompt:
+            agent.prompt(s, "Add a line to the changelog.")
+        answer = agent.opened(s)
+        self.r.check(
+            "note.listed" + at,
+            "a note that lists a file comes when that file is opened",
+            answer and token in answer.given,
+            answer and (answer.wrong or f"the model is given: {short(answer.given) or 'nothing'}"),
+        )
+
+    def recorded(self, m, at):
+        """crag keeps what an agent saw, and never its own answers."""
+        ledger = m.home / ".crag/engine.db"
+        with contextlib.closing(sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)) as db:
+            own = db.execute("SELECT count(*) FROM observations WHERE tool LIKE '%crag%'").fetchone()[0]
+            whose = [w for (w,) in db.execute("SELECT DISTINCT harness FROM note_origin WHERE harness IS NOT NULL")]
+        self.r.check("record.own" + at, "crag's own calls are not kept as things seen", own == 0, f"{own} are")
+        wrong = sorted(set(whose) - {self.tool.key, "claude-code"})
+        self.r.check("record.whose" + at, f"its notes are {self.tool.name}'s", not wrong, f"they are {wrong}'s")
 
     def hooks_fired(self, agent, at=""):
         for event, answers in agent.fired.items():
@@ -859,17 +973,24 @@ class Test:
 
     def own(self):
         """A person who already has hooks, servers and instructions of their
-        own, in files they wrote by hand."""
+        own, in files they wrote by hand: one of them private, in a dotfiles
+        folder, with a link in its place."""
         r, tool, m = self.r, self.tool, self.machine()
         try:
             for path, text in tool.own(m.home).items():
                 m.write(path, text)
+            settings = [p for p in tool.own(m.home) if tool.files.get(p) in ("json", "toml")]
+            for path in settings[1:]:
+                (m.home / path).chmod(0o600)
+            m.link(settings[0])
+            modes = m.modes(settings)
             before = m.files()
             ran = self.install(m)
             r.check(
                 "install.exit", f"it ends with 0 over them, in {ran.seconds:.1f} s", ran.exit == 0, ran.tail()
             )
             docs, found = self.written(m, before)
+            self.same_modes(m, modes, "after the install")
             after = m.files()
             for path, raw in before.items():
                 if path not in tool.own(m.home):
@@ -879,8 +1000,14 @@ class Test:
             self.used(m, docs, found, tool.apis[0], brief=True)
             self.again(m, before)
             self.uninstalled(m, before)
+            self.same_modes(m, modes, "after uninstall")
         finally:
             m.close(self.args.keep)
+
+    def same_modes(self, m, was, when):
+        now = m.modes(was)
+        wrong = [f"~/{p}: {was[p]} is now {now.get(p)}" for p in was if now.get(p) != was[p]]
+        self.r.check("own.private", f"private files are private and links are links {when}", not wrong, "; ".join(wrong))
 
     # (f) what the person had is still there
     def survived(self, path, kind, before, after):
@@ -889,13 +1016,9 @@ class Test:
             r.check("own.kept", f"~/{path} is still there", False, "it is gone")
             return
         if kind not in ("json", "toml"):
-            text = before.decode().strip()
-            r.check(
-                "own.kept",
-                f"every line of ~/{path} is still there",
-                text in after.decode(errors="replace"),
-                "it is not",
-            )
+            now = after.decode(errors="replace").splitlines()
+            gone = [line for line in before.decode().splitlines() if line not in now]
+            r.check("own.kept", f"every line of ~/{path} is still there", not gone, gone)
             return
         try:
             gone = lost(parse(kind, before), parse(kind, after))
@@ -941,6 +1064,10 @@ class Test:
                 )
             backups = [p for p in m.files() if p.endswith(".bak")]
             r.check("comments.backups", "no backup files are left beside it", not backups, ", ".join(backups))
+            m.run([m.exe, "uninstall"], timeout=60)
+            for path, text in tool.commented.items():
+                why = difference("json", text.encode(), m.read(path))
+                r.check("comments.back", f"~/{path} is byte for byte what it was before crag", not why, why)
         finally:
             m.close(self.args.keep)
 
@@ -970,19 +1097,23 @@ class Test:
                 "real.version", f"{program.name} runs: {short(said.out, 60)}", said.exit == 0, said.tail()
             )
             real.set_up(m)
-            with FakeModel(["Hello."]) as model:
-                said = m.run(
-                    [program, *real.ask("Say hello.", model.url)],
-                    cwd=m.project,
-                    timeout=180,
-                    env=real.env(model.url),
+            if real.sessions:
+                with FakeModel(["Hello."]) as model:
+                    said = m.run(
+                        [program, *real.ask("Say hello.", model.url)],
+                        cwd=m.project,
+                        timeout=500,
+                        env=real.env(model.url),
+                    )
+                r.check(
+                    "real.first",
+                    "it answers a prompt before crag is there",
+                    said.exit == 0 and model.main(),
+                    said.tail(),
                 )
-            r.check(
-                "real.first",
-                "it answers a prompt before crag is there",
-                said.exit == 0 and model.main(),
-                said.tail(),
-            )
+            else:
+                m.run([program, *real.first], cwd=m.project, timeout=60)
+                r.note(f"{tool.name} runs no prompt with nobody signed in: only what it makes of crag's entries is asked")
             made = sorted({"/".join(p.split("/")[:2]) for p in m.files().keys() - RC_FILES.keys()})
             r.note(f"used once, before crag, {tool.name} made: {', '.join(made) or 'no file'}")
             ran = self.install(m)
@@ -998,8 +1129,17 @@ class Test:
                 for path, text in tool.fresh.items():
                     m.write(path, text)
                 self.install(m)
+            # After the sessions: asked first, OpenCode 2.x starts its
+            # background service without the scripted model's address, and every
+            # later session joins it.
+            if real.sessions:
+                self.real_sessions(m, program, real)
             for argv, want in real.accepts:
                 said = m.run([program, *argv], cwd=m.project, timeout=120)
+                if not re.search(want, said.out + said.err):
+                    # OpenCode 2.x answers once before it has loaded anything.
+                    time.sleep(3)
+                    said = m.run([program, *argv], cwd=m.project, timeout=120)
                 why = "it was still running after 120 s" if said.timed_out else f"exit {said.exit}"
                 r.check(
                     "real.accepts",
@@ -1007,7 +1147,6 @@ class Test:
                     re.search(want, said.out + said.err),
                     f"{why}: {said.tail() or 'it printed nothing'}",
                 )
-            self.real_sessions(m, program, real)
             m.run([m.exe, "uninstall"], timeout=60)
             named = [p for p in tool.files if b"crag" in (m.read(p) or b"").lower()]
             r.check(
@@ -1031,20 +1170,27 @@ class Test:
             "story": f"Ana decided that refunds round half up to the cent. Token {token}.",
         }
         plans = [
-            ("work", FIRST, [real.read(s), real.edit(s), real.save(note), "Refunds now round half up."]),
+            (
+                "work",
+                FIRST,
+                [real.read(s), real.edit(s), *real.load(), real.save(note), "Refunds now round half up."],
+            ),
             ("prompt", LATER, ["Half up."]),
             ("touch", "Add a line to the changelog.", [real.touch(s), "Done."]),
         ]
-        seen = {}
+        seen, aside = {}, []
         for name, prompt, steps in plans:
             with FakeModel(steps) as model:
                 ran = m.run(
                     [program, *real.ask(prompt, model.url)],
                     cwd=m.project,
-                    timeout=180,
+                    # 1.x of OpenCode installs a package the first time it
+                    # finds a plugin.
+                    timeout=500,
                     env=real.env(model.url),
                 )
                 seen[name] = model.main()
+                aside += model.aside()
             r.check(
                 f"real.{name}",
                 f"a session runs to its end against a scripted model ({len(seen[name])} requests)",
@@ -1060,6 +1206,15 @@ class Test:
             work and re.search(r"Saved #\d+", work[-1]),
             short(work[-1][-400:]) if work else "no request",
         )
+        r.check("real.allowed", "and it asked nobody if it may", not real.asked(aside), "it asked its classifier")
+        if tool.block:
+            r.check(
+                "real.told",
+                "crag's instructions reached the model",
+                # Claude Code leaves HTML comments, crag's marks, out.
+                work and "# Memory: crag" in work[0],
+                "the first request does not hold the block",
+            )
         if tool.with_prompt:
             r.check(
                 "real.note.prompt",

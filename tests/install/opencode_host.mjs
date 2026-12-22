@@ -6,6 +6,7 @@
 // One JSON request per line on stdin, one JSON answer per line on stdout:
 //   {"do":"prompt","session":"ses_…","text":"…"}
 //   {"do":"tool","session":"ses_…","tool":"read","args":{…},"result":"…"}
+//   {"do":"script","session":"ses_…","tool":"read","args":{…},"result":"…"}   (2.x: from Code Mode)
 //   {"do":"failed","session":"ses_…","tool":"bash","args":{…},"error":"…"}
 //   {"do":"ended","session":"ses_…","text":"…"}
 //   {"do":"close"}
@@ -125,6 +126,14 @@ async function v2() {
       const after = await fire("tool", "execute.after", { ...made, status: "completed", result: { content: result } });
       const content = after.result.content;
       return Array.isArray(content) ? content.slice(1).map((c) => c.text).join("\n") : "";
+    },
+    // A script is given a tool's bare output; what the model reads is the
+    // result of the `execute` call that ran it.
+    async script({ session, tool, args, result }) {
+      const inner = { ...call(session, tool, args), codemode: true };
+      await fire("tool", "execute.before", inner);
+      await fire("tool", "execute.after", { ...inner, status: "completed", result: { output: result } });
+      return this.tool({ session, tool: "execute", args: { code: "…" }, result });
     },
     async failed({ session, tool, args, error }) {
       const made = call(session, tool, args);

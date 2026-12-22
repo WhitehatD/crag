@@ -12,6 +12,8 @@ Paths are relative to the home folder. `@HOME@` in a file's text is the home.
 
 import hashlib
 import json
+import os
+import re
 import uuid
 
 PROMPT, POST, PRE, REPLY = "prompt", "post-tool", "pre-tool", "reply"
@@ -74,13 +76,16 @@ class Tool:
     # after a tool call, when a file is opened or edited.
     with_prompt = True
     after_tool = True
-    # How the agent reads what a hook prints: text, envelope, context, dropped.
+    # How the agent reads what a hook prints: text, envelope, context, snake,
+    # dropped, or dropped-json where it is parsed and then dropped.
     reads_prompt = "text"
     reads_tool = "envelope"
     # How it runs a hook's command line.
     shell = ("/bin/sh", "-c")
     # The name it gives itself over MCP.
     client = ""
+    # The event a failed call has of its own, where payloads do not name it.
+    failed_event = None
     unconfirmed = ()
     # Files crag adds itself to only where the agent already made them.
     if_there = ()
@@ -104,6 +109,10 @@ class Tool:
 
     def hook_cwd(self, s):
         return s.cwd
+
+    def mcp_from(self, machine):
+        """The folder it starts an MCP server in, and what it says there."""
+        return machine.project, {}
 
     def extra(self, home, docs):
         """What else crag should have written: (id, what, whether it is there)."""
@@ -129,6 +138,10 @@ class Tool:
     def failed(self, s):
         return None
 
+    def not_opened(self, s):
+        """A file it tried to open and could not: a failed call that names one."""
+        return None
+
     def ended(self, s, text):
         return None
 
@@ -142,6 +155,11 @@ class Real:
     version = ("--version",)
     # Commands that show what it made of crag's entries: (arguments, pattern).
     accepts = ()
+    # Whether it runs a prompt with nobody signed in. Where it does not, only
+    # `accepts` is asked.
+    sessions = True
+    # What makes its first settings, where no prompt can.
+    first = ()
 
     def set_up(self, m):
         """What a person's answers leave behind the first time they start it:
@@ -163,6 +181,14 @@ class Real:
 
     def save(self, note):
         raise NotImplementedError
+
+    def load(self):
+        """What its model does before it can call crag's tools."""
+        return []
+
+    def asked(self, requests):
+        """Whether it asked anybody or anything if crag's calls may run."""
+        return False
 
     # What the third session does to the file, which should bring the note.
     touches = "opened"
@@ -189,6 +215,7 @@ def claude_hooks(prompt="UserPromptSubmit", matcher="*"):
     )
 
 
+FIRST_WORDS = "How are refunds rounded?"
 OWN_RULES = "# My rules\n\n- Never push to main.\n- Réponds en français.\n\n## Style\n\nShort commits"
 
 
@@ -341,6 +368,12 @@ class ClaudeCode(Tool):
             duration_ms=4187,
         )
 
+    def not_opened(self, s):
+        # 2.1.355: a file that was moved or deleted.
+        why = "File does not exist."
+        given = {"file_path": s.file}
+        return self.tool(s, "PostToolUseFailure", "Read", given, error=why, is_interrupt=False, duration_ms=3)
+
     def ended(self, s, text):
         return {**self.common(s, "Stop"), "stop_hook_active": False, "last_assistant_message": text}
 
@@ -402,7 +435,8 @@ def snake(event):
 class Codex(Tool):
     """learn.chatgpt.com/docs/hooks (read 2026-12-22) and openai/codex at
     e966c45: `$SHELL -lc`, `mcp__<server>__<tool>`, `apply_patch`. Codex has no
-    tool that opens a file: it reads one through the shell, which names none."""
+    tool that opens a file: it reads one through the shell. Payloads captured
+    from 0.179.0."""
 
     key, name = "codex", "Codex"
     fresh = {".codex": None}
@@ -493,11 +527,13 @@ trust_level = "trusted\"""",
     def before(self, s):
         return self.tool(s, "PreToolUse", "Bash", {"command": f"sed -n 1,200p {s.rel}"})
 
+    def opened(self, s):
+        return self.tool(s, "PostToolUse", "Bash", {"command": f"cat {s.rel}"}, tool_response=s.text)
+
     def edited(self, s):
         patch = f"*** Begin Patch\n*** Update File: {s.rel}\n@@\n-{s.old}\n+{s.new}\n*** End Patch\n"
-        return self.tool(
-            s, "PostToolUse", "apply_patch", {"command": patch}, tool_response="Success. Updated 1 file"
-        )
+        done = f"Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM {s.rel}\n"
+        return self.tool(s, "PostToolUse", "apply_patch", {"command": patch}, tool_response=done)
 
     def saved(self, s, args, reply):
         said = {"content": [{"type": "text", "text": reply}], "isError": False}
@@ -511,20 +547,34 @@ trust_level = "trusted\"""",
 class Cursor(Tool):
     """cursor.com/docs/agent/hooks (read 2026-12-22, served from
     docs.grok.com/build/agents-window/hooks): fields, answers, user hooks run in
-    ~/.cursor. A prompt hook answers `continue` and `user_message` only."""
+    ~/.cursor. A prompt hook answers `continue` and `user_message` only; after
+    a tool `additional_context` is given to the model. The names and folders it
+    uses over MCP are captured from the desktop app 3.35.11, which starts a
+    server in the home folder and names the open ones in a variable."""
 
     key, name = "cursor", "Cursor"
     fresh = {".cursor": None}
     files = {".cursor/hooks.json": "json", ".cursor/mcp.json": "json"}
     hooks_file = ".cursor/hooks.json"
     layout = "flat"
-    hooks = (Hook(PROMPT, "beforeSubmitPrompt"), Hook(POST, "afterFileEdit"))
+    hooks = (
+        Hook(PROMPT, "beforeSubmitPrompt"),
+        Hook(POST, "postToolUse"),
+        Hook(POST, "postToolUseFailure"),
+        Hook(POST, "afterFileEdit"),
+        Hook(REPLY, "afterAgentResponse"),
+    )
     mcp_file = ".cursor/mcp.json"
-    with_prompt = after_tool = False
-    reads_prompt = reads_tool = "dropped-json"
+    with_prompt = False
+    reads_prompt = "dropped-json"
+    reads_tool = "snake"
     client = "cursor-vscode"
     if_there = (".cursor/cli-config.json",)
-    unconfirmed = ("the name Cursor gives itself over MCP", "the folder Cursor starts an MCP server in")
+    unconfirmed = (
+        "every hook payload: Cursor runs none before a login",
+        "the arguments of Read and Write in postToolUse (sent here with `path`)",
+        "that `additional_context` reaches the model (its page says so)",
+    )
 
     def own(self, home):
         return {
@@ -558,7 +608,10 @@ class Cursor(Tool):
             )
 
     def env(self, s):
-        return {"CURSOR_PROJECT_DIR": s.cwd, "CURSOR_VERSION": "3.2.0", "CLAUDE_PROJECT_DIR": s.cwd}
+        return {"CURSOR_PROJECT_DIR": s.cwd, "CURSOR_VERSION": "3.35.11", "CLAUDE_PROJECT_DIR": s.cwd}
+
+    def mcp_from(self, machine):
+        return machine.home, {"WORKSPACE_FOLDER_PATHS": str(machine.project)}
 
     def hook_cwd(self, s):
         return str(s.home / ".cursor")
@@ -566,12 +619,13 @@ class Cursor(Tool):
     def common(self, s, event):
         return {
             "conversation_id": s.id,
+            "session_id": s.id,
             "generation_id": s.turn,
             "model": "composer-2",
             "model_id": "composer-2",
             "model_params": [],
             "hook_event_name": event,
-            "cursor_version": "3.2.0",
+            "cursor_version": "3.35.11",
             "workspace_roots": [s.cwd],
             "user_email": None,
             "transcript_path": None,
@@ -581,28 +635,53 @@ class Cursor(Tool):
         s.turn = str(uuid.uuid4())
         return {**self.common(s, "beforeSubmitPrompt"), "prompt": text, "attachments": []}
 
+    def tool(self, s, tool, given, event="postToolUse", **more):
+        call = {"tool_name": tool, "tool_input": given, "tool_use_id": uuid.uuid4().hex[:8]}
+        return {**self.common(s, event), **call, "cwd": s.cwd, "duration": 12, **more}
+
+    def opened(self, s):
+        return self.tool(s, "Read", {"path": s.file}, tool_output=json.dumps({"contents": s.text}))
+
     def edited(self, s):
+        # Both events fire for one edit; the first one's answer is read.
+        done = json.dumps({"success": True})
         edits = [{"old_string": s.old, "new_string": s.new}]
-        return {**self.common(s, "afterFileEdit"), "file_path": s.file, "edits": edits}
+        return [
+            self.tool(s, "Write", {"path": s.file, "contents": s.text}, tool_output=done),
+            {**self.common(s, "afterFileEdit"), "file_path": s.file, "edits": edits},
+        ]
+
+    def saved(self, s, args, reply):
+        done = json.dumps({"content": [{"type": "text", "text": reply}]})
+        return self.tool(s, "MCP:save", args, tool_output=done)
+
+    def failed(self, s):
+        why = {"error_message": "exit 1", "failure_type": "error", "is_interrupt": False}
+        return self.tool(s, "Shell", {"command": "npm test"}, "postToolUseFailure", **why)
+
+    def ended(self, s, text):
+        return {**self.common(s, "afterAgentResponse"), "text": text}
 
 
 # ── Grok Build ─────────────────────────────────────────────────────────────
 class GrokBuild(Tool):
     """xai-org/grok-build at 2bdd1d6: xai-grok-hooks (event.rs, runner/command.rs,
-    matcher.rs), read_file's `target_file`, search_replace's `file_path`, MCP
-    tools as `<server>__<tool>`. A prompt hook's context is discarded."""
+    matcher.rs). A prompt hook's context is discarded. Payloads captured from
+    2.0.25, whose MCP result this has; 1.0.116 differs in that alone. The 2.x
+    line calls itself Cursor over MCP."""
 
     key, name = "grok-build", "Grok Build"
     fresh = {".grok": None}
-    files = {".grok/hooks/crag.json": "json", ".grok/config.toml": "toml"}
+    files = {".grok/hooks/crag.json": "json", ".grok/config.toml": "toml", ".grok/AGENTS.md": "text"}
     hooks_file = ".grok/hooks/crag.json"
-    hooks = (Hook(PROMPT, "UserPromptSubmit"), Hook(POST, "PostToolUse", "*"))
+    hooks = tuple(h for h in claude_hooks() if h.moment != PRE)
+    block = ".grok/AGENTS.md"
     mcp_file = ".grok/config.toml"
     mcp_at = ("mcp_servers", "crag")
     with_prompt = False
     reads_prompt = "dropped"
-    client = "grok-shell-crag"
-    unconfirmed = ("the exact JSON of an MCP call's result",)
+    client = "Cursor"
+    unconfirmed = ("the payload of PostToolUseFailure (sent here with `error`)",)
 
     def own(self, home):
         return {
@@ -613,7 +692,14 @@ theme = "dark"   # easier at night
 
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp\"""",
+            ".grok/AGENTS.md": OWN_RULES,
         }
+
+    def extra(self, home, docs):
+        allow = has(docs, ".grok/config.toml", "permission", "allow") or []
+        yield "allowed", "crag's tools are allowed once (MCPTool(crag__*))", allow.count("MCPTool(crag__*)") == 1
+        named = (has(docs, ".grok/config.toml", "mcp_servers", "crag") or {}).get("args", [])
+        yield "mcp.entry", "it says whose it is, as Grok calls itself Cursor", named[-2:] == ["--harness", self.key]
 
     def env(self, s):
         return {
@@ -642,18 +728,17 @@ url = "https://mcp.linear.app/mcp\"""",
         s.turn = str(uuid.uuid4())
         return {**self.common(s, "UserPromptSubmit"), "prompt": text}
 
-    def tool(self, s, tool, given, result):
+    def tool(self, s, tool, given, result=None, event="PostToolUse", **more):
         use = "call_" + uuid.uuid4().hex[:12]
         return {
-            **self.common(s, "PostToolUse"),
+            **self.common(s, event),
             "toolName": tool,
             "tool_name": tool,
             "toolUseId": use,
             "tool_use_id": use,
             "toolInput": given,
-            "tool_input": given,
             "toolResult": result,
-            "tool_response": result,
+            **more,
             "toolInputTruncated": False,
             "toolResultTruncated": False,
             "durationMs": 12,
@@ -662,21 +747,35 @@ url = "https://mcp.linear.app/mcp\"""",
         }
 
     def opened(self, s):
-        return self.tool(s, "read_file", {"target_file": s.rel}, {"ReadFile": {"content": s.text}})
+        numbered = "1\u2192" + s.text
+        kept = {"content": numbered, "content_concise": numbered, "absolute_path": s.file, "raw_output": s.text}
+        return self.tool(
+            s, "read_file", {"target_file": s.file}, {"type": "ReadFile", "FileContent": kept}
+        )
 
     def edited(self, s):
-        change = {"file_path": s.rel, "old_string": s.old, "new_string": s.new, "replace_all": False}
-        return self.tool(s, "search_replace", change, {"SearchReplace": {"path": s.file}})
+        change = {"file_path": s.file, "old_string": s.old, "new_string": s.new}
+        done = {"old_string": s.old, "new_string": s.new, "tool_output_for_prompt": f"The file {s.file} was updated."}
+        return self.tool(s, "search_replace", change, {"type": "SearchReplace", "EditsApplied": done})
 
     def saved(self, s, args, reply):
-        return self.tool(s, "crag__save", args, {"MCP": {"content": [{"type": "text", "text": reply}]}})
+        given = {"tool_name": "crag__save", "tool_input": args}
+        return self.tool(s, "crag__save", given, {"success": {"content": [{"text": {"text": reply}}]}})
+
+    def failed(self, s):
+        given = {"command": "npm test", "description": "Run the tests"}
+        return self.tool(s, "run_terminal_command", given, event="PostToolUseFailure", error="exit 1")
+
+    def ended(self, s, text):
+        return {**self.common(s, "Stop"), "reason": "end_turn", "last_assistant_message": text}
 
 
 # ── GitHub Copilot ─────────────────────────────────────────────────────────
 class Copilot(Tool):
     """docs.github.com/en/copilot/reference/hooks-configuration (read
-    2026-12-22). A command hook's answer at the prompt is dropped; after a tool
-    `additionalContext` is read."""
+    2026-12-22), and payloads captured from the CLI 1.0.129. That page says a
+    command hook's answer at the prompt is dropped; the changelog says it is
+    read since 1.0.65, and 1.0.129 gave it to the model."""
 
     key, name = "copilot", "GitHub Copilot"
     fresh = {".copilot": None}
@@ -687,20 +786,19 @@ class Copilot(Tool):
     }
     hooks_file = ".copilot/hooks/crag.json"
     layout = "flat"
-    hooks = (Hook(PROMPT, "userPromptSubmitted"), Hook(POST, "postToolUse"))
-    mcp_file = ".copilot/mcp-config.json"
-    mcp_holds = {"type": "local"}
-    block = ".copilot/copilot-instructions.md"
-    with_prompt = False
-    reads_prompt = "dropped"
-    reads_tool = "context"
-    shell = ("/bin/bash", "-c")
-    client = "github-copilot-developer"
-    unconfirmed = (
-        "an MCP tool's name in a hook (sent here as crag-save)",
-        "the name Copilot gives itself over MCP",
-        "the shell it runs a hook in",
+    hooks = (
+        Hook(PROMPT, "userPromptSubmitted"),
+        Hook(POST, "postToolUse"),
+        Hook(POST, "postToolUseFailure"),
     )
+    failed_event = "postToolUseFailure"
+    mcp_file = ".copilot/mcp-config.json"
+    mcp_holds = {"type": "local", "tools": ["*"]}
+    block = ".copilot/copilot-instructions.md"
+    reads_prompt = reads_tool = "context"
+    shell = ("/bin/bash", "-c")
+    client = "copilot-cli"
+    unconfirmed = ("the shell it runs a hook in",)
 
     def own(self, home):
         return {
@@ -721,7 +819,17 @@ class Copilot(Tool):
 
     def tool(self, s, tool, given, said):
         done = {"resultType": "success", "textResultForLlm": said}
-        return {**self.common(s), "toolName": tool, "toolArgs": given, "toolResult": done}
+        return {**self.call(s, tool, given), "toolResult": done}
+
+    def call(self, s, tool, given):
+        use = "call_" + uuid.uuid4().hex[:12]
+        return {**self.common(s), "toolCallId": use, "toolName": tool, "toolArgs": given}
+
+    def failed(self, s):
+        return {**self.call(s, "bash", {"command": "npm test"}), "error": "exit 1"}
+
+    def not_opened(self, s):
+        return {**self.call(s, "view", {"path": s.file}), "error": "Path does not exist"}
 
     def opened(self, s):
         return self.tool(s, "view", {"path": s.file}, s.text)
@@ -749,7 +857,7 @@ class GeminiCli(Tool):
     }
     files = {".gemini/settings.json": "json", ".gemini/GEMINI.md": "text"}
     hooks_file = ".gemini/settings.json"
-    hooks = (Hook(PROMPT, "BeforeAgent"), Hook(POST, "AfterTool", "*"))
+    hooks = (Hook(PROMPT, "BeforeAgent"), Hook(POST, "AfterTool", "*"), Hook(REPLY, "AfterAgent", "*"))
     unit = 0.001
     mcp_file = ".gemini/settings.json"
     mcp_holds = {"trust": True}
@@ -794,7 +902,7 @@ class GeminiCli(Tool):
     def common(self, s, event):
         return {
             "session_id": s.id,
-            "transcript_path": f"{s.home}/.gemini/tmp/shop/chats/session-{s.id[:8]}.json",
+            "transcript_path": f"{s.home}/.gemini/tmp/shop/chats/session-{s.id[:8]}.jsonl",
             "cwd": s.cwd,
             "hook_event_name": event,
             "timestamp": "2026-12-22T09:00:00.000Z",
@@ -826,21 +934,28 @@ class GeminiCli(Tool):
         return self.tool(s, "replace", change, f"Successfully modified file: {s.file} (1 replacements).")
 
     def saved(self, s, args, reply):
-        server = {"server_name": "crag", "tool_name": "save"}
-        return self.tool(s, "mcp_crag_save", args, [{"text": reply}], mcp_context=server)
+        server = {"server_name": "crag", "tool_name": "save", "command": "crag", "args": ["mcp"]}
+        said = f"<untrusted_context>\n{reply}\n</untrusted_context>"
+        return self.tool(s, "mcp_crag_save", args, [{"text": said}], mcp_context=server)
+
+    def ended(self, s, text):
+        turn = {"prompt": FIRST_WORDS, "prompt_response": text, "stop_hook_active": False}
+        return {**self.common(s, "AfterAgent"), **turn}
 
 
 # ── Kiro ───────────────────────────────────────────────────────────────────
 class Kiro(Tool):
-    """kiro.dev/docs/hooks, /hooks/types, /hooks/actions, /cli/v3/hooks-migration
-    (read 2026-12-22): the file, USER_PROMPT, exit 0 puts stdout in the context,
-    MCP tools as `mcp_<server>_<tool>`."""
+    """kiro.dev/docs/hooks.md, hooks/types.md, hooks/actions.md, tools.md,
+    permissions.md (read 2026-12-22): the payloads of the CLI, USER_PROMPT in
+    the IDE, plain stdout at the prompt and only `hookSpecificOutput` after a
+    tool, MCP tools as `mcp_<server>_<tool>`."""
 
     key, name = "kiro", "Kiro"
     fresh = {".kiro": None}
     files = {
         ".kiro/hooks/crag.json": "json",
         ".kiro/settings/mcp.json": "json",
+        ".kiro/settings/permissions.yaml": "text",
         ".kiro/steering/crag.md": "text",
     }
     hooks_file = ".kiro/hooks/crag.json"
@@ -849,14 +964,18 @@ class Kiro(Tool):
     mcp_file = ".kiro/settings/mcp.json"
     mcp_holds = {"autoApprove": ["recall", "save"]}
     block = ".kiro/steering/crag.md"
-    reads_tool = "text"
     client = "kiro-cli"
     unconfirmed = (
-        "the standard input of UserPromptSubmit and PostToolUse",
-        "the names and arguments of its file tools in CLI 3.x (sent here as read_file and str_replace with `path`)",
+        "every hook payload: Kiro runs no hook before a login",
         "the name Kiro gives itself over MCP",
         "the shell it runs a hook in",
     )
+
+    def extra(self, home, docs):
+        path = home / ".kiro/settings/permissions.yaml"
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        rule = r'- capability: mcp\n +match: \["crag/recall", "crag/save"\]\n +effect: allow\n'
+        yield "allowed", "a rule in permissions.yaml allows crag's tools", len(re.findall(rule, text)) == 1
 
     def own(self, home):
         return {
@@ -866,6 +985,7 @@ class Kiro(Tool):
         "aws-docs": { "command": "uvx", "args": ["awslabs.aws-documentation-mcp-server"], "disabled": false, "autoApprove": [] }
     }
 }""",
+            ".kiro/settings/permissions.yaml": "# mine\nrules:\n  - capability: shell\n    match: [\"git *\"]\n    effect: allow\n",
             ".kiro/steering/mine.md": OWN_RULES,
         }
 
@@ -877,7 +997,7 @@ class Kiro(Tool):
 
     def prompt(self, s, text):
         s.said = text
-        return self.common(s, "UserPromptSubmit")
+        return {**self.common(s, "UserPromptSubmit"), "prompt": text}
 
     def tool(self, s, tool, given, result):
         done = {"success": True, "result": [result]}
@@ -889,10 +1009,10 @@ class Kiro(Tool):
         }
 
     def opened(self, s):
-        return self.tool(s, "read_file", {"path": s.rel}, s.text)
+        return self.tool(s, "read_file", {"path": s.file}, s.text)
 
     def edited(self, s):
-        return self.tool(s, "str_replace", {"path": s.rel, "oldStr": s.old, "newStr": s.new}, "Replaced text")
+        return self.tool(s, "str_replace", {"path": s.file, "oldStr": s.old, "newStr": s.new}, "Replaced text")
 
     def saved(self, s, args, reply):
         return self.tool(s, "mcp_crag_save", args, reply)
@@ -901,29 +1021,37 @@ class Kiro(Tool):
 # ── Devin (Windsurf) ───────────────────────────────────────────────────────
 class Devin(Tool):
     """docs.devin.ai/cli/extensibility/hooks/overview.md and lifecycle-hooks.md,
-    mcp/configuration.md (read 2026-12-22): hooks from ~/.claude/settings.json,
-    DEVIN_PROJECT_DIR, no `cwd` in a payload, plain text is an error."""
+    mcp/configuration.md, rules.md (read 2026-12-22): hooks from
+    ~/.claude/settings.json, DEVIN_PROJECT_DIR, no `cwd` in a payload, plain
+    text is an error. The prompt's payload, a shell call's and the MCP name are
+    captured from 3000.18.2."""
 
     key, name = "devin", "Devin (Windsurf)"
     fresh = {".config/devin": None}
     files = {
         ".claude/settings.json": "json",
         ".config/devin/mcp_config.json": "json",
-        ".devin/global_rules.md": "text",
+        ".config/devin/config.json": "json",
+        ".config/devin/AGENTS.md": "text",
     }
     hooks_file = ".claude/settings.json"
-    hooks = claude_hooks()
+    # It has no PostToolUseFailure, and logs a warning for one.
+    hooks = tuple(h for h in claude_hooks() if h.event != "PostToolUseFailure")
     mcp_file = ".config/devin/mcp_config.json"
-    block = ".devin/global_rules.md"
+    block = ".config/devin/AGENTS.md"
     reads_prompt = "envelope"
-    client = "devin"
-    unknown_events = ("PostToolUseFailure",)
+    client = "rmcp"
     unconfirmed = (
         "the arguments of its read and edit tools (sent here with `file_path`)",
-        "whether additionalContext is read after a tool (documented for prompts and session starts)",
-        "the name Devin gives itself over MCP",
-        "whether ~/.devin/global_rules.md is read",
+        "the name of crag's save in a hook (the page says mcp__crag__save; its model calls it through mcp_call_tool)",
+        "that Stop carries last_assistant_message (its changelog says so)",
     )
+
+    def extra(self, home, docs):
+        allow = has(docs, ".config/devin/config.json", "permissions", "allow") or []
+        yield "allowed", "crag's tools are allowed once (mcp__crag__*)", allow.count("mcp__crag__*") == 1
+        rules = home / ".devin/global_rules.md"
+        yield "instructions", "a person's Windsurf rules are still the ones Devin reads", not rules.exists()
 
     def own(self, home):
         return {
@@ -936,21 +1064,23 @@ class Devin(Tool):
             ".config/devin/mcp_config.json": """{
     "mcpServers": { "github": { "command": "npx", "args": ["-y", "server-github"] } }
 }""",
-            ".devin/global_rules.md": OWN_RULES,
+            ".config/devin/AGENTS.md": OWN_RULES,
+            ".windsurf/global_rules.md": "Never push to main.\n",
         }
 
     def env(self, s):
-        return {"DEVIN_PROJECT_DIR": s.cwd}
+        return {"DEVIN_PROJECT_DIR": s.cwd, "CLAUDE_PROJECT_DIR": s.cwd}
 
     def common(self, s, event):
         return {"hook_event_name": event, "session_id": s.id, "prompt_id": s.turn}
 
     def prompt(self, s, text):
         s.turn = "p-" + uuid.uuid4().hex[:6]
-        return {**self.common(s, "UserPromptSubmit"), "prompt": text}
+        return {**self.common(s, "UserPromptSubmit"), "source": "user", "prompt": text}
 
     def tool(self, s, event, tool, given, **more):
-        return {**self.common(s, event), "tool_name": tool, "tool_input": given, **more}
+        call = {"tool_name": tool, "tool_input": given, "tool_use_id": str(uuid.uuid4())}
+        return {**self.common(s, event), **call, **more}
 
     def before(self, s):
         return self.tool(s, "PreToolUse", "read", {"file_path": s.file})
@@ -969,12 +1099,13 @@ class Devin(Tool):
         return self.tool(s, "PostToolUse", "mcp__crag__save", args, tool_response=done)
 
     def failed(self, s):
-        done = {"success": False, "output": "", "error": "exit 1: Cannot find module 'express'"}
-        given = {"command": "npm test", "shell_id": "main"}
+        said = "Output from command in shell af3c3c:\nError: Cannot find module 'express'\n\n\nExit code: 1"
+        done = {"success": True, "output": said, "error": None}
+        given = {"command": "npm test", "login": True, "shell_flavor": "bash"}
         return self.tool(s, "PostToolUse", "exec", given, tool_response=done)
 
     def ended(self, s, text):
-        return {**self.common(s, "Stop"), "stop_hook_active": False}
+        return {**self.common(s, "Stop"), "stop_hook_active": False, "last_assistant_message": text}
 
 
 # ── Qwen Code ──────────────────────────────────────────────────────────────
@@ -989,10 +1120,11 @@ class QwenCode(Tool):
     hooks = (
         Hook(PROMPT, "UserPromptSubmit"),
         Hook(POST, "PostToolUse", "*"),
+        Hook(POST, "PostToolUseFailure", "*"),
         Hook(REPLY, "Stop", "*"),
     )
     mcp_file = ".qwen/settings.json"
-    mcp_holds = {"trust": True}
+    mcp_holds = {"alwaysLoadTools": True}
     block = ".qwen/QWEN.md"
     shell = ("/bin/bash", "-c")
     client = "qwen-cli-mcp-client-crag"
@@ -1010,6 +1142,15 @@ class QwenCode(Tool):
 }""",
             ".qwen/QWEN.md": OWN_RULES,
         }
+
+    def extra(self, home, docs):
+        settings = ".qwen/settings.json"
+        allow = has(docs, settings, "permissions", "allow") or []
+        ours = ["mcp__crag__save", "mcp__crag__recall"]
+        yield "allowed", "crag's two tools are allowed by rule", [a for a in allow if a in ours] == ours
+        # With it Qwen's Auto mode asks a classifier about every call all the same.
+        trust = has(docs, settings, "mcpServers", "crag", "trust")
+        yield "allowed", "and not by `trust`, which would cancel the rules", trust is None
 
     commented = {
         ".qwen/settings.json": """{
@@ -1030,20 +1171,28 @@ class QwenCode(Tool):
             "hook_event_name": event,
             "timestamp": "2026-12-22T09:00:00.000Z",
             "permission_mode": "default",
+            "prompt_id": s.turn,
         }
 
     def prompt(self, s, text):
         return {**self.common(s, "UserPromptSubmit"), "prompt": text, "submitted_prompt": text}
 
+    def call(self, s, event, tool, given):
+        use = "toolu_" + uuid.uuid4().hex[:12]
+        call = {"tool_name": tool, "tool_input": given, "tool_use_id": use, "tool_call_id": use}
+        return {**self.common(s, event), **call}
+
     def tool(self, s, tool, given, said):
-        return {
-            **self.common(s, "PostToolUse"),
-            "tool_name": tool,
-            "tool_input": given,
-            "tool_response": {"llmContent": said, "returnDisplay": ""},
-            "tool_use_id": "toolu_" + uuid.uuid4().hex[:12],
-            "duration_ms": 12,
-        }
+        done = {"llmContent": said, "returnDisplay": ""}
+        return {**self.call(s, "PostToolUse", tool, given), "tool_response": done, "duration_ms": 12}
+
+    def failed(self, s):
+        call = self.call(s, "PostToolUseFailure", "run_shell_command", {"command": "npm test"})
+        return {**call, "error": "Command exited with code 1", "is_interrupt": False}
+
+    def not_opened(self, s):
+        call = self.call(s, "PostToolUseFailure", "read_file", {"file_path": s.file})
+        return {**call, "error": "File not found", "is_interrupt": False}
 
     def opened(self, s):
         return self.tool(s, "read_file", {"file_path": s.file}, s.text)
@@ -1068,8 +1217,8 @@ class QwenCode(Tool):
 # ── Factory Droid ──────────────────────────────────────────────────────────
 class FactoryDroid(Tool):
     """docs.factory.com/cli/configuration/hooks-reference, /docs/harness/hooks,
-    /mcp (read 2026-12-22): fields, environment, MCP tools as
-    `<server>___<tool>` with three underscores."""
+    /mcp (read 2026-12-22), and payloads captured from 1.39.0, where an MCP
+    tool is `<server>__<tool>`; before 1.32 it had three underscores."""
 
     key, name = "factory-droid", "Factory Droid"
     fresh = {".factory": None}
@@ -1084,12 +1233,10 @@ class FactoryDroid(Tool):
     mcp_holds = {"type": "stdio"}
     block = ".factory/AGENTS.md"
     client = "factory-cli"
-    unconfirmed = (
-        "the arguments of Read and Edit (sent here with `file_path`)",
-        "the shape of tool_response",
-        "the name Droid gives itself over MCP",
-        "the shell it runs a hook in",
-    )
+
+    def extra(self, home, docs):
+        level = has(docs, ".factory/settings.json", "mcpAutonomyOverrides", "crag", "defaultLevel")
+        yield "allowed", "crag's tools run at every autonomy level", level == "low"
 
     def own(self, home):
         return {
@@ -1106,6 +1253,19 @@ class FactoryDroid(Tool):
 }""",
             ".factory/AGENTS.md": OWN_RULES,
         }
+
+    commented = {
+        ".factory/settings.json": """{
+  // the default
+  "model": "claude-opus-4-5"
+}
+""",
+        ".factory/mcp.json": """{
+  /* company server */
+  "mcpServers": { "linear": { "type": "http", "url": "https://mcp.linear.app/mcp" } }
+}
+""",
+    }
 
     def env(self, s):
         return {
@@ -1143,7 +1303,7 @@ class FactoryDroid(Tool):
         return self.tool(s, "Edit", {"file_path": s.file, "old_str": s.old, "new_str": s.new}, "Edited")
 
     def saved(self, s, args, reply):
-        return self.tool(s, "crag___save", args, reply)
+        return self.tool(s, "crag__save", args, reply)
 
 
 # ── OpenCode ───────────────────────────────────────────────────────────────
@@ -1206,16 +1366,19 @@ class OpenCode(Tool):
 
 # ── Their own programs ─────────────────────────────────────────────────────
 class RealCodex(Real):
-    """npm: @openai/codex, bin/codex. Its shell is its only file tool here; a
-    patch given to the shell is run, and reported, as `apply_patch`."""
+    """npm: @openai/codex, bin/codex, with the settings its catalog has for its
+    own first model: every tool is called from one JavaScript `exec` tool."""
 
     accepts = ((("mcp", "list"), r"crag"),)
-    touches = "edited"
+    model = os.environ.get("CODEX_MODEL", "gpt-6.3-astra")
+
+    def js(self, code):
+        return "exec", code, "functions"
 
     def ask(self, prompt, url):
         provider = f'{{name="scripted",base_url="{url}/v1",wire_api="responses",requires_openai_auth=false}}'
         settings = {
-            "model": '"scripted"',
+            "model": f'"{self.model}"',
             "model_provider": '"scripted"',
             "model_providers.scripted": provider,
             "approval_policy": '"never"',
@@ -1225,20 +1388,14 @@ class RealCodex(Real):
         return ["exec", *given, "--sandbox", "danger-full-access", prompt]
 
     def read(self, s):
-        return "exec_command", {"cmd": f"cat {s.rel}"}
-
-    def patch(self, s, old, new):
-        text = f"*** Begin Patch\n*** Update File: {s.rel}\n@@\n-{old}\n+{new}\n*** End Patch"
-        return "exec_command", {"cmd": f"apply_patch <<'EOF'\n{text}\nEOF"}
+        return self.js(f"const r = await tools.exec_command({json.dumps({'cmd': f'cat {s.rel}'})});\ntext(r.output);")
 
     def edit(self, s):
-        return self.patch(s, s.old, s.new)
-
-    def touch(self, s):
-        return self.patch(s, s.new, s.new + "  # to the cent")
+        text = f"*** Begin Patch\n*** Update File: {s.rel}\n@@\n-{s.old}\n+{s.new}\n*** End Patch"
+        return self.js(f"text(await tools.apply_patch({json.dumps(text)}));")
 
     def save(self, note):
-        return "save", note, "mcp__crag"
+        return self.js(f"const r = await tools.mcp__crag__save({json.dumps(note)});\ntext(r.content[0].text);")
 
 
 class RealGeminiCli(Real):
@@ -1255,7 +1412,8 @@ class RealGeminiCli(Real):
         return {"GOOGLE_GEMINI_BASE_URL": url, "GEMINI_API_KEY": "no-key-scripted-model"}
 
     def ask(self, prompt, url):
-        return ["-p", prompt, "--approval-mode", "yolo"]
+        # With no model named it asks one to choose, which a script does not.
+        return ["-m", "gemini-2.5-flash", "-p", prompt, "--approval-mode", "yolo"]
 
     def read(self, s):
         return "read_file", {"file_path": s.file}
@@ -1278,6 +1436,10 @@ class RealQwenCode(Real):
 
     accepts = ((("mcp", "list"), r"crag.*Connected"),)
 
+    def set_up(self, m):
+        # With nobody to ask, its default mode edits no file without this.
+        m.write(".qwen/settings.json", json.dumps({"permissions": {"allow": ["Edit"]}}, indent=2))
+
     def env(self, url):
         return {
             "OPENAI_BASE_URL": f"{url}/v1",
@@ -1286,7 +1448,12 @@ class RealQwenCode(Real):
         }
 
     def ask(self, prompt, url):
-        return ["-p", prompt, "--auth-type", "openai", "--approval-mode", "yolo"]
+        # In its own default mode, Auto, where a classifier is asked about
+        # every call no rule allows.
+        return ["-p", prompt, "--auth-type", "openai"]
+
+    def asked(self, requests):
+        return any("shouldBlock" in r and "crag" in r for r in requests)
 
     def read(self, s):
         return "read_file", {"file_path": s.file}
@@ -1299,7 +1466,7 @@ class RealQwenCode(Real):
 
 
 class RealOpenCode(Real):
-    """npm: opencode-ai, bin/opencode."""
+    """npm: @opencode/cli for 2.x, opencode-ai for 1.x; bin/opencode."""
 
     accepts = ((("mcp", "list"), r"crag.*connected"),)
 
@@ -1309,7 +1476,14 @@ class RealOpenCode(Real):
             "options": {"baseURL": f"{url}/v1", "apiKey": "no-key-scripted-model"},
             "models": {"scripted": {"tool_call": True}},
         }
-        config = {"model": "local/scripted", "small_model": "local/scripted", "provider": {"local": local}}
+        config = {
+            "model": "local/scripted",
+            "small_model": "local/scripted",
+            # Without this a session that misses the address is answered by
+            # the vendor's own hosted model, over the internet.
+            "enabled_providers": ["local"],
+            "provider": {"local": local},
+        }
         return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
     def ask(self, prompt, url):
@@ -1352,6 +1526,139 @@ class RealCopilot(Real):
         return "crag-save", note
 
 
+class RealGrok(Real):
+    """x.ai/cli/unified/install.sh for 2.x, x.ai/cli/install.sh for 1.x;
+    bin/grok, with a model of one's own."""
+
+    accepts = (
+        (("mcp", "list"), r"crag: \S+/crag mcp"),
+        (("mcp", "doctor"), r"2 tools discovered[\s\S]*1 healthy, 0 failing"),
+        (("inspect", "--json"), r"crag hook post-tool"),
+    )
+    one = os.environ.get("GROK_MAJOR", "2") == "1"
+    conf = """[models]
+default = "scripted"
+
+[model.scripted]
+model = "scripted"
+base_url = "http://127.0.0.1:1/v1"
+name = "Scripted"
+api_key = "no-key-scripted-model"
+"""
+
+    def set_up(self, m):
+        self.m = m
+        m.write(".grok/config.toml", self.conf)
+
+    def ask(self, prompt, url):
+        # The address is in the person's own configuration.
+        text = self.m.read(".grok/config.toml").decode()
+        self.m.write(".grok/config.toml", re.sub(r'base_url = ".*"', f'base_url = "{url}/v1"', text))
+        return ["-p", prompt, "-m", "scripted", "--always-approve", "--no-auto-update"]
+
+    def read(self, s):
+        return ("read_file", {"target_file": s.file}) if self.one else ("Read", {"path": s.file})
+
+    def edit(self, s):
+        change = {"old_string": s.old, "new_string": s.new}
+        if self.one:
+            return "search_replace", {"file_path": s.file, **change}
+        return "StrReplace", {"path": s.file, **change}
+
+    def save(self, note):
+        if self.one:
+            return "use_tool", {"tool_name": "crag__save", "tool_input": note}
+        return "CallMcpTool", {"server": "crag", "toolName": "save", "description": "Save", "arguments": note}
+
+
+class RealFactoryDroid(Real):
+    """app.factory.ai/cli, bin/droid, with a model of one's own and no key.
+    DROID_MODEL picks how it hands its tools to a model: one tool a call
+    (scripted), `Script` as for its default model (script), or `ApplyPatch` as
+    for GPT ones (gpt)."""
+
+    accepts = (
+        (("mcp", "list"), r"crag\s+connected"),
+        (("doctor", "--checks", "config,mcp"), r"Configuration +1 passed[\s\S]*All checks passed"),
+    )
+    how = os.environ.get("DROID_MODEL", "scripted")
+    model, provider = {
+        "scripted": ("scripted", "anthropic"),
+        "script": ("claude-opus-5-5", "anthropic"),
+        "gpt": ("gpt-5.3-codex", "openai"),
+    }[how]
+    if how == "gpt":
+        touches = "edited"
+
+    def set_up(self, m):
+        self.settings = m.root / "droid-model.json"
+
+    def ask(self, prompt, url):
+        entry = {
+            "model": self.model,
+            "id": "custom:scripted",
+            "displayName": "scripted",
+            "baseUrl": url + ("/v1" if self.provider == "openai" else ""),
+            "provider": self.provider,
+            "maxOutputTokens": 4096,
+        }
+        self.settings.write_text(json.dumps({"customModels": [entry]}))
+        given = ["--no-telemetry", "--settings", str(self.settings), "-m", "custom:scripted"]
+        # The lowest level that may edit a file: a tool crag did not get
+        # allowed ends the run there.
+        return ["exec", *given, "--auto", "low", prompt]
+
+    def call(self, name, args):
+        if self.how == "script":
+            return "Script", {"script": f"text(await tools.{name}({json.dumps(args)}));"}
+        return name.replace("mcp.crag.", "crag__"), args
+
+    def patch(self, s, old, new):
+        return "ApplyPatch", f"*** Begin Patch\n*** Update File: {s.rel}\n@@\n-{old}\n+{new}\n*** End Patch"
+
+    def read(self, s):
+        return self.call("Read", {"file_path": s.file})
+
+    def edit(self, s):
+        if self.how == "gpt":
+            return self.patch(s, s.old, s.new)
+        return self.call("Edit", {"file_path": s.file, "old_str": s.old, "new_str": s.new})
+
+    def touch(self, s):
+        return self.patch(s, s.new, s.new + "  # to the cent") if self.how == "gpt" else self.read(s)
+
+    def load(self):
+        if self.how == "script":
+            # Naming a deferred tool loads it; that first script does not run.
+            return [("Script", {"script": "text(await tools.mcp.crag.save({}));"})]
+        return [("ToolSearch", {"query": "select:crag__save,crag__recall"})]
+
+    def save(self, note):
+        return self.call("mcp.crag.save", note)
+
+
+class RealCursor(Real):
+    """cursor.com/install, bin/cursor-agent. It runs no prompt before a login."""
+
+    sessions = False
+    first = ("mcp", "list")
+    accepts = (
+        (("mcp", "list"), r"crag: ready"),
+        (("mcp", "list-tools", "crag"), r"(?s)(?=.*recall)(?=.*save)"),
+    )
+
+
+class RealDevin(Real):
+    """cli.devin.ai/install.sh, bin/devin. It runs no prompt before a login."""
+
+    sessions = False
+    first = ("mcp", "list")
+    accepts = (
+        (("mcp", "get", "crag"), r"mcp_config\.json"),
+        (("rules", "list"), r"AGENTS\.md"),
+    )
+
+
 REAL = {
     "claude-code": RealClaudeCode(),
     "codex": RealCodex(),
@@ -1359,6 +1666,10 @@ REAL = {
     "qwen-code": RealQwenCode(),
     "opencode": RealOpenCode(),
     "copilot": RealCopilot(),
+    "grok-build": RealGrok(),
+    "factory-droid": RealFactoryDroid(),
+    "cursor": RealCursor(),
+    "devin": RealDevin(),
 }
 
 TOOLS = {
