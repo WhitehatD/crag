@@ -1016,3 +1016,46 @@ fn a_log_and_a_witness_over_http() {
     assert_eq!(status, 500);
     assert!(body.contains("log.example"), "{body}");
 }
+
+/// A log that no witness signs can say a time itself. Everybody can tell that it is only
+/// that.
+#[test]
+fn a_log_dates_its_own_checkpoint_and_nobody_counts_it() {
+    let (log, head) = log_of(3);
+    let dated = log.dated(&head.note, 1000).unwrap();
+    let none = Policy::new(0, vec![]).unwrap();
+    let seen = none.check(dated.as_bytes(), &log_key()).unwrap();
+    assert_eq!((seen.said, seen.time()), (Some(1000), None));
+    assert_eq!(seen.checkpoint.tree, head.tree);
+    assert!(seen.cosignatures.is_empty());
+    let undated = none.check(head.note.as_bytes(), &log_key()).unwrap();
+    assert_eq!(undated.said, None);
+
+    // It is no witness's word, also for whoever would count it as one.
+    let one = Policy::new(1, vec![witness_key(1)]).unwrap();
+    assert_eq!(one.check(dated.as_bytes(), &log_key()), Err(quorum(1, 0)));
+    let itself = Policy::new(1, vec![log_key().clock()]).unwrap();
+    let refused = itself.check(dated.as_bytes(), &log_key());
+    assert_eq!(refused, Err(crag_tlog::Error::Policy));
+
+    // A witness signs what is under it, and both stay on it.
+    let dir = TempDir::new();
+    let signed = cosign(&log, (&witness(&dir, 1), 1), 0, &dated, 1005).unwrap();
+    let seen = one.check(signed.as_bytes(), &log_key()).unwrap();
+    assert_eq!((seen.said, seen.time()), (Some(1000), Some(1005)));
+    // Dated again, the earlier time makes way.
+    let again = log.dated(&signed, 2000).unwrap();
+    let seen = one.check(again.as_bytes(), &log_key()).unwrap();
+    assert_eq!((seen.said, seen.time()), (Some(2000), Some(1005)));
+
+    // A time that is changed spoils it, and so does one of another log.
+    let line = dated.lines().last().unwrap();
+    let changed = dated.replacen(&line[line.len() - 8..], "AAAAAAA=", 1);
+    assert!(none.check(changed.as_bytes(), &log_key()).is_err());
+    let (other, _) = forked(1, 4);
+    let elsewhere = other.dated(&other.head().unwrap().note, 5).unwrap();
+    let elsewhere = elsewhere.lines().last().unwrap();
+    assert!(elsewhere.starts_with("\u{2014} log.example "));
+    let mixed = dated.replacen(line, elsewhere, 1);
+    assert!(none.check(mixed.as_bytes(), &log_key()).is_err());
+}

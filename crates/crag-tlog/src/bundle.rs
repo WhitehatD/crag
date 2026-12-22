@@ -2,7 +2,7 @@
 
 use crate::checkpoint::{decimal, hash};
 use crate::cosignature::{Cosigned, Policy};
-use crate::merkle::{leaf_hash, verify_leaf_hashes, Hash};
+use crate::merkle::{leaf_hash, proof_of_one, verify_leaf_hashes, Hash};
 use crate::note::VerifierKey;
 use crate::Error;
 use crag_crypto::encoding::base64;
@@ -56,13 +56,32 @@ impl Bundle {
         policy: &Policy,
     ) -> Result<Cosigned, Error> {
         let cosigned = policy.check(self.checkpoint.as_bytes(), log)?;
+        let hashes = self.hashes(leaves)?;
+        verify_leaf_hashes(&self.proof, &hashes, &cosigned.checkpoint.tree)?;
+        Ok(cosigned)
+    }
+
+    /// The bundle of leaf number `leaf` alone, for somebody who is shown that one
+    /// and told nothing of the others. `leaves` are all of this one's, as for
+    /// [`Bundle::verify`].
+    pub fn only(&self, leaf: u64, leaves: &[&[u8]]) -> Result<Bundle, Error> {
+        let hashes = self.hashes(leaves)?;
+        let text = self.checkpoint.as_bytes();
+        let size = crate::checkpoint::size(text).ok_or(Error::Malformed("bundle"))?;
+        Ok(Bundle {
+            leaves: vec![leaf],
+            proof: proof_of_one(&self.proof, &hashes, size, leaf).ok_or(Error::Proof)?,
+            checkpoint: self.checkpoint.clone(),
+        })
+    }
+
+    /// The hash of each of its leaves, with its number.
+    fn hashes(&self, leaves: &[&[u8]]) -> Result<Vec<(u64, Hash)>, Error> {
         if leaves.len() != self.leaves.len() {
             return Err(Error::Proof);
         }
         let hashes = leaves.iter().map(|leaf| leaf_hash(leaf));
-        let hashes: Vec<_> = self.leaves.iter().copied().zip(hashes).collect();
-        verify_leaf_hashes(&self.proof, &hashes, &cosigned.checkpoint.tree)?;
-        Ok(cosigned)
+        Ok(self.leaves.iter().copied().zip(hashes).collect())
     }
 }
 

@@ -24,6 +24,9 @@ pub struct Cosigned {
     /// One for each witness of the policy that cosigned, enough or more, in
     /// the order they are written.
     pub cosignatures: Vec<Cosignature>,
+    /// The time the log itself put on it, in seconds since 1970. It is the word of
+    /// whoever keeps the log, and no witness's.
+    pub said: Option<u64>,
     /// How many the policy asks for.
     quorum: usize,
 }
@@ -78,11 +81,22 @@ impl Policy {
     ///
     /// Signatures of others are ignored. One that says it is of a witness here
     /// and does not verify spoils the checkpoint, however many others do
-    /// (signed-note, "Signatures").
+    /// (signed-note, "Signatures"). So does a false time of the log's own.
+    ///
+    /// A policy in which the log's key is a witness is refused: it would count the
+    /// word of whoever keeps the log as somebody else's.
     pub fn check(&self, note: &[u8], log: &VerifierKey) -> Result<Cosigned, Error> {
+        if self.witnesses.iter().any(|key| key.is_the_key_of(log)) {
+            return Err(Error::Policy);
+        }
         let (checkpoint, note) = Checkpoint::read(note, log)?;
+        let clock = log.clock();
+        let mut said = None;
         let mut cosignatures = Vec::new();
         for line in &note.signatures {
+            if clock.is_on(line) {
+                said = Some(clock.verify_cosignature(note.text, &line.bytes)?);
+            }
             if let Some(witness) = self.witnesses.iter().find(|key| key.is_on(line)) {
                 cosignatures.push(Cosignature {
                     witness: witness.name().to_owned(),
@@ -99,6 +113,7 @@ impl Policy {
         Ok(Cosigned {
             checkpoint,
             cosignatures,
+            said,
             quorum: self.quorum,
         })
     }

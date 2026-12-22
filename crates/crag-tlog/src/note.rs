@@ -60,6 +60,12 @@ impl<const KIND: u8> Key<KIND> {
         &self.name
     }
 
+    /// Whether another key has the same secret half as this one, whatever its
+    /// name and kind.
+    pub fn is_the_key_of<const OTHER: u8>(&self, other: &Key<OTHER>) -> bool {
+        self.key == other.key
+    }
+
     pub(crate) fn public(&self) -> &VerifyingKey {
         &self.key
     }
@@ -74,6 +80,15 @@ impl<const KIND: u8> Key<KIND> {
         self.key
             .verify(Message::external(text.as_bytes()), signature)
             .map_err(|_| Error::Signature(self.to_string()))
+    }
+}
+
+impl VerifierKey {
+    /// The key of the line in which the log itself says a time: its own name and
+    /// key, for the other kind of signature. Whoever keeps the log chooses that
+    /// time, so it is never one of a [`crate::Policy`]'s witnesses.
+    pub fn clock(&self) -> Key<COSIGNATURE> {
+        Key::new(&self.name, self.key).expect("the name was checked for this key")
     }
 }
 
@@ -236,10 +251,15 @@ impl<const KIND: u8> SecretKey<KIND> {
 
     /// The signature line that holds `before` and then the signature of `text`.
     pub(crate) fn line(&self, before: &[u8], text: &str) -> String {
+        self.line_as(&self.verifier, before, text)
+    }
+
+    /// The same as `shown`, which is this key for another kind of signature.
+    fn line_as<const AS: u8>(&self, shown: &Key<AS>, before: &[u8], text: &str) -> String {
         let signature = self.key.sign(Message::external(text.as_bytes()));
         let line = Signature {
-            name: &self.verifier.name,
-            id: self.verifier.id,
+            name: &shown.name,
+            id: shown.id,
             bytes: [before, &signature].concat(),
         };
         line.to_string()
@@ -255,5 +275,13 @@ impl Signer {
             return Err(Error::Malformed("note text"));
         }
         Ok(format!("{text}\n{}", self.line(&[], text)))
+    }
+
+    /// The line in which the log says that the checkpoint `text` is its latest at
+    /// `time` ([`VerifierKey::clock`]).
+    pub(crate) fn date(&self, text: &str, time: u64) -> String {
+        let clock = self.verifier.clock();
+        let said = crate::cosignature::cosigned_text(text, time);
+        self.line_as(&clock, &time.to_be_bytes(), &said)
     }
 }

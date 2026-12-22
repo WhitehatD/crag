@@ -727,6 +727,30 @@ are what the writer's clock said, and whoever holds the key can put any time
 there. Order is proven only along links: an entry was signed after every entry
 it leads to by hash.
 
+**The public list** shows by when an entry was there. A server that a core is
+synced through puts a code for each entry on a list that only grows (crates/crag-tlog):
+
+```text
+code = SHA-256(message("leaf", id, signature))
+```
+
+It says nothing of the words or of whose they are, and stays when the words are
+erased. Everyone who has the entry can make the code again, so a proof that it is on
+the list, under a state of the list that somebody signed at a time, shows that this
+signature existed by then. It does not show:
+
+- **That it did not exist before.** A core that is shared after a year has all its
+  codes on the list that day.
+- **More than the word of whoever dated the state.** With witnesses, that is several
+  who are not the server. A list without one is dated by its server alone, and crag
+  says so wherever it shows such a date.
+- **That the entry counts.** The server cannot read what it lists. A code whose
+  entry does not verify proves nothing.
+- **That nothing else was there.** The list has no names, so it does not tell a
+  member that the server keeps an entry of the core back.
+
+A core that is not shared is on no list.
+
 **A late signature**, on a note with `entered`, shows that the signing machine
 held these words when it signed them, and nothing earlier. It does not show when
 the note was first saved, or which person, agent or session wrote it: `saved_at`,

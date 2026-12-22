@@ -249,6 +249,22 @@ impl<S: TileStore> Log<S> {
         Ok(body + "\n" + checkpoint)
     }
 
+    /// The same checkpoint with a line in which the log says, for itself, that it
+    /// was its latest at `time`, in seconds since 1970. It takes the place of an
+    /// earlier such line.
+    ///
+    /// It is for a log that has no witness yet: somebody then has the word of
+    /// whoever keeps it, signed, and can hold it against them. It is worth no more
+    /// than that, and counts for no policy ([`crate::Cosigned::said`]).
+    pub fn dated(&self, checkpoint: &str, time: u64) -> Result<String, Error> {
+        self.signed(checkpoint.as_bytes())?;
+        let (text, _) = checkpoint.rsplit_once("\n\n").expect("it is a signed note");
+        let line = self.signer.date(&format!("{text}\n"), time);
+        let clock = self.signer.verifier_key().clock();
+        crate::witness::add_cosignature(checkpoint, &clock, line.as_bytes())
+            .map_err(Error::Checkpoint)
+    }
+
     /// The tree of a checkpoint this log signed.
     fn signed(&self, checkpoint: &[u8]) -> Result<Tree, Error> {
         let checkpoint = Checkpoint::open(checkpoint, self.signer.verifier_key());

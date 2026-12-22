@@ -1966,6 +1966,7 @@ mod tests {
                 "insights_fts",
                 "jobs_done",
                 "line_reasons",
+                "list_proofs",
                 "migrations_run",
                 "note_edits",
                 "note_files",

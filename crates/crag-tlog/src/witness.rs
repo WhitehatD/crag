@@ -135,7 +135,7 @@ fn read_size(body: &[u8]) -> Option<u64> {
     decimal(std::str::from_utf8(body).ok()?.strip_suffix('\n')?)
 }
 
-fn add_cosignature(
+pub(crate) fn add_cosignature(
     checkpoint: &str,
     witness: &WitnessKey,
     body: &[u8],

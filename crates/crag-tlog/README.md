@@ -120,6 +120,9 @@ Every line ends in a newline alone. Numbers are decimal, without leading zeros,
 and base64 is the standard kind with padding, in its one spelling. The same
 checkpoint and leaves always give the same bytes.
 
+`Bundle::only` makes the file of one leaf from a file of many, for somebody who is
+shown that one and told nothing of the rest.
+
 The leaves are not in it. Whoever checks it makes them from the entries they
 stand for, so the proof of one entry cannot pass for that of another.
 
@@ -146,6 +149,13 @@ Under a policy of K witnesses, the time of a checkpoint is the K-th earliest of
 its cosignatures: by then enough had signed. With K of 2 or more, one witness
 whose clock is wrong can neither date a checkpoint nor hide it, as long as K
 others cosigned it.
+
+A log without a witness has no such time. `Log::dated` puts one on a checkpoint
+that the log says itself, as a cosignature under its own name and key
+(`VerifierKey::clock`). It is the keeper's word, signed: `Cosigned::said` gives it,
+`Cosigned::time` does not, and a policy that names the log's own key as a witness
+is refused. A device can hold the keeper to it: the times of a list that grows
+never go back.
 
 Two things it does not show. What was added after that cosignature and before T
 is missing, and the times are there so the reader sees how long that was. And
@@ -209,7 +219,11 @@ What it does not do:
 A stolen log key lets the thief sign checkpoints, and the witnesses still
 cosign one history only.
 
-## Wiring it into crag
+## How crag uses it
+
+`crag serve` keeps one with `crates/crag/src/serve/public_log.rs`, and a device
+checks it with `crates/crag/src/sync/public_log.rs`. What follows is what whoever
+wires it in has to do, and what those two do.
 
 **The leaves.** The caller gives their bytes. They must have one encoding, say
 what kind of thing they are, and hold nothing that must stay private or be
@@ -219,8 +233,9 @@ the payload it commits to is blinded.
 **`crag serve`.**
 
 - Turn on `log` in the server's build alone.
-- Keep one log for the server, `<host>/log`, with the leaves of all its cores. Its
-  witnesses are told of it once. A log for each core would have to be told to them
+- Keep one log for the server, `<host>/log/<start of its key>`, with the leaves of
+  all its cores. A log that has to be started again has another key, and so another
+  name. Its witnesses are told of it once. A log for each core would have to be told to them
   each time somebody makes a core. A leaf does not say whose it is. What everybody
   can see is how many entries the server takes in, and when. A log for each core
   would show that of one team, to whoever knows the core's id.
@@ -242,6 +257,8 @@ the payload it commits to is blinded.
 
   Do not serve `FsStore`'s directory itself. It has only the tiles of the
   current checkpoint; `read` cuts those of earlier ones from them.
+- Leaves that arrive together go in the order of their bytes and not of their
+  cores, or the list would show which came from one place.
 - To keep a log in the server's database, implement `TileStore`: a table of
   paths and bytes, and one transaction.
 
@@ -260,14 +277,20 @@ the payload it commits to is blinded.
 - Once enough have answered, store the cosigned checkpoint in a row of its own,
   with its size and its `Cosigned::time` under the policy the devices have. The
   line of a witness that answers later may be added to the row. That never makes
-  its time later, but may make it earlier: store the time again. When a witness
-  cosigns the same tree again, that makes another row, because its time is later.
+  its time later, but may make it earlier: store the time again.
+- A witness the server cannot reach takes the body of its request away and brings
+  back what it answered: `GET /v2/log/request?old=<its last size>` and
+  `POST /v2/log/cosignature?size=<this size>` in crag. It needs no token, because
+  its signature says who it is.
+- While no witness is named, date each checkpoint with `Log::dated` and store it.
 - Serve the last stored one as `checkpoint`, in place of what `Log::read` gives.
   Devices refuse one without a quorum.
 
 **A witness.** Any that speaks tlog-witness will do. crag's own is
 `witness::router(Witness::open(dir, signer, logs)?)`, in a process and on a
-machine that the log's keeper does not run. `Witness::create` makes its
+machine that the log's keeper does not run. Its key and URL go on a line of the
+file `CRAG_SERVE_WITNESSES` names, and `<data>/list.pub` is the key it is told.
+`Witness::create` makes its
 directory, once. It must be told the key of each log, and may be told of more at
 any start. It asks nobody who they are, so limit requests as for any public
 address.
@@ -276,23 +299,26 @@ address.
 witnesses' keys and how many it takes. A device keeps them with the last
 checkpoint. At each sync it checks the new one with `Policy::check`, then the
 consistency proof from the size it knew, and only then replaces it. If that
-fails it keeps both, and says so.
+fails it keeps both, and says so. In the same answer it gets a bundle for each
+state of the log that was the first to have some of its entries, with the proof that
+the newest one extends that state. Without that proof the keeper could date an entry
+by a log that nobody else is shown. It keeps the bundles, so everything below works
+without a network.
 
-**`crag export --at T`.** Take the checkpoint, make a bundle of the leaves below
-its size, and send the bundle with the entries in the order of their leaves:
+**`crag core verify`.** Make the leaf of each entry and call `Bundle::verify` on what
+is kept, with the device's own copy of the log's key and policy.
 
-```sql
-SELECT note FROM checkpoint WHERE core = ?1 AND time <= ?2
-ORDER BY size DESC, time DESC LIMIT 1
-```
+**`crag core prove`.** One entry with the bundle of its leaf alone, the log's key and
+the witnesses', inside a page of plain words that are made from nothing else.
+Whoever checks it has to compare those keys with what they know from elsewhere: the
+one who made the page chose them.
 
-This is `Policy::as_of` for a server that checked each checkpoint, under the same
-policy, when it stored it. `as_of` itself checks every signature it is given.
+`tests/check_page.py` checks such a page without crag, in some hundred lines of Python
+that were written from the formats alone. The tests compare the two.
 
-**`crag verify`.** Parse the bundle, make the leaf of each entry, and call
-`Bundle::verify` with the verifier's own copy of the log's key and policy, never
-with keys that came in the export. Show each cosignature's witness and time. For
-`--at T`, refuse a `Cosigned::time` after T.
+**`crag core export --at T`.** The entries whose bundle has a time not after T, and
+beside them those bundles. This shows what was there by T, and not that nothing
+else was.
 
 ## What it costs
 
