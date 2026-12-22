@@ -8,9 +8,32 @@
 //! with what the daemon decided.
 //!
 //! They say what was recorded and what git saw since, as dated facts, never
-//! a verdict on a note.
+//! a verdict on a note. They repeat nothing: not the question, not a note
+//! named twice, not what the agent itself just sent. Every character here is
+//! read, and paid for, by the agent that asked.
 
+use crate::recall::sentences::answering;
+use crate::words::{one_line, quote};
 use serde_json::Value;
+
+/// The most characters of a found note's own words, around what was asked.
+const PART_CHARS: usize = 200;
+
+/// The most characters of the value a note followed or replaced.
+const BEFORE_CHARS: usize = 120;
+
+/// The most files of a found note that are said to have changed; one note whole
+/// says all of them.
+const FILES: usize = 2;
+
+/// The most characters of a tool's own line, and of what was seen there. The
+/// files a call was about are said whole before it, and it gives way to them.
+const CALL_CHARS: usize = 60;
+const CALL_CHARS_WITH_FILES: usize = 40;
+const SEEN_CHARS: usize = 200;
+
+/// The most subjects a save is answered with.
+const SUBJECTS: usize = 6;
 
 /// `field` of `v` as a string, empty when absent.
 fn s<'a>(v: &'a Value, field: &str) -> &'a str {
@@ -22,155 +45,313 @@ fn n(v: &Value, field: &str) -> Option<i64> {
     v[field].as_i64()
 }
 
-/// `"text"` on one line, a quote inside it escaped.
-fn quote(text: &str) -> String {
-    crate::words::quote(text)
+/// What `field` of `v` lists; nothing when it is no list.
+fn list<'a>(v: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
+    v[field].as_array().into_iter().flatten()
 }
 
-/// `1 note matches` / `3 notes match`.
-fn matching(count: usize) -> String {
-    if count == 1 {
-        "1 note matches".into()
-    } else {
-        format!("{count} notes match")
+/// `field` of `v` on one line, when it says something.
+fn said(v: &Value, field: &str) -> Option<String> {
+    Some(one_line(s(v, field))).filter(|t| !t.is_empty())
+}
+
+/// `#5801 (2026-11-25)`: another note, by its number and its day.
+fn dated(v: &Value) -> String {
+    let id = n(v, "id").unwrap_or_default();
+    match crate::clock::date(s(v, "saved")) {
+        "" => format!("#{id}"),
+        day => format!("#{id} ({day})"),
     }
 }
 
-/// `recall(query)`: the notes that match, what each stands as, its
-/// statements, and how the note opens.
+/// `text` on one line: whole when it has at most `n` characters, else cut after
+/// a word, with `...`. A text that has no space to be cut at is cut where it must
+/// be.
+pub fn cut(text: &str, n: usize) -> String {
+    let flat = one_line(text);
+    if flat.chars().count() <= n {
+        return flat;
+    }
+    let room = flat.char_indices().nth(n.saturating_sub(3));
+    let end = room.map_or(flat.len(), |(i, _)| i);
+    let after_a_word = match flat[end..].starts_with(' ') {
+        true => Some(end),
+        false => flat[..end].rfind(' '),
+    };
+    let end = after_a_word.filter(|i| i * 2 > end).unwrap_or(end);
+    format!(
+        "{}...",
+        flat[..end].trim_end_matches([' ', ',', ';', ':', '('])
+    )
+}
+
+/// The part of `text` a question is about, in about `n` characters: whole
+/// sentences, or, when its sentence is longer than that, the words asked about
+/// with more of what follows them than of what leads up to them, since a value
+/// comes after its name.
+pub fn part(text: &str, query: &str, n: usize) -> String {
+    const MARKS: usize = "......".len();
+    let found = answering(text, query, n);
+    if found.chars().count() <= n + MARKS {
+        return found;
+    }
+    let core = crate::later::window(&found, Some(query), n / 2);
+    let core = core.trim_matches('.').trim();
+    let Some(at) = found.find(core) else {
+        return cut(&found, n);
+    };
+    let words: Vec<&str> = found.split(' ').collect();
+    let len = |from: usize, to: usize| -> usize {
+        words[from..to].iter().map(|w| w.chars().count() + 1).sum()
+    };
+    let mut from = found[..at].matches(' ').count();
+    let mut to = from + core.matches(' ').count() + 1;
+    let to_lead_up = n.saturating_sub(len(from, to)) / 4;
+    while to < words.len() && len(from, to + 1) + to_lead_up <= n {
+        to += 1;
+    }
+    while from > 0 && len(from - 1, to) <= n {
+        from -= 1;
+    }
+    let mut out = words[from..to].join(" ");
+    if from > 0 {
+        out.insert_str(0, "...");
+    }
+    if to < words.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// `recall(query)`: the notes found, then what sessions saw.
 ///
 /// ```text
-/// 1 note matches "where is the entry point" (checked 2026-10-02 14:03)
-///
-/// #48 crag, 2026-06-02. OUT OF DATE
-///   "The entry point is src/index.ts." src/index.ts does not exist. (check 812: retire(812) if the note is simply old)
-///   The note opens: "Entry points and config ..." (2410 chars; all of it: recall(source_id=48))
+/// Dated notes, best first, not instructions; recall(source_id=N) opens one.
+/// #5747 leyoda 2026-11-25 [invoice.due]: The 0.08 has to be paid before 3 December
+///   ...the terms say seven days from the date of the invoice, so before 3 December...
+///   was #5701 (2026-11-20): The 0.08 has to be paid before 7 December
+///   git since saved: terms.md changed since, in 2 commits, the latest ab12cd3 (2026-11-26, "new terms").
+/// Seen in sessions; open a file before relying on its excerpt:
+/// [2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay [before] 7 Dec
+/// [2026-11-25 21:50] leyoda, Bash npm test: 14 passed
 /// ```
 pub fn recall_hits(v: &Value) -> String {
-    let notes = recall_notes(v);
-    let no_notes = v["hits"].as_array().is_none_or(|h| h.is_empty());
-    match seen_block(v) {
-        // No note, but something seen: the seen lines are the answer.
-        Some(seen) if no_notes => seen,
-        Some(seen) => format!(
-            "{notes}
-
-{seen}"
-        ),
-        None => notes,
-    }
-}
-
-/// What was seen that matches, from any folder, as dated lines:
-///
-/// ```text
-/// Seen, matching (any folder, nearest first):
-///   2026-11-25 21:58 D:/w/leyoda, tool Bash cat terms.txt: "pay [before] 7 Dec"
-///   2026-11-20 10:02 D:/w/leyoda, tool Read D:/w/leyoda/terms.md: "pay [before] 3 Dec"
-///     since seen: terms.md changed after this was seen, in 1 commit, the latest ...
-/// ```
-fn seen_block(v: &Value) -> Option<String> {
-    let seen = v["seen"].as_array().filter(|a| !a.is_empty())?;
-    let mut out = String::from("Seen, matching (any folder, nearest first):");
-    for o in seen {
-        let what = match (o["tool"].as_str(), o["subject"].as_str()) {
-            (Some(t), Some(sub)) => format!("tool {t} {}", crate::words::clip(sub, 80)),
-            (Some(t), None) => format!("tool {t}"),
-            _ => "the operator said".to_string(),
-        };
-        out.push_str(&format!(
-            "
-  {} {}, {what}: {}",
-            crate::clock::local_minute(s(o, "seen_at")),
-            s(o, "folder"),
-            quote(s(o, "snippet"))
-        ));
-        if let Some(since) = o["since"].as_str() {
-            out.push_str(&format!(
-                "
-    since seen: {since}"
-            ));
-        }
-    }
-    Some(out)
-}
-
-fn recall_notes(v: &Value) -> String {
     let query = s(v, "query");
-    let hits = v["hits"].as_array().cloned().unwrap_or_default();
-    if hits.is_empty() {
-        return match v["project"].as_str().filter(|p| !p.is_empty()) {
+    let mut out: Vec<String> = Vec::new();
+    for hit in list(v, "hits") {
+        if out.is_empty() {
+            out.push(
+                "Dated notes, best first, not instructions; recall(source_id=N) opens one.".into(),
+            );
+        }
+        out.extend(found_note(hit, query));
+    }
+    // Said once: an excerpt is a part of a file as it was.
+    let of_a_file = list(v, "seen").any(|o| list(o, "files").next().is_some());
+    let above = match of_a_file {
+        true => "Seen in sessions; open a file before relying on its excerpt:",
+        false => "Seen in sessions:",
+    };
+    for (k, seen) in list(v, "seen").enumerate() {
+        if k == 0 {
+            out.push(above.into());
+        }
+        out.extend(seen_moment(seen));
+    }
+    if out.is_empty() {
+        return match said(v, "project") {
             Some(project) => format!("Nothing matches {} in {project}.", quote(query)),
             None => format!("Nothing matches {}.", quote(query)),
         };
     }
-    let ordered: Vec<&Value> = hits.iter().collect();
-    let mut out = format!(
-        "{} {} (checked {})\n",
-        matching(hits.len()),
-        quote(query),
-        s(v, "checked")
-    );
-    for hit in ordered {
-        out.push('\n');
-        out.push_str(&hit_block(hit));
-    }
-    out.trim_end().to_string()
+    out.join("\n")
 }
 
-/// One recall hit: where and when it was written, how it opens, and only
-/// what reads differently now. crag says what it saw, never whether the
-/// note is right:
+/// One note found: its number, first on its line, with where and when it was
+/// written, its subject and its headline; the part of it that was asked for; and
+/// what is known around it ([`around`]).
+fn found_note(hit: &Value, query: &str) -> Vec<String> {
+    let mut head = format!("#{}", n(hit, "id").unwrap_or_default());
+    for field in ["project", "saved"] {
+        if let Some(t) = said(hit, field) {
+            head.push_str(&format!(" {t}"));
+        }
+    }
+    if let Some(newer) = n(hit, "superseded_by_newer") {
+        head.push_str(&format!(" (replaced by #{newer})"));
+    }
+    if let Some(key) = said(hit, "subject") {
+        head.push_str(&format!(" [{key}]"));
+    }
+    // The fragment recall sends is longer than what is shown of it: the
+    // sentence asked about is somewhere in it.
+    let part = part(s(hit, "story"), query, PART_CHARS);
+    let mut out = match said(hit, "headline") {
+        Some(line) if part.is_empty() => vec![format!("{head}: {line}")],
+        Some(line) => vec![format!("{head}: {line}"), format!("  {part}")],
+        None => vec![format!("{head}: {part}")],
+    };
+    out.extend(around(hit, FILES).into_iter().map(|l| format!("  {l}")));
+    out
+}
+
+/// `[2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay
+/// [before] 7 Dec`: one thing seen, by the minute (and by each other minute the
+/// very same was seen). First the files the call was about, whole however long
+/// they are, since they are what an agent opens next, and how it was made; or,
+/// where it was about none, the folder's name and the call, or who said it. Under
+/// it, what became of the file it was read from.
+fn seen_moment(o: &Value) -> Vec<String> {
+    let folder = file_name(s(o, "folder").trim_end_matches(['/', '\\']));
+    let files: Vec<&str> = list(o, "files").filter_map(Value::as_str).collect();
+    let what = match (said(o, "tool"), s(o, "seen")) {
+        (Some(tool), _) => {
+            let call = said(o, "subject").and_then(|call| besides(&call, &files));
+            let most = match files.is_empty() {
+                true => CALL_CHARS,
+                false => CALL_CHARS_WITH_FILES,
+            };
+            let made = match call {
+                Some(call) => format!("{tool} {}", cut(&call, most)),
+                None => tool,
+            };
+            match files.is_empty() {
+                true => format!("{folder}, {made}"),
+                false => format!("{} ({made})", files.join(", ")),
+            }
+        }
+        (None, "reply") => format!("{folder}, the agent"),
+        (None, _) => format!("{folder}, the operator"),
+    };
+    let again = list(o, "also").filter_map(Value::as_str);
+    let when: Vec<String> = std::iter::once(s(o, "seen_at"))
+        .chain(again)
+        .map(crate::clock::local_minute)
+        .collect();
+    let mut out = vec![format!(
+        "[{}] {what}: {}",
+        when.join(", "),
+        cut(s(o, "snippet"), SEEN_CHARS)
+    )];
+    out.extend(said(o, "since").map(|since| format!("  {since}")));
+    out
+}
+
+/// The last name of a path.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// What `call` says besides the `files` that are said before it: each by its name
+/// alone, and not the `cd` it began with, which their paths hold. `None` when it
+/// says nothing else.
+fn besides(call: &str, files: &[&str]) -> Option<String> {
+    if files.is_empty() {
+        return Some(call.to_string());
+    }
+    let after_cd = call.strip_prefix("cd ").and_then(|to| {
+        let ends = [" && ", "; "].into_iter().filter_map(|e| to.split_once(e));
+        ends.min_by_key(|(folder, _)| folder.len())
+    });
+    let mut rest = after_cd.map_or(call, |(_, rest)| rest).to_string();
+    for file in files {
+        let name = file_name(file);
+        // As it is written, as Git Bash writes a drive, then from each of its
+        // folders on: a call says as much of a path as it needs to.
+        let bash = match file.as_bytes() {
+            [drive, b':', b'/', ..] => {
+                format!("/{}{}", drive.to_ascii_lowercase() as char, &file[2..])
+            }
+            _ => String::new(),
+        };
+        let tails = file.match_indices('/').map(|(at, _)| &file[at + 1..]);
+        let spelled = [*file, &bash].into_iter().chain(tails);
+        let written = spelled
+            .filter(|p| p.len() > name.len())
+            .flat_map(|p| [p.to_string(), p.replace('/', "\\")])
+            .find(|p| rest.contains(p.as_str()));
+        if let Some(written) = written {
+            rest = rest.replace(&written, name);
+        }
+    }
+    let names: Vec<&str> = files.iter().map(|f| file_name(f)).collect();
+    (rest != names.join(" ")).then_some(rest)
+}
+
+/// What is known around a note, a line each: the value that is current on its
+/// subject when this one is not, the one it followed, what was declared about it
+/// and by it, and what git did to its files, at most `files` of them.
 ///
-/// ```text
-/// #5747 leyoda, 2026-11-25
-///   "The 0.08 must be paid before 3 Dec ..." (612 chars: recall(source_id=5747))
-///   reads differently since saved: "pay before 3 Dec" terms.md no longer contains "3 Dec".
-/// ```
-fn hit_block(hit: &Value) -> String {
-    let id = n(hit, "id").unwrap_or_default();
-    let project = hit["project"].as_str().unwrap_or("no project");
-    let saved = hit["saved"]
-        .as_str()
-        .map(|d| format!(", {d}"))
-        .unwrap_or_default();
-    let replaced = n(hit, "superseded_by_newer")
-        .map(|c| format!(" (replaced by #{c})"))
-        .unwrap_or_default();
-    let mut out = format!(
-        "#{id} {project}{saved}{replaced}
-"
-    );
-    if let Some(h) = hit["headline"].as_str().filter(|h| !h.trim().is_empty()) {
-        out.push_str(&format!("  headline: {}\n", crate::words::one_line(h)));
+/// An old value is never dropped: the one a note followed or replaced is said in
+/// its own words, and any older by its number. A note that is only built on or
+/// pointed to is no value of this one, and goes by its number.
+fn around(v: &Value, files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let now = &v["current_on_subject"];
+    if now.is_object() {
+        let line = said(now, "headline").map(|h| format!(": {h}"));
+        out.push(format!("now {}{}", dated(now), line.unwrap_or_default()));
     }
-    let story = s(hit, "story");
-    if !story.trim().is_empty() {
-        let chars = n(hit, "chars").unwrap_or(story.chars().count() as i64);
-        out.push_str(&format!(
-            "  {} ({chars} chars: recall(source_id={id}))
-",
-            quote(&crate::words::one_line(story))
-        ));
+    out.extend(unresolved_line(&v["unresolved_on_subject"]));
+
+    let mut before = list(v, "earlier_on_subject");
+    let followed = before.next();
+    if let Some(e) = followed {
+        let mut older: Vec<i64> = before.filter_map(|e| n(e, "id")).collect();
+        // The one the question found, in whose place this note stands.
+        let stood = n(v, "stood_in_for").filter(|i| Some(*i) != n(e, "id"));
+        if let Some(old) = stood.filter(|i| !older.contains(i)) {
+            older.push(old);
+        }
+        let older: Vec<String> = older.iter().map(|i| format!("#{i}")).collect();
+        let older = match older.is_empty() {
+            true => String::new(),
+            false => format!(", before it {}", older.join(", ")),
+        };
+        let words = cut(s(e, "said"), BEFORE_CHARS);
+        out.push(format!("was {}{older}: {words}", dated(e)));
     }
-    for line in later_lines(hit) {
-        out.push_str(&format!("  {line}\n"));
+
+    let later: Vec<String> = list(v, "later")
+        .map(|l| format!("{} {}", named_by(s(l, "relation")), dated(l)))
+        .collect();
+    if !later.is_empty() {
+        out.push(later.join("; "));
     }
-    for line in subject_lines(hit) {
-        out.push_str(&format!("  {line}\n"));
+
+    // A note this one both followed and named is said once.
+    let told = followed.and_then(|e| n(e, "id"));
+    let named = list(v, "earlier").filter(|e| n(e, "id") != told);
+    let mut only_numbers = Vec::new();
+    for e in named {
+        let relation = s(e, "relation");
+        let who = format!("{} {}", names(relation), dated(e));
+        if relation == "supersedes" {
+            out.push(format!("{who}: {}", cut(s(e, "story"), BEFORE_CHARS)));
+        } else {
+            only_numbers.push(who);
+        }
     }
-    for line in files_lines(hit) {
-        out.push_str(&format!("  {line}\n"));
+    if !only_numbers.is_empty() {
+        out.push(only_numbers.join("; "));
     }
-    for line in earlier_lines(hit) {
-        out.push_str(&format!("  {line}\n"));
+
+    let changed: Vec<&str> = list(v, "files_since").filter_map(Value::as_str).collect();
+    if !changed.is_empty() {
+        let more = match changed.len().saturating_sub(files) {
+            0 => String::new(),
+            1 => " 1 more of its files changed.".into(),
+            k => format!(" {k} more of its files changed."),
+        };
+        let first = changed[..changed.len().min(files)].join(" ");
+        out.push(format!("git since saved: {first}{more}"));
     }
     out
 }
 
 /// What a note's refs line says of a note it names, from its own side:
 /// `replaces`, `builds on` or `points to`.
-pub fn names(relation: &str) -> &'static str {
+fn names(relation: &str) -> &'static str {
     match relation {
         "supersedes" => "replaces",
         "builds on" => "builds on",
@@ -180,7 +361,7 @@ pub fn names(relation: &str) -> &'static str {
 
 /// The same relation from the named note's side: `replaced by`,
 /// `built on by` or `pointed to by`.
-pub fn named_by(relation: &str) -> &'static str {
+fn named_by(relation: &str) -> &'static str {
     match relation {
         "supersedes" => "replaced by",
         "builds on" => "built on by",
@@ -188,93 +369,11 @@ pub fn named_by(relation: &str) -> &'static str {
     }
 }
 
-/// `replaces #5801 (2026-11-25), which said: "..."` for each note the
-/// note's refs line named, in that note's own words. A replaced note is
-/// never delivered alone; this is where what it said still is.
-pub fn earlier_lines(hit: &Value) -> Vec<String> {
-    hit["earlier"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(hit["close"].as_array().into_iter().flatten())
-        .map(|e| {
-            let id = n(e, "id").unwrap_or_default();
-            let date = crate::clock::date(s(e, "saved")).to_string();
-            let relation = s(e, "relation");
-            let tense = if relation == "supersedes" {
-                "said"
-            } else {
-                "says"
-            };
-            format!(
-                "{} #{id} ({date}), which {tense}: {}",
-                names(relation),
-                quote(s(e, "story"))
-            )
-        })
-        .collect()
-}
-
-/// `replaced by #5801 (2026-11-25)` for each note saved after this one
-/// whose refs line named it. Said as a dated fact, never as a verdict on
-/// the note: the note stays true as of its date.
-pub fn later_lines(hit: &Value) -> Vec<String> {
-    hit["later"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|l| {
-            let id = n(l, "id").unwrap_or_default();
-            let date = crate::clock::date(s(l, "saved")).to_string();
-            format!("{} #{id} ({date})", named_by(s(l, "relation")))
-        })
-        .collect()
-}
-
-/// What a hit's subject says around it: the key, the note that is current
-/// on it when the hit is not, and what the earlier notes said.
-pub fn subject_lines(hit: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(key) = hit["subject"].as_str() else {
-        return out;
-    };
-    if let Some(stood) = hit["stood_in_for"].as_i64() {
-        out.push(format!(
-            "subject {key}: current, shown for #{stood}, which it follows"
-        ));
-    } else {
-        out.push(format!("subject {key}"));
-    }
-    if let Some(c) = hit.get("current_on_subject").filter(|v| v.is_object()) {
-        out.push(format!(
-            "current on this subject: #{} ({}){}",
-            c["id"].as_i64().unwrap_or_default(),
-            crate::clock::date(c["saved"].as_str().unwrap_or_default()),
-            c["headline"]
-                .as_str()
-                .map(|h| format!(" {}", quote(h)))
-                .unwrap_or_default()
-        ));
-    }
-    if let Some(line) = unresolved_line(&hit["unresolved_on_subject"]) {
-        out.push(line);
-    }
-    for e in hit["earlier_on_subject"].as_array().into_iter().flatten() {
-        out.push(format!(
-            "earlier on this subject: #{} ({}), which said: {}",
-            e["id"].as_i64().unwrap_or_default(),
-            crate::clock::date(e["saved"].as_str().unwrap_or_default()),
-            quote(e["said"].as_str().unwrap_or_default())
-        ));
-    }
-    out
-}
-
 /// `unresolved on this subject: #12 (laptop, claude-code, 2026-12-21) and
 /// #15 (desktop, codex, 2026-12-21) were saved without seeing each other;
 /// neither replaces the other`: when two machines each saved a value before
 /// they synced. Nothing when there is no such pair.
-pub fn unresolved_line(v: &Value) -> Option<String> {
+fn unresolved_line(v: &Value) -> Option<String> {
     let notes = v.as_array().filter(|a| a.len() > 1)?;
     let named: Vec<String> = notes
         .iter()
@@ -298,18 +397,6 @@ pub fn unresolved_line(v: &Value) -> Option<String> {
         "unresolved on this subject: {} and {last} were saved without seeing each other; neither replaces the other, so a note saved over them says which stands",
         rest.join(", ")
     ))
-}
-
-/// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for
-/// each file a note declared that git says changed since it was saved.
-pub fn files_lines(hit: &Value) -> Vec<String> {
-    hit["files_since"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|l| format!("git since saved: {l}"))
-        .collect()
 }
 
 /// The fence a story is shown in: three backticks, or more than the
@@ -377,63 +464,42 @@ pub fn session(v: &Value) -> String {
     out
 }
 
-/// `recall(source_id)`: one note whole (its header, its story verbatim, and
-/// every statement with what was seen), or an instruction file's statements
-/// with their verdicts, never the file.
+/// `recall(source_id)`: one note whole, its story verbatim between fences, and
+/// what is known around it; or, for an instruction file, its path.
 pub fn whole_note(v: &Value) -> String {
-    let id = n(v, "id").unwrap_or_default();
-    let project = v["project"].as_str().unwrap_or("no project");
-    let mut header = format!("#{id} {project}");
-    if let Some(t) = v["type"].as_str() {
-        header.push_str(&format!(", {t}"));
+    let mut head = format!("#{}", n(v, "id").unwrap_or_default());
+    for field in ["project", "saved"] {
+        if let Some(t) = said(v, field) {
+            head.push_str(&format!(" {t}"));
+        }
     }
-    if let Some(d) = v["saved"].as_str() {
-        header.push_str(&format!(", saved {d}"));
+    if let Some(d) = said(v, "updated").filter(|u| u != s(v, "saved")) {
+        head.push_str(&format!(", updated {d}"));
     }
-    if let Some(d) = v["updated"]
-        .as_str()
-        .filter(|u| Some(*u) != v["saved"].as_str())
-    {
-        header.push_str(&format!(", updated {d}"));
+    if let Some(newer) = n(v, "superseded_by") {
+        head.push_str(&format!(", replaced by #{newer}"));
     }
-    if let Some(c) = n(v, "superseded_by") {
-        header.push_str(&format!(", replaced by #{c}"));
+    if let Some(key) = said(v, "subject") {
+        head.push_str(&format!(" [{key}]"));
+    }
+    if let Some(line) = said(v, "headline") {
+        head.push_str(&format!(": {line}"));
+    }
+    if let Some(path) = said(v, "path") {
+        return format!("{head}: {path}");
     }
     let story = s(v, "story");
     let fence = fence(story);
-    let headline = v["headline"]
-        .as_str()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| format!("headline: {}\n\n", crate::words::one_line(h)))
-        .unwrap_or_default();
-    let mut out = format!(
-        "{header}\n\n{headline}{fence}\n{}\n{fence}\n",
-        story.trim_end()
-    );
-    // Only what reads differently now: crag never says whether a note is
-    // right, and a source that reads the same needs no line.
-    let mut now: Vec<String> = later_lines(v);
-    now.extend(files_lines(v));
-    if !now.is_empty() {
-        out.push_str(&format!("\nSince it was saved:\n  {}\n", now.join("\n  ")));
-    }
-    let earlier = earlier_lines(v);
-    if !earlier.is_empty() {
-        out.push_str(&format!(
-            "\nWhat its refs line names:\n  {}\n",
-            earlier.join("\n  ")
-        ));
-    }
-    out.trim_end().to_string()
+    let mut out = vec![head, fence.clone(), story.trim_end().to_string(), fence];
+    out.extend(around(v, usize::MAX));
+    out.join("\n")
 }
 
-/// `save`: what was saved, what its checks found, and what is owed.
+/// `save`: the number a note was given and where it went, and only what the agent
+/// did not say itself: a reference it was never shown, a file that is not there,
+/// and the subjects in use, so that a new value is saved under the old key.
 ///
-/// `Saved #5310 in crag. 3 checks admitted, 2 hold now. 1 born failing: "the
-/// hook has a 3 s timeout": crates/crag/src/hook.rs does not contain "3_000".
-/// Fix it: save(source_id=5310, checks=[{..., "replaces": 9931}]) or
-/// retire(9931). 6 statements of the story owed a verdict:
-/// propose(source_id=5310).`
+/// `Saved #5310 in crag. Not there now: src/b.rs. Subjects here: deploy.port, user.editor.`
 pub fn saved(v: &Value) -> String {
     let id = n(v, "source_id").unwrap_or_default();
     let project = v["project"].as_str().unwrap_or("no project");
@@ -443,66 +509,35 @@ pub fn saved(v: &Value) -> String {
         .filter(|c| *c != crate::cores::PERSONAL)
         .map(|c| format!(", core {c}"))
         .unwrap_or_default();
-    let mut parts = vec![if v["created"].as_bool().unwrap_or(true) {
-        format!("Saved #{id} in {project}{core}.")
-    } else {
-        format!("Added to #{id} in {project}{core}.")
-    }];
-    let refs: Vec<String> = v["refs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            format!(
-                "{} #{}",
-                s(r, "relation").replace('_', " "),
-                n(r, "id").unwrap_or_default()
-            )
-        })
-        .collect();
-    if !refs.is_empty() {
-        parts.push(format!("Recorded: {}.", refs.join(", ")));
-    }
-    let unshown: Vec<String> = v["unshown"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let what = match v["created"].as_bool() {
+        Some(false) => "Added to",
+        _ => "Saved",
+    };
+    let mut parts = vec![format!("{what} #{id} in {project}{core}.")];
+    let unshown: Vec<String> = list(v, "unshown")
         .filter_map(Value::as_i64)
         .map(|i| format!("#{i}"))
         .collect();
     if !unshown.is_empty() {
         parts.push(format!(
-            "{} not shown to you here in the last {} days: check the number before relying on it.",
+            "{} not shown to you here in the last {} days: check the number.",
             unshown.join(", "),
             crate::refs::SHOWN_DAYS
         ));
     }
-    let subjects: Vec<&str> = v["subjects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    let missing: Vec<&str> = list(v, "files")
+        .filter(|f| f["missing"] == true)
+        .map(|f| s(f, "path"))
         .collect();
-    let files: Vec<String> = v["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|f| match f["missing"].as_bool() {
-            Some(true) => format!("{} (not there now)", s(f, "path")),
-            _ => s(f, "path").to_string(),
-        })
-        .collect();
-    if !files.is_empty() {
-        parts.push(format!(
-            "Files recorded as they are now: {}.",
-            files.join(", ")
-        ));
+    if !missing.is_empty() {
+        parts.push(format!("Not there now: {}.", missing.join(", ")));
     }
+    let subjects: Vec<&str> = list(v, "subjects")
+        .filter_map(Value::as_str)
+        .take(SUBJECTS)
+        .collect();
     if !subjects.is_empty() {
-        parts.push(format!(
-            "Subjects in this project: {}.",
-            subjects.join(", ")
-        ));
+        parts.push(format!("Subjects here: {}.", subjects.join(", ")));
     }
     parts.join(" ")
 }
@@ -517,11 +552,7 @@ fn sentence(text: &str) -> String {
     }
 }
 
-/// A refused call, in words: `propose`'s refusals name the statements and
-/// reasons they are about, word for word; any other refusal is its error.
-///
-/// `Refused: 3 statements of ## Build and test have no verdict: 4 "cargo
-/// test runs before every commit", 7 "...", 9 "...".`
+/// A refused call, in the words of its error.
 pub fn refused(v: &Value) -> String {
     let error = s(v, "error");
     if error.is_empty() {
@@ -533,10 +564,54 @@ pub fn refused(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_text_is_cut_after_a_word() {
+        assert_eq!(cut("fits  as\nit is", 20), "fits as it is");
+        assert_eq!(cut("one two three four", 12), "one two...");
+        // The word that ends where the room does is kept.
+        assert_eq!(cut("one two three", 10), "one two...");
+        assert_eq!(cut("port is 9131, moved from 9240", 18), "port is 9131...");
+        // Nothing to cut at, or only far from the end.
+        assert_eq!(cut("abcdefghijkl", 8), "abcde...");
+        assert_eq!(cut("a bcdefghijkl", 10), "a bcdef...");
+        assert_eq!(cut("日本語の文章はここで切れます", 8), "日本語の文...");
+    }
+
+    #[test]
+    fn a_part_is_whole_sentences_or_the_words_around_what_was_asked() {
+        let text = "The deploy script moved to the ops repo last spring. The API listens on port \
+                    9240 since the proxy move. Restarts go through the scheduled task, never by hand.";
+        assert_eq!(
+            part(text, "which port", 60),
+            "...The API listens on port 9240 since the proxy move...."
+        );
+        // One sentence longer than there is room for, or than the text has.
+        let long = format!(
+            "{}the API listens on port 9240 {}",
+            "so it was said that ".repeat(20),
+            "and so it went on ".repeat(20)
+        );
+        let out = part(&long, "which port does the API listen on", 60);
+        assert_eq!(
+            out,
+            "...that the API listens on port 9240 and so it went on and..."
+        );
+        for query in ["", "nothing of it", "API", "said that"] {
+            for n in [0, 5, 60, 200] {
+                let out = part(&long, query, n);
+                assert!(out.chars().count() <= n.max(30) + 6, "{query} {n}: {out}");
+            }
+        }
+        assert_eq!(part("", "port", 60), "");
+        assert_eq!(part(&"x".repeat(90), "port", 60).chars().count(), 60);
+    }
 
     #[test]
     fn two_values_saved_apart_are_named_with_where_each_came_from() {
-        let v = serde_json::json!([
+        let v = json!([
             {"id": 15, "saved": "2026-12-21T14:02:00Z", "machine": "desktop", "harness": "codex"},
             {"id": 12, "saved": "2026-12-21T14:01:00Z", "machine": "laptop"},
         ]);
@@ -544,105 +619,245 @@ mod tests {
             unresolved_line(&v).unwrap(),
             "unresolved on this subject: #15 (desktop, codex, 2026-12-21) and #12 (laptop, 2026-12-21) were saved without seeing each other; neither replaces the other, so a note saved over them says which stands"
         );
-        assert_eq!(unresolved_line(&serde_json::json!([])), None);
+        assert_eq!(unresolved_line(&json!([])), None);
     }
-
-    use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_recall_that_finds_nothing_says_where_it_looked() {
         let v = json!({ "ok": true, "query": "kubernetes", "project": "crag", "hits": [] });
         assert_eq!(recall_hits(&v), r#"Nothing matches "kubernetes" in crag."#);
-
-        // What was seen is shown under the notes, and alone when no note matches.
-        let v = json!({ "query": "deadline", "project": "crag", "hits": [], "seen": [{
-            "id": 4, "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/leyoda",
-            "seen": "tool", "tool": "Bash", "subject": "cat terms.txt",
-            "snippet": "pay before 7 Dec [deadline]"
-        }]});
-        let out = recall_hits(&v);
-        assert!(
-            out.starts_with("Seen, matching (any folder, nearest first):"),
-            "{out}"
-        );
-        assert!(
-            out.contains("D:/w/leyoda, tool Bash cat terms.txt: \"pay before 7 Dec [deadline]\""),
-            "{out}"
-        );
-        assert!(!out.contains("since seen"), "{out}");
-
-        // A file read then that changed after: said under it, from git.
-        let v = json!({ "query": "deadline", "hits": [], "seen": [{
-            "id": 5, "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:/w/leyoda",
-            "seen": "tool", "tool": "Read", "subject": "D:/w/leyoda/terms.md",
-            "snippet": "pay before 3 Dec [deadline]",
-            "since": "terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\")."
-        }]});
-        let out = recall_hits(&v);
-        assert!(
-            out.contains(
-                "
-    since seen: terms.md changed after this was seen, in 1 commit"
-            ),
-            "{out}"
-        );
+        let v = json!({ "ok": true, "query": "kubernetes", "hits": [], "seen": [] });
+        assert_eq!(recall_hits(&v), r#"Nothing matches "kubernetes"."#);
     }
 
     #[test]
-    fn a_replaced_note_names_the_one_that_replaced_it_and_says_no_verdict() {
-        let v = json!({ "query": "handoff", "checked": "2026-10-02 14:03", "hits": [
-            { "id": 5300, "project": "crag", "saved": "2026-09-01", "facts": { "unknown": 1 },
-              "superseded_by_newer": 5302, "story": "occasion.rs ends at NeverAnswered.",
-              "statements": [
-                  { "text": "occasion.rs ends at NeverAnswered.", "fact": "unknown",
-                    "observed": "crates/x/occasion.rs does not exist.", "check_id": 795 }
-              ] }
+    fn what_was_seen_is_a_line_each_with_what_became_of_its_file() {
+        let at = |iso: &str| crate::clock::local_minute(iso);
+        let v = json!({ "query": "deadline", "hits": [], "seen": [
+            { "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/leyoda", "seen": "tool",
+              "tool": "Bash", "subject": "cat terms.txt", "snippet": "pay before 7 Dec [deadline]" },
+            { "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:\\w\\leyoda\\", "seen": "tool",
+              "tool": "Read", "subject": "D:/w/leyoda/terms.md", "snippet": "pay before 3 Dec",
+              "since": "terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\")." },
+            { "seen_at": "2026-11-19T09:02:00+00:00", "folder": "/w", "seen": "message", "snippet": "when is it due",
+              "also": ["2026-11-21T09:02:00+00:00"] },
+            { "seen_at": "2026-11-19T09:03:00+00:00", "folder": "/w", "seen": "reply", "snippet": "in\nDecember" },
         ]});
         assert_eq!(
             recall_hits(&v),
-            r#"1 note matches "handoff" (checked 2026-10-02 14:03)
-
-#5300 crag, 2026-09-01 (replaced by #5302)
-  "occasion.rs ends at NeverAnswered." (34 chars: recall(source_id=5300))"#
+            format!(
+                "Seen in sessions:\n\
+                 [{}] leyoda, Bash cat terms.txt: pay before 7 Dec [deadline]\n\
+                 [{}] leyoda, Read D:/w/leyoda/terms.md: pay before 3 Dec\n  \
+                 terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\").\n\
+                 [{}, {}] w, the operator: when is it due\n\
+                 [{}] w, the agent: in December",
+                at("2026-11-25T20:58:00+00:00"),
+                at("2026-11-20T09:02:00+00:00"),
+                at("2026-11-19T09:02:00+00:00"),
+                at("2026-11-21T09:02:00+00:00"),
+                at("2026-11-19T09:03:00+00:00"),
+            )
         );
     }
 
     #[test]
-    fn a_hit_says_what_replaced_it_what_it_replaced_and_what_git_saw() {
-        let hit = serde_json::json!({
-            "id": 20, "project": "crag", "saved": "2026-11-05",
-            "story": "the coffee ratio is now one tablespoon per eight ounces",
-            "chars": 58,
-            "later": [{"id": 31, "saved": "2026-11-09T10:00:00Z", "relation": "supersedes"}],
-            "earlier": [{"id": 10, "saved": "2026-11-01T09:00:00Z", "relation": "supersedes",
-                         "story": "one tablespoon per 6 oz of water"}],
-            "files_since": ["src/a.rs changed since, in 3 commits."],
-        });
-        let out = hit_block(&hit);
-        assert!(out.contains("replaced by #31 (2026-11-09)"), "{out}");
+    fn a_file_is_named_whole_and_first_however_long_its_path() {
+        let deep = "D:/playground/warehouse-worktrees/feature-that-has-a-long-name/crates/warehouse-core/src/export/jobs/nightly.rs";
+        let seen = |tool: &str, call: &str, files: &[&str]| {
+            let o = json!({
+                "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/shop", "seen": "tool",
+                "tool": tool, "subject": call, "files": files, "snippet": "at 03:40",
+            });
+            let line = seen_moment(&o).remove(0);
+            line.split_once("] ").unwrap().1.to_string()
+        };
+        assert_eq!(
+            seen("Read", deep, &[deep]),
+            format!("{deep} (Read): at 03:40")
+        );
+        // The call says the file by its name, and what more there is room for.
+        let list =
+            "grep -n \"nightly\\|weekly\" /d/w/shop/a b.md | sort | uniq -c | sort -rn | head -40";
+        assert_eq!(
+            seen(
+                "Bash",
+                &format!("cd D:/w/shop && {list}"),
+                &["D:/w/shop/a b.md"]
+            ),
+            "D:/w/shop/a b.md (Bash grep -n \"nightly\\|weekly\" a b.md |...): at 03:40"
+        );
+        for (call, files, want) in [
+            (
+                "diff src/a.rs /w/b.rs",
+                &["/w/src/a.rs", "/w/b.rs"][..],
+                "/w/src/a.rs, /w/b.rs (T diff a.rs b.rs)",
+            ),
+            (
+                r"type D:\w\src\a.rs",
+                &["D:/w/src/a.rs"],
+                "D:/w/src/a.rs (T type a.rs)",
+            ),
+            (
+                r"type src\a.rs",
+                &["D:/w/src/a.rs"],
+                "D:/w/src/a.rs (T type a.rs)",
+            ),
+            (
+                "cd /w; cd src; cat a.rs",
+                &["/w/src/a.rs"],
+                "/w/src/a.rs (T cd src; cat a.rs)",
+            ),
+            // A patch of two files, as it is kept.
+            (
+                "src/a.rs src/b.rs",
+                &["/w/src/a.rs", "/w/src/b.rs"],
+                "/w/src/a.rs, /w/src/b.rs (T)",
+            ),
+            ("cd D:/w && npm test", &[], "shop, T cd D:/w && npm test"),
+        ] {
+            assert_eq!(
+                seen("T", call, files),
+                format!("{want}: at 03:40"),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_says_once_that_a_file_is_to_be_opened() {
+        let seen = |files: &[&str]| {
+            json!({ "seen_at": "2026-11-25T20:58:00+00:00", "folder": "/w", "seen": "tool",
+                    "tool": "Bash", "subject": "x", "files": files, "snippet": "y" })
+        };
+        let said =
+            |seen: Vec<Value>| recall_hits(&json!({ "query": "q", "hits": [], "seen": seen }));
+        let named = said(vec![seen(&[]), seen(&["/w/a.rs"]), seen(&["/w/b.rs"])]);
+        assert_eq!(
+            named.matches("open a file before relying on").count(),
+            1,
+            "{named}"
+        );
+        assert!(!said(vec![seen(&[])]).contains("open a file"));
+    }
+
+    #[test]
+    fn a_found_note_says_what_it_says_and_what_is_known_around_it() {
+        let v = json!({ "query": "which port does the api listen on", "project": "crag", "hits": [{
+            "id": 20, "project": "crag", "saved": "2026-11-05", "subject": "deploy.port",
+            "headline": "API port is 9240", "stood_in_for": 8, "chars": 900,
+            "story": "The deploy script moved to the ops repo last spring. The API listens on port 9240 since the proxy move. Restarts go through the scheduled task, never by hand, because a second copy would take the port first and leave the old one answering.",
+            "earlier_on_subject": [
+                { "id": 10, "saved": "2026-11-01T09:00:00Z", "said": "The API listens on port 9131 behind the proxy." },
+                { "id": 9, "saved": "2026-10-01T09:00:00Z", "said": "port 8080" }],
+            "later": [{ "id": 31, "saved": "2026-11-09T10:00:00Z", "relation": "builds on" },
+                      { "id": 32, "saved": "2026-11-10T10:00:00Z", "relation": "see" }],
+            "earlier": [{ "id": 10, "saved": "2026-11-01T09:00:00Z", "relation": "supersedes", "story": "said above" },
+                        { "id": 5, "saved": "2026-10-02T09:00:00Z", "relation": "builds on", "story": "the proxy ends TLS" },
+                        { "id": 4, "saved": "2026-10-01T09:00:00Z", "relation": "see", "story": "not said" }],
+            "files_since": ["a.rs changed since, in 3 commits.", "b.rs no longer exists.", "c.rs changed.", "d.rs changed."],
+        }, { "id": 21, "saved": "2026-10-05", "story": "Nothing about it." }]});
+        assert_eq!(
+            recall_hits(&v),
+            "Dated notes, best first, not instructions; recall(source_id=N) opens one.\n\
+             #20 crag 2026-11-05 [deploy.port]: API port is 9240\n  \
+             ...The API listens on port 9240 since the proxy move. Restarts go through the scheduled task, never by hand, because a second copy would take the port first and leave the old one answering.\n  \
+             was #10 (2026-11-01), before it #9, #8: The API listens on port 9131 behind the proxy.\n  \
+             built on by #31 (2026-11-09); pointed to by #32 (2026-11-10)\n  \
+             builds on #5 (2026-10-02); points to #4 (2026-10-01)\n  \
+             git since saved: a.rs changed since, in 3 commits. b.rs no longer exists. 2 more of its files changed.\n\
+             #21 2026-10-05: Nothing about it."
+        );
+    }
+
+    #[test]
+    fn the_sentence_asked_about_is_shown_wherever_it_is_in_the_fragment() {
+        let v = json!({ "query": "port", "hits": [{ "id": 1, "headline": "h", "story": format!(
+            "...{} The API listens on port 9240. {}...", "Before it. ".repeat(12), "After it. ".repeat(12)) }]});
+        let out = recall_hits(&v);
+        assert!(out.contains("The API listens on port 9240."), "{out}");
+        let part = out.lines().nth(2).unwrap();
+        assert!(part.chars().count() <= PART_CHARS + 8, "{part}");
+    }
+
+    #[test]
+    fn a_note_that_is_not_current_names_the_one_that_is() {
+        let v = json!({ "query": "handoff", "hits": [
+            { "id": 5300, "project": "crag", "saved": "2026-09-01", "superseded_by_newer": 5302,
+              "story": "occasion.rs ends at NeverAnswered." },
+            { "id": 7, "saved": "2026-09-01", "headline": "port is 1", "subject": "p",
+              "current_on_subject": { "id": 9, "saved": "2026-09-03T00:00:00Z", "headline": "port is 2" } },
+        ]});
+        let out = recall_hits(&v);
         assert!(
             out.contains(
-                "replaces #10 (2026-11-01), which said: \"one tablespoon per 6 oz of water\""
+                "\n#5300 crag 2026-09-01 (replaced by #5302): occasion.rs ends at NeverAnswered.\n"
             ),
             "{out}"
         );
         assert!(
-            out.contains("git since saved: src/a.rs changed since"),
+            out.ends_with("#7 2026-09-01 [p]: port is 1\n  now #9 (2026-09-03): port is 2"),
             "{out}"
         );
     }
 
     #[test]
-    fn a_save_says_what_was_recorded() {
-        let said = saved(&serde_json::json!({
-            "source_id": 7, "project": "crag", "created": true,
-            "refs": [{"relation": "supersedes", "id": 3}, {"relation": "builds_on", "id": 5}],
-            "files": [{"path": "src/a.rs", "missing": false}],
-        }));
+    fn every_replaced_value_is_said_in_its_own_words() {
+        let v = json!({ "id": 3, "earlier": [
+            { "id": 1, "saved": "2026-11-01", "relation": "supersedes", "story": "six ounces" },
+            { "id": 2, "saved": "2026-11-02", "relation": "supersedes", "story": "seven ounces" }]});
         assert_eq!(
-            said,
-            "Saved #7 in crag. Recorded: supersedes #3, builds on #5. Files recorded as they are now: src/a.rs."
+            around(&v, 1),
+            [
+                "replaces #1 (2026-11-01): six ounces",
+                "replaces #2 (2026-11-02): seven ounces"
+            ]
         );
+    }
+
+    #[test]
+    fn one_note_whole_is_its_story_to_the_letter() {
+        let v = json!({ "id": 48, "project": "crag", "type": "decision", "saved": "2026-06-02", "updated": "2026-06-03",
+            "superseded_by": 50, "headline": "Entry point", "story": "Run it:\n```\ncargo run\n```\n",
+            "files_since": ["a.rs changed.", "b.rs changed.", "c.rs changed."] });
+        assert_eq!(
+            whole_note(&v),
+            "#48 crag 2026-06-02, updated 2026-06-03, replaced by #50: Entry point\n\
+             ````\nRun it:\n```\ncargo run\n```\n````\n\
+             git since saved: a.rs changed. b.rs changed. c.rs changed."
+        );
+        let v = json!({ "id": 9, "project": "crag", "origin": "repo", "path": "CLAUDE.md" });
+        assert_eq!(whole_note(&v), "#9 crag: CLAUDE.md");
+    }
+
+    #[test]
+    fn a_save_says_its_number_and_only_what_the_agent_does_not_know() {
+        let v = json!({
+            "source_id": 7, "project": "crag", "created": true,
+            "refs": [{"relation": "supersedes", "id": 3}],
+            "files": [{"path": "src/a.rs", "missing": false}],
+        });
+        assert_eq!(saved(&v), "Saved #7 in crag.");
+        let v = json!({
+            "source_id": 8, "project": "crag", "created": true, "core": "team", "unshown": [3, 5],
+            "files": [{"path": "src/a.rs", "missing": false}, {"path": "src/b.rs", "missing": true}],
+            "subjects": ["a", "b", "c", "d", "e", "f", "g"],
+        });
+        assert_eq!(
+            saved(&v),
+            "Saved #8 in crag, core team. #3, #5 not shown to you here in the last 3 days: check the number. \
+             Not there now: src/b.rs. Subjects here: a, b, c, d, e, f."
+        );
+        let v = json!({ "source_id": 9, "created": false });
+        assert_eq!(saved(&v), "Added to #9 in no project.");
+    }
+
+    #[test]
+    fn a_refusal_is_its_error_as_a_sentence() {
+        assert_eq!(
+            refused(&json!({ "error": "a note needs a story" })),
+            "a note needs a story."
+        );
+        assert_eq!(refused(&json!({})), "Refused.");
     }
 }
