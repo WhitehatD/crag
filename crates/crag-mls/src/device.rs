@@ -215,23 +215,30 @@ impl OpenMls {
             core_key(staged.export_secret(state.provider.crypto(), LABEL, core.as_bytes(), KEY))?;
         let commit = Commit {
             epoch,
-            op,
             fingerprint: history::fingerprint(core, epoch, &key),
             welcome: made.to_welcome_msg().map(to_bytes).transpose()?,
             commit: to_bytes(made.into_commit())?,
-            history: history::seal(core, epoch, &key, &state.keys.0)?,
+            history: history::seal(core, epoch, &key, &op, &state.keys.0)?,
+            op,
         };
         state.pending = Some(commit.clone());
         self.save(lock, core, state)?;
         Ok(commit)
     }
 
-    /// The state, if a commit can be made in it.
-    fn free(&self, core: &str) -> Result<State, Error> {
+    /// The state, if the device is still at epoch `at` and can make a commit
+    /// there.
+    fn free(&self, core: &str, at: u64) -> Result<State, Error> {
         let state = self.state(core)?;
-        match state.pending {
-            Some(_) => Err(Error::Pending),
-            None => Ok(state),
+        if state.pending.is_some() {
+            return Err(Error::Pending);
+        }
+        match state.group.epoch().as_u64() {
+            now if now == at => Ok(state),
+            now => Err(Error::OutOfOrder {
+                at: now,
+                follows: at,
+            }),
         }
     }
 }
@@ -296,9 +303,15 @@ impl GroupKeys for OpenMls {
         self.save(&lock, core, state)
     }
 
-    fn add_member(&self, core: &str, member: &Member, key_package: &[u8]) -> Result<Commit, Error> {
+    fn add_member(
+        &self,
+        core: &str,
+        at: u64,
+        member: &Member,
+        key_package: &[u8],
+    ) -> Result<Commit, Error> {
         let lock = self.dir.lock()?;
-        let state = self.free(core)?;
+        let state = self.free(core, at)?;
         let MlsMessageBodyIn::KeyPackage(package) = message(key_package)? else {
             return Err(invalid("not a key package"));
         };
@@ -318,9 +331,9 @@ impl GroupKeys for OpenMls {
         )
     }
 
-    fn remove_member(&self, core: &str, member: &Member) -> Result<Commit, Error> {
+    fn remove_member(&self, core: &str, at: u64, member: &Member) -> Result<Commit, Error> {
         let lock = self.dir.lock()?;
-        let state = self.free(core)?;
+        let state = self.free(core, at)?;
         let leaf = state
             .group
             .members()
@@ -655,7 +668,7 @@ fn open_history(
     commit: &Commit,
 ) -> Result<Secret<Vec<u8>>, Error> {
     match commit.fingerprint == history::fingerprint(core, epoch, key) {
-        true => history::open(core, epoch, key, &commit.history),
+        true => history::open(core, epoch, key, &commit.op, &commit.history),
         false => Err(Error::History),
     }
 }
@@ -760,7 +773,8 @@ mod tests {
     /// `by` adds `new` with a key package that lasts for `lifetime`.
     fn add(by: &Device, new: &Device, lifetime: Duration) -> Commit {
         let package = package(new, lifetime);
-        let commit = by.keys.add_member(CORE, &new.keys.member(), &package);
+        let at = by.keys.epoch(CORE).unwrap();
+        let commit = by.keys.add_member(CORE, at, &new.keys.member(), &package);
         let commit = commit.unwrap();
         follow(by, &commit).unwrap();
         commit
@@ -802,11 +816,11 @@ mod tests {
         let earlier = earlier.unwrap_or(&state.keys.0);
         Commit {
             epoch,
-            op,
             commit: to_bytes(made.into_commit()).unwrap(),
             welcome: None,
-            history: history::seal(CORE, epoch, &key, earlier).unwrap(),
+            history: history::seal(CORE, epoch, &key, &op, earlier).unwrap(),
             fingerprint: history::fingerprint(CORE, epoch, &key),
+            op,
         }
     }
 
@@ -915,13 +929,14 @@ mod tests {
         join(&cat, &add(&ana, &cat, LIFETIME)).unwrap();
         let mut state = cat.keys.state(CORE).unwrap();
 
-        let removal = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
+        let removal = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
         follow(&ana, &removal).unwrap();
         let addition = add(&ana, &device("dan"), LIFETIME);
         for commit in [&removal, &addition] {
             for key in state.keys.0.as_chunks::<KEY>().0 {
                 let key = Secret::new(*key);
-                let opened = history::open(CORE, commit.epoch, &key, &commit.history);
+                let Commit { epoch, op, .. } = commit;
+                let opened = history::open(CORE, *epoch, &key, op, &commit.history);
                 assert!(matches!(opened, Err(Error::History)));
             }
         }
@@ -947,7 +962,7 @@ mod tests {
         let (ana, ben) = two();
         let dan = device("dan");
         let package = package(&dan, LIFETIME * 2);
-        let added = ana.keys.add_member(CORE, &dan.keys.member(), &package);
+        let added = ana.keys.add_member(CORE, 1, &dan.keys.member(), &package);
         refused(added.map(|_| unreachable!()), "longer than a year");
 
         // Whoever adds it all the same is not followed.
@@ -969,7 +984,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
 
         let expired = package(&ben, Duration::ZERO);
-        let again = ana.keys.add_member(CORE, &ben.keys.member(), &expired);
+        let again = ana.keys.add_member(CORE, 2, &ben.keys.member(), &expired);
         assert!(matches!(again, Err(Error::Invalid(_))));
 
         let dan = device("dan");
@@ -978,7 +993,7 @@ mod tests {
         follow(&ben, &commit).unwrap();
 
         assert!(matches!(follow(&eve, &late), Err(Error::Invalid(_))));
-        let removal = ana.keys.remove_member(CORE, &eve.keys.member()).unwrap();
+        let removal = ana.keys.remove_member(CORE, 3, &eve.keys.member()).unwrap();
         for device in [&ana, &ben, &dan] {
             follow(device, &removal).unwrap();
         }
@@ -1002,7 +1017,7 @@ mod tests {
         let join = |core: &str| {
             ana.keys.create(core).unwrap();
             let package = &first.last_resort;
-            let commit = ana.keys.add_member(core, &ben.keys.member(), package);
+            let commit = ana.keys.add_member(core, 0, &ben.keys.member(), package);
             ben.keys.join(core, &commit.unwrap(), &all)
         };
         join("acme/one").unwrap();
@@ -1041,7 +1056,7 @@ mod tests {
         let place = |device: &Device| device.dir.path().to_owned();
         let key = |seed| MemberKey::Ed25519(SigningKey::from_seed(&[seed; 32]).unwrap());
         let other = OpenMls::open(&place(&ana), "ana", key(9)).unwrap();
-        let remove = other.remove_member(CORE, &ben.keys.member());
+        let remove = other.remove_member(CORE, 1, &ben.keys.member());
         assert!(matches!(remove, Err(Error::Storage(_))));
         assert!(matches!(other.members(CORE), Err(Error::Storage(_))));
         // The keys it has are still there to read with.
@@ -1049,7 +1064,7 @@ mod tests {
 
         // A key package made before the change does not let the new one in.
         dan.keys.create(CORE).unwrap();
-        let commit = dan.keys.add_member(CORE, &ben.keys.member(), &package);
+        let commit = dan.keys.add_member(CORE, 0, &ben.keys.member(), &package);
         let commit = commit.unwrap();
         ben.keys.forget(CORE).unwrap();
         let other = OpenMls::open(&place(&ben), "ben", key(9)).unwrap();
@@ -1123,7 +1138,7 @@ mod tests {
         join(&ben, &add(&ana, &ben, LIFETIME)).unwrap();
         follow(&ben, &add(&ana, &cat, LIFETIME)).unwrap();
         let file = ben.keys.dir.read(&core_file(CORE)).unwrap().unwrap();
-        let commit = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
+        let commit = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
         follow(&ana, &commit).unwrap();
         let key = ana.keys.core_key(CORE, 3).unwrap();
         let saved = std::collections::BTreeMap::from([

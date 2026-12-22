@@ -124,11 +124,22 @@ pub trait GroupKeys {
 
     /// Makes the commit that adds `member`, whose key package the server gave.
     /// Refused unless the key package is by exactly that name and key.
-    fn add_member(&self, core: &str, member: &Member, key_package: &[u8]) -> Result<Commit, Error>;
+    ///
+    /// `at` is the epoch in which the caller decided on it. If another process
+    /// has taken this device further by now, it is [`Error::OutOfOrder`]: what
+    /// was done in between may be a reason not to.
+    fn add_member(
+        &self,
+        core: &str,
+        at: u64,
+        member: &Member,
+        key_package: &[u8],
+    ) -> Result<Commit, Error>;
 
-    /// Makes the commit that removes `member`. A member cannot remove itself:
+    /// Makes the commit that removes `member`, decided on in epoch `at` as for
+    /// [`add_member`](GroupKeys::add_member). A member cannot remove itself:
     /// it could then work out the key of the epoch without it.
-    fn remove_member(&self, core: &str, member: &Member) -> Result<Commit, Error>;
+    fn remove_member(&self, core: &str, at: u64, member: &Member) -> Result<Commit, Error>;
 
     /// The commit made here that has not come back from the server yet. Until
     /// it does, or another takes its place, there can be no second one.
@@ -242,6 +253,12 @@ pub struct Change {
     pub removed: Vec<Member>,
 }
 
+impl Change {
+    fn touches(&self, member: &Member) -> bool {
+        self.added.contains(member) || self.removed.contains(member)
+    }
+}
+
 /// Why nothing was done.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -253,7 +270,8 @@ pub enum Error {
     AlreadyAMember(u64),
     #[error("a change made on this device is still waiting for the server")]
     Pending,
-    /// The commit was applied before, or one in between is missing.
+    /// The commit was applied before, or one in between is missing. For one to
+    /// be made: the device is not where the caller thought.
     #[error("the commit follows epoch {follows}, and this device is at epoch {at}")]
     OutOfOrder { at: u64, follows: u64 },
     #[error("there is no key for epoch {0} yet")]
@@ -261,14 +279,18 @@ pub enum Error {
     /// The caller's `approve` said no, or the key package is someone else's.
     #[error("the change is not one the core's owner allows")]
     Refused,
-    /// Whoever made the commit did not pass on the keys as they were.
+    /// Whoever made the commit did not pass on the keys as they were, or the
+    /// server says that it did something else.
     #[error("the earlier keys sent with the change are missing or wrong")]
     History,
     /// The [`AuthenticationService`] does not know this name with this key.
     #[error("the name and key of {name} are not valid here: {why}")]
     Credential { name: String, why: String },
-    /// Someone else changed the same member first, to the opposite.
-    #[error("another member decided otherwise about the same member first")]
+    /// Someone changed the same member after this change was asked for, to the
+    /// opposite. Or this device cannot know: it was removed and added again
+    /// since, or another process of it applied commits and the server does not
+    /// say what they did.
+    #[error("someone decided otherwise about the same member in the meantime")]
     Overtaken,
     /// The member to add has left no key packages for this core.
     #[error("that member's device has not asked to be let in yet")]

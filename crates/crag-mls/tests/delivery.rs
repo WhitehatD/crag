@@ -86,16 +86,40 @@ impl Server {
     }
 
     fn device_with(&self, name: &str, key: MemberKey) -> Device {
-        let dir = tempfile::tempdir().unwrap();
+        let device = self.process(Arc::new(tempfile::tempdir().unwrap()), name, key);
+        let member = device.keys.member();
+        self.team.known.write().unwrap().push(member);
+        device
+    }
+
+    fn process(&self, dir: Arc<TempDir>, name: &str, key: MemberKey) -> Device {
         let keys = OpenMls::open(dir.path(), name, key).unwrap();
         let member = keys.member();
-        self.team.known.write().unwrap().push(member.clone());
         Device {
             dir,
             keys,
             team: self.team.clone(),
             line: Line::new(self, member),
         }
+    }
+
+    /// Processes of one device: a daemon, a hook, a command in a terminal. They
+    /// share its directory and its key, and each has its own way to the server.
+    fn processes<const N: usize>(&self, name: &str) -> [Arc<Device>; N] {
+        let seed = *ed25519::SigningKey::generate().unwrap().expose_seed();
+        let key = || MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
+        let dir = self.device_with(name, key()).dir;
+        std::array::from_fn(|_| Arc::new(self.process(dir.clone(), name, key())))
+    }
+
+    /// Ana's core with Ben in it, whose device runs two processes, and Dan, who
+    /// waits to be let in.
+    fn two_processes(&self) -> (Arc<Device>, [Arc<Device>; 2], Arc<Device>) {
+        let (ana, bens) = (self.core(), self.processes("ben/pc"));
+        let dan = self.device("dan/pc");
+        ana.lets_in(&bens[0]);
+        dan.sync();
+        (Arc::new(ana), bens, Arc::new(dan))
     }
 
     /// Ana's laptop makes the core.
@@ -126,7 +150,7 @@ impl Server {
 }
 
 struct Device {
-    dir: TempDir,
+    dir: Arc<TempDir>,
     keys: OpenMls,
     /// What this device believes, which can differ from what the server does.
     team: Arc<Team>,
@@ -209,6 +233,15 @@ enum Trouble {
     Withheld,
 }
 
+/// In the order they are counted in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Request {
+    Fetch,
+    Publish,
+    KeyPackage,
+    Post,
+}
+
 /// A device's way to the server, and its handler there.
 struct Line {
     core: &'static str,
@@ -220,10 +253,9 @@ struct Line {
     trouble: Mutex<Trouble>,
     /// What the server says every commit does, when it lies.
     says: Mutex<Option<Op>>,
-    /// What others do just before this device's next commit arrives.
+    /// What others do while this device waits for its next request of a kind.
     #[allow(clippy::type_complexity)]
-    before_post: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Fetches, publications, key packages and commits.
+    meanwhile: Mutex<Option<(Request, Box<dyn FnOnce() + Send>)>>,
     requests: Mutex<[usize; 4]>,
 }
 
@@ -237,7 +269,7 @@ impl Line {
             member,
             trouble: Mutex::new(Trouble::None),
             says: Mutex::default(),
-            before_post: Mutex::default(),
+            meanwhile: Mutex::default(),
             requests: Mutex::default(),
         }
     }
@@ -263,8 +295,21 @@ impl Line {
         std::mem::replace(&mut *self.trouble.lock().unwrap(), trouble)
     }
 
-    fn count(&self, kind: usize) {
-        self.requests.lock().unwrap()[kind] += 1;
+    fn count(&self, kind: Request) {
+        self.requests.lock().unwrap()[kind as usize] += 1;
+    }
+
+    fn meanwhile(&self, kind: Request, others: impl FnOnce() + Send + 'static) {
+        *self.meanwhile.lock().unwrap() = Some((kind, Box::new(others)));
+    }
+
+    fn wait(&self, kind: Request) {
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        let others = meanwhile.take_if(|(during, _)| *during == kind);
+        drop(meanwhile);
+        if let Some((_, others)) = others {
+            others();
+        }
     }
 }
 
@@ -276,7 +321,7 @@ fn sent<T: Serialize + DeserializeOwned>(value: &T) -> T {
 impl DeliveryService for Line {
     fn fetch(&self, core: &str, at: Option<u64>) -> Result<News, ServerError> {
         assert_eq!(core, self.core);
-        self.count(0);
+        self.count(Request::Fetch);
         let mut news = sent(&self.ask(|session, tx| session.fetch(tx, at))?);
         if let Some(op) = &*self.says.lock().unwrap() {
             news.commits.iter_mut().for_each(|c| c.op = op.clone());
@@ -292,25 +337,25 @@ impl DeliveryService for Line {
             Trouble::Withheld => news.commits.clear(),
             _ => {}
         }
+        self.wait(Request::Fetch);
         Ok(news)
     }
 
     fn publish(&self, _core: &str, packages: &KeyPackages) -> Result<(), ServerError> {
-        self.count(1);
+        self.count(Request::Publish);
         Ok(self.ask(|session, tx| session.publish(tx, &sent(packages)))?)
     }
 
     fn key_package(&self, _core: &str, member: &Member) -> Result<Option<Vec<u8>>, ServerError> {
-        self.count(2);
-        Ok(self.ask(|session, tx| session.key_package(tx, &sent(member)))?)
+        self.count(Request::KeyPackage);
+        let package = self.ask(|session, tx| session.key_package(tx, &sent(member)))?;
+        self.wait(Request::KeyPackage);
+        Ok(package)
     }
 
     fn post(&self, _core: &str, commit: &Commit) -> Result<Posted, ServerError> {
-        self.count(3);
-        let others = self.before_post.lock().unwrap().take();
-        if let Some(others) = others {
-            others();
-        }
+        self.count(Request::Post);
+        self.wait(Request::Post);
         match self.will(Trouble::None) {
             Trouble::PostLost => return Err("no route".into()),
             Trouble::AnswerLost => {
@@ -397,27 +442,17 @@ fn of_two_commits_at_once_one_wins_and_the_other_is_made_again() {
     eve.sync();
 
     // Both are at epoch 2 when they make theirs. Ana's arrives first.
-    std::thread::scope(|scope| {
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (done, finished) = std::sync::mpsc::channel::<()>();
-        let (ana, dan) = (&ana, &dan);
-        scope.spawn(move || {
-            wait.recv().unwrap();
-            let changes = ana.add(dan).unwrap();
-            assert_eq!(changes[0].epoch, 3);
-            done.send(()).unwrap();
-        });
-        *ben.line.before_post.lock().unwrap() = Some(Box::new(move || {
-            go.send(()).unwrap();
-            finished.recv().unwrap();
-        }));
-        let changes = ben.add(&eve).unwrap();
-        let what: Vec<_> = changes
-            .iter()
-            .map(|c| (c.epoch, &*c.added[0].name))
-            .collect();
-        assert_eq!(what, [(3, "dan/pc"), (4, "eve/pc")]);
+    let (ana, dan) = (Arc::new(ana), Arc::new(dan));
+    ben.line.meanwhile(Request::Post, {
+        let (ana, dan) = (ana.clone(), dan.clone());
+        move || assert_eq!(ana.add(&dan).unwrap()[0].epoch, 3)
     });
+    let changes = ben.add(&eve).unwrap();
+    let what: Vec<_> = changes
+        .iter()
+        .map(|c| (c.epoch, &*c.added[0].name))
+        .collect();
+    assert_eq!(what, [(3, "dan/pc"), (4, "eve/pc")]);
     // One key package was enough for Ben's two attempts.
     assert_eq!(ben.line.requests()[2..], [1, 2]);
 
@@ -493,11 +528,19 @@ fn a_key_package_is_handed_out_once() {
         assert_eq!(ana.line.post(CORE, commit).unwrap(), Posted::Accepted);
         ana.sync();
     };
-    post(&ana.keys.add_member(CORE, &member, &first).unwrap());
+    post(
+        &ana.keys
+            .add_member(CORE, ana.epoch(), &member, &first)
+            .unwrap(),
+    );
     dan.sync();
     ana.remove(&dan).unwrap();
     dan.sync();
-    post(&ana.keys.add_member(CORE, &member, &first).unwrap());
+    post(
+        &ana.keys
+            .add_member(CORE, ana.epoch(), &member, &first)
+            .unwrap(),
+    );
     let refused = dan.client().sync(CORE);
     assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("no key package")));
     // Removed and added as it should be, he is in.
@@ -811,7 +854,7 @@ fn the_team_decides_on_the_server_and_on_every_device() {
     ben.team = lax.clone();
     let commit = ben
         .keys
-        .add_member(CORE, &dan.keys.member(), &package.unwrap());
+        .add_member(CORE, ben.epoch(), &dan.keys.member(), &package.unwrap());
     let commit = commit.unwrap();
     let error = ben.client().sync(CORE).unwrap_err();
     assert!(matches!(&error, Error::Server(why) if why.to_string().contains("may not")));
@@ -862,7 +905,7 @@ fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
     });
     let commit = ben
         .keys
-        .add_member(CORE, &dan.keys.member(), &package.unwrap());
+        .add_member(CORE, ben.epoch(), &dan.keys.member(), &package.unwrap());
     let posted = ben.line.post(CORE, &commit.unwrap()).unwrap();
     assert_eq!(posted, Posted::Accepted);
     for device in [&ana, &dan] {
@@ -893,8 +936,7 @@ fn a_right_ends_with_an_epoch_for_everyone() {
     assert_together(&server, &[&ana, &cat, &dan]);
 }
 
-/// A daemon, a hook and a command in a terminal, each with its own idea of
-/// where the device is.
+/// Each with its own idea of where the device is.
 #[test]
 fn processes_of_one_device_share_the_work() {
     let server = Server::new();
@@ -903,33 +945,21 @@ fn processes_of_one_device_share_the_work() {
     guests.iter().for_each(|guest| {
         guest.sync();
     });
-    let secret = ed25519::SigningKey::generate().unwrap();
-    let seed = *secret.expose_seed();
-    let dan = server.device_with("dan/pc", MemberKey::Ed25519(secret));
-    dan.sync();
-    ana.add(&dan).unwrap();
+    let dans: [_; 3] = server.processes("dan/pc");
+    dans[0].sync();
+    ana.add(&dans[0]).unwrap();
     std::thread::scope(|scope| {
-        for guest in &guests {
-            let (server, dan) = (&server, &dan);
+        for (process, guest) in dans.iter().zip(&guests) {
             scope.spawn(move || {
-                let key = ed25519::SigningKey::from_seed(&seed).unwrap();
-                let keys = OpenMls::open(dan.dir.path(), "dan/pc", MemberKey::Ed25519(key));
-                let line = Line::new(server, dan.keys.member());
-                let process = Client {
-                    keys: &keys.unwrap(),
-                    server: &line,
-                    team: &*server.team,
-                };
                 // They join, then one adds a guest while another adds its own.
-                process.sync(CORE).unwrap();
-                let guest = guest.keys.member();
-                process.change(CORE, &Op::Add(guest.clone())).unwrap();
-                process.change(CORE, &Op::Remove(guest.clone())).unwrap();
-                process.change(CORE, &Op::Add(guest)).unwrap();
+                process.sync();
+                process.add(guest).unwrap();
+                process.remove(guest).unwrap();
+                process.add(guest).unwrap();
             });
         }
     });
-    let everyone: Vec<_> = [&ana, &ben, &cat, &dan]
+    let everyone: Vec<_> = [&ana, &ben, &cat, &*dans[0]]
         .into_iter()
         .chain(&guests)
         .collect();
@@ -938,6 +968,139 @@ fn processes_of_one_device_share_the_work() {
     }
     assert_eq!(server.epoch(), Some(3 + 3 * 3));
     assert_together(&server, &everyone);
+}
+
+/// Ben added Dan, and Ana removed him. One of Ben's processes hears both while
+/// the other waits for the server. That one finds the device further on and
+/// nothing left to apply, and must not take it that nothing happened.
+#[test]
+fn a_member_removed_while_a_process_waited_stays_out() {
+    let server = Server::new();
+    let (ana, [daemon, hook], dan) = server.two_processes();
+    daemon.line.will(Trouble::AnswerLost);
+    assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
+    ana.remove(&dan).unwrap();
+    hook.line.meanwhile(Request::Fetch, move || {
+        let told = daemon.client().sync(CORE);
+        assert!(matches!(told, Err(Error::Overtaken)));
+    });
+    // Ben has been told, so the hook has nothing to say.
+    assert!(hook.sync().is_empty());
+    assert_eq!(server.epoch(), Some(3));
+    assert_together(&server, &[&ana, &hook]);
+
+    // The one that asks for the change is told itself, wherever it waited.
+    for during in [Request::KeyPackage, Request::Post] {
+        let server = Server::new();
+        let (ana, [daemon, hook], dan) = server.two_processes();
+        let (anas, dans) = (ana.clone(), dan.clone());
+        hook.line.meanwhile(during, move || {
+            daemon.add(&dans).unwrap();
+            anas.remove(&dans).unwrap();
+            daemon.sync();
+        });
+        assert!(matches!(hook.add(&dan), Err(Error::Overtaken)));
+        assert_eq!(server.epoch(), Some(3), "{during:?}");
+        assert_together(&server, &[&ana, &hook]);
+        // If Ben wants it all the same, he says so.
+        hook.add(&dan).unwrap();
+        ana.sync();
+        dan.sync();
+        assert_together(&server, &[&ana, &hook, &dan]);
+    }
+}
+
+/// The daemon finishes a change, and then Ben has it make the opposite. The
+/// hook knows of the first alone.
+#[test]
+fn a_change_the_same_device_undid_is_not_made_again() {
+    let server = Server::new();
+    let (ana, [daemon, hook], dan) = server.two_processes();
+    daemon.line.will(Trouble::PostLost);
+    assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
+    hook.line.meanwhile(Request::Fetch, move || {
+        assert_eq!(daemon.sync()[0].added, [dan.keys.member()]);
+        daemon.remove(&dan).unwrap();
+    });
+    assert!(hook.sync().is_empty());
+    assert_eq!(server.epoch(), Some(3));
+    ana.sync();
+    assert_together(&server, &[&ana, &hook]);
+}
+
+/// Ana took Dan out again, and Ben's device for a while. It joins without
+/// hearing what was done before, so it neither puts Dan back nor drops the
+/// change without a word.
+#[test]
+fn a_device_that_was_added_again_does_not_make_an_old_change() {
+    let server = Server::new();
+    let (ana, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    dan.sync();
+    ben.line.will(Trouble::AnswerLost);
+    assert!(matches!(ben.add(&dan), Err(Error::Server(_))));
+    ana.remove(&dan).unwrap();
+    ana.remove(&ben).unwrap();
+    ana.add(&ben).unwrap();
+    assert!(matches!(ben.client().sync(CORE), Err(Error::Overtaken)));
+    assert_eq!(server.epoch(), Some(6));
+    assert!(ben.sync().is_empty());
+    cat.sync();
+    assert_together(&server, &[&ana, &ben, &cat]);
+}
+
+/// What another process applied is no reason not to make a change that it has
+/// nothing to do with.
+#[test]
+fn a_change_is_made_on_top_of_what_another_process_applied() {
+    let server = Server::new();
+    let (ana, [daemon, hook], dan) = server.two_processes();
+    let eve = Arc::new(server.device("eve/pc"));
+    eve.sync();
+    let (anas, eves) = (ana.clone(), eve.clone());
+    hook.line.meanwhile(Request::KeyPackage, move || {
+        anas.add(&eves).unwrap();
+        assert_eq!(daemon.sync().len(), 1);
+    });
+    let changes = hook.add(&dan).unwrap();
+    assert_eq!((changes.len(), changes[0].epoch), (1, 3));
+    assert_eq!(hook.line.requests()[Request::KeyPackage as usize], 1);
+    for device in [&ana, &dan, &eve] {
+        device.sync();
+    }
+    assert_together(&server, &[&ana, &hook, &dan, &eve]);
+}
+
+/// A process has to ask what another one applied. The server can keep that
+/// back or lie about it, and does not get Dan in with that.
+#[test]
+fn the_server_cannot_hide_a_removal_from_a_process() {
+    for lies in [false, true] {
+        let server = Server::new();
+        let (ana, [daemon, hook], dan) = server.two_processes();
+        match lies {
+            true => {
+                let other = Op::Add(server.device("eve/pc").keys.member());
+                *hook.line.says.lock().unwrap() = Some(other);
+            }
+            false => {
+                hook.line.will(Trouble::Withheld);
+            }
+        }
+        let (anas, dans) = (ana.clone(), dan.clone());
+        hook.line.meanwhile(Request::KeyPackage, move || {
+            daemon.add(&dans).unwrap();
+            anas.remove(&dans).unwrap();
+            daemon.sync();
+        });
+        match hook.add(&dan) {
+            Err(Error::History) => assert!(lies),
+            Err(Error::Overtaken) => assert!(!lies),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(server.epoch(), Some(3));
+        assert_together(&server, &[&ana, &hook]);
+    }
 }
 
 #[test]
@@ -949,7 +1112,7 @@ fn what_is_not_a_commit_is_refused() {
     let package = ana.line.key_package(CORE, &dan.keys.member()).unwrap();
     let good = ana
         .keys
-        .add_member(CORE, &dan.keys.member(), &package.unwrap());
+        .add_member(CORE, 2, &dan.keys.member(), &package.unwrap());
     let good = good.unwrap();
     let with = |change: &dyn Fn(&mut Commit)| {
         let mut commit = good.clone();
@@ -1069,7 +1232,7 @@ fn a_welcome_waits_for_the_one_it_is_for() {
     let eve = server.device_with("eve/pc", MemberKey::Ed25519(secret));
     ana.lets_in(&eve);
     eve.sync();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Arc::new(tempfile::tempdir().unwrap());
     let key = MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
     let empty = Device {
         keys: OpenMls::open(dir.path(), "eve/pc", key).unwrap(),
@@ -1092,7 +1255,7 @@ fn a_welcome_waits_for_the_one_it_is_for() {
 fn a_commit_nobody_can_apply_is_taken_back() {
     let server = Server::new();
     let (ana, ben, cat) = server.three();
-    let mut commit = ben.keys.remove_member(CORE, &cat.keys.member()).unwrap();
+    let mut commit = ben.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
     *commit.commit.last_mut().unwrap() ^= 1;
     assert_eq!(ben.line.post(CORE, &commit).unwrap(), Posted::Accepted);
     for device in [&ana, &cat] {
@@ -1155,7 +1318,7 @@ fn a_device_ahead_of_the_server_is_told() {
 fn a_core_made_again_does_not_take_commits_of_the_first() {
     let server = Server::new();
     let (ana, ben, _cat) = server.three();
-    let old = ana.keys.remove_member(CORE, &ben.keys.member()).unwrap();
+    let old = ana.keys.remove_member(CORE, 2, &ben.keys.member()).unwrap();
     let mut db = server.connect();
     let tx = db.transaction().unwrap();
     server::delete_core(&tx, CORE).unwrap();

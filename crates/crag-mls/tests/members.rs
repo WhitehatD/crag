@@ -116,7 +116,8 @@ impl Server {
 /// `by` adds `new` and everyone who is there already follows.
 fn add(server: &mut Server, by: &Device, new: &Device, others: &[&Device]) -> Commit {
     let package = new.package();
-    let commit = by.keys.add_member(CORE, &new.keys.member(), &package);
+    let at = by.keys.epoch(CORE).unwrap();
+    let commit = by.keys.add_member(CORE, at, &new.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(server.accepts(&commit));
     by.sync(server);
@@ -128,7 +129,8 @@ fn add(server: &mut Server, by: &Device, new: &Device, others: &[&Device]) -> Co
 }
 
 fn remove(server: &mut Server, by: &Device, old: &Device) -> Commit {
-    let commit = by.keys.remove_member(CORE, &old.keys.member()).unwrap();
+    let at = by.keys.epoch(CORE).unwrap();
+    let commit = by.keys.remove_member(CORE, at, &old.keys.member()).unwrap();
     assert!(server.accepts(&commit));
     commit
 }
@@ -260,7 +262,7 @@ fn the_state_survives_a_restart_at_every_step() {
         // Ana's between making the commit and hearing about it.
         let package = ben.package();
         ben.restart();
-        let commit = ana.keys.add_member(CORE, &ben.keys.member(), &package);
+        let commit = ana.keys.add_member(CORE, 0, &ben.keys.member(), &package);
         let commit = commit.unwrap();
         ana.restart();
         assert_eq!(ana.keys.pending(CORE).unwrap(), Some(commit.clone()));
@@ -296,8 +298,8 @@ fn of_two_changes_at_once_the_server_takes_one() {
         let dan = Device::new(suite, "dan");
         let package = dan.package();
 
-        let removal = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
-        let addition = ben.keys.add_member(CORE, &dan.keys.member(), &package);
+        let removal = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
+        let addition = ben.keys.add_member(CORE, 2, &dan.keys.member(), &package);
         let addition = addition.unwrap();
         assert!(server.accepts(&removal));
         assert!(!server.accepts(&addition));
@@ -307,7 +309,7 @@ fn of_two_changes_at_once_the_server_takes_one() {
         assert_eq!(ben.sync(&server)[0].by, ana.keys.member());
         ana.sync(&server);
         assert_eq!(ben.keys.pending(CORE).unwrap(), None);
-        let addition = ben.keys.add_member(CORE, &dan.keys.member(), &package);
+        let addition = ben.keys.add_member(CORE, 3, &dan.keys.member(), &package);
         let addition = addition.unwrap();
         assert!(server.accepts(&addition));
         ana.sync(&server);
@@ -324,8 +326,8 @@ fn of_two_changes_at_once_the_server_takes_one() {
 #[test]
 fn one_change_waits_for_the_server_at_a_time() {
     let (mut server, ana, ben, cat) = three(Suite::X25519);
-    let first = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
-    let again = ana.keys.remove_member(CORE, &ben.keys.member());
+    let first = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
+    let again = ana.keys.remove_member(CORE, 2, &ben.keys.member());
     assert!(matches!(again, Err(Error::Pending)));
 
     // The server says it will not take it.
@@ -351,11 +353,11 @@ fn the_caller_decides_before_anything_changes() {
         let mut other = dan.keys.member();
         other.name = "dana".into();
         for member in [&other, &cat.keys.member()] {
-            let added = ana.keys.add_member(CORE, member, &package);
+            let added = ana.keys.add_member(CORE, 2, member, &package);
             assert!(matches!(added, Err(Error::Refused)));
         }
 
-        let commit = ana.keys.add_member(CORE, &dan.keys.member(), &package);
+        let commit = ana.keys.add_member(CORE, 2, &dan.keys.member(), &package);
         let commit = commit.unwrap();
         assert!(server.accepts(&commit));
         ana.sync(&server);
@@ -422,7 +424,7 @@ fn what_the_server_changes_is_refused() {
         let (mut server, ana, ben, _cat) = three(suite);
         let dan = Device::new(suite, "dan");
         let package = dan.package();
-        let commit = ana.keys.add_member(CORE, &dan.keys.member(), &package);
+        let commit = ana.keys.add_member(CORE, 2, &dan.keys.member(), &package);
         let commit = commit.unwrap();
         assert!(server.accepts(&commit));
         let welcome = commit.welcome.as_ref().unwrap();
@@ -462,7 +464,7 @@ fn what_the_server_changes_is_refused() {
         }
         for bad in changed(&package) {
             ana.sync(&server);
-            let added = ana.keys.add_member(CORE, &dan.keys.member(), &bad);
+            let added = ana.keys.add_member(CORE, 3, &dan.keys.member(), &bad);
             assert!(added.is_err());
         }
         let commit_of_4 = Commit {
@@ -511,7 +513,7 @@ fn a_welcome_is_for_the_core_it_names() {
     let package = dan.package();
     let commit = ana
         .keys
-        .add_member("acme/other", &dan.keys.member(), &package);
+        .add_member("acme/other", 0, &dan.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(matches!(dan.join(&commit), Err(Error::Invalid(_))));
     dan.keys.join("acme/other", &commit, &all).unwrap();
@@ -527,7 +529,7 @@ fn a_key_package_serves_once() {
     let (mut server, ana, ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::X25519, "dan");
     let package = dan.package();
-    let commit = ana.keys.add_member(CORE, &dan.keys.member(), &package);
+    let commit = ana.keys.add_member(CORE, 2, &dan.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(server.accepts(&commit));
     ana.sync(&server);
@@ -539,14 +541,15 @@ fn a_key_package_serves_once() {
     assert!(matches!(dan.join(&commit), Err(Error::Invalid(_))));
     // And to the others he is in already.
     let again = dan.package();
-    let added = ana.keys.add_member(CORE, &dan.keys.member(), &again);
+    let added = ana.keys.add_member(CORE, 3, &dan.keys.member(), &again);
     assert!(matches!(added, Err(Error::Invalid(_))));
     // Two published at once do not get in each other's way.
     let eve = Device::new(Suite::X25519, "eve");
     let packages = [(); 2].map(|_| eve.package());
     ana.keys.create("acme/other").unwrap();
     for (core, package) in [CORE, "acme/other"].into_iter().zip(&packages) {
-        let commit = ana.keys.add_member(core, &eve.keys.member(), package);
+        let at = ana.keys.epoch(core).unwrap();
+        let commit = ana.keys.add_member(core, at, &eve.keys.member(), package);
         eve.keys.join(core, &commit.unwrap(), &all).unwrap();
     }
 }
@@ -591,7 +594,7 @@ fn a_core_made_again_is_another_core() {
         add(&mut server, &ana, &Device::new(Suite::X25519, name), &[]);
     }
     let package = ben.package();
-    let commit = ana.keys.add_member(CORE, &ben.keys.member(), &package);
+    let commit = ana.keys.add_member(CORE, 3, &ben.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(matches!(ben.join(&commit), Err(Error::History)));
     ben.keys.forget(CORE).unwrap();
@@ -606,7 +609,7 @@ fn a_member_cannot_remove_itself_or_a_stranger() {
     let mut renamed = ana.keys.member();
     renamed.name = "ben".into();
     for member in [ana.keys.member(), dan.keys.member(), renamed] {
-        let removed = ana.keys.remove_member(CORE, &member);
+        let removed = ana.keys.remove_member(CORE, 2, &member);
         assert!(matches!(removed, Err(Error::Invalid(_))));
     }
     assert_eq!(ana.keys.pending(CORE).unwrap(), None);
@@ -617,8 +620,30 @@ fn a_core_has_one_cipher_suite() {
     let (_server, ana, _ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::P256, "dan");
     let package = dan.package();
-    let added = ana.keys.add_member(CORE, &dan.keys.member(), &package);
+    let added = ana.keys.add_member(CORE, 2, &dan.keys.member(), &package);
     assert!(matches!(added, Err(Error::Invalid(_))));
+}
+
+/// Ben's hook decided on something, and his daemon has moved on since.
+#[test]
+fn a_change_is_made_in_the_epoch_it_was_decided_in() {
+    let (mut server, ana, ben, cat) = three(Suite::X25519);
+    let dan = Device::new(Suite::X25519, "dan");
+    let package = dan.package();
+    remove(&mut server, &ana, &cat);
+    ben.sync(&server);
+    for commit in [
+        ben.keys.add_member(CORE, 2, &dan.keys.member(), &package),
+        ben.keys.remove_member(CORE, 2, &ana.keys.member()),
+    ] {
+        assert!(matches!(
+            commit,
+            Err(Error::OutOfOrder { at: 3, follows: 2 })
+        ));
+    }
+    assert_eq!(ben.keys.pending(CORE).unwrap(), None);
+    let commit = ben.keys.add_member(CORE, 3, &dan.keys.member(), &package);
+    assert!(server.accepts(&commit.unwrap()));
 }
 
 /// A hook, a daemon and a person at a terminal, on one machine.

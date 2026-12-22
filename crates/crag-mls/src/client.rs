@@ -80,11 +80,21 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
             Err(Error::NotAMember | Error::Removed) => None,
             pending => pending?,
         };
-        let changes = self.catch_up(core)?;
-        match left {
-            Some(commit) if self.at(core)?.is_some() => self.settle(core, &commit.op, changes),
-            _ => Ok(changes),
+        let mut changes = self.catch_up(core)?;
+        if let (Some(commit), Some(_)) = (left, self.at(core)?) {
+            let settled = self.settle(core, &commit.op, commit.epoch - 1, &mut changes);
+            // This process applied what the change was overtaken by, or it had
+            // the device join again and cannot know what was done before.
+            let (member, this) = (commit.op.member(), self.keys.member());
+            let mine = |c: &Change| c.touches(member) || c.touches(&this);
+            match settled {
+                // Another process of this device did. That one was told, or it
+                // finished the change before someone undid it.
+                Err(Error::Overtaken) if !changes.iter().any(mine) => {}
+                settled => settled?,
+            }
         }
+        Ok(changes)
     }
 
     /// Adds a member to a core or removes one, and returns all the changes it
@@ -93,8 +103,11 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
     /// If another commit comes first, this device applies it and makes its own
     /// again on top. Each time that happens someone else's change was made, so
     /// it is not tried a number of times but until the change is made, by
-    /// whomever. After [`Error::Server`] it may be made or not; the next
-    /// [`sync`](Client::sync) finds out and finishes it.
+    /// whomever.
+    ///
+    /// After [`Error::Server`] or [`Error::Storage`] it may be made or not. The
+    /// next [`sync`](Client::sync) finds out, and finishes it if its commit was
+    /// saved here. If it is still not made after that, ask again.
     pub fn change(&self, core: &str, op: &Op) -> Result<Vec<Change>, Error> {
         let mut changes = self.sync(core)?;
         // What the others would refuse is not even made.
@@ -102,33 +115,50 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
             Op::Add(member) => std::slice::from_ref(member),
             Op::Remove(_) => &[],
         };
-        let epoch = self.keys.epoch(core)? + 1;
-        self.allowed(core, epoch, &self.keys.member(), added, op)?;
-        changes.extend(self.settle(core, op, Vec::new())?);
+        let at = self.keys.epoch(core)?;
+        self.allowed(core, at + 1, &self.keys.member(), added, op)?;
+        self.settle(core, op, at, &mut changes)?;
         Ok(changes)
     }
 
-    /// Makes a change until it is made. `since` is what others did after it
-    /// was asked for.
-    fn settle(&self, core: &str, op: &Op, mut since: Vec<Change>) -> Result<Vec<Change>, Error> {
+    /// Makes a change, asked for in epoch `asked`, until it is made. Adds to
+    /// `changes` what this process applies for that.
+    fn settle(
+        &self,
+        core: &str,
+        op: &Op,
+        asked: u64,
+        changes: &mut Vec<Change>,
+    ) -> Result<(), Error> {
         let member = op.member();
         let mut package = None;
+        // Up to here nobody has touched the member since.
+        let mut clear = asked;
         loop {
+            // First of all: what is read after it is no older.
+            let at = self.keys.epoch(core)?;
             if self.keys.members(core)?.contains(member) == matches!(op, Op::Add(_)) {
-                return Ok(since);
+                return Ok(());
             }
             // Someone removed the member this device is adding again, or the
             // other way round. They may have had a reason.
-            let touched = |c: &Change| c.added.contains(member) || c.removed.contains(member);
-            if since.iter().any(touched) {
+            let applied = || changes.iter().filter(|c| c.epoch > clear);
+            if applied().any(|c| c.touches(member)) {
                 return Err(Error::Overtaken);
             }
+            // Another process of this device applied the others.
+            let all = clear + applied().count() as u64 == at;
+            if !all && self.touched(core, member, clear, at)? {
+                return Err(Error::Overtaken);
+            }
+            clear = at;
             let commit = match self.keys.pending(core)? {
                 Some(commit) => commit,
-                None => match self.make(core, op, &mut package) {
-                    // Another process of this device was faster: its change
-                    // goes first.
-                    Err(Error::Pending) => continue,
+                None => match self.make(core, at, op, &mut package) {
+                    // Another process was faster. If it is making a change,
+                    // that goes first; if it applied one, this device looks
+                    // again whether to go on.
+                    Err(Error::Pending | Error::OutOfOrder { .. }) => continue,
                     made => made?,
                 },
             };
@@ -137,24 +167,60 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
                 return Err(Error::Server(why.into()));
             }
             // Accepted or stale, the server has a commit for this epoch.
-            since.extend(self.catch_up(core)?);
+            changes.extend(self.catch_up(core)?);
             if self.keys.epoch(core)? < commit.epoch {
                 return Err(Error::OutOfStep);
             }
         }
     }
 
+    /// Whether a commit after epoch `from`, up to `to`, added or removed this
+    /// member. This device is past them and cannot open them again, so it asks
+    /// the server what they did. The server cannot lie about that, because the
+    /// history in a commit opens only next to what the commit does. If it keeps
+    /// one back, the answer is yes. It does so when this device was added again
+    /// in between and just joined.
+    fn touched(&self, core: &str, member: &Member, from: u64, to: u64) -> Result<bool, Error> {
+        let mut seen = from;
+        while seen != to {
+            let before = seen;
+            let mut commits = self.server.fetch(core, Some(seen))?.commits;
+            commits.sort_by_key(|commit| commit.epoch);
+            for commit in commits.iter().filter(|commit| commit.epoch <= to) {
+                if commit.epoch != seen + 1 {
+                    continue;
+                }
+                let key = self.keys.core_key(core, commit.epoch)?;
+                history::open(core, commit.epoch, &key, &commit.op, &commit.history)?;
+                if commit.op.member() == member {
+                    return Ok(true);
+                }
+                seen = commit.epoch;
+            }
+            if seen == before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// A key package is asked for once: until a commit with it is accepted, it
     /// has not been used.
-    fn make(&self, core: &str, op: &Op, package: &mut Option<Vec<u8>>) -> Result<Commit, Error> {
+    fn make(
+        &self,
+        core: &str,
+        at: u64,
+        op: &Op,
+        package: &mut Option<Vec<u8>>,
+    ) -> Result<Commit, Error> {
         match op {
-            Op::Remove(member) => self.keys.remove_member(core, member),
+            Op::Remove(member) => self.keys.remove_member(core, at, member),
             Op::Add(member) => {
                 if package.is_none() {
                     *package = self.server.key_package(core, member)?;
                 }
                 let package = package.as_ref().ok_or(Error::NoKeyPackage)?;
-                self.keys.add_member(core, member, package)
+                self.keys.add_member(core, at, member, package)
             }
         }
     }

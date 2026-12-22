@@ -6,8 +6,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
+
+/// How long another program may have hold of a file before that is an error.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 pub(crate) struct Dir(PathBuf);
 
@@ -21,21 +24,27 @@ impl Dir {
         let dir = Dir(path.to_owned());
         let lock = dir.0.join("lock");
         if !lock.exists() {
-            fs::create_dir_all(path)?;
-            owner_only(path)?;
-            create(&lock)?;
+            on_file("make", &lock, || {
+                fs::create_dir_all(path)?;
+                owner_only(path)?;
+                create(&lock)
+            })?;
         }
         Ok(dir)
     }
 
     pub fn lock(&self) -> io::Result<Lock> {
-        let file = OpenOptions::new().write(true).open(self.0.join("lock"))?;
-        file.lock()?;
-        Ok(Lock(file))
+        let path = self.0.join("lock");
+        on_file("lock", &path, || {
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.lock()?;
+            Ok(Lock(file))
+        })
     }
 
     pub fn read(&self, name: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        match fs::read(self.0.join(name)) {
+        let path = self.0.join(name);
+        match on_file("read", &path, || fs::read(&path)) {
             Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -45,8 +54,9 @@ impl Dir {
     /// How long ago a file was written, or nothing if it is not there or was
     /// written in the future.
     pub fn age(&self, name: &str) -> io::Result<Option<Duration>> {
-        match fs::metadata(self.0.join(name)) {
-            Ok(file) => Ok(SystemTime::now().duration_since(file.modified()?).ok()),
+        let path = self.0.join(name);
+        match on_file("read", &path, || fs::metadata(&path)?.modified()) {
+            Ok(written) => Ok(SystemTime::now().duration_since(written).ok()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
@@ -55,20 +65,22 @@ impl Dir {
     /// Replaces a file. After a crash or a power cut it is the old one or the
     /// new one, whole.
     pub fn write(&self, _: &Lock, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let partial = self.0.join("partial");
-        let mut file = create(&partial)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(partial, self.0.join(name))?;
+        let (partial, path) = (self.0.join("partial"), self.0.join(name));
+        on_file("write", &partial, || {
+            let mut file = create(&partial)?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })?;
+        on_file("replace", &path, || fs::rename(&partial, &path))?;
         // On Unix the new name is on disk only once the directory is.
         #[cfg(unix)]
-        File::open(&self.0)?.sync_all()?;
+        on_file("save", &self.0, || File::open(&self.0)?.sync_all())?;
         Ok(())
     }
 
     pub fn remove(&self, _: &Lock, name: &str) -> io::Result<()> {
-        match fs::remove_file(self.0.join(name)) {
+        let path = self.0.join(name);
+        match on_file("remove", &path, || fs::remove_file(&path)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
@@ -77,7 +89,7 @@ impl Dir {
     /// Removes the files whose name starts with `prefix` and that were last
     /// written longer than `age` ago.
     pub fn remove_older(&self, lock: &Lock, prefix: &str, age: Duration) -> io::Result<()> {
-        for entry in fs::read_dir(&self.0)? {
+        for entry in on_file("read", &self.0, || fs::read_dir(&self.0))? {
             let name = entry?.file_name();
             let Some(name) = name.to_str().filter(|name| name.starts_with(prefix)) else {
                 continue;
@@ -87,6 +99,29 @@ impl Dir {
             }
         }
         Ok(())
+    }
+}
+
+/// Does something to a file that can be done again, and says what and to which
+/// file if it fails.
+///
+/// Windows refuses it for as long as another program has hold of the file in
+/// certain ways, as a virus scanner or an indexer has of one that was just
+/// written. They are soon done, so it is tried again.
+fn on_file<T>(what: &str, path: &Path, step: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        let error = match step() {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+        let held = cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32));
+        if !held || start.elapsed() > PATIENCE {
+            let text = format!("cannot {what} {}: {error}", path.display());
+            return Err(io::Error::new(error.kind(), text));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -235,6 +270,49 @@ mod tests {
         dir.remove_older(&lock, "a-", day * 2).unwrap();
         let left = ["a-old", "a-new", "b-old"].map(|name| dir.read(name).unwrap().is_some());
         assert_eq!(left, [false, true, true]);
+    }
+
+    #[test]
+    fn an_error_says_what_failed_and_on_which_file() {
+        let (_temp, path) = dir();
+        let dir = Dir::open(&path).unwrap();
+        let lock = dir.lock().unwrap();
+        fs::create_dir(path.join("x")).unwrap();
+        for (error, what) in [
+            (dir.read("x").map(|_| ()), "cannot read"),
+            (dir.write(&lock, "x", b""), "cannot replace"),
+            (dir.remove(&lock, "x"), "cannot remove"),
+        ] {
+            let error = error.unwrap_err().to_string();
+            assert!(error.starts_with(what) && error.contains("x: "), "{error}");
+        }
+    }
+
+    /// As a virus scanner does with a file it reads, or an indexer.
+    #[cfg(windows)]
+    #[test]
+    fn another_program_may_have_a_file_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, path) = dir();
+        let dir = Dir::open(&path).unwrap();
+        let lock = dir.lock().unwrap();
+        // Nobody else may open the file, or delete it, or put another there.
+        let hold = || {
+            let mut alone = OpenOptions::new();
+            let file = alone.read(true).share_mode(0).open(path.join("x"));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(file.unwrap());
+            });
+        };
+        dir.write(&lock, "x", b"1").unwrap();
+        hold();
+        dir.write(&lock, "x", b"2").unwrap();
+        hold();
+        assert_eq!(**dir.read("x").unwrap().unwrap(), *b"2");
+        hold();
+        dir.remove(&lock, "x").unwrap();
+        assert!(dir.read("x").unwrap().is_none());
     }
 
     #[cfg(unix)]

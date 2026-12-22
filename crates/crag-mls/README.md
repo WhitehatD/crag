@@ -51,7 +51,11 @@ if someone added this device, applies the commits it has not seen in their
 order, and finishes a change of its own that a crash or a lost connection left
 undone. `change` does that and then adds or removes someone. If another
 member's commit gets there first, it applies that one and makes its own again
-on top.
+on top, unless someone changed the same member the other way in the meantime.
+
+Several processes of a device, a daemon and a hook say, can do all this at once
+on one directory. What one of them applies counts for the others: they ask the
+server what it was before they make a change again.
 
 ## Wiring it in
 
@@ -156,11 +160,12 @@ When something goes wrong:
 | `NotAMember`, from `epoch` after a `sync` | Nobody has added this device yet. |
 | `Removed` | Keep the old keys to read with, or `forget` the core. |
 | `NoKeyPackage` | The device to add has not called `sync` for this core yet. |
-| `Overtaken` | Someone else added or removed the same member after this change was asked for. Look, and ask again if it is still wanted. |
-| `Server` | The change may be made or not. The next `sync` finds out and finishes it, unless the server refused it. |
+| `Overtaken` | Someone added or removed the same member after this change was asked for. Or the device cannot know, because it was removed and added again since, or the server does not say what was done. Look, and ask again if it is still wanted. |
+| `Server` | The change may be made or not. The next `sync` finds out, and finishes it if its commit was saved and the server has not refused it. If it is still not made after that, ask again. |
+| `Storage` | The text says what failed, and on which file. The change may be made or not, as after `Server`: it can be in the server's log already, and the next `sync` finds out. |
 | `Refused`, `Credential` | A change the team does not allow. If it is in the server's log already, no device goes past it: see the last row. |
 | `OutOfStep` | The device's directory was lost or put back from a backup, or the server's database was. `forget` the core on the device; then someone whose device is still in step removes it and adds it again. It has the whole history back. |
-| `Invalid`, from `sync` | This device cannot apply a commit. If the others can, someone removes it and adds it again. |
+| `Invalid` or `History`, from `sync` | This device cannot apply a commit. If the others can, someone removes it and adds it again. |
 | No device can apply a commit | Its author's program is broken or hostile, and the server cannot see that. The core's owner has it dropped with `server::rewind`, and the author's rights end in the same transaction. Whoever did apply it gets `OutOfStep`. |
 
 ## Threat model
@@ -169,8 +174,8 @@ What it protects against:
 
 - **The server, or whoever takes it over.** It sees core names, the members'
   names and public keys, who adds and removes whom, epochs, sizes and times. It
-  cannot read a core key, add a member, change a message or pass one core's
-  welcome off as another's.
+  cannot read a core key, add a member, change a message, pass one core's
+  welcome off as another's or say that a change did something else than it did.
 - **A member who was removed.** The next key comes from a secret that is
   encrypted to everyone but them. The server takes no commit of theirs, gives
   them none after the one that removed them and no sign that there are any, and
@@ -307,9 +312,13 @@ the number of changes: 160 KB after 100, 16 MB after 1,000.
 The directory holds one file for each core and one for each key package. That of
 a key package goes after a year, and that of a one-time package as soon as it is
 used. Only the user it was made by can open the directory (mode 0700; on
-Windows, an access list with that one entry). It must not be shared between
-machines or restored from a backup. Two devices in one place in the group, or
-one that went back in time, cannot follow it; add the device again instead.
+Windows, an access list with that one entry). On Windows another program, a
+virus scanner or an indexer, can have hold of a file for a moment; a call waits
+up to a second for it.
+
+The directory must not be shared between machines or restored from a backup. Two
+devices in one place in the group, or one that went back in time, cannot follow
+it; add the device again instead.
 
 A key package lasts a year. A device that is off when a member is added, and
 stays off until that member's key package has run out, cannot apply the
@@ -324,8 +333,9 @@ that happens.
 
 - Devices and the server together, with JSON between them and a database on
   disk: `tests/delivery.rs`. Two commits at once, four members and three
-  processes of one device all at once, commits that arrive backwards, twice or
-  not at all, lost requests and answers, key packages that are used up or months
+  processes of one device all at once, a member removed while a process that is
+  adding them waits for the server, commits that arrive backwards, twice or not
+  at all, lost requests and answers, key packages that are used up or months
   old, a removed member who goes on sending, a server that lost its last commits
   or lies about what one does.
 - The keys alone, in both cipher suites: `tests/members.rs`.

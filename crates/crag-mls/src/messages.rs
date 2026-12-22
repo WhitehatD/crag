@@ -38,7 +38,8 @@ pub struct Commit {
     #[serde(with = "bytes::option")]
     pub welcome: Option<Vec<u8>>,
     /// For every member and the one added: the keys of all earlier epochs,
-    /// sealed under this one's. 28 bytes, and 32 for each earlier epoch.
+    /// sealed under this one's. 28 bytes, and 32 for each earlier epoch. They
+    /// open only next to the `op` they were sealed with.
     #[serde(with = "bytes")]
     pub history: Vec<u8>,
     /// 32 bytes derived from the epoch's key, by which a device sees that the
