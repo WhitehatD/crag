@@ -38,7 +38,7 @@
 
 mod encoder;
 pub mod lists;
-mod maths;
+pub mod maths;
 mod note;
 mod rank;
 pub mod sentences;

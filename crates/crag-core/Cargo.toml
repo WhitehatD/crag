@@ -17,22 +17,11 @@ publish = false
 [dependencies]
 crag-find = { path = "../crag-find" }
 anyhow.workspace = true
-thiserror.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
-ureq.workspace = true
-url.workspace = true
 zstd.workspace = true
 time.workspace = true
 getrandom = "0.3"
 ring = "0.17"
-fastembed = { workspace = true, optional = true }
-ort = { workspace = true, optional = true }
-
-[features]
-default = ["embed"]
-# What was said is found by meaning as well as by words, through a local
-# embedding model. Without it, by words alone. Notes are found the same either way.
-embed = ["dep:fastembed", "dep:ort"]

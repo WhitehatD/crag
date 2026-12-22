@@ -9,6 +9,7 @@
 //! evidence too.
 
 use super::{insert, Observation, Seen};
+use crate::index::seen::{newest, Which};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -38,102 +39,107 @@ pub fn transcript(
     let file = std::fs::File::open(path)?;
     let mut out = Imported::default();
     let mut calls: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
-    let tx = conn.unchecked_transaction()?;
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        let Ok(o) = serde_json::from_str::<Value>(&line) else {
-            out.unreadable += 1;
-            continue;
-        };
-        let (Some(at), Some(cwd)) = (o["timestamp"].as_str(), o["cwd"].as_str()) else {
-            continue;
-        };
-        let session = o["sessionId"].as_str().map(str::to_string);
-        let content = &o["message"]["content"];
-        // Every user turn is kept, with who the transcript says wrote it: a
-        // harness's own turn is recorded as that harness's, never dropped or
-        // judged by its words.
-        for (_, prompt, said_by) in super::author::line_turns(&o, record) {
-            let obs = Observation {
-                said_by,
-                folder: cwd.into(),
-                project: None,
-                harness: Some("claude-code".into()),
-                session_id: session.clone(),
-                seen: Seen::Message,
-                tool: None,
-                subject: None,
-                text: prompt,
+    crate::store::together(conn, |conn| {
+        for line in std::io::BufReader::new(file).lines() {
+            let Ok(line) = line else { continue };
+            let Ok(o) = serde_json::from_str::<Value>(&line) else {
+                out.unreadable += 1;
+                continue;
             };
-            out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
-        }
-        match (o["type"].as_str(), content) {
-            (Some("assistant"), Value::Array(blocks)) => {
-                for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                    let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
-                        continue;
-                    };
-                    calls.insert(
-                        id.to_string(),
-                        (name.to_string(), session.clone(), b["input"].clone()),
-                    );
-                }
+            let (Some(at), Some(cwd)) = (o["timestamp"].as_str(), o["cwd"].as_str()) else {
+                continue;
+            };
+            let session = o["sessionId"].as_str().map(str::to_string);
+            let content = &o["message"]["content"];
+            // Every user turn is kept, with who the transcript says wrote it: a
+            // harness's own turn is recorded as that harness's, never dropped or
+            // judged by its words.
+            for (_, prompt, said_by) in super::author::line_turns(&o, record) {
+                let obs = Observation {
+                    said_by,
+                    folder: cwd.into(),
+                    project: None,
+                    harness: Some("claude-code".into()),
+                    session_id: session.clone(),
+                    seen: Seen::Message,
+                    tool: None,
+                    subject: None,
+                    text: prompt,
+                };
+                out.observations += usize::from(insert(conn, &obs, at)?.is_some());
             }
-            (Some("user"), Value::Array(blocks)) => {
-                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
-                    let Some((tool, session, input)) =
-                        b["tool_use_id"].as_str().and_then(|id| calls.remove(id))
-                    else {
-                        continue;
-                    };
-                    if tool.starts_with("mcp__crag__") {
-                        continue;
+            match (o["type"].as_str(), content) {
+                (Some("assistant"), Value::Array(blocks)) => {
+                    for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
+                        let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+                            continue;
+                        };
+                        calls.insert(
+                            id.to_string(),
+                            (name.to_string(), session.clone(), b["input"].clone()),
+                        );
                     }
-                    let subject = ["file_path", "command", "path", "pattern", "url", "query"]
-                        .iter()
-                        .find_map(|k| input[*k].as_str())
-                        .map(str::to_string);
-                    let text = match tool.as_str() {
-                        // What an edit or a write put in the file is what it says.
-                        "Edit" | "MultiEdit" => {
-                            input["new_string"].as_str().unwrap_or("").to_string()
-                        }
-                        "Write" => input["content"].as_str().unwrap_or("").to_string(),
-                        _ => result_text(&b["content"]),
-                    };
-                    let text = if tool == "Read" {
-                        strip_line_numbers(&text)
-                    } else {
-                        text
-                    };
-                    let obs = Observation {
-                        folder: cwd.into(),
-                        project: None,
-                        harness: Some("claude-code".into()),
-                        session_id: session,
-                        seen: Seen::Tool,
-                        said_by: None,
-                        tool: Some(tool),
-                        subject,
-                        text,
-                    };
-                    out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
                 }
+                (Some("user"), Value::Array(blocks)) => {
+                    for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                        let Some((tool, session, input)) =
+                            b["tool_use_id"].as_str().and_then(|id| calls.remove(id))
+                        else {
+                            continue;
+                        };
+                        if tool.starts_with("mcp__crag__") {
+                            continue;
+                        }
+                        let subject = ["file_path", "command", "path", "pattern", "url", "query"]
+                            .iter()
+                            .find_map(|k| input[*k].as_str())
+                            .map(str::to_string);
+                        let text = match tool.as_str() {
+                            // What an edit or a write put in the file is what it says.
+                            "Edit" | "MultiEdit" => {
+                                input["new_string"].as_str().unwrap_or("").to_string()
+                            }
+                            "Write" => input["content"].as_str().unwrap_or("").to_string(),
+                            _ => result_text(&b["content"]),
+                        };
+                        let text = if tool == "Read" {
+                            strip_line_numbers(&text)
+                        } else {
+                            text
+                        };
+                        let obs = Observation {
+                            folder: cwd.into(),
+                            project: None,
+                            harness: Some("claude-code".into()),
+                            session_id: session,
+                            seen: Seen::Tool,
+                            said_by: None,
+                            tool: Some(tool),
+                            subject,
+                            text,
+                        };
+                        out.observations += usize::from(insert(conn, &obs, at)?.is_some());
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    tx.commit()?;
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// Whether the stream already holds anything from `session`.
 pub fn imported_before(conn: &Connection, session: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM observations WHERE session_id = ?1)",
-        [session],
-        |r| r.get(0),
-    )?)
+    let mut any = false;
+    let which = Which {
+        session: Some(session),
+        ..Default::default()
+    };
+    newest(conn, &which, |_| {
+        any = true;
+        Ok(false)
+    })?;
+    Ok(any)
 }
 
 fn result_text(v: &Value) -> String {

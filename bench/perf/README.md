@@ -29,7 +29,7 @@ say nothing about real hardware; whether it runs, what it answers and what it sa
 | Option | |
 |---|---|
 | `--only speed,weight,offline,tokens,quality` | some of the parts |
-| `--sets own,silence,seen,public` | some of the parts of quality. `public` (LoCoMo, the changing facts, the strangers) needs nobody's ledger and runs on any machine; the others are asked of the owner's, and stay on it |
+| `--sets own,silence,seen,public,past` | some of the parts of quality. `public` (LoCoMo, the changing facts, the strangers) and `past` (LoCoMo's conversations, only said) need nobody's ledger and run on any machine; the others are asked of the owner's, and stay on it |
 | `--quick` | a look in about ten minutes; too few questions and runs to judge a change by |
 | `--work DIR` | where copies and private text are kept, outside any repository; default the system's temp |
 | `--models DIR`, `--no-models` | the model files the binary uses (default `~/.crag/models`), or that it uses none |
@@ -79,6 +79,7 @@ average). Read the total as a ceiling, and its change as the result.
 | `own-tool` | the agent's own first search after that prompt | the same note | the same |
 | `locomo` | questions of [LoCoMo](https://github.com/snap-research/locomo), five conversations saved as 1,270 dated facts through `crag mcp` | the facts drawn from the turns the benchmark gives as evidence | Work on code. Facts are one sentence, notes are longer. It is public and leans to no crag |
 | `seen` | eight words out of the middle of an old prompt or tool result | the moment they were seen, in the recall reply | Questions put in other words |
+| `past`, `past-tool` | LoCoMo again: its conversations are lived through the hooks, one speaker prompting and the other replying, and no note is saved. Then its questions are asked, of a new session's prompt and of the recall tool, twenty at a time on a ledger that has not heard the others | a line with at least half the words (of four letters or more) of a turn the benchmark gives as evidence | Whether the quote is the right half. Turns are short; a real reply is longer, and is cut into pieces |
 | `current` | twenty facts saved three times with a new value | the newest first, and no older one beside it | Anything subtler than one subject |
 | `offtopic`, `smalltalk` | fifty prompts no project's memory can help with | nothing | How often crag is beside the point on a prompt it could have helped with |
 | `stranger` | questions about people whose conversations were never saved | no note | the same |
@@ -162,7 +163,8 @@ With the daemon held to 64 MB and ten agents at once, 11 to 16% of the hooks fai
 seen live (`the daemon did not answer within 5 s`); in every other state 2 of 2,800 did. One recall
 reads 121 MB. A median session costs 31,600 tokens: prompts 18,600, recall replies 11,100 (2,594 each),
 what every session pays 1,441, save replies 364, tool calls 101. The other guarded scores: `own-tool`
-51.0%, `seen` 92.0%, `current` 70.0%, `offtopic` 0%, `stranger` 2.5%.
+51.0%, `seen` 92.0%, `current` 70.0%, `offtopic` 0%, `stranger` 2.5%; and, in a Linux sandbox of 4 vCPU, `past`
+29.4%, `past-tool` 17.8%.
 
 ## What stays private
 

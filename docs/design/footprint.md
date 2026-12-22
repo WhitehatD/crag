@@ -99,7 +99,8 @@ that holds the evidence?
 
 Holding the evidence means at least half the words of the evidence turn. Today's row leaves out one
 more filter the hook applies, so it is if anything too kind to today. The passages' ranking was fitted
-on other LoCoMo conversations; the shipped one may not be (see above), and step 3 measures it again.
+on other LoCoMo conversations; the shipped one may not be (see above). Built, and ranked by the shipped
+weights, it finds as much: see "What step 3 settled".
 
 So the feature stays, needs no model, costs less, and loses the one similarity cutoff crag still had.
 
@@ -148,8 +149,8 @@ moved out of older tables.
 | `note_changed` | numbers of notes added, changed or deleted, written by triggers on `insights` |
 | `note_project` | the number each project goes by in a part |
 | `seen_block` | rows of `observations`, packed 128 KB at a time |
-| `seen_part`, `seen_list` | the word index of those rows, and the learned terms of what was said |
-| `seen_new`, `seen_folder` | what was said and is not in a part yet, with its terms; the number each folder goes by |
+| `seen_part`, `seen_list` | the word index of those rows; and, in parts of their own, passages of what was said with their learned terms |
+| `seen_new`, `seen_folder` | passages that are not in a part yet, with their terms and how far they have been read; the number each folder goes by, with its project and harness |
 | `session_now` | one row a session: files touched, last reply, searches, notes already shown |
 | `attic` | rows of tables only the retired engine read, packed whole |
 
@@ -384,6 +385,55 @@ memory, takes 0.6 ms (p95 1.0).
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
 
+## What step 3 settled
+
+Built: what was seen and said is packed and searched by the new index, and ONNX Runtime, fastembed, hf-hub,
+the model and the feature `embed` are gone from the dependency tree.
+
+**A passage is what is found of what was said**, as before: turns of one session joined up to 600
+characters, a longer one cut. Each turn alone, given back with its neighbours, was tried on the same
+759 questions and finds less (the evidence in the first 10 for 82.7% against 87.6%, offline). Its text is
+read from the rows, so no copy of it is kept.
+
+**Quality.** "Joined" is this step with steps 2 and 7 merged for the purpose; crag 1.0.8 with its model
+is asked in the same kind of sandbox (Linux, 4 vCPU). `past` and `past-tool` are the new guarded sets of
+the scoreboard: LoCoMo's conversations lived through the hooks, no note saved, 759 questions.
+
+| | n | Today | Joined | 95% interval | |
+|---|---|---|---|---|---|
+| `past`: the prompt's quote holds the evidence | 759 | 29.4% | 39.5% | +5.8 to +14.2 | better |
+| `past-tool`: the recall reply holds it | 759 | 17.8% | 54.3% | +32.8 to +40.2 | better |
+| the evidence is in the first 10 passages | 759 | 86.8% | 87.9% | | |
+| `seen`, the owner's ledger, all of it packed (Windows) | 150 | 92.0% | 96.0% | 0.0 to +8.0 | no worse |
+
+Asked over HTTP, without the hook's own filter, today's quotes hold the evidence 31.4% of the time, as in the
+table further up, and the new one 41.2%. The quote begins where a line or a sentence does when two stretches have as
+much of the question: 41% against 35% for a window that begins anywhere (offline).
+
+`seen` needs the reply to say when else the very same was seen (`also`), which step 7 prints. Without
+that it is 88.7%: an identical copy stands in the place of 14 of the 150.
+
+A recall gives rows and passages by turns, a row first. On `past-tool` that is worth 4 points over
+rows alone.
+
+**Size**, on the owner's ledger of 488 MB (tables with their indexes, MB):
+
+| | Before | After |
+|---|---|---|
+| `observations` | 132 | 0.9 |
+| its full-text index, `passages` and theirs | 118 | 0 |
+| `note_sentences`, `source_embeddings` | 97 | 0 |
+| `seen_block`: 108.6 MB of text packed | | 33.9 |
+| `seen_list`, `seen_part` | | 32.6 |
+
+38,892 rows of 38,892 were the same after, read by a second decoder written in Python. They were also the
+same on a synthetic ledger, and on another whose `crag tidy` was killed 60 times before it was let finish.
+
+**Cost**, on a synthetic ledger of 38,892 rows and 14,528 passages (Linux, 4 vCPU): 16 ms of processor a
+passage, packing included; peak memory 14.7 MB. Through today's daemon a recall takes 22 ms (p95 53) and
+recording a turn 1.6, and the daemon holds 10 MB of memory of its own. With the model it held 1,500 on Windows.
+
+
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
@@ -429,14 +479,14 @@ than the arm of a command of theirs.
 | notes about a question | `crag_core::recall(conn, &Ask, most)` | 2, built |
 | the encoder to read notes | `crag_core::index::read_some(conn, &encoder, most, hands)` | 2, built |
 | what changed indexed, in the same transaction | `crag_core::index::settle(conn)` | 2, built |
-| what was seen, what was said | `index::seen::search`, `index::seen::said` | 3 |
-| the encoder to read what was said; rows packed | `index::seen::read_some`, `index::seen::fold(conn, waiting)` | 3 |
-| every row seen, packed or not | `index::seen::each(conn, after, f)` | 3; built while nothing is packed |
+| what was seen, what was said | `index::seen::search`, `index::seen::said` | 3, built |
+| the encoder to read what was said; how much it has yet to read; rows packed | `index::seen::read_some`, `unread_count`, `fold(conn, waiting)` | 3, built |
+| every row seen, packed or not | `index::seen::each(conn, after, f)` | 3, built |
 | bytes packed | `store::pack::{pack, unpack}` | 3, built |
 | the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
 | a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4 |
 | a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4 |
-| the past beside a recall's notes | `calls::past::find(conn, &Ask, meaning)` | 3; built on today's index |
+| the past beside a recall's notes | `calls::past::find(conn, &Ask)` | 3, built |
 | a moment read or recorded | `calls::moments::{first_prompt, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
 | the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
 | a session's row | `crag_core::session::{read, before, write}` | 5, built |
@@ -462,8 +512,7 @@ than the arm of a command of theirs.
    `similarity` no more.
 4. **What is shown is decided in `say` alone:** how many notes, how long, which are passed over, and which
    count as shown. A hook hands over everything that was found.
-5. **`calls` never prints words for an agent**, and never knows of HTTP or of a model. Step 4 passes `None`
-   for `past::Meaning`, and step 3 removes the parameter.
+5. **`calls` never prints words for an agent**, and never knows of HTTP or of a model.
 6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
    `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
    its own tables, in place: no ledger outside a temp folder has them.
