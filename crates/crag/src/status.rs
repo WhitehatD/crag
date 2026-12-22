@@ -145,17 +145,22 @@ fn agents(
     rows: &[crag_core::harness::Sighting],
     home: &Path,
 ) {
-    let mut header = false;
-    for h in crate::harness::Harness::ALL {
-        if !h.is_present(home) || !connected(h, home) {
-            continue;
-        }
-        if !header {
-            out.push_str(
-                "\nagents    what each agent's own settings say, and when crag last ran in it\n",
-            );
-            header = true;
-        }
+    use crate::harness::Harness;
+    let here: Vec<Harness> = Harness::ALL
+        .into_iter()
+        .filter(|h| h.is_present(home))
+        .collect();
+    let (with, without): (Vec<Harness>, Vec<Harness>) =
+        here.into_iter().partition(|h| connected(*h, home));
+    if !with.is_empty() {
+        out.push_str(&format!(
+            "\nagents    crag is connected to {} of the {} tools it works in. What each agent's own\n\
+             \x20         settings say, and when crag last ran in it\n",
+            Harness::products(&with).len(),
+            Harness::products(&Harness::ALL).len(),
+        ));
+    }
+    for h in with {
         let folders = recent_folders(conn, h.name());
         let last = rows
             .iter()
@@ -177,8 +182,25 @@ fn agents(
             })
             .unwrap_or_default();
         out.push_str(&format!("  {:<14} {ran}{saved}\n", h.name()));
+        // Which programs those are: crag's names for the two of one maker are
+        // older than what it calls them now.
+        let old = h.legacy();
+        let mut which = Vec::new();
+        match h {
+            Harness::Cursor if crate::gates::has_the_app(home) => which.push(h.title()),
+            Harness::Cursor if old.is_none() => which.push(
+                "no program that reads ~/.cursor was found. crag is in there for when one is back."
+                    .into(),
+            ),
+            Harness::GrokBuild if old.is_none() => which.push(h.title()),
+            _ => {}
+        }
+        which.extend(old.iter().flat_map(legacy_lines));
+        for line in which {
+            out.push_str(&format!("  {:<14}     {line}\n", ""));
+        }
         let mut found = crate::gates::check(h.name(), home, &folders);
-        if h == crate::harness::Harness::OpenCode && last.is_none() {
+        if h == Harness::OpenCode && last.is_none() {
             let version = crate::gates::opencode_version();
             plugin_never_ran(&mut found, version, !saved.is_empty());
         }
@@ -191,6 +213,31 @@ fn agents(
             ));
         }
     }
+    if !without.is_empty() {
+        let names: Vec<String> = without
+            .iter()
+            .map(|h| format!("{} ({})", h.title(), h.name()))
+            .collect();
+        out.push_str(&format!(
+            "\nnot connected to {}\n          `crag init` connects every agent it finds, `crag init --agent <name>` one\n",
+            names.join(", ")
+        ));
+    }
+}
+
+/// What a person is told of a program its maker calls legacy, which is here.
+pub(crate) fn legacy_lines(old: &crate::harness::Legacy) -> [String; 2] {
+    let next = crate::harness::Harness::GrokBuild.dialect().display;
+    [
+        format!(
+            "{} ({}) is here. Its maker calls it legacy. crag works in it.",
+            old.name, old.command
+        ),
+        format!(
+            "Once {next} has replaced it (`{}`), run `crag init` again.",
+            old.update
+        ),
+    ]
 }
 
 /// Why OpenCode has not run crag's plugin yet, when that can be told: its
@@ -326,7 +373,7 @@ pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
 }
 
 /// Whether crag is in `h`'s configuration: its hooks, or its server alone.
-fn connected(h: crate::harness::Harness, home: &Path) -> bool {
+pub(crate) fn connected(h: crate::harness::Harness, home: &Path) -> bool {
     let holds = |path: std::path::PathBuf, what: &str| {
         std::fs::read_to_string(path).is_ok_and(|t| t.contains("crag") && t.contains(what))
     };

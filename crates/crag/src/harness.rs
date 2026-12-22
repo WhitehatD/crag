@@ -31,7 +31,7 @@
 //!   a SIGHTING: a tally per harness and moment of how often it fired and
 //!   how often crag understood the payload.
 
-use crate::edit::{Doc, Toml};
+use crate::edit::{Doc, Toml, Whose};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -109,6 +109,59 @@ pub struct Moved {
     pub to: &'static str,
 }
 
+/// A tool as its maker sells it and a person counts it. Most are one program.
+/// One whose programs keep their settings in different places is a [`Harness`]
+/// for each, and still one tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Product {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub short: &'static str,
+    /// The name it had before, while people still know it by that.
+    pub formerly: Option<&'static str>,
+}
+
+/// One program of a [`Product`] that has several.
+#[derive(Debug, Clone, Copy)]
+pub struct Family {
+    pub product: Product,
+    /// The name this program had before, while people still know it by that.
+    pub formerly: Option<&'static str>,
+    /// The program its maker calls legacy, and still ships, that reads the
+    /// same files and so is connected with this one.
+    pub legacy: Legacy,
+    /// What the real path of today's command line holds, which goes by the
+    /// names of the two it replaces as well.
+    pub not_at: &'static [&'static str],
+    /// What a sister program leaves in [`Dialect::marker_dir`]: with nothing
+    /// else there but what crag wrote, this one is not installed.
+    pub not_by: &'static [&'static str],
+}
+
+/// A program its maker calls legacy.
+#[derive(Debug, Clone, Copy)]
+pub struct Legacy {
+    pub name: &'static str,
+    /// What starts it.
+    pub command: &'static str,
+    /// What the real path of that holds, any of these: other programs have
+    /// the name too.
+    pub at: &'static [&'static str],
+    /// What its maker says to run to get the program that replaces it.
+    pub update: &'static str,
+}
+
+/// Cursor until 30 November 2026 (grok.com/news/cursor-is-now-grok-build):
+/// "Cursor becomes the Grok Build desktop app", and the terminal program that
+/// had the name before "becomes its companion terminal product". The app
+/// still keeps its settings in ~/.cursor, the terminal program in ~/.grok.
+const GROK_BUILD: Product = Product {
+    id: "grok-build",
+    name: "Grok Build",
+    short: "Grok Build",
+    formerly: Some("Cursor"),
+};
+
 /// Everything that differs between one harness and another, in one record.
 ///
 /// Paths are HOME-RELATIVE and forward-slash so the declaration reads the same
@@ -117,11 +170,13 @@ pub struct Moved {
 pub struct Dialect {
     /// crag's own name for it, used in `--harness` and in the ledger.
     pub name: &'static str,
-    /// The product's own name, as people know it: what the site and `crag
-    /// agents` show.
+    /// What its maker calls it today: what the site and `crag agents` show.
     pub display: &'static str,
     /// A short form for tight spaces (a tab on a phone).
     pub short: &'static str,
+    /// What there is to say of a program whose product has several. `None`
+    /// where the program is the product.
+    pub family: Option<Family>,
     /// The directory, or file, whose existence means this product is
     /// installed here.
     pub marker_dir: &'static str,
@@ -157,6 +212,8 @@ pub struct Dialect {
     /// Claude Code chose, not something the format implies.
     pub mcp_key: &'static [&'static str],
     pub shape: Shape,
+    /// What else a [`Shape::Flat`] hook entry holds, as `(key, JSON)`.
+    pub entry_holds: &'static [(&'static str, &'static str)],
     /// What this harness calls each of crag's two moments, in [`Event::ALL`]
     /// order. `None` where a harness has no equivalent: an absence crag
     /// records rather than papers over.
@@ -600,6 +657,7 @@ impl Harness {
                 name: "claude-code",
                 display: "Claude Code",
                 short: "Claude",
+                family: None,
                 marker_dir: ".claude",
                 programs: &["claude"],
                 moved_by: &[
@@ -630,6 +688,7 @@ impl Harness {
                 mcp_tool_prefixes: &[CRAG_TOOL_PREFIX],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 event_keys: [
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
@@ -680,6 +739,7 @@ impl Harness {
                 name: "codex",
                 display: "Codex",
                 short: "Codex",
+                family: None,
                 marker_dir: ".codex",
                 programs: &["codex"],
                 moved_by: &[Moved {
@@ -704,6 +764,7 @@ impl Harness {
                 mcp_tool_prefixes: &[CRAG_TOOL_PREFIX],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 // Both names are Claude Code's, checked against OpenAI's hook
                 // docs (learn.chatgpt.com/docs/hooks, read 2026-10-01).
                 // Its per-turn `Stop` carries `last_assistant_message`
@@ -764,10 +825,28 @@ impl Harness {
             },
             Harness::Cursor => Dialect {
                 name: "cursor",
-                display: "Cursor",
-                short: "Cursor",
+                display: "Grok Build desktop app",
+                short: "Grok Build app",
+                family: Some(Family {
+                    product: GROK_BUILD,
+                    formerly: Some("Cursor"),
+                    legacy: Legacy {
+                        name: "Cursor CLI",
+                        command: "cursor-agent",
+                        at: &["cursor"],
+                        update: "cursor-agent update --channel grok",
+                    },
+                    // The installer of Grok Build's command line gives it the
+                    // name `cursor-agent` too where nothing has that
+                    // (x.ai/cli/unified/install.sh).
+                    not_at: &["agent-host"],
+                    // That command line makes it in its first session (2.0.25).
+                    not_by: &["sandbox-policies"],
+                }),
                 marker_dir: ".cursor",
-                programs: &["cursor-agent"],
+                // The app's command, under both its names, and the old command
+                // line.
+                programs: &["cursor", "grok-build", "cursor-agent"],
                 moved_by: &[],
                 config: ".cursor/hooks.json",
                 // `mcpServers.<name>` = `{command, args, env}`, user level
@@ -784,6 +863,11 @@ impl Harness {
                 mcp_tool_prefixes: &["MCP:"],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Flat,
+                // Grok Build's command line reads this file as well, and says
+                // at every start how many entries it refused: each without a
+                // `hooks` list. An empty one is a group with nothing to run,
+                // and the app does not look at it (2.0.25, 1.0.116, 3.35.11).
+                entry_holds: &[("hooks", "[]")],
                 event_keys: [
                     Some("beforeSubmitPrompt"),
                     // Every tool call, MCP's included, and the one event whose
@@ -819,14 +903,11 @@ impl Harness {
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
                 cwd_at: &["cwd", "workspace_roots"],
-                // `afterFileEdit` names it at the top; the documentation does
-                // not name the arguments of the file tools in `postToolUse`.
-                touched_at: &[
-                    "file_path",
-                    "tool_input.file_path",
-                    "tool_input.path",
-                    "tool_input.target_file",
-                ],
+                // `afterFileEdit` names it at the top, and `postToolUse` in
+                // what `Read` and `Write` were given (read in the code of
+                // 3.35.11 and 2026.12.15, and captured from Grok Build 2.0.25
+                // sending what Cursor sends).
+                touched_at: &["file_path", "tool_input.file_path"],
                 prompt_at: &["prompt"],
                 reply_at: &["text"],
                 reply_again: None,
@@ -856,11 +937,30 @@ impl Harness {
             // Claude Code's and the payload says which product sent it.
             Harness::GrokBuild => Dialect {
                 name: "grok-build",
-                display: "Grok Build",
-                short: "Grok",
+                display: "Grok Build CLI",
+                short: "Grok Build CLI",
+                family: Some(Family {
+                    product: GROK_BUILD,
+                    formerly: None,
+                    legacy: Legacy {
+                        name: "Grok CLI 1.x",
+                        command: "grok",
+                        at: &[".grok/", "@xai-official/"],
+                        update: "grok update --channel unified",
+                    },
+                    not_at: &["agent-host"],
+                    not_by: &[],
+                }),
                 marker_dir: ".grok",
                 programs: &[],
-                moved_by: &[],
+                // "Home for config, auth, sessions, skills, plugins, and
+                // logs" (docs.grok.com/build/settings/reference, read
+                // 2026-12-22).
+                moved_by: &[Moved {
+                    var: "GROK_HOME",
+                    from: ".grok",
+                    to: "",
+                }],
                 config: ".grok/hooks/crag.json",
                 // `[mcp_servers.<name>]`; the first definition of a name
                 // wins, and config.toml is read before ~/.claude.json.
@@ -876,6 +976,7 @@ impl Harness {
                 mcp_tool_prefixes: &["crag__", CRAG_TOOL_PREFIX],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 event_keys: [
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
@@ -942,6 +1043,7 @@ impl Harness {
                 name: "copilot",
                 display: "GitHub Copilot",
                 short: "Copilot",
+                family: None,
                 marker_dir: ".copilot",
                 programs: &[],
                 moved_by: &[Moved {
@@ -961,6 +1063,7 @@ impl Harness {
                 mcp_tool_prefixes: &["crag-"],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Flat,
+                entry_holds: &[],
                 event_keys: [Some("userPromptSubmitted"), Some("postToolUse"), None, None],
                 reply_at_prompt: Reply::AdditionalContext,
                 reply_after_tool: Reply::AdditionalContext,
@@ -1014,6 +1117,7 @@ impl Harness {
                 name: "gemini-cli",
                 display: "Gemini CLI",
                 short: "Gemini",
+                family: None,
                 // The settings file, not the directory: ~/.gemini also holds
                 // Antigravity's files on a machine that never ran Gemini CLI.
                 marker_dir: ".gemini/settings.json",
@@ -1031,6 +1135,7 @@ impl Harness {
                 mcp_tool_prefixes: &["mcp_crag_"],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 event_keys: [
                     Some("BeforeAgent"),
                     Some("AfterTool"),
@@ -1092,6 +1197,7 @@ impl Harness {
                 name: "kiro",
                 display: "Kiro",
                 short: "Kiro",
+                family: None,
                 marker_dir: ".kiro",
                 programs: &[],
                 moved_by: &[Moved {
@@ -1111,6 +1217,7 @@ impl Harness {
                 mcp_tool_prefixes: &["mcp_crag_"],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Kiro,
+                entry_holds: &[],
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
@@ -1160,6 +1267,7 @@ impl Harness {
                 name: "devin",
                 display: "Devin (Windsurf)",
                 short: "Devin",
+                family: None,
                 marker_dir: "{config}/devin",
                 programs: &[],
                 moved_by: &[Moved {
@@ -1178,6 +1286,7 @@ impl Harness {
                 mcp_tool_prefixes: &[CRAG_TOOL_PREFIX],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 event_keys: [
                     Some("UserPromptSubmit"),
                     Some("PostToolUse"),
@@ -1232,6 +1341,7 @@ impl Harness {
                 name: "qwen-code",
                 display: "Qwen Code",
                 short: "Qwen",
+                family: None,
                 marker_dir: ".qwen",
                 programs: &["qwen"],
                 moved_by: &[Moved {
@@ -1250,6 +1360,7 @@ impl Harness {
                 mcp_tool_prefixes: &[CRAG_TOOL_PREFIX],
                 patch_tools: &[APPLY_PATCH],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 // `Stop` carries `last_assistant_message` and the common
                 // `transcript_path` (packages/core/src/hooks/types.ts,
                 // StopInput): a turn's end is where its prompt's author is
@@ -1309,6 +1420,7 @@ impl Harness {
                 name: "factory-droid",
                 display: "Factory Droid",
                 short: "Droid",
+                family: None,
                 marker_dir: ".factory",
                 programs: &["droid"],
                 moved_by: &[],
@@ -1326,6 +1438,7 @@ impl Harness {
                 // is `input`.
                 patch_tools: &[APPLY_PATCH, "ApplyPatch"],
                 shape: Shape::Matcher,
+                entry_holds: &[],
                 event_keys: [Some("UserPromptSubmit"), Some("PostToolUse"), None, None],
                 reply_at_prompt: Reply::Text,
                 reply_after_tool: Reply::HookSpecificOutput,
@@ -1382,6 +1495,7 @@ impl Harness {
                 name: "opencode",
                 display: "OpenCode",
                 short: "OpenCode",
+                family: None,
                 marker_dir: ".config/opencode",
                 programs: &["opencode"],
                 moved_by: &[Moved {
@@ -1405,6 +1519,7 @@ impl Harness {
                 // patch as `patchText`.
                 patch_tools: &[APPLY_PATCH, "patch"],
                 shape: Shape::Plugin(include_str!("opencode/crag.js")),
+                entry_holds: &[],
                 // The 1.x plugin hooks each moment maps to; 2.x's are the
                 // session `prompt` and `context` hooks, the tool
                 // `execute.before` and `execute.after` hooks and the
@@ -1542,14 +1657,106 @@ impl Harness {
 
     /// Whether this harness is present, judged by what it leaves on disk
     /// rather than by asking: its marker, unless all there is of it is what
-    /// crag wrote for another harness (Devin's hooks are in ~/.claude), or
-    /// its program.
+    /// crag wrote for another harness (Devin's hooks are in ~/.claude) or
+    /// what a sister program left there, or its program.
     pub fn is_present(self, home: &Path) -> bool {
         let d = self.dialect();
         let marker = self.placed(home, d.marker_dir);
         let known = || crate::edit::connected(home).iter().any(|a| a == d.name);
-        (marker.exists() && (!crate::edit::all_ours(home, &marker) || known()))
-            || d.programs.iter().any(|p| program(p).is_some())
+        let left = d.family.map_or(&[][..], |f| f.not_by);
+        let here = match crate::edit::whose(home, &marker, left, &|p| self.holds_only_crag(home, p))
+        {
+            Whose::Nobodys | Whose::Another => false,
+            Whose::Crags => known(),
+            Whose::Theirs => true,
+        };
+        here || d.programs.iter().any(|p| self.own_program(p).is_some())
+    }
+
+    /// Where a program of this harness's is, when one goes by `name` on the
+    /// PATH: not a sister program that answers to the name as well.
+    pub fn own_program(self, name: &str) -> Option<PathBuf> {
+        let not_at = self.dialect().family.map_or(&[][..], |f| f.not_at);
+        // On Windows the names are copies of it, in one folder.
+        let copied = |p: &Path| {
+            not_at
+                .iter()
+                .any(|n| p.with_file_name(format!("{n}.exe")).is_file())
+        };
+        programs(name)
+            .into_iter()
+            .find(|p| !leads_to(p, not_at) && !copied(p))
+    }
+
+    /// The program its maker calls legacy, when it is here.
+    pub fn legacy(self) -> Option<Legacy> {
+        let old = self.dialect().family?.legacy;
+        let here = self.own_program(old.command)?;
+        leads_to(&here, old.at).then_some(old)
+    }
+
+    /// Whether the hook or MCP file at `path` has nothing in it but what crag
+    /// wrote, for a file crag made before it kept a journal.
+    fn holds_only_crag(self, home: &Path, path: &Path) -> bool {
+        let d = self.dialect();
+        let Ok(mut doc) = Doc::open(path) else {
+            return false;
+        };
+        if path == self.config_path(home) && matches!(d.shape, Shape::Matcher | Shape::Flat) {
+            let events = events_in(&mut doc.value, path, false).ok().flatten();
+            for list in events.into_iter().flat_map(|e| e.values_mut()) {
+                if let Some(list) = list.as_array_mut() {
+                    take_hooks(list);
+                }
+            }
+        } else if self.mcp_config_path(home).as_deref() == Some(path) {
+            let [outer, leaf] = d.mcp_key else {
+                return false;
+            };
+            let servers = doc.value.get_mut(outer).and_then(Value::as_object_mut);
+            servers.and_then(|s| s.shift_remove(*leaf));
+        } else {
+            return false;
+        }
+        fn nothing(v: &Value) -> bool {
+            match v {
+                Value::Object(o) => o.iter().all(|(k, v)| k == "version" || nothing(v)),
+                Value::Array(a) => a.iter().all(nothing),
+                _ => false,
+            }
+        }
+        doc.existed() && nothing(&doc.value)
+    }
+
+    /// The tool this is, or is one of the programs of.
+    pub fn product(self) -> Product {
+        let d = self.dialect();
+        d.family.map_or(
+            Product {
+                id: d.name,
+                name: d.display,
+                short: d.short,
+                formerly: None,
+            },
+            |f| f.product,
+        )
+    }
+
+    /// Its name, and the one people may still know it by.
+    pub fn title(self) -> String {
+        let d = self.dialect();
+        with_former(d.display, d.family.and_then(|f| f.formerly))
+    }
+
+    /// The tools `programs` are, each once.
+    pub fn products(programs: &[Harness]) -> Vec<Product> {
+        let mut out: Vec<Product> = Vec::new();
+        for p in programs.iter().map(|h| h.product()) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Another harness that runs crag's hooks from the same file as this one
@@ -1564,6 +1771,22 @@ impl Harness {
                 && h.config_path(home) == mine
         })
     }
+}
+
+/// A name with the one it had before behind it.
+pub fn with_former(name: &str, formerly: Option<&str>) -> String {
+    match formerly {
+        Some(was) => format!("{name} (formerly {was})"),
+        None => name.to_string(),
+    }
+}
+
+/// Whether the file `program` leads to, through every link, has one of
+/// `parts` in its path.
+fn leads_to(program: &Path, parts: &[&str]) -> bool {
+    let real = program.canonicalize();
+    let real = crag_core::paths::slash(real.as_deref().unwrap_or(program));
+    parts.iter().any(|part| real.contains(part))
 }
 
 /// Droid's own hook file, which takes the place of its settings' hooks.
@@ -1596,7 +1819,7 @@ pub fn moving_variables() -> Vec<&'static str> {
 }
 
 /// Read this shell's variables: the folders agents keep their configuration
-/// in, and the PATH, with the folder installers use that may not be on it.
+/// in, and the PATH, with the folders installers use that may not be on it.
 pub fn look_around(home: &Path) {
     let folders = moving_variables()
         .into_iter()
@@ -1608,7 +1831,7 @@ pub fn look_around(home: &Path) {
     let mut programs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    programs.push(home.join(".local").join("bin"));
+    programs.extend([".local", ".grok"].map(|dir| home.join(dir).join("bin")));
     AROUND.set(Around { folders, programs });
 }
 
@@ -1633,8 +1856,23 @@ pub fn named_folder(var: &str) -> Option<PathBuf> {
     })
 }
 
+/// Run `f` as if the PATH were `dirs`.
+#[cfg(test)]
+pub fn with_path<T>(dirs: Vec<PathBuf>, f: impl FnOnce() -> T) -> T {
+    let was = AROUND.with_borrow_mut(|a| std::mem::replace(&mut a.programs, dirs));
+    let out = f();
+    AROUND.with_borrow_mut(|a| a.programs = was);
+    out
+}
+
 /// Where the program `name` is, when it is on the PATH.
 pub fn program(name: &str) -> Option<PathBuf> {
+    programs(name).into_iter().next()
+}
+
+/// Every place on the PATH that has a program `name`, first the one a shell
+/// would run.
+fn programs(name: &str) -> Vec<PathBuf> {
     let names: Vec<String> = if cfg!(windows) {
         ["exe", "cmd", "ps1"].map(|x| format!("{name}.{x}")).into()
     } else {
@@ -1644,7 +1882,8 @@ pub fn program(name: &str) -> Option<PathBuf> {
         a.programs
             .iter()
             .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
-            .find(|p| p.is_file())
+            .filter(|p| p.is_file())
+            .collect()
     })
 }
 
@@ -1653,14 +1892,27 @@ pub fn program(name: &str) -> Option<PathBuf> {
 /// prints it, the repository keeps it as `agents.json` (a test fails when the
 /// two differ), and the site, the setup prompt and the docs are built from that
 /// file. Adding an agent is adding a `Dialect`; every surface follows.
+///
+/// `products` are the tools a person counts, `agents` the programs crag
+/// connects to: what says how many counts the first, what says what crag does
+/// lists the second.
 pub fn catalog() -> Value {
+    // Without the keys that have nothing to say.
+    fn given(mut v: Value) -> Value {
+        if let Some(o) = v.as_object_mut() {
+            o.retain(|_, v| !v.is_null());
+        }
+        v
+    }
     let agents: Vec<Value> = Harness::ALL
         .into_iter()
         .map(|h| {
             let d = h.dialect();
-            json!({
+            given(json!({
                 "id": d.name,
+                "product": h.product().id,
                 "name": d.display,
+                "formerly": d.family.and_then(|f| f.formerly),
                 "short": d.short,
                 // Notes put in front of the agent with each prompt.
                 "notes_with_prompt": d.prompt_context && d.event_keys[0].is_some(),
@@ -1671,10 +1923,58 @@ pub fn catalog() -> Value {
                 // What it saw and did is recorded for every agent with hooks.
                 "records_session": d.event_keys.iter().any(Option::is_some),
                 "instructions": crate::instructions::path_for(h, Path::new("~")).is_some(),
-            })
+                // An older program that is connected with it.
+                "legacy": d.family.map(|f| json!({
+                    "name": f.legacy.name,
+                    "command": f.legacy.command,
+                })),
+            }))
         })
         .collect();
-    json!({ "version": env!("CARGO_PKG_VERSION"), "agents": agents })
+    let products: Vec<Value> = Harness::products(&Harness::ALL)
+        .into_iter()
+        .map(|p| {
+            let programs = Harness::ALL.into_iter().filter(|h| h.product() == p);
+            given(json!({
+                "id": p.id,
+                "name": p.name,
+                "formerly": p.formerly,
+                "short": p.short,
+                "agents": programs.map(Harness::name).collect::<Vec<_>>(),
+            }))
+        })
+        .collect();
+    json!({ "version": env!("CARGO_PKG_VERSION"), "products": products, "agents": agents })
+}
+
+/// How many tools crag works in, why some are more than one row of `crag
+/// agents`, and the older programs that are served without a row.
+pub fn counted() -> String {
+    let products = Harness::products(&Harness::ALL);
+    let mut out = format!("crag works in {} tools.", products.len());
+    for p in products {
+        let programs = Harness::ALL.into_iter().filter(|h| h.product() == p);
+        let rows: Vec<&str> = programs.map(Harness::name).collect();
+        if rows.len() > 1 {
+            out.push_str(&format!(
+                " {} is one of them and has {} rows,\n{}, because its programs keep their settings in different places.",
+                with_former(p.name, p.formerly),
+                rows.len(),
+                rows.join(" and ")
+            ));
+        }
+    }
+    for h in Harness::ALL {
+        if let Some(old) = h.dialect().family.map(|f| f.legacy) {
+            out.push_str(&format!(
+                "\n{} ({}), which its maker calls legacy, is connected as {}.",
+                old.name,
+                old.command,
+                h.name()
+            ));
+        }
+    }
+    out
 }
 
 /// Join a forward-slash, home-relative declaration onto a real directory.
@@ -1914,7 +2214,10 @@ pub fn normalize_with(
         Some(own) => format!("{CRAG_TOOL_PREFIX}{own}"),
         None => t,
     });
-    let cwd = first(v, d.cwd_at).map(PathBuf::from);
+    // Cursor's `cwd` is the folder a command names, and empty where it names
+    // none.
+    let cwds = d.cwd_at.iter().filter_map(|f| at(v, f));
+    let cwd = cwds.into_iter().find(|c| !c.is_empty()).map(PathBuf::from);
     // `apply_patch` names its files inside the patch text rather than in a
     // field, so the text is read for them: every file of a multi-file patch,
     // joined onto the payload's cwd when written relative.
@@ -2310,12 +2613,21 @@ fn command_path(exe: &str) -> String {
 
 /// Every entry one moment installs: under its own key, and for the post-tool
 /// moment under the harness's failure key too, with the same command.
-fn entries_for(harness: Harness, exe: &str, event: Event) -> Vec<(String, Value)> {
-    event
+fn entries_for(harness: Harness, home: &Path, exe: &str, event: Event) -> Vec<(String, Value)> {
+    let mut entries: Vec<(String, Value)> = event
         .keys_for(harness)
         .into_iter()
         .filter_map(|key| entry_under(harness, exe, event, key))
-        .collect()
+        .collect();
+    // Told to run the entries of this file, Grok Build's command line refuses
+    // the ones it passes over otherwise, and runs a plain one of crag's once
+    // with its own.
+    if harness == Harness::Cursor && crate::gates::grok_runs_cursors(home) {
+        for (_, e) in &mut entries {
+            e.as_object_mut().and_then(|e| e.shift_remove("hooks"));
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -2368,10 +2680,13 @@ fn entry_under(harness: Harness, exe: &str, event: Event, key: &str) -> Option<(
             json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }),
         ),
         // Flat: the event maps straight to a list of entries.
-        Shape::Flat => (
-            key.to_string(),
-            json!({ "command": command, "timeout": timeout }),
-        ),
+        Shape::Flat => {
+            let mut e = json!({ "command": command, "timeout": timeout });
+            for (k, v) in d.entry_holds {
+                e[*k] = serde_json::from_str(v).ok()?;
+            }
+            (key.to_string(), e)
+        }
         // A plugin spawns the binary itself, with no shell between: the
         // arguments as a list, and the seconds it waits for them.
         Shape::Plugin(_) => {
@@ -2504,7 +2819,10 @@ pub struct Installed {
 fn take_hooks(list: &mut Vec<Value>) -> usize {
     let mut taken = 0;
     list.retain_mut(|e| {
-        if let Some(hooks) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+        // An entry with a command of its own is a hook, whatever else it holds.
+        let group = e.get("command").is_none();
+        let hooks = e.get_mut("hooks").and_then(Value::as_array_mut);
+        if let Some(hooks) = hooks.filter(|_| group) {
             let had = hooks.len();
             hooks.retain(|h| !is_crag_entry(h));
             taken += had - hooks.len();
@@ -2615,7 +2933,7 @@ pub fn install(harness: Harness, home: &Path, exe: &str) -> Result<Installed> {
 
     let mut installed = Vec::new();
     for event in Event::ALL {
-        for (key, entry) in entries_for(harness, exe, event) {
+        for (key, entry) in entries_for(harness, home, exe, event) {
             let list = events.entry(key).or_insert_with(|| json!([]));
             let Some(list) = list.as_array_mut() else {
                 continue;
@@ -2656,7 +2974,7 @@ fn install_owned(harness: Harness, home: &Path, exe: &str) -> Result<Installed> 
     let mut hooks = Vec::new();
     let mut events = Vec::new();
     for event in Event::ALL {
-        let entries = entries_for(harness, exe, event);
+        let entries = entries_for(harness, home, exe, event);
         if !entries.is_empty() {
             events.push(event);
         }
@@ -2949,7 +3267,7 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     let d = harness.dialect();
     let mut hooks = serde_json::Map::new();
     for event in Event::ALL {
-        for (key, entry) in entries_for(harness, exe, event) {
+        for (key, entry) in entries_for(harness, home, exe, event) {
             hooks.insert(key, json!([entry]));
         }
     }
@@ -2964,7 +3282,7 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     if d.shape == Shape::Kiro {
         let list: Vec<Value> = Event::ALL
             .into_iter()
-            .flat_map(|e| entries_for(harness, exe, e))
+            .flat_map(|e| entries_for(harness, home, exe, e))
             .map(|(_, e)| e)
             .collect();
         root = json!({ "version": "v1", "hooks": list });
@@ -3201,10 +3519,101 @@ mod catalog_tests {
         )
         .expect("agents.json is JSON");
         assert_eq!(
-            published["agents"],
-            super::catalog()["agents"],
+            (&published["products"], &published["agents"]),
+            (&super::catalog()["products"], &super::catalog()["agents"]),
             "agents.json is stale: run `cargo run -p crag -- agents --json > agents.json`"
         );
+    }
+
+    fn repository(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(path.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    }
+
+    #[test]
+    fn a_product_is_counted_once_and_each_of_its_programs_is_listed() {
+        let c = super::catalog();
+        let list = |name: &str| c[name].as_array().unwrap().clone();
+        let mut listed = Vec::new();
+        for p in list("products") {
+            for a in p["agents"].as_array().unwrap() {
+                let agent = list("agents").into_iter().find(|x| x["id"] == *a).unwrap();
+                assert_eq!(agent["product"], p["id"]);
+                listed.push(agent["id"].clone());
+            }
+        }
+        assert_eq!(listed.len(), list("agents").len(), "each in one product");
+        // Cursor was renamed Grok Build: one tool, whose two programs keep the
+        // names crag gave them, which ledgers and settings hold.
+        let is = |id: &str| list("products").into_iter().find(|p| p["id"] == id);
+        let grok = is("grok-build").unwrap();
+        assert_eq!(grok["agents"], serde_json::json!(["cursor", "grok-build"]));
+        assert_eq!(grok["formerly"], "Cursor");
+        assert!(is("cursor").is_none());
+    }
+
+    /// What the docs say of how many tools and agents there are, which, and
+    /// what each gets, is what `catalog` says.
+    #[test]
+    fn the_docs_say_what_the_catalog_says() {
+        use super::Harness;
+        const NUMBERS: [&str; 7] = [
+            "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+        ];
+        let tools = Harness::products(&Harness::ALL);
+        let changelog = repository("CHANGELOG.md");
+        let unreleased = changelog.split("\n## [").nth(1).unwrap_or_default();
+        let readme = repository("README.md");
+        let mut counted = 0;
+        for (file, text, names_them) in [
+            ("README.md", readme.clone(), true),
+            ("npm/README.md", repository("npm/README.md"), true),
+            ("npm/package.json", repository("npm/package.json"), true),
+            ("CHANGELOG.md", unreleased.to_string(), false),
+            (
+                "tests/install/README.md",
+                repository("tests/install/README.md"),
+                false,
+            ),
+        ] {
+            let words: Vec<String> = text
+                .split_whitespace()
+                .map(|w| {
+                    w.trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase()
+                })
+                .collect();
+            for pair in words.windows(2) {
+                let Some(n) = NUMBERS.iter().position(|n| *n == pair[0]) else {
+                    continue;
+                };
+                let want = match pair[1].as_str() {
+                    "tools" => tools.len(),
+                    "agents" | "programs" => Harness::ALL.len(),
+                    _ => continue,
+                };
+                assert_eq!(n + 9, want, "{file}: {} {}", pair[0], pair[1]);
+                counted += 1;
+            }
+            for t in tools.iter().filter(|_| names_them) {
+                assert!(
+                    text.contains(t.name) || text.contains(t.short),
+                    "{file} does not name {}",
+                    t.name
+                );
+            }
+        }
+        assert!(counted > 0, "no file says how many tools there are");
+        for h in Harness::ALL {
+            let d = h.dialect();
+            let row = readme
+                .lines()
+                .find(|l| l.starts_with(&format!("| {}", h.title())))
+                .unwrap_or_else(|| panic!("README.md has no row for {}", h.title()));
+            let ticks: Vec<bool> = row.split('|').skip(2).map(|c| c.contains('✓')).collect();
+            let gets = [d.prompt_context, d.tool_context, d.mcp_config.is_some()];
+            assert_eq!(ticks[..3], gets, "{row}");
+        }
     }
 }
 
@@ -4515,10 +4924,9 @@ inherit = "core"
         )
         .unwrap();
         assert_eq!(v["version"], 1);
-        // Flat: command directly on the entry, no matcher group.
+        // Flat: command directly on the entry, no matcher group around it.
         let entry = &v["hooks"]["beforeSubmitPrompt"][0];
         assert_eq!(entry["command"], "/bin/crag hook prompt");
-        assert!(entry.get("hooks").is_none());
         // And its own name for the post-tool moment.
         assert!(v["hooks"]["afterFileEdit"].is_array());
         let _ = std::fs::remove_dir_all(&home);

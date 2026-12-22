@@ -190,6 +190,13 @@ fn an_agent_told_to_keep_its_configuration_elsewhere_gets_crag_there() {
             "steering/crag.md",
         ),
         (
+            Harness::GrokBuild,
+            "GROK_HOME",
+            "hooks/crag.json",
+            "config.toml",
+            "AGENTS.md",
+        ),
+        (
             Harness::OpenCode,
             "XDG_CONFIG_HOME",
             "opencode/plugins/crag.js",
@@ -255,6 +262,150 @@ fn what_crag_wrote_for_devin_is_not_claude_code_being_there() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// ── Grok Build: the desktop app, once Cursor, and the CLI ──────
+
+/// A program `name` at `at` under `home`, and a folder for the PATH that has
+/// a link to it, or it itself where links need rights.
+fn program_at(home: &Path, name: &str, at: &str) -> PathBuf {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let real = home.join(at).join(format!("{name}{ext}"));
+    write(&real, "");
+    #[cfg(unix)]
+    {
+        let bin = home.join(format!("bin-{}", at.replace('/', "-")));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&real, bin.join(name)).unwrap();
+        bin
+    }
+    #[cfg(not(unix))]
+    {
+        real.parent().unwrap().to_path_buf()
+    }
+}
+
+#[test]
+fn what_groks_command_line_leaves_is_not_cursor_being_there() {
+    let home = home("grok-alone");
+    let cursor = |dirs: &[&PathBuf]| {
+        let dirs = dirs.iter().map(|d| d.to_path_buf()).collect();
+        harness::with_path(dirs, || Harness::Cursor.is_present(&home))
+    };
+    // What its installer and its first session leave (2.0.25).
+    write(home.join(".grok/config.toml"), "");
+    std::fs::create_dir_all(home.join(".cursor/sandbox-policies")).unwrap();
+    let groks = program_at(&home, "cursor-agent", ".grok/downloads/agent-host-2.0.25");
+    assert!(!cursor(&[&groks]));
+    assert!(Harness::GrokBuild.is_present(&home));
+
+    // An older crag took that for Cursor, and kept no journal of what it
+    // wrote.
+    write(
+        home.join(".cursor/hooks.json"),
+        r#"{"version":1,"hooks":{"beforeSubmitPrompt":[{"command":"/x/crag hook prompt","timeout":8}]}}"#,
+    );
+    write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"crag":{"command":"/x/crag","args":["mcp"]}}}"#,
+    );
+    assert!(!cursor(&[&groks]));
+    // With one that kept it, too.
+    connect(Harness::Cursor, &home);
+    assert!(!cursor(&[&groks]));
+
+    // Any other thing there is the app's or the person's.
+    for theirs in ["argv.json", "cli-config.json", "rules/mine.mdc"] {
+        let path = home.join(".cursor").join(theirs);
+        write(&path, "{}");
+        assert!(cursor(&[&groks]), "{theirs}");
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir(home.join(".cursor/rules"));
+    }
+    let own = r#"{"mcpServers":{"mine":{"command":"x"}}}"#;
+    write(home.join(".cursor/mcp.json"), own);
+    assert!(cursor(&[&groks]), "a server of their own");
+    std::fs::remove_dir_all(home.join(".cursor")).unwrap();
+
+    // The app that was never started, and the old command line, wherever on
+    // the PATH the name comes first.
+    let app = program_at(&home, "cursor", "app/bin");
+    assert!(cursor(&[&app]));
+    let old = program_at(&home, "cursor-agent", "cursor-agent/versions/2026.12.15");
+    assert!(cursor(&[&groks, &old]));
+    assert!(!cursor(&[&groks]));
+    // An empty folder is one that somebody made for it.
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    assert!(cursor(&[]));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_program_its_maker_calls_legacy_is_told_from_the_one_that_replaced_it() {
+    let home = home("legacy");
+    let legacy = |h: Harness, dir: &PathBuf| {
+        harness::with_path(vec![dir.clone()], || h.legacy()).map(|old| old.name)
+    };
+    let old = program_at(&home, "cursor-agent", "cursor-agent/versions/2026.12.15");
+    let new = program_at(&home, "cursor-agent", ".grok/downloads/agent-host-2.0.25");
+    assert_eq!(legacy(Harness::Cursor, &old), Some("Cursor CLI"));
+    assert_eq!(legacy(Harness::Cursor, &new), None);
+    let old = program_at(&home, "grok", ".grok/downloads/linux");
+    let new = program_at(&home, "grok", ".grok/downloads/agent-host-2.0.25");
+    let another = program_at(&home, "grok", "node_modules/somebody/grok");
+    assert_eq!(legacy(Harness::GrokBuild, &old), Some("Grok CLI 1.x"));
+    assert_eq!(legacy(Harness::GrokBuild, &new), None);
+    assert_eq!(legacy(Harness::GrokBuild, &another), None);
+    // Copies of it, as its installer makes on Windows.
+    let copies = home.join(".grok/bin");
+    for name in ["grok", "grok.exe", "agent-host.exe"] {
+        write(copies.join(name), "");
+    }
+    assert_eq!(legacy(Harness::GrokBuild, &copies), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_command_that_names_no_folder_ran_where_the_app_is_open() {
+    // Captured from Grok Build 2.0.25, which sends what Cursor sends.
+    let got = tool(
+        Harness::Cursor,
+        json!({ "hook_event_name": "postToolUse", "workspace_roots": ["/w"], "cwd": "",
+            "tool_name": "Shell", "tool_input": { "command": "exit 3", "cwd": "" } }),
+    );
+    assert_eq!(got.cwd, Some(PathBuf::from("/w")));
+}
+
+#[test]
+fn crags_hooks_for_the_app_are_ones_the_command_line_passes_over() {
+    let home = home("passes-over");
+    let mine = r#"{"version":1,"hooks":{"stop":[{"command":"./mine.sh"}]}}"#;
+    write(home.join(".cursor/hooks.json"), mine);
+    let entries = |home: &Path| -> Vec<Value> {
+        let v = edit::parse(&read(home.join(".cursor/hooks.json"))).unwrap();
+        let lists = v["hooks"].as_object().unwrap().values();
+        lists.flat_map(|l| l.as_array().unwrap().clone()).collect()
+    };
+    let crags = |e: &&Value| e["command"].as_str().unwrap().contains("crag");
+    connect(Harness::Cursor, &home);
+    connect(Harness::Cursor, &home);
+    let all = entries(&home);
+    assert_eq!(all.iter().filter(crags).count(), 5, "{all:?}");
+    assert!(all.iter().filter(crags).all(|e| e["hooks"] == json!([])));
+    assert!(all.contains(&json!({ "command": "./mine.sh" })));
+    // Told to run this file's entries, it refuses that form and runs a plain
+    // one once beside crag's own.
+    write(
+        home.join(".grok/config.toml"),
+        "[features]\ncursor_hook_entries = true\n",
+    );
+    connect(Harness::Cursor, &home);
+    let all = entries(&home);
+    assert_eq!(all.iter().filter(crags).count(), 5, "{all:?}");
+    assert!(all.iter().all(|e| e.get("hooks").is_none()));
+    disconnect(Harness::Cursor, &home);
+    assert_eq!(read(home.join(".cursor/hooks.json")), mine);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ── Claude Code ────────────────────────────────────────────────
 
 #[test]
@@ -310,7 +461,7 @@ fn every_agents_save_is_known_as_crags_with_the_number_it_was_given() {
             Harness::Codex,
             json!({ "tool_name": "mcp__crag__save", "tool_input": note, "tool_response": { "content": blocks, "isError": false } }),
         ),
-        // Documentation only: `MCP:<tool_name>`, the result as JSON in a string.
+        // `MCP:<tool_name>`, the result as JSON in a string.
         (
             Harness::Cursor,
             json!({ "tool_name": "MCP:save", "tool_input": note, "tool_output": json!({ "content": blocks }).to_string() }),
@@ -386,7 +537,7 @@ fn every_agent_names_the_file_it_opened_and_the_one_it_edited() {
         ),
         (
             Harness::Cursor,
-            json!({ "tool_name": "Read", "tool_input": { "path": "/w/a.py" } }),
+            json!({ "tool_name": "Read", "tool_input": { "file_path": "/w/a.py" } }),
             json!({ "hook_event_name": "afterFileEdit", "file_path": "/w/a.py" }),
         ),
         (

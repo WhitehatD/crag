@@ -509,7 +509,7 @@ const ALLOWED: [Allowed; 5] = [
         entries: &["mcp__crag__*"],
         make: true,
     },
-    // Cursor's command line, once it is set up.
+    // Cursor's old command line, once it is set up.
     Allowed {
         agent: Harness::Cursor,
         file: CURSOR_CLI,
@@ -517,8 +517,8 @@ const ALLOWED: [Allowed; 5] = [
         entries: &["Mcp(crag:*)"],
         make: false,
     },
-    // Cursor's app keeps its list in its own settings, and this file, once it
-    // names a list, in place of it: added to, never started.
+    // The Grok Build desktop app keeps its list in its own settings, and this
+    // file, once it names a list, in place of it: added to, never started.
     Allowed {
         agent: Harness::Cursor,
         file: CURSOR_ALLOWLIST,
@@ -531,8 +531,8 @@ const ALLOWED: [Allowed; 5] = [
 const CURSOR_CLI: &str = ".cursor/cli-config.json";
 const CURSOR_ALLOWLIST: &str = ".cursor/permissions.json";
 
-/// Where `rel` is for `agent`. Cursor's command line keeps its own settings
-/// where two variables say, unlike the rest of what Cursor reads.
+/// Where `rel` is for `agent`. Cursor's old command line keeps its own
+/// settings where two variables say, unlike the rest of what is in ~/.cursor.
 fn settings_file(agent: Harness, home: &Path, rel: &str) -> PathBuf {
     use crate::harness::named_folder;
     if rel == CURSOR_CLI {
@@ -613,8 +613,8 @@ fn allow(home: &Path, a: &Allowed) -> anyhow::Result<bool> {
     let Some(map) = at.as_object_mut() else {
         return Ok(false);
     };
-    // A list Cursor's app does not find in its file is the one in its
-    // settings: starting one here would put that one out of use.
+    // A list the app does not find in its file is the one in its settings:
+    // starting one here would put that one out of use.
     if a.file == CURSOR_ALLOWLIST && !map.contains_key(*last) {
         return Ok(false);
     }
@@ -1144,7 +1144,7 @@ fn droid(home: &Path) -> Vec<Finding> {
 
 fn grok(home: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
-    let dir = home.join(".grok");
+    let dir = Harness::GrokBuild.placed(home, ".grok");
     if let Ok(list) = std::fs::read_to_string(dir.join("disabled-hooks")) {
         if list.lines().any(|l| l.trim().contains("crag")) {
             out.push(blocked(
@@ -1178,6 +1178,15 @@ fn grok(home: &Path) -> Vec<Finding> {
         out.push(ok("hooks on, MCP enabled"));
     }
     out
+}
+
+/// Whether the person told Grok Build's command line to run what is in
+/// ~/.cursor/hooks.json, which it does not by itself.
+pub fn grok_runs_cursors(home: &Path) -> bool {
+    let config = read_toml(&Harness::GrokBuild.placed(home, ".grok/config.toml"));
+    let features = config.get("features");
+    let on = features.and_then(|f| f.get("cursor_hook_entries"));
+    on.and_then(|on| on.as_bool()) == Some(true)
 }
 
 // ── Copilot CLI ────────────────────────────────────────────────
@@ -1252,7 +1261,17 @@ fn devin(home: &Path) -> Vec<Finding> {
     }
 }
 
-// ── Cursor ─────────────────────────────────────────────────────
+// ── Grok Build's desktop app, formerly Cursor ──────────────────
+
+/// Whether the desktop app is here, which shares its folder with the old
+/// command line: its command, or a file it makes when it is first started.
+pub fn has_the_app(home: &Path) -> bool {
+    let h = Harness::Cursor;
+    let command = ["cursor", "grok-build"]
+        .iter()
+        .any(|p| h.own_program(p).is_some());
+    command || h.placed(home, ".cursor/argv.json").exists()
+}
 
 fn cursor(home: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -1269,12 +1288,13 @@ fn cursor(home: &Path) -> Vec<Finding> {
             "crag's MCP server is disabled in ~/.cursor/mcp.json",
         ));
     } else {
-        // Cursor keeps whether a server is switched on, and what may run
-        // without asking, in its own app database, not in a file crag can
-        // read: the saves below are the proof.
-        out.push(ok(
-            "MCP registered; Cursor's app asks before each call until you allow crag there, its command line does not",
-        ));
+        // The app keeps whether a server is switched on, and what may run
+        // without asking, in its own database, not in a file crag can read:
+        // the saves below are the proof.
+        out.push(ok(match has_the_app(home) {
+            true => "MCP registered; the app asks before each call until you allow crag there",
+            false => "MCP registered",
+        }));
     }
     out
 }

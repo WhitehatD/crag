@@ -85,6 +85,6 @@ runs, `crates/crag/src/opencode/crag.js`), the installers, and the release
 pipeline (`.github/workflows/release.yml`).
 
 Out of scope: vulnerabilities in a harness itself (Claude Code, Codex,
-Cursor, ...), in GitHub Actions, or in the npm registry; and a note or file
+Grok Build, ...), in GitHub Actions, or in the npm registry; and a note or file
 that carries harmful text on purpose (crag stores and delivers what agents
 saw and saved; it does not judge it).

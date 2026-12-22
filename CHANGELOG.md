@@ -9,25 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `tests/install`: crag installed for each of the eleven agents on a clean
-  Linux machine and used as that agent uses it, with the agent's own program
-  where it runs without an account.
-- GitHub Copilot gets notes with your prompt, and Cursor when it opens or
-  changes a file. Grok Build gets crag's instructions, in `~/.grok/AGENTS.md`.
-- What Copilot, Gemini CLI, Grok Build, Qwen Code and Cursor print, answer and
-  fail at is recorded, as it is for the other agents.
-- crag's tools are allowed when `crag init` runs in Grok Build, Devin, Factory
-  Droid and Kiro too, each in its own way. In Factory Droid one call to crag
+- `tests/install`: crag installed for each agent on a clean Linux machine and
+  used as that agent uses it, with the agent's own program where it runs
+  without an account.
+- GitHub Copilot gets notes with your prompt, and the Grok Build desktop app
+  (formerly Cursor) when it opens or changes a file. Grok Build CLI gets crag's
+  instructions, in `~/.grok/AGENTS.md`.
+- What Copilot, Gemini CLI, both of Grok Build's programs and Qwen Code print,
+  answer and fail at is recorded, as it is for the other agents.
+- crag's tools are allowed when `crag init` runs in Grok Build CLI, Devin,
+  Factory Droid and Kiro too, each in its own way. In Factory Droid one call to crag
   ended a `droid exec` run below `--auto high` with an error.
 - An agent that keeps its configuration elsewhere is found there:
   `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `QWEN_HOME`, `KIRO_HOME`,
-  `XDG_CONFIG_HOME` and `CURSOR_CONFIG_DIR`. So is one that is installed and
-  was never started.
+  `GROK_HOME`, `XDG_CONFIG_HOME` and `CURSOR_CONFIG_DIR`. So is one that is
+  installed and was never started.
+- `crag status` names the agents that are here and that crag is not connected
+  to, and says when a program is one its maker calls legacy: the Cursor CLI
+  (`cursor-agent`) and Grok CLI 1.x. crag works in both.
+
+### Changed
+
+- Cursor is called Grok Build, its name since 30 November 2026. Its maker counts
+  it as one product with the CLI of that name, and so does crag: ten tools.
+  `agents.json` has them under `products`. Under `agents` it has the eleven
+  programs crag connects, each with its `product`.
+- The names crag has for the two stay, in `--agent`, in your notes and in
+  `agents.json`: `cursor` is the Grok Build desktop app, `grok-build` is Grok
+  Build CLI. `crag agents` shows these names beside the programs' own.
 
 ### Fixed
 
+- Where Grok Build CLI is installed and Cursor never was, crag no longer finds a
+  Cursor: the CLI's installer makes a `cursor-agent` command, and the CLI a
+  `~/.cursor` folder. `crag init` takes out what an earlier one wrote there.
+- Grok Build CLI no longer says "Hooks loaded with 5 errors" at every start. It
+  reads `~/.cursor/hooks.json` too and refused crag's hooks for the desktop app;
+  they are written so that it passes over them. Hooks of your own in that file
+  it still counts.
 - A note about a file comes when the file is opened, whichever agent saved it:
-  crag knows its own save and each agent's edit tools by the names all eleven
+  crag knows its own save and each agent's edit tools by the names they all
   use, and a note that lists the file comes before one whose session only
   changed it. Codex, which opens files through the shell, is read there.
 - A note about a file also comes when the file cannot be opened: Claude Code
@@ -49,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions are given once when Claude Code is installed too.
 - Qwen Code: crag's tools run in its default Auto mode without a classifier
   being asked about each call.
-- Cursor: a note saved in the desktop app goes to the project that is open.
+- Grok Build desktop app: a note saved in it goes to the project that is open,
+  and so does a command that names no folder.
 - OpenCode before 1.3.4 is told to update instead of being given a plugin that
   stops it. A note about a file a Code Mode script opens reaches the model.
 - `crag init` starts the daemon in containers whose `systemctl` does nothing,

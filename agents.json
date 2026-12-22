@@ -1,8 +1,93 @@
 {
   "version": "1.0.8",
+  "products": [
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "short": "Claude",
+      "agents": [
+        "claude-code"
+      ]
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "short": "Codex",
+      "agents": [
+        "codex"
+      ]
+    },
+    {
+      "id": "grok-build",
+      "name": "Grok Build",
+      "formerly": "Cursor",
+      "short": "Grok Build",
+      "agents": [
+        "cursor",
+        "grok-build"
+      ]
+    },
+    {
+      "id": "copilot",
+      "name": "GitHub Copilot",
+      "short": "Copilot",
+      "agents": [
+        "copilot"
+      ]
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "short": "Gemini",
+      "agents": [
+        "gemini-cli"
+      ]
+    },
+    {
+      "id": "kiro",
+      "name": "Kiro",
+      "short": "Kiro",
+      "agents": [
+        "kiro"
+      ]
+    },
+    {
+      "id": "devin",
+      "name": "Devin (Windsurf)",
+      "short": "Devin",
+      "agents": [
+        "devin"
+      ]
+    },
+    {
+      "id": "qwen-code",
+      "name": "Qwen Code",
+      "short": "Qwen",
+      "agents": [
+        "qwen-code"
+      ]
+    },
+    {
+      "id": "factory-droid",
+      "name": "Factory Droid",
+      "short": "Droid",
+      "agents": [
+        "factory-droid"
+      ]
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "short": "OpenCode",
+      "agents": [
+        "opencode"
+      ]
+    }
+  ],
   "agents": [
     {
       "id": "claude-code",
+      "product": "claude-code",
       "name": "Claude Code",
       "short": "Claude",
       "notes_with_prompt": true,
@@ -13,6 +98,7 @@
     },
     {
       "id": "codex",
+      "product": "codex",
       "name": "Codex",
       "short": "Codex",
       "notes_with_prompt": true,
@@ -23,26 +109,38 @@
     },
     {
       "id": "cursor",
-      "name": "Cursor",
-      "short": "Cursor",
+      "product": "grok-build",
+      "name": "Grok Build desktop app",
+      "formerly": "Cursor",
+      "short": "Grok Build app",
       "notes_with_prompt": false,
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": false,
+      "legacy": {
+        "name": "Cursor CLI",
+        "command": "cursor-agent"
+      }
     },
     {
       "id": "grok-build",
-      "name": "Grok Build",
-      "short": "Grok",
+      "product": "grok-build",
+      "name": "Grok Build CLI",
+      "short": "Grok Build CLI",
       "notes_with_prompt": false,
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "legacy": {
+        "name": "Grok CLI 1.x",
+        "command": "grok"
+      }
     },
     {
       "id": "copilot",
+      "product": "copilot",
       "name": "GitHub Copilot",
       "short": "Copilot",
       "notes_with_prompt": true,
@@ -53,6 +151,7 @@
     },
     {
       "id": "gemini-cli",
+      "product": "gemini-cli",
       "name": "Gemini CLI",
       "short": "Gemini",
       "notes_with_prompt": true,
@@ -63,6 +162,7 @@
     },
     {
       "id": "kiro",
+      "product": "kiro",
       "name": "Kiro",
       "short": "Kiro",
       "notes_with_prompt": true,
@@ -73,6 +173,7 @@
     },
     {
       "id": "devin",
+      "product": "devin",
       "name": "Devin (Windsurf)",
       "short": "Devin",
       "notes_with_prompt": true,
@@ -83,6 +184,7 @@
     },
     {
       "id": "qwen-code",
+      "product": "qwen-code",
       "name": "Qwen Code",
       "short": "Qwen",
       "notes_with_prompt": true,
@@ -93,6 +195,7 @@
     },
     {
       "id": "factory-droid",
+      "product": "factory-droid",
       "name": "Factory Droid",
       "short": "Droid",
       "notes_with_prompt": true,
@@ -103,6 +206,7 @@
     },
     {
       "id": "opencode",
+      "product": "opencode",
       "name": "OpenCode",
       "short": "OpenCode",
       "notes_with_prompt": true,

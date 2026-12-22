@@ -7,8 +7,8 @@
 <p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
 <p align="center">
-One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor,<br>
-Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.<br>
+One memory shared by every coding agent on your machine: Claude Code, Codex,<br>
+Grok Build (formerly Cursor), Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.<br>
 Open a new session, say "continue", and the agent already knows where you left off.
 </p>
 
@@ -46,7 +46,7 @@ background. Then just work. `crag uninstall` takes it out again, leaves your
 settings files as they were before it, and keeps your memory file.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
-`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
+`crag uninstall --agent codex,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
 crag sends anonymous usage counts: hook speed, errors, how many notes reached
@@ -64,7 +64,7 @@ update is out. Your notes stay on the machine.
   The first prompt of a new session gets where the last one stopped: your last
   words, what the agent was doing, and the notes that matter. No saving needed.
 - **Every agent shares it.** A note Claude Code saves is there for Codex,
-  Cursor and the rest, in every project, with the nearest project first.
+  Grok Build and the rest, in every project, with the nearest project first.
 - **It arrives before the agent asks.** crag runs in each agent's own hooks and
   puts what matters next to your prompt, and next to a file when the agent
   opens one that a note is about.
@@ -75,6 +75,10 @@ update is out. Your notes stay on the machine.
   local search by words and meaning. Remembering costs nothing per note.
 
 ## Works with
+
+Ten tools. Cursor is one of them under its new name, Grok Build, which it has
+had since 30 November 2026. The desktop app and the CLI of that name keep their
+settings in different places, so each has a row.
 
 | | Notes with your prompt | Notes when a file opens | Save and recall |
 |---|:---:|:---:|:---:|
@@ -87,12 +91,18 @@ update is out. Your notes stay on the machine.
 | Factory Droid | ✓ | ✓ | ✓ |
 | OpenCode (1.3.4 or newer, 2.x, desktop app) | ✓ | ✓ | ✓ |
 | GitHub Copilot | ✓ | ✓ | ✓ |
-| Grok Build | | ✓ | ✓ |
-| Cursor | | ✓ | ✓ |
+| Grok Build desktop app (formerly Cursor) | | ✓ | ✓ |
+| Grok Build CLI | | ✓ | ✓ |
 
-Cursor, Kiro and Devin run no session before you sign in, so our tests have not
-seen a model of theirs read a note: for those three the first two columns rest
-on their documentation. The other eight were run, against a scripted model.
+The Grok Build desktop app, Kiro and Devin run no session before you sign in, so
+our tests have not seen a model of theirs read a note: for those three the first
+two columns rest on their documentation. The others were run, against a scripted
+model.
+
+The maker of Grok Build still ships two older programs that it calls legacy: the
+Cursor CLI (`cursor-agent`), which runs no session before you sign in either, and
+Grok CLI 1.x. crag connects to both. When one of them has become the new CLI,
+run `crag init` again.
 
 ## Results
 

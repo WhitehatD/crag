@@ -214,22 +214,46 @@ fn forget(home: &Path, path: &Path) -> Result<()> {
     })
 }
 
-/// Whether everything in the folder `dir` is a file crag made: a folder that
-/// says nothing of whether its agent is installed.
-pub fn all_ours(home: &Path, dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+/// Whose what is in an agent's folder is: what the folder says of whether the
+/// agent is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// There is no such folder.
+    Nobodys,
+    /// Every file in it is one crag made.
+    Crags,
+    /// What another program leaves there, and nothing else but crag's.
+    Another,
+    /// The agent's, or the person's: also a folder with nothing in it.
+    Theirs,
+}
+
+/// Whose what is in `dir` is. `another` are the names of what another program
+/// leaves there, and `only_crag` says whether a file no journal knows has
+/// nothing in it but what crag wrote.
+pub fn whose(
+    home: &Path,
+    dir: &Path,
+    another: &[&str],
+    only_crag: &dyn Fn(&Path) -> bool,
+) -> Whose {
+    if !dir.exists() {
+        return Whose::Nobodys;
+    }
     let made = journal(home).files;
-    let ours = |p: &Path| made.get(&key(p)).is_some_and(|w| w.made);
-    let mut any = false;
-    for e in entries.flatten() {
-        any = true;
-        if !ours(&e.path()) {
-            return false;
+    let ours = |p: &Path| made.get(&key(p)).is_some_and(|w| w.made) || only_crag(p);
+    let mut whose = Whose::Theirs;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        if another.iter().any(|a| name == *a) {
+            whose = Whose::Another;
+        } else if !ours(&e.path()) {
+            return Whose::Theirs;
+        } else if whose != Whose::Another {
+            whose = Whose::Crags;
         }
     }
-    any
+    whose
 }
 
 /// The agents crag was connected to here.
@@ -1119,7 +1143,13 @@ mod tests {
             assert!(doc.save(&home).unwrap());
             assert!(!Doc::open(path).unwrap().save(&home).unwrap());
         }
-        assert!(all_ours(&home, &home.join("agent/hooks")));
+        let of = |dir: &str| whose(&home, &home.join(dir), &["cache"], &|_| false);
+        assert_eq!(of("agent/hooks"), Whose::Crags);
+        assert_eq!(of("nowhere"), Whose::Nobodys);
+        assert_eq!(of("agent"), Whose::Theirs, "a folder in it");
+        std::fs::create_dir(home.join("agent/hooks/cache")).unwrap();
+        assert_eq!(of("agent/hooks"), Whose::Another);
+        std::fs::remove_dir(home.join("agent/hooks/cache")).unwrap();
         for path in [&theirs, &ours] {
             let mut doc = Doc::open(path).unwrap();
             doc.value["servers"].as_object_mut().unwrap().remove("crag");

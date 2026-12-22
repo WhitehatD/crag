@@ -25,7 +25,7 @@ assignees: ''
 ## Environment
 
 - **crag version:** (run `crag --version`)
-- **Harness:** (Claude Code, Codex, Cursor, ...)
+- **Harness:** (Claude Code, Codex, Grok Build, ...)
 - **OS:** (e.g. macOS 14.2, Windows 11, Ubuntu 22.04)
 - **Shell:** (bash / zsh / fish / Git Bash / PowerShell)
 

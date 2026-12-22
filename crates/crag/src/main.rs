@@ -715,10 +715,20 @@ fn init(argv: &[String]) -> Result<()> {
         .then(gates::opencode_version)
         .flatten()
         .filter(|v| *v < gates::OPENCODE_SINCE);
-    let mut attached = 0usize;
+    let mut attached = Vec::new();
     for &h in &agents {
         if !here.contains(&h) {
-            println!("  {:<12} not present", h.name());
+            // One of a product's programs is not here, and the others may be.
+            let which = match h.dialect().family {
+                Some(_) => format!(": {}", h.title()),
+                None => String::new(),
+            };
+            println!("  {:<12} not present{which}", h.name());
+            // An earlier crag took a sister program's folder for this one's.
+            if h.dialect().family.is_some() && status::connected(h, &home) {
+                detach(&[h], &home);
+                edit::set_connected(&home, h.name(), false)?;
+            }
             continue;
         }
         let hooks = match old_opencode.filter(|_| h == harness::Harness::OpenCode) {
@@ -736,7 +746,7 @@ fn init(argv: &[String]) -> Result<()> {
         let connected = hooks.is_ok();
         match hooks {
             Ok(i) => {
-                attached += 1;
+                attached.push(h);
                 let events: Vec<&str> = i.events.iter().map(|e| e.as_str()).collect();
                 let replaced = if i.replaced > 0 {
                     format!(" (replaced {} stale)", i.replaced)
@@ -830,15 +840,18 @@ fn init(argv: &[String]) -> Result<()> {
         Err(e) => println!("usage       {e}"),
     }
 
-    if attached == 0 {
+    if attached.is_empty() {
         println!(
             "\nNo agent found under {}. crag is installed but nothing calls it yet.\n\
              Start your agent once, then run `crag init` again. `crag agents` lists the ones it knows.",
             home.display()
         );
     } else {
+        let tools = harness::Harness::products(&attached);
         println!(
-            "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
+            "\nReady. crag is connected to {}: {}.\nIt works from your next session on.",
+            crag_core::words::plural(tools.len(), "tool"),
+            tools.iter().map(|t| t.name).collect::<Vec<_>>().join(", ")
         );
         let mut asks = Vec::new();
         if present("claude-code") {
@@ -853,10 +866,11 @@ fn init(argv: &[String]) -> Result<()> {
         if present("devin") || present("factory-droid") {
             asks.push("  Devin and Factory Droid run hooks only in folders you trust: trust the folder when asked.");
         }
-        if present("cursor") {
-            asks.push(
-                "  Cursor's app asks before each of crag's tools until you allow them there.",
-            );
+        if present("cursor") && gates::has_the_app(&home) {
+            asks.push("  The Grok Build desktop app (formerly Cursor) asks before each of crag's tools until\n  you allow them there.");
+        }
+        if present("grok-build") {
+            asks.push("  Grok Build in a terminal runs hooks only in folders you trust: answer yes when it asks.");
         }
         if present("copilot") {
             asks.push("  Copilot CLI asks the first time in each repository before crag's save and recall:\n  choose \"Yes, and don't ask again\", or start it with --allow-tool 'crag'.");
@@ -866,6 +880,9 @@ fn init(argv: &[String]) -> Result<()> {
         }
         if !asks.is_empty() {
             println!("\nOne step in your agent:\n{}", asks.join("\n"));
+        }
+        for old in attached.iter().filter_map(|h| h.legacy()) {
+            println!("\n{}", status::legacy_lines(&old).join("\n"));
         }
         println!(
             "\n`crag status` shows, for each agent, whether it runs crag and what to do if not."
@@ -886,8 +903,8 @@ fn agents(as_json: bool) -> Result<()> {
     }
     let home = home_dir();
     println!(
-        "{:<16} {:<10} {:<8} {:<8} save+recall",
-        "agent", "here", "prompt", "tool"
+        "{:<14} {:<10} {:<7} {:<5} {:<12} agent",
+        "name", "here", "prompt", "tool", "save+recall"
     );
     for (a, h) in c["agents"]
         .as_array()
@@ -897,8 +914,8 @@ fn agents(as_json: bool) -> Result<()> {
     {
         let yes = |k: &str| if a[k] == true { "yes" } else { "-" };
         println!(
-            "{:<16} {:<10} {:<8} {:<8} {}",
-            a["name"].as_str().unwrap_or_default(),
+            "{:<14} {:<10} {:<7} {:<5} {:<12} {}",
+            h.name(),
             if h.is_present(&home) {
                 "installed"
             } else {
@@ -907,8 +924,10 @@ fn agents(as_json: bool) -> Result<()> {
             yes("notes_with_prompt"),
             yes("notes_after_tool"),
             yes("save_and_recall"),
+            h.title(),
         );
     }
+    println!("\n{}", harness::counted());
     Ok(())
 }
 
