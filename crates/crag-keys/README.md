@@ -10,8 +10,8 @@ the customer lets it:
 - The data key is wrapped, which means encrypted, by the **customer's key**.
   That one stays in the customer's KMS. The server stores the wrapped data key
   and asks the KMS to unwrap it when the entry is read.
-- Both are bound to the core's name, the entry's id and the number of the
-  customer's key. Neither opens in the place of another.
+- Both are bound to the core, the entry's id, who sealed what the server got and
+  the number of the customer's key. Neither opens in the place of another.
 
 That gives a customer two things:
 
@@ -49,7 +49,7 @@ hand anything out, and the members' devices alone can read it.
 | | A device | A server |
 | --- | --- | --- |
 | Added to a stripped release program | nothing | 420 KB, for one that has HTTPS, AES-GCM, Ed25519 and serde_json already |
-| Memory | nothing | 216 bytes for each data key kept, 10,000 at most: 2.2 MB |
+| Memory | nothing | 216 bytes for each data key kept, 10,000 at most: 2.2 MB. At most 76 bytes for each key destroyed in the last two hours |
 | On the wire, for each note | nothing | one request to the KMS to seal it, and one to open it |
 | On disk, for each note | nothing | 28 bytes for the seal, and the wrapped data key |
 
@@ -78,7 +78,7 @@ fn main() -> Result<(), Error> {
     // For a minute, an entry that was opened opens again without the KMS.
     let keys = EntryKeys::new(kms, Duration::from_secs(60));
 
-    let place = Place { core: "acme/notes", entry: "9f2c41d7", version: 1 };
+    let place = Place { core: "acme/notes", entry: "9f2c41d7", sealer: "4f1c", version: 1 };
     let sealed = keys.seal(&place, b"what the device pushed", SystemTime::now())?;
     // Store sealed.text and, in another table, sealed.wrapped_key.
     match keys.open(&place, &sealed, SystemTime::now()) {
@@ -124,9 +124,20 @@ What an error means for the server:
 | `Error` | Tell | Then |
 | --- | --- | --- |
 | `Refused` | the customer: their key says no, and why | Stop. The next entry gets the same answer. |
-| `Unavailable` | the member: try again | The same call can work later. Nothing here tries again by itself. |
-| `Rejected`, `Crypto` | the operator | This entry was changed or is in the wrong place. Others can be fine. |
-| `Setup` | the operator | This server's credentials or the key's name are wrong. |
+| `Unavailable` | the member: try again | Stop. The next entry would wait as long for the same answer. Nothing here tries again by itself. |
+| `Setup` | the operator | Stop. This server has no credentials, or they or the key's name are wrong. |
+| `Rejected`, `Crypto` | the operator | Go on. This entry was changed or is in the wrong place, and others can be fine. |
+
+How long a call can take with `Http`:
+
+- 30 seconds for the KMS.
+- When the server's own credentials are asked for, on top: 5 seconds from the
+  metadata service of Google Cloud or Azure, 15 from that of EC2, 30 from AWS STS.
+  Threads that wait for them share one answer. A failure is an answer too, and
+  stands for 5 seconds.
+- Looking up a host's name, which nothing here can cut short.
+
+So a call can take a minute, and more threads do not make it longer.
 
 ## What the customer sets up
 
@@ -184,29 +195,56 @@ server runs. A customer without one has their entries stored as today.
 
 1. `seal` the payload part, exactly as the device sent it. This is a request to
    the KMS: use `spawn_blocking`, and have no transaction open meanwhile.
-2. In one transaction store `sealed.text` as `entries.payload`,
-   `sealed.wrapped_key` in `entry_keys`, and the `version`. Store the payload
-   part's hash now as well. It is what the server shows after the entry is
-   destroyed, and it cannot be computed any more then.
+2. In one transaction look up the entry's id in `destroyed`, and when it is not
+   there, store `sealed.text` as `entries.payload`, `sealed.wrapped_key` in
+   `entry_keys`, and the `version`. Store the payload part's hash now as well.
+   It is what the server shows after the entry is destroyed, and it cannot be
+   computed any more then.
 
-- `Place::entry` names one sealed text. The server keeps a row for each entry
-  and sealer, so use both: `"<entry id>/<sealer's key>"`.
-- `Place::core` must never change. If cores can be renamed, use the core's id.
-  The policy above then names that id.
-- Do not store a key for an entry that was destroyed. A device that was offline
-  pushes it again.
+- `Place::sealer` is the key that sealed the envelope. The server keeps a row
+  for each entry and sealer, and each row has a data key.
+- `Place::core` must never change, and never be another core's later. crag serve
+  gives the name of a deleted core to whoever asks for it next, so use the
+  core's id. The policy above then names that id.
+- **Do not take back an entry that was destroyed, from anyone.** Other members
+  have it too, and a device pushes what it has under its own seal. Leave that
+  entry out and say so in the answer. A push that was refused whole would come
+  again for ever.
 
 **Pull.** `open` each payload part and send what comes out. The device gets the
 bytes it would get today and checks them as today. Each entry whose data key is
 not in memory is a request. At 10 ms each, 5,000 of them take 50 seconds one
 after the other: open a page of them on several threads, which can share the
 `EntryKeys`. Azure allows 4,000 requests in 10 seconds for a vault, and AWS
-10,000 or more each second for an account in a region.
+10,000 or more each second for an account in a region. Stop all of them at the
+first `Refused`, `Unavailable` or `Setup`.
 
-**Forget.** `destroy` for every row of the entry, instead of deleting its key.
-It needs a `DekStore`, two functions over the table of keys, and the server's
-Ed25519 key. Then set the payload to `NULL` as today. A legal hold has to be
-checked before: `Policy::holding` in crag-audit gives the ones on an entry.
+**Give each customer's key a few threads and no more.** `spawn_blocking` has one
+pool for the whole server. A KMS that takes connections and does not answer
+holds a thread for 30 seconds each time, and the address of a Vault is the
+customer's to choose. So give each `EntryKeys` a semaphore, of 8 for example,
+and take a permit before `spawn_blocking`. Then it holds up that customer and
+nobody else.
+
+**Forget.** The keys cannot be destroyed inside a transaction, because SQLite
+does not overwrite anything before it ends. So first decide, and then do it. A
+table says what was decided on, for an entry and not for one sealer's copy:
+
+```sql
+CREATE TABLE destroyed (
+    core TEXT NOT NULL, entry TEXT NOT NULL,
+    finished INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (core, entry));
+```
+
+1. In one transaction, `BEGIN IMMEDIATE`, check the legal holds on the entry and
+   put its id into `destroyed`. `Policy::holding` in crag-audit gives the holds.
+   From then on nobody can push the entry.
+2. With no transaction open, `destroy` for every row of the entry. It needs a
+   `DekStore`, two functions over the table of keys, and the server's Ed25519
+   key.
+3. In one transaction set the payload to `NULL` as today, write the event and set
+   `finished`.
 
 ```rust
 use crag_crypto::ed25519::SigningKey;
@@ -227,8 +265,14 @@ fn forget(
 }
 ```
 
-`tests/sqlite.rs` has a `DekStore` in SQLite and checks that the key's bytes are
-gone from the database's files.
+`tests/store/mod.rs` has the tables and a `DekStore` in SQLite. `tests/sqlite.rs`
+checks with them that a key's bytes are gone from the database's files, and that
+nobody brings the entry back.
+
+**When the server starts,** before it serves anything, run `PRAGMA
+wal_checkpoint(TRUNCATE)`. If it had stopped in the middle, the record of a
+destroyed key was there and the key's bytes were still in the write-ahead log.
+Then go on with step 2 for each entry that is not `finished`.
 
 **A timer** calls `drop_expired` every minute, so that a server nobody asks for
 anything does not keep the last data keys.
@@ -247,15 +291,20 @@ for the server to read either.
 {
   "core": "acme/notes",
   "entry": "9f2c41d7",
+  "sealer": "4f1c",
   "version": 1,
   "provider": "aws-kms",
   "key_id": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
-  "wrapped_key_sha256": "e70f677752dd242578b15e030be880b71f1b439c8c8b4804a5f2fa6b883a9f25",
+  "wrapped_key_sha256": "de83518435479af840ab95cc25e3c43b7c3e4d30784b6067eeb5e5abeac63483",
   "at": 1797918536,
   "by": "emily",
-  "signature": "xZt8cqIgnGzQE62kmdWmpShghtKW3XkIfts5FjT++lfaC6lUcA4f..."
+  "signature": "tV1kCH++13ZPooeAMlderFDRVR3EE4NcsfB7adqPtza/l6k/ziT98r3IcieQTL7Ib/KWaxajAznnioKDSZUyBQ=="
 }
 ```
+
+It is for one sealer's copy, so an entry that two members pushed gives two. It
+says that the wrapped key is gone from the store, and that this process keeps no
+unwrapped one and will not keep it again.
 
 **This is destruction of a key: sanitisation. It is not, by itself, legal
 erasure under the GDPR.** Do not tell a customer that it is.
@@ -301,8 +350,11 @@ What it protects against:
 - **A secret in a log.** Errors carry the provider's code and message, never an
   answer that was not understood. Data keys cannot be printed.
 - **A data key left in memory.** Kept keys are wiped when their time is over or
-  the entry is destroyed. If the entry is being opened at that very moment, its
-  key may stay until its time is over.
+  the entry is destroyed. A pull that was under way at that moment still gives
+  the entry out, and its key is wiped with it: for an hour at least, a key that
+  was destroyed is not kept again.
+- **A destroyed entry that comes back,** pushed by another member under their own
+  seal. The store has to refuse it; see above.
 
 What it does not:
 
@@ -343,7 +395,7 @@ documented error means. No test opens a connection. `tests/format.rs` holds an
 entry, a wrapped key and a record made by the first version, which have to work
 in every later one.
 
-By hand, on 2026-12-22:
+By hand, on 2026-12-22, when a place had no `sealer` yet:
 
 - Vault 2.2.3, the real one, over TLS with its own authority: seal, open,
   another place, a changed key, a rotation, a raised `min_decryption_version`, a

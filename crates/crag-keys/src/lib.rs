@@ -26,7 +26,7 @@
 //! # fn main() -> Result<(), crag_keys::Error> {
 //! # let file = std::env::temp_dir().join(format!("crag-keys-doc-{}", std::process::id()));
 //! let keys = EntryKeys::new(LocalKek::open_or_create(&file)?, Duration::from_secs(60));
-//! let place = Place { core: "acme/notes", entry: "9f2c41d7", version: 1 };
+//! let place = Place { core: "acme/notes", entry: "9f2c41d7", sealer: "4f1c", version: 1 };
 //!
 //! let sealed = keys.seal(&place, b"the entry", SystemTime::now())?;
 //! let text = keys.open(&place, &sealed, SystemTime::now())?;
@@ -35,9 +35,16 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Calls block until the provider answers, for 30 seconds at most with
-//! [`Http`]. In async code, use `spawn_blocking`. The caller passes the time,
-//! which a request to AWS is signed with.
+//! Calls block until the provider answers. With [`Http`] that is 30 seconds at
+//! most, and on top of it what the server's own credentials take when they are
+//! asked for: 5 seconds from the metadata service of Google Cloud or Azure, 15
+//! from that of EC2, 30 from AWS STS. So a call can take a minute, and looking up
+//! a host's name comes on top. Many threads do not make it longer: those that
+//! wait for credentials share one answer, also when it is a failure.
+//!
+//! In async code, use `spawn_blocking`, and give the threads of one customer's
+//! key a limit: the README says why. The caller passes the time, which a request
+//! to AWS is signed with.
 
 #![forbid(unsafe_code)]
 

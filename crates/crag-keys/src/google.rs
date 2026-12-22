@@ -6,10 +6,11 @@
 use crate::provider::{is_name, json, said, text, usual, Meaning, Remote};
 use crate::token::Tokens;
 use crate::{DataKey, Error, KeyEncryptionKey, Place, Request, Transport};
+use crag_aws::Kept;
 use crag_crypto::encoding::{base64, unbase64};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
@@ -83,7 +84,7 @@ impl GoogleKms {
                 variable: "GOOGLE_OAUTH_ACCESS_TOKEN",
                 question: question.header("Metadata-Flavor", "Google"),
                 transport: transport.clone(),
-                kept: Mutex::default(),
+                kept: Kept::default(),
             },
             remote: Remote {
                 provider: "google-cloud-kms",

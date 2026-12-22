@@ -3,11 +3,12 @@
 
 use crate::provider::Remote;
 use crate::{Error, Request, Transport};
+use crag_aws::Kept;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 /// How long before it expires a token is asked for again. Google's metadata
@@ -26,12 +27,7 @@ pub(crate) struct Tokens {
     /// What to ask the metadata service.
     pub question: Request,
     pub transport: Arc<dyn Transport>,
-    pub kept: Mutex<Option<Token>>,
-}
-
-pub(crate) struct Token {
-    text: Zeroizing<String>,
-    until: SystemTime,
+    pub kept: Kept<Zeroizing<String>, String>,
 }
 
 /// The answer of both services. `expires_in` is a number at Google and a text
@@ -50,42 +46,33 @@ impl Tokens {
         request: Request,
         now: SystemTime,
     ) -> Result<T, Error> {
-        let bearer = Zeroizing::new(format!("Bearer {}", *self.get(now)?));
+        let token = self.get(now, Instant::now())?;
+        let bearer = Zeroizing::new(format!("Bearer {}", *token));
         let answer = remote.ask(&request.header("Authorization", &bearer));
         // It may be the token that was not good: the next call gets another.
         if matches!(answer, Err(Error::Setup(_))) {
-            *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.kept.clear();
         }
         answer
     }
 
-    /// Threads that ask together wait for one answer. When there is none, the
-    /// token in hand serves until it expires.
-    fn get(&self, now: SystemTime) -> Result<Zeroizing<String>, Error> {
+    /// `asked` is when this was asked for, by the clock that nobody sets.
+    fn get(&self, now: SystemTime, asked: Instant) -> Result<Zeroizing<String>, Error> {
         let set = (self.env)(self.variable).map(Zeroizing::new);
         if let Some(token) = set.filter(|token| !token.trim().is_empty()) {
             return Ok(Zeroizing::new(token.trim().into()));
         }
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let good_at = |time: SystemTime| {
-            let token = kept.as_ref().filter(|token| token.until > time);
-            token.map(|token| token.text.clone())
-        };
-        if let Some(token) = good_at(now + EARLY) {
-            return Ok(token);
-        }
-        match self.fetch(now) {
-            Ok(token) => Ok(kept.insert(token).text.clone()),
-            Err(why) => good_at(now).ok_or_else(|| {
-                Error::Setup(format!(
-                    "no access token: {} is not set, and this machine's metadata service {why}",
-                    self.variable
-                ))
-            }),
-        }
+        let token = self.kept.get(now, asked, EARLY, || self.fetch(now));
+        token.map_err(|why| {
+            Error::Setup(format!(
+                "no access token: {} is not set, and this machine's metadata service {why}",
+                self.variable
+            ))
+        })
     }
 
-    fn fetch(&self, now: SystemTime) -> Result<Token, String> {
+    /// A token and when it expires.
+    fn fetch(&self, now: SystemTime) -> Result<(Zeroizing<String>, Option<SystemTime>), String> {
         let response = self.transport.send(&self.question);
         let response = response.map_err(|e| format!("did not answer ({e})"))?;
         if response.status != 200 {
@@ -98,10 +85,8 @@ impl Tokens {
                 let seconds = seconds
                     .as_u64()
                     .or_else(|| seconds.as_str()?.parse().ok())?;
-                Some(Token {
-                    text: answer.access_token,
-                    until: now.checked_add(Duration::from_secs(seconds))?,
-                })
+                let until = now.checked_add(Duration::from_secs(seconds))?;
+                Some((answer.access_token, Some(until)))
             })
             .ok_or_else(|| "sent something else".into())
     }
@@ -124,29 +109,45 @@ mod tests {
             variable: "TOKEN",
             question: Request::new("GET", "http://169.254.169.254/token"),
             transport: script.clone(),
-            kept: Mutex::default(),
+            kept: Kept::default(),
         };
         (script, tokens)
+    }
+
+    /// Asks at a time after 1970, with as much time gone by on both clocks.
+    fn get(tokens: &Tokens, seconds: u64) -> Result<String, String> {
+        let asked = Instant::now() + Duration::from_secs(seconds);
+        let token = tokens.get(at(seconds), asked);
+        token.map(|t| t.to_string()).map_err(|e| e.to_string())
     }
 
     #[test]
     fn a_token_is_kept_until_shortly_before_it_expires() {
         let (script, tokens) = tokens(&[(200, TOKEN), (0, ""), (200, LATER)], None);
-        assert_eq!(*tokens.get(at(0)).unwrap(), "one");
-        assert_eq!(*tokens.get(at(3599 - 241)).unwrap(), "one");
+        assert_eq!(get(&tokens, 0).unwrap(), "one");
+        assert_eq!(get(&tokens, 3599 - 241).unwrap(), "one");
         assert_eq!(script.asked().len(), 1);
         // Nobody answers, and the token in hand is still good.
-        assert_eq!(*tokens.get(at(3599 - 240)).unwrap(), "one");
-        assert_eq!(*tokens.get(at(3599 - 240)).unwrap(), "two");
+        assert_eq!(get(&tokens, 3599 - 240).unwrap(), "one");
+        assert_eq!(get(&tokens, 3599 - 230).unwrap(), "two");
         assert_eq!(script.asked().len(), 2);
+    }
+
+    /// Or every thread that waited would ask it in its turn, 5 seconds each.
+    #[test]
+    fn a_metadata_service_that_does_not_answer_is_not_asked_again_at_once() {
+        let (script, tokens) = tokens(&[(0, "")], None);
+        for _ in 0..20 {
+            assert!(get(&tokens, 0).unwrap_err().contains("nobody answered"));
+        }
+        assert_eq!(script.asked().len(), 1);
     }
 
     #[test]
     fn the_variable_comes_first_and_is_not_kept() {
         let (script, tokens) = tokens(&[], Some(" from-env\n"));
-        assert_eq!(*tokens.get(at(0)).unwrap(), "from-env");
+        assert_eq!(get(&tokens, 0).unwrap(), "from-env");
         assert!(script.asked().is_empty());
-        assert!(tokens.kept.lock().unwrap().is_none());
     }
 
     #[test]
@@ -172,12 +173,12 @@ mod tests {
     fn without_a_token_the_error_says_where_it_looked() {
         let no_expiry = r#"{"access_token":"s3cret"}"#;
         let (_, tokens) = tokens(&[(0, ""), (404, "{}"), (200, no_expiry)], None);
-        for end in [
-            "did not answer (nobody answered)",
-            "answered with HTTP status 404",
-            "sent something else",
+        for (seconds, end) in [
+            (0, "did not answer (nobody answered)"),
+            (10, "answered with HTTP status 404"),
+            (20, "sent something else"),
         ] {
-            let error = tokens.get(at(0)).unwrap_err().to_string();
+            let error = get(&tokens, seconds).unwrap_err();
             assert!(error.contains("TOKEN is not set"), "{error}");
             assert!(error.ends_with(end), "{error}");
         }

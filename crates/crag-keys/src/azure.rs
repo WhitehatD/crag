@@ -6,11 +6,12 @@
 use crate::provider::{is_name, json, said, text, usual, Meaning, Remote};
 use crate::token::Tokens;
 use crate::{DataKey, Error, KeyEncryptionKey, Place, Request, Transport};
+use crag_aws::Kept;
 use crag_crypto::encoding::{base64url, unbase64url};
 use crag_crypto::{ct_eq, sha256, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
@@ -92,7 +93,7 @@ impl AzureKeyVault {
                 variable: "AZURE_KEY_VAULT_TOKEN",
                 question: Request::new("GET", &url).header("Metadata", "true"),
                 transport: transport.clone(),
-                kept: Mutex::default(),
+                kept: Kept::default(),
             },
             remote: Remote {
                 provider: "azure-key-vault",

@@ -15,15 +15,19 @@ const DATA_KEY: Domain = Domain::new("crag-keys/data-key/v1");
 /// Where a sealed entry belongs. Its text and its data key are both bound to
 /// it, so neither opens in the place of another.
 ///
-/// None of it is secret. The KMS is told all three, and AWS writes them into
-/// the customer's log.
+/// None of it is secret. The KMS is told all of it, and AWS writes it into the
+/// customer's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place<'a> {
-    /// The core's name, or its id where names can change: it has to stay the
-    /// same for as long as the entry is kept.
+    /// The core's id. A name will do only where it never changes and is never
+    /// given to another core after this one was deleted.
     pub core: &'a str,
     /// The entry's id, as text.
     pub entry: &'a str,
+    /// Who sealed what the server got, by their key. Members push each other's
+    /// entries, each under a seal of their own, so the server can have one
+    /// entry several times. Each time has a data key of its own.
+    pub sealer: &'a str,
     /// Which of the customer's keys the entry is under. The server counts
     /// them: 1 for the first, and one more whenever the customer names another
     /// key. A key that its KMS rotates is still the same key.
@@ -36,6 +40,7 @@ impl Place<'_> {
         f(&[
             self.core.as_bytes(),
             self.entry.as_bytes(),
+            self.sealer.as_bytes(),
             &self.version.to_be_bytes(),
         ])
     }
@@ -211,6 +216,10 @@ mod tests {
             Place { core: "x", ..PLACE },
             Place {
                 entry: "x",
+                ..PLACE
+            },
+            Place {
+                sealer: "x",
                 ..PLACE
             },
             Place {

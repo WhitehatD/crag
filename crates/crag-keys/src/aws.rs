@@ -24,8 +24,9 @@ const HOST: &str = if cfg!(feature = "fips") {
 /// A symmetric key in AWS KMS.
 ///
 /// The [`Place`] goes along as the encryption context, under `crag:core`,
-/// `crag:entry` and `crag:version`. AWS writes it into the CloudTrail log of
-/// the key's account, and the key's policy can demand a certain core.
+/// `crag:entry`, `crag:sealer` and `crag:version`. AWS writes it into the
+/// CloudTrail log of the key's account, and the key's policy can demand a
+/// certain core.
 pub struct AwsKms {
     remote: Remote,
     region: String,
@@ -39,6 +40,8 @@ struct Context<'a> {
     core: &'a str,
     #[serde(rename = "crag:entry")]
     entry: &'a str,
+    #[serde(rename = "crag:sealer")]
+    sealer: &'a str,
     #[serde(rename = "crag:version")]
     version: String,
 }
@@ -133,6 +136,7 @@ fn context<'a>(place: &Place<'a>) -> Context<'a> {
     Context {
         core: place.core,
         entry: place.entry,
+        sealer: place.sealer,
         version: place.version.to_string(),
     }
 }
@@ -257,7 +261,8 @@ mod tests {
                 "KeyId": KEY,
                 "Plaintext": base64(&[7; 32]),
                 "EncryptionContext": {
-                    "crag:core": "acme/notes", "crag:entry": "9f2c41d7", "crag:version": "3",
+                    "crag:core": "acme/notes", "crag:entry": "9f2c41d7",
+                    "crag:sealer": "4f1c", "crag:version": "3",
                 },
             })
         );
@@ -282,7 +287,8 @@ mod tests {
                 "KeyId": KEY,
                 "CiphertextBlob": base64(b"wrapped"),
                 "EncryptionContext": {
-                    "crag:core": "acme/notes", "crag:entry": "9f2c41d7", "crag:version": "3",
+                    "crag:core": "acme/notes", "crag:entry": "9f2c41d7",
+                    "crag:sealer": "4f1c", "crag:version": "3",
                 },
             })
         );

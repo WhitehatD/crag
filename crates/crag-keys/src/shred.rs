@@ -6,17 +6,21 @@ use crag_crypto::ed25519::{SigningKey, VerifyingKey};
 use crag_crypto::encoding::{base64, hex, unbase64};
 use crag_crypto::{sha256, Domain, Message};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SANITISED: Domain = Domain::new("crag-keys/sanitised/v1");
 
 /// The signed record that an entry's data key was destroyed: which one, when,
 /// and who asked for it.
 ///
-/// It says that the wrapped key was deleted from the server's store and wiped
-/// from the memory of the process that did it. The sealed text may still exist.
-/// Nobody can open it without another copy of the key, and the record cannot
-/// say whether there is one, in a backup for example.
+/// It says that the wrapped key was deleted from the server's store, and that
+/// the process that did it keeps no unwrapped one and does not begin to keep
+/// one again. A request for the entry that was being answered at that moment
+/// still gets its text, and its own copy of the key is wiped when it ends.
+///
+/// The sealed text may still exist. Nobody can open it without another copy of
+/// the key, and the record cannot say whether there is one, in a backup for
+/// example.
 ///
 /// This is destruction of a key, which NIST SP 800-88 Rev. 2 (section 3.2)
 /// calls cryptographic erase, a way to sanitise storage. It is not by itself
@@ -25,6 +29,9 @@ const SANITISED: Domain = Domain::new("crag-keys/sanitised/v1");
 pub struct Sanitised {
     pub core: String,
     pub entry: String,
+    /// Whose seal the key was for. The keys of other sealers of the entry have
+    /// records of their own.
+    pub sealer: String,
     pub version: u32,
     /// The kind and name of the key that had wrapped it.
     pub provider: String,
@@ -46,6 +53,7 @@ impl Sanitised {
         f(SANITISED.over(&[
             self.core.as_bytes(),
             self.entry.as_bytes(),
+            self.sealer.as_bytes(),
             &self.version.to_be_bytes(),
             self.provider.as_bytes(),
             self.key_id.as_bytes(),
@@ -62,10 +70,10 @@ impl Sanitised {
     }
 }
 
-/// What a [`DekStore`] has for an entry.
+/// What a [`DekStore`] has in a place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
-    /// Its wrapped data key.
+    /// A wrapped data key.
     Key(Vec<u8>),
     /// The record that takes the key's place once it is destroyed.
     Destroyed(Sanitised),
@@ -78,30 +86,41 @@ pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
 /// Where a server keeps wrapped data keys ("DEKs"), apart from the entries.
 ///
 /// Saving one is not part of it: the server writes [`Sealed::wrapped_key`]
-/// in the transaction that stores [`Sealed::text`]. It must not write one for
-/// an entry whose key was destroyed, or a device that pushes the entry again
-/// would undo that.
+/// in the transaction that stores [`Sealed::text`]. It must write neither for
+/// an entry that was destroyed, **whoever sealed it then and whoever seals it
+/// now**. Another member who has the entry pushes it again under their own seal,
+/// which is another [`Place`], and would undo it. So remember what is destroyed
+/// by [`Place::core`] and [`Place::entry`] alone.
+///
+/// `tests/store` in this crate has one in SQLite that keeps to all of this.
 ///
 /// [`Sealed::wrapped_key`]: crate::Sealed::wrapped_key
 /// [`Sealed::text`]: crate::Sealed::text
 pub trait DekStore {
     fn find(&mut self, place: &Place<'_>) -> Result<Found, StoreError>;
 
-    /// Deletes the entry's wrapped key and keeps the record in its place, both
-    /// or neither, and on disk before it returns. The key's bytes have to be
-    /// overwritten and not only unlinked. In SQLite that is `PRAGMA
-    /// secure_delete = ON` before, and `PRAGMA wal_checkpoint(TRUNCATE)` after;
-    /// `tests/sqlite.rs` does it and checks the files.
+    /// Deletes the wrapped key, keeps the record in its place and remembers that
+    /// the entry is destroyed, all or nothing, and on disk before it returns.
+    /// The key's bytes have to be overwritten and not only unlinked. In SQLite
+    /// that is `PRAGMA secure_delete = ON` before, and `PRAGMA
+    /// wal_checkpoint(TRUNCATE)` after. SQLite refuses that one while a
+    /// transaction is open, so there must be none.
     ///
     /// It can come again with the record that is already there, when the first
     /// time ended in an error: it then finishes what is left to do.
+    ///
+    /// The server can also stop in the middle, with the record written and the
+    /// bytes not yet overwritten. So overwrite them when the store is opened,
+    /// before anything is served: the same checkpoint does it.
     fn destroy(&mut self, place: &Place<'_>, record: &Sanitised) -> Result<(), StoreError>;
 }
 
 impl EntryKeys {
-    /// Destroys the data key of one entry for good and returns the signed
+    /// Destroys the data key in one place for good and returns the signed
     /// record of it, which the store keeps too. The customer's KMS is not
-    /// asked.
+    /// asked. An entry is destroyed when this was done for each of its sealers.
+    ///
+    /// Have no transaction open on the store: see [`DekStore::destroy`].
     ///
     /// `by` is who asked for it, as the server knows them. A second call gives
     /// the record of the first. After an error, call it again: the key may be
@@ -127,6 +146,7 @@ impl EntryKeys {
         let mut record = Sanitised {
             core: place.core.into(),
             entry: place.entry.into(),
+            sealer: place.sealer.into(),
             version: place.version,
             provider: self.kek.provider().into(),
             key_id: self.kek.key_id().into(),
@@ -136,12 +156,12 @@ impl EntryKeys {
             signature: String::new(),
         };
         record.signature = base64(&record.signed(|message| server.sign(message)));
-        let destroyed = store.destroy(place, &record);
         // SP 800-88 Rev. 2, section 3.2.3: "the elimination of all unwrapped
-        // versions of the key must also be assured". After an error too, as
-        // nobody knows how far the store came.
-        self.cache.forget(&Cache::id(place, &wrapped));
-        destroyed.map_err(failed)?;
+        // versions of the key must also be assured". It comes first, so that the
+        // record is true from when it is written.
+        self.cache
+            .forget(Cache::id(place, &wrapped), Instant::now());
+        store.destroy(place, &record).map_err(failed)?;
         Ok(record)
     }
 }
@@ -150,7 +170,8 @@ impl EntryKeys {
 mod tests {
     use super::*;
     use crate::testing::{at, Kms, PLACE};
-    use crate::Sealed;
+    use crate::{DataKey, KeyEncryptionKey, Sealed};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// One entry's key or record.
@@ -206,6 +227,7 @@ mod tests {
         let expected = Sanitised {
             core: "acme/notes".into(),
             entry: "9f2c41d7".into(),
+            sealer: "4f1c".into(),
             version: 3,
             provider: "test-kms".into(),
             key_id: "k1".into(),
@@ -217,8 +239,12 @@ mod tests {
         assert_eq!(record, expected);
         record.verify(&server.verifying_key()).unwrap();
 
-        // Only a copy of the wrapped key would still open it, and that takes
-        // the KMS: the unwrapped one is no longer in memory.
+        // Only a copy of the wrapped key still opens it, and that takes the KMS
+        // each time: the unwrapped one is not in memory and does not come back.
+        let asked = kms.unwrapped();
+        keys.open(&PLACE, &sealed, at(0)).unwrap();
+        keys.open(&PLACE, &sealed, at(0)).unwrap();
+        assert_eq!(kms.unwrapped(), asked + 2);
         kms.revoke();
         let opened = keys.open(&PLACE, &sealed, at(0));
         assert!(matches!(opened, Err(Error::Refused { .. })));
@@ -226,6 +252,62 @@ mod tests {
         // Asked again, it says who did it and when.
         let again = keys.destroy(&mut store, &PLACE, "josh", &server, at(1_900_000_000));
         assert_eq!(again.unwrap(), record);
+    }
+
+    type Happens = Box<dyn FnOnce() + Send>;
+
+    /// A key at a provider that is slow: something else happens meanwhile.
+    #[derive(Clone, Default)]
+    struct Slow {
+        kms: Kms,
+        meanwhile: Arc<Mutex<Option<Happens>>>,
+    }
+
+    impl KeyEncryptionKey for Slow {
+        fn provider(&self) -> &'static str {
+            self.kms.provider()
+        }
+
+        fn key_id(&self) -> &str {
+            self.kms.key_id()
+        }
+
+        fn wrap(&self, k: &DataKey, p: &Place<'_>, now: SystemTime) -> Result<Vec<u8>, Error> {
+            self.kms.wrap(k, p, now)
+        }
+
+        fn unwrap(&self, w: &[u8], p: &Place<'_>, now: SystemTime) -> Result<DataKey, Error> {
+            let key = self.kms.unwrap(w, p, now);
+            if let Some(happens) = self.meanwhile.lock().unwrap().take() {
+                happens();
+            }
+            key
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_destroyed_while_it_is_unwrapped_is_not_kept() {
+        let slow = Slow::default();
+        let keys = Arc::new(EntryKeys::new(slow.clone(), Duration::from_secs(60)));
+        let sealed = keys.seal(&PLACE, b"the entry", at(0)).unwrap();
+        let destroyed = Arc::new(Mutex::new(None));
+        *slow.meanwhile.lock().unwrap() = Some(Box::new({
+            let (keys, destroyed) = (keys.clone(), destroyed.clone());
+            let mut store = One(Found::Key(sealed.wrapped_key.clone()));
+            move || {
+                let server = SigningKey::generate().unwrap();
+                let record = keys.destroy(&mut store, &PLACE, "emily", &server, at(0));
+                *destroyed.lock().unwrap() = Some(record);
+            }
+        }));
+
+        // Who asked before it was destroyed gets the text.
+        assert!(keys.open(&PLACE, &sealed, at(0)).is_ok());
+        assert!(matches!(*destroyed.lock().unwrap(), Some(Ok(_))));
+        // The record says that no key is in memory, and there is none.
+        slow.kms.revoke();
+        let opened = keys.open(&PLACE, &sealed, at(0));
+        assert!(matches!(opened, Err(Error::Refused { .. })));
     }
 
     #[test]

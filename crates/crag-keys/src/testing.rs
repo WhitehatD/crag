@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 pub(crate) const PLACE: Place<'static> = Place {
     core: "acme/notes",
     entry: "9f2c41d7",
+    sealer: "4f1c",
     version: 3,
 };
 

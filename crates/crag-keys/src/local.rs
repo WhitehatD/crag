@@ -126,6 +126,10 @@ mod tests {
                 ..PLACE
             },
             Place {
+                sealer: "x",
+                ..PLACE
+            },
+            Place {
                 version: 4,
                 ..PLACE
             },
