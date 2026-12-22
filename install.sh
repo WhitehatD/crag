@@ -109,17 +109,29 @@ mv -f "$BIN_DIR/crag.new" "$BIN_DIR/crag"
 say "installed $BIN_DIR/crag"
 printf '\n%s\n\n' "$("$BIN_DIR/crag" --help 2>&1 | head -n 1)"
 
-# On PATH for every new shell: one line in each profile this user has.
+# On PATH for every new shell: one line in each profile this user has. The one
+# their own shell reads is made when it is missing, as in a new home folder.
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)
         line="export PATH=\"$BIN_DIR:\$PATH\""
+        case "${SHELL:-sh}" in
+            *zsh)  own="$HOME/.zshrc" ;;
+            # A terminal on a Mac starts a login shell, which reads .profile.
+            *bash) if [ "$os" = Darwin ]; then own="$HOME/.profile"; else own="$HOME/.bashrc"; fi ;;
+            *fish) own="" ;;
+            *)     own="$HOME/.profile" ;;
+        esac
         for rc in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc"; do
-            if [ -f "$rc" ] && ! grep -qF "$BIN_DIR" "$rc"; then
-                printf '\n# crag\n%s\n' "$line" >> "$rc"
+            if [ -f "$rc" ] || [ "$rc" = "$own" ]; then
+                grep -qsF "$BIN_DIR" "$rc" || printf '\n# crag\n%s\n' "$line" >> "$rc"
             fi
         done
-        say "added $BIN_DIR to PATH (new shells)"
+        if [ -n "$own" ]; then
+            say "added $BIN_DIR to PATH (new shells)"
+        else
+            say "to run crag by its name, type: fish_add_path $BIN_DIR"
+        fi
         ;;
 esac
 
