@@ -43,9 +43,9 @@ def meta():
     return json.load(open(path, encoding="utf-8"))
 
 
-def questions(test, run=""):
+def questions(test, run="", blind=False):
     """{key: {"prompt", "gold", "kind", "group", "published": the published run's answer, ...}} in the order of the published run's file.
-    `run`: another published run's answers with the same questions ("haiku"), for the judge's agreement only."""
+    `run`: another published run's answers with the same questions ("haiku"). `blind`: LongMemEval without the memory, for the check whether a model knows the answers already."""
     out = {}
     if test == "lme":
         m = meta()
@@ -53,7 +53,7 @@ def questions(test, run=""):
             k = r["question_id"]
             x = m[k]
             out[k] = {"gold": x["answer"], "kind": x["type"], "question": x["question"], "group": k, "day": x["date"][:10].replace("/", "-"), "published": r["omni"]["response"],
-                      "prompt": None if run else OMNI["LME_ANSWER_PROMPT"].format(context=r["context"], question_date=x["date"], question=x["question"])}
+                      "prompt": None if run else OMNI["LME_ANSWER_PROMPT"].format(context="(no memories)" if blind else r["context"], question_date=x["date"], question=x["question"])}
     elif test == "beam":
         data = {(c["id"], q["dim"], q["i"]): q for c in json.load(open(DATA + "/beam/beam_100k.json", encoding="utf-8")) for q in c["questions"]}
         for r in rows(RUNS + ("/beam_100k.jsonl" if run else "/beam_100k_sonnet.jsonl")):

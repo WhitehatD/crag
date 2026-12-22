@@ -1,96 +1,141 @@
-"""The tables, from out/. Every figure of the judge used here is provisional: it is not the judge the published figures have.
+"""The tables, from out/: the official grades of what each model answered from the contexts crag handed over in the published runs.
 
-  python -I report.py          prints them
-  python -I report.py --write  and writes results-opus.json, scores only"""
-import json, math, os, sys, time
+  python -I report.py                  prints them
+  python -I report.py --write          and writes results-opus.json: scores only
+  python -I report.py --md lme <file>  the table of one test as a page to read
+
+Right answers are counted, never the better of two models for one question. "Not set aside" leaves out the questions of
+../looked-at.json that may be looked at while crag is changed. The 23 answers known to be wrong stay in it: leaving them out would
+choose the questions by their result."""
+import json, math, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tests as T  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
-NAMES = {"claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5-6": "Claude Opus 5.6"}
+HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
+PUBLISHED = os.getenv("CRAG_PUBLISHED") or "D:/playground/crag-wt/docs/bench/standard/published.json"
+NAMES = {"claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5-6": "Claude Opus 5.6"}
 TITLE = {"lme": "LongMemEval_S", "beam": "BEAM 100K", "locomo": "LoCoMo"}
+JUDGE = {"lme": "LongMemEval's own judge, gpt-4o-2024-08-06", "beam": "OmniMemEval's BEAM judge, gpt-4o-mini-2024-07-18", "locomo": "the Mem0 paper's judge, gpt-4o-mini-2024-07-18"}
 
 
 def exact(b, c):
-    """Two-sided exact test on the questions where two runs differ (McNemar)."""
+    """Two-sided exact test on the questions where two runs differ (McNemar; for parts of a point, the sign test)."""
     n = b + c
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n) if n else 1.0
 
 
-def interval(p, n, z=1.96):
-    """Wilson's 95% interval, in percent."""
-    mid, half = (p + z * z / (2 * n)) / (1 + z * z / n), z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
-    return round(100 * (mid - half), 1), round(100 * (mid + half), 1)
+def interval(g, z=1.96):
+    """95%: Wilson's for right and wrong, the mean's own spread for parts of a point."""
+    n, p = len(g), sum(g) / len(g)
+    if all(x in (0, 1) for x in g):
+        mid, half = (p + z * z / (2 * n)) / (1 + z * z / n), z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    else:
+        mid, half = p, z * math.sqrt(sum((x - p) ** 2 for x in g) / (n - 1) / n)
+    return [round(100 * (mid - half), 1), round(100 * (mid + half), 1)]
 
 
 def last(path):
     return {r["key"]: r for r in T.rows(path)}
 
 
-def mean(x):
-    return round(100 * sum(x) / len(x), 1) if x else None
+def score(g):
+    return {"n": len(g), "right": sum(g) if all(x in (0, 1) for x in g) else None, "score": round(100 * sum(g) / len(g), 1), "interval": interval(g)} if g else None
+
+
+def beside(g, h):
+    both = [k for k in g if k in h]
+    up, down = sum(g[k] > h[k] + 1e-9 for k in both), sum(g[k] < h[k] - 1e-9 for k in both)
+    return {"questions": len(both), "better": up, "worse": down, "p": round(exact(up, down), 3)}
 
 
 def one(test):
     qs, off, (aside, seen) = T.questions(test), T.official(test), T.looked_at(test)
-    out = {"questions": len(qs), "published": {"answered": "Claude Sonnet 5.5", "judge": T.JUDGED[test], "score": mean(list(off.values()))}, "agreement": {}, "models": {}}
-    for run in ("sonnet", "haiku"):
-        g = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.published-{run}.jsonl").items()}
-        o = T.official(test, "" if run == "sonnet" else run)
-        if g:
-            same = [abs(g[k] - o[k]) < 1e-9 for k in g]
-            out["agreement"][run] = {"answers": len(g), "same_grade_pct": mean(same), "judge_here": mean(list(g.values())), "official": mean([o[k] for k in g]),
-                                     "right_here_wrong_officially": sum(g[k] > o[k] for k in g), "wrong_here_right_officially": sum(g[k] < o[k] for k in g)}
-    sonnet = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.published-sonnet.jsonl").items()}
-    for m in NAMES:
-        g, a = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.{m}.jsonl").items()}, last(f"{T.OUT}/answers/{test}.{m}.jsonl")
+    free = [k for k in qs if qs[k]["group"] not in aside]
+    kinds = sorted({q["kind"] for q in qs.values()})
+    by = lambda g: {k: round(100 * sum(v) / len(v), 1) for k in kinds if (v := [g[x] for x in g if qs[x]["kind"] == k])}
+    out = {"questions": len(qs), "judge": JUDGE[test], "published": {"answered": "Claude Sonnet 5.5", **score(list(off.values())), "not_set_aside": score([off[k] for k in free]), "by_kind": by(off)}, "models": {}}
+    again = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.again.official.jsonl").items()}
+    if again:
+        out["same_answers_graded_twice"] = {**score(list(again.values())), **beside(again, off)}
+    grades = {m: {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.{m}.official.jsonl").items()} for m in NAMES}
+    for m, g in grades.items():
+        a = last(f"{T.OUT}/answers/{test}.{m}.jsonl")
         if not g:
             continue
-        both = [k for k in g if k in sonnet]
-        up, down = sum(g[k] > sonnet[k] for k in both), sum(g[k] < sonnet[k] for k in both)
-        free = [k for k in g if qs[k]["group"] not in aside]
-        kinds = sorted({q["kind"] for q in qs.values()})
-        n = len(g)
-        row = {"graded": n, "right": sum(g.values()) if test != "beam" else None, "score": mean(list(g.values())), "interval": interval(sum(g.values()) / n, n) if test != "beam" else None,
-               "not_set_aside": {"n": len(free), "score": mean([g[k] for k in free])},
-               "by_kind": {k: mean([g[x] for x in g if qs[x]["kind"] == k]) for k in kinds},
-               "published_answers_same_questions": {"official": mean([off[k] for k in g]), "judge_here": mean([sonnet[k] for k in both])},
-               "beside_sonnet_same_judge": {"both": len(both), "better": up, "worse": down, "p": round(exact(up, down), 3)},
-               "effort": sorted({r["effort"] for r in a.values()}), "answered_by": sorted({x for r in a.values() for x in r["models"]}), "route": sorted({x for r in a.values() for x in r["route"]}),
-               "tokens_in": round(sum(r["in"] for r in a.values()) / len(a)), "tokens_out": round(sum(r["out"] for r in a.values()) / len(a)), "wrong": sorted(k for k in g if g[k] == 0) if test == "lme" else None}
+        judges = {r["judge"] for r in last(f"{T.OUT}/grades/{test}.{m}.official.jsonl").values()}
+        assert judges == {T.JUDGED[test]} and all(r["models"] == [m] and r["route"] == ["anthropic/login"] for r in a.values()), (judges, m)
+        row = {**score(list(g.values())), "not_set_aside": score([g[k] for k in free if k in g]), "by_kind": by(g), "beside_sonnet": beside(g, off), "effort": sorted({r["effort"] for r in a.values()}),
+               "tokens_in": round(sum(r["in"] for r in a.values()) / len(a)), "tokens_out": round(sum(r["out"] for r in a.values()) / len(a)), "seconds": round(sum(r["seconds"] for r in a.values()) / len(a), 1)}
         if test == "lme":
-            row["of_the_23_wrong_before_now_right"] = sum(g.get(k, 0) for k in seen)
-            row["right_before_now_wrong"] = sorted(k for k in g if not g[k] and off[k])
+            row["of_the_23_wrong_with_sonnet_now_right"] = sum(g.get(k, 0) for k in seen)
+            row["right_with_sonnet_now_wrong"] = sorted(k for k in g if not g[k] and off[k])
+            row["wrong"] = sorted(k for k in g if not g[k])
         out["models"][m] = row
+    if all(grades.values()):
+        x, y = grades.values()
+        out["opus_5_6_beside_5_5"] = beside(y, x)
+        if test == "lme":
+            out["wrong_with_all_three"] = sorted(k for k in off if not off[k] and x.get(k) == 0 and y.get(k) == 0)
     return out
 
 
+def whole():
+    spent, voids = {}, T.rows(T.OUT + "/void.jsonl")
+    for r in T.rows(T.OUT + "/spent.jsonl"):
+        spent[r["test"]] = round(spent.get(r["test"], 0) + r["usd"], 4)
+    return {"written": time.strftime("%Y-%m-%d %H:%M"), "contexts": "handed over by crag d9e3487 in the published runs of December 21, 2026, given again word for word in the same answer prompts",
+            "answers": "one fresh session of the interactive Claude Code a question, on the owner's own sign-in: no tools, no memory, the model's default effort. The program adds about 1,000 tokens of its own to each question",
+            "judging_cost_usd": spent, "void_sessions": len(voids), "tests": {t: one(t) for t in T.TESTS}}
+
+
+def above(test, least):
+    """The published scores at or above `least`, from published.json."""
+    want = {"lme": "longmemeval", "beam": "beam", "locomo": "locomo"}[test]
+    rows = next(t["rows"] for t in json.load(open(PUBLISHED, encoding="utf-8"))["tests"] if t["id"].startswith(want))
+    return sorted(((r["score"], r["name"], r.get("answered") or "not stated", r.get("graded") or "not stated") for r in rows if r.get("score") is not None and r["score"] >= least), reverse=True)
+
+
+def page(test, d, doc):
+    unit = "Points" if test == "beam" else "Correct"
+    show = lambda x: (f"{x['right']} of {x['n']} ({x['score']}%)" if x["right"] is not None else f"{x['score']}")
+    span = lambda x: f"{x['interval'][0]} to {x['interval'][1]}"
+    p, L = d["published"], []
+    L += [f"# {TITLE[test]}: the same crag, a larger model answering", "", f"Written {doc['written']}.", "",
+          f"crag's memory did not change. The text crag handed over in the published run went to each model word for word, in the same answer prompt. {d['judge'][0].upper() + d['judge'][1:]}, graded every answer.", "",
+          f"| Answering model | {unit} | 95% range | On the {p['not_set_aside']['n']} questions not set aside |", "|---|---:|---:|---:|",
+          f"| Claude Sonnet 5.5, published on December 21 | {show(p)} | {span(p)} | {show(p['not_set_aside'])} |"]
+    L += [f"| {NAMES[m]} | {show(x)} | {span(x)} | {show(x['not_set_aside'])} |" for m, x in d["models"].items()]
+    L += ["", "## Is the difference more than chance?", ""]
+    L += [f"- {NAMES[m]} against Sonnet 5.5, question by question. Better on {x['beside_sonnet']['better']}, worse on {x['beside_sonnet']['worse']} (p = {x['beside_sonnet']['p']})." for m, x in d["models"].items()]
+    if "opus_5_6_beside_5_5" in d:
+        x = d["opus_5_6_beside_5_5"]
+        L += [f"- Opus 5.6 against Opus 5.5: better on {x['better']}, worse on {x['worse']} (p = {x['p']})."]
+    if "same_answers_graded_twice" in d:
+        x = d["same_answers_graded_twice"]
+        L += [f"- The judge is not fully steady. The same published Sonnet answers graded a second time gave {show(x)}: {x['better']} went up and {x['worse']} went down. The published figure stays the first grading."]
+    L += ["", "## By kind of question", "", "| Kind | Sonnet 5.5 | " + " | ".join(NAMES[m].replace("Claude ", "") for m in d["models"]) + " |", "|---|" + "---:|" * (1 + len(d["models"]))]
+    L += [f"| {k} | {v} | " + " | ".join(str(x["by_kind"].get(k, "")) for x in d["models"].values()) + " |" for k, v in p["by_kind"].items()]
+    up = above(test, min([p["score"], *(x["score"] for x in d["models"].values())]))
+    L += ["", "## Published scores at or above crag's lowest figure here", "", "Each maker reports its own score. Models and judges differ.", "", f"| Memory | {unit} | Answered by | Graded by |", "|---|---:|---|---|"]
+    ours = [(p["score"], "**crag**", "Claude Sonnet 5.5", "as above")] + [(x["score"], "**crag**", NAMES[m], "as above") for m, x in d["models"].items()]
+    L += [f"| {w} | {s} | {a} | {g} |" for s, w, a, g in sorted(up + ours, key=lambda r: (-r[0], "crag" not in r[1]))]
+    return L
+
+
 def main():
-    doc = {"written": time.strftime("%Y-%m-%d %H:%M"), "note": "PROVISIONAL: graded by Claude Sonnet 5.5 with the published judges' own prompts, through the interactive Claude Code; not the official judge. "
-           "The contexts are the ones crag d9e3487 handed over in the published runs of December 21, 2026.", "tests": {t: one(t) for t in T.TESTS}}
-    voids = T.rows(T.OUT + "/void.jsonl")
-    doc["void_sessions"] = len(voids)
-    for t, d in doc["tests"].items():
-        if not d["models"] and not d["agreement"]:
-            continue
-        print(f"\n## {TITLE[t]}, {d['questions']} questions. Published: {d['published']['score']} ({d['published']['answered']}, {d['published']['judge']})")
-        for run, x in d["agreement"].items():
-            print(f"judge here against the official one, published {run} answers: same grade on {x['same_grade_pct']}% of {x['answers']}; {x['judge_here']} here, {x['official']} officially; "
-                  f"{x['right_here_wrong_officially']} better here, {x['wrong_here_right_officially']} worse here")
-        for m, x in d["models"].items():
-            print(f"{NAMES[m]} ({x['effort']}): {x['score']} on {x['graded']}" + (f" ({x['right']} right, 95% {x['interval'][0]} to {x['interval'][1]})" if x["interval"] else "")
-                  + f"; not set aside {x['not_set_aside']['score']} on {x['not_set_aside']['n']}; the published Sonnet answers to the same questions: {x['published_answers_same_questions']}; "
-                  f"beside them {x['beside_sonnet_same_judge']}; tokens {x['tokens_in']} in, {x['tokens_out']} out; {x['answered_by']} {x['route']}")
-            print("   ", x["by_kind"])
-            if t == "lme":
-                print("    of the 23 wrong before, now right:", x["of_the_23_wrong_before_now_right"], "| right before, now wrong:", x["right_before_now_wrong"])
-    why = {}
-    for v in voids:
-        why[v["why"][:80]] = why.get(v["why"][:80], 0) + 1
-    print("\nvoid sessions:", len(voids), why)
+    doc = whole()
+    if "--md" in sys.argv:
+        test, path = sys.argv[sys.argv.index("--md") + 1:][:2]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        extra, cost = f"{T.OUT}/notes.{test}.md", sum(r["usd"] for r in T.rows(T.OUT + "/spent.jsonl") if r["test"] == test and r["who"] in NAMES)   # what a person adds below the tables
+        text = "\n".join(page(test, doc["tests"][test], doc)) + "\n" + ("\n" + open(extra, encoding="utf-8").read().replace("COST", f"${cost:.2f}") if os.path.exists(extra) else "")
+        open(path, "w", encoding="utf-8", newline="\n").write(text)
+        return print(text)
     if "--write" in sys.argv:
-        json.dump(doc, open(os.path.dirname(os.path.abspath(__file__)) + "/results-opus.json", "w", encoding="utf-8", newline="\n"), indent=1)
+        json.dump(doc, open(HERE + "/results-opus.json", "w", encoding="utf-8", newline="\n"), indent=1, ensure_ascii=False)
+    print(re.sub(r"\n\s{6,}", " ", json.dumps(doc, indent=1, ensure_ascii=False)))
 
 
 if __name__ == "__main__":

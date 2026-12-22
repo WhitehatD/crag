@@ -1,0 +1,129 @@
+"""The official grades: the published scripts' own functions, prompts, models and limits, on the answers in out/answers.
+
+  python -I official.py check                      20 answers of the published Sonnet run again: do the grades come out as they did?
+  python -I official.py again lme                  every published Sonnet answer a second time: how steady is the judge itself?
+  python -I official.py lme claude-opus-5-5        grade what is there and not graded yet; the same for beam and locomo
+  python -I official.py blind claude-opus-5-6      the answers given without the memory (run.py --blind)
+  ... --follow                                     and go on until every question of the test has its grade
+
+LongMemEval_S and LoCoMo: ../rejudge_official.py (gpt-4o-2024-08-06; gpt-4o-mini-2024-07-18). BEAM: ../rejudge_crag_beam_omni.py on
+OpenAI itself (gpt-4o-mini-2024-07-18). Only this program reads the key, from the file named in CRAG_JUDGE_ENV, into its own memory: it
+starts no other program, and no session that answers ever sees it. Grades go to out/grades, what they cost to out/spent.jsonl."""
+import argparse, concurrent.futures as cf, importlib.util, json, os, sys, threading, time, types
+
+HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+import tests as T  # noqa: E402
+
+sys.stdout.reconfigure(encoding="utf-8")
+lock = threading.Lock()
+
+
+def key():
+    path = os.getenv("CRAG_JUDGE_ENV") or "D:/playground/halo-private/.env"   # where the published grading read it
+    for l in open(path, encoding="utf-8"):
+        name, _, value = l.partition("=")
+        if name.strip().removeprefix("export ").strip() == "OPENAI_API_KEY":
+            return value.strip().strip("\"'")
+    sys.exit("the judge's key is not where it was")
+
+
+def load(file, name):
+    spec = importlib.util.spec_from_file_location(name, file)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[name] = m
+    spec.loader.exec_module(m)
+    return m
+
+
+os.environ["OPENAI_API_KEY"] = key()
+os.environ.pop("ANTHROPIC_API_KEY", None)
+R = load(T.STANDARD + "/rejudge_official.py", "rejudge_official")
+_beam = []
+
+
+def beam():
+    """The BEAM judge. beam.py makes an Anthropic client when it is loaded; it gets an empty one, so nothing here can call that API."""
+    with lock:
+        if not _beam:
+            sys.modules["anthropic"] = types.SimpleNamespace(Anthropic=lambda *a, **k: None)
+            for n in ("lme_all", "beam", "rejudge_crag_beam_omni"):
+                assert open(f"{T.STUDY}/{n}.py", encoding="utf-8").read() == open(f"{T.STANDARD}/{n}.py", encoding="utf-8").read(), f"{n}.py differs from the published one"
+            sys.path.insert(0, T.STUDY)  # the same scripts, beside the prompts they load
+            m = load(T.STUDY + "/rejudge_crag_beam_omni.py", "rejudge_crag_beam_omni")
+            assert m.DIRECT and m.MODEL == T.JUDGED["beam"]
+            m.BUDGET = 1e9
+            _beam.append(m)
+    return _beam[0]
+
+
+def spent():
+    return sum(v for k, v in R.spent.items() if k != "calls") + (_beam[0].spent[0] if _beam else 0)
+
+
+def grade(test, k, q, text):
+    if test in ("lme", "blind"):
+        x = R.lme_one({"question_id": k, "type": q["kind"], "question": q["question"], "omni": {"response": text}}, q["gold"], arms=("omni",))["omni"]
+        return {"grade": int(x["correct"]), "said": x["judge_reply"], "judge": x["judge_model"]}
+    if test == "locomo":
+        s, nth = k.split("|")[0], k.rsplit("|", 1)[1]
+        x = R.locomo_one({"sample_id": s, "question": q["question"], "nth": int(nth), "category": q["kind"], "response": text}, q["gold"])
+        return {"grade": int(x["correct"]), "said": x["label"], "judge": x["judge_model"]}
+    m = beam()
+    return {"grade": m.B.grade({"question": q["question"], "rubric": q["rubric"], "answer": q["gold"], "dim": q["kind"]}, text), "judge": m.MODEL}
+
+
+def batch(test, who, todo):
+    before, bad = spent(), 0
+    with cf.ThreadPoolExecutor(12) as ex:
+        jobs = {ex.submit(grade, test, k, q, text): (k, q) for k, q, text in todo}
+        for f in cf.as_completed(jobs):
+            k, q = jobs[f]
+            try:
+                x = f.result()
+            except Exception as e:
+                bad += 1
+                print("ERR", k[:60], type(e).__name__, str(e)[:160], flush=True)
+                continue
+            with lock, open(f"{T.OUT}/grades/{test}.{who}.official.jsonl", "a", encoding="utf-8", newline="\n") as o:
+                o.write(json.dumps({"key": k, "kind": q["kind"], **x}, ensure_ascii=False) + "\n")
+    with open(T.OUT + "/spent.jsonl", "a", encoding="utf-8", newline="\n") as o:
+        o.write(json.dumps({"test": test, "who": who, "answers": len(todo), "failed": bad, "usd": round(spent() - before, 5), "at": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+    print(time.strftime("%H:%M:%S"), test, who, len(todo), "graded" + (f", {bad} failed" if bad else ""), f"${spent() - before:.4f}", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("test", choices=[*T.TESTS, "check", "again", "blind"])
+    p.add_argument("model", nargs="?")
+    p.add_argument("--follow", action="store_true")
+    a = p.parse_args()
+    os.makedirs(T.OUT + "/grades", exist_ok=True)
+    if a.test == "check":
+        for test in T.TESTS:
+            qs, off = T.questions(test), T.official(test)
+            low = [k for k in off if off[k] < 1]
+            keys = T.sample(low, 10, 1) + T.sample([k for k in off if off[k] == 1], 10, 1)   # half of them graded wrong
+            batch(test, "check", [(k, qs[k], qs[k]["published"]) for k in keys])
+            got = {r["key"]: r["grade"] for r in T.rows(f"{T.OUT}/grades/{test}.check.official.jsonl")}
+            print(test, "same grade on", sum(abs(got[k] - off[k]) < 1e-9 for k in keys if k in got), "of", len(keys), [(k[:40], off[k], got.get(k)) for k in keys if k not in got or abs(got[k] - off[k]) > 1e-9], flush=True)
+        return
+    if a.test == "again":
+        qs, have = T.questions(a.model), {r["key"] for r in T.rows(f"{T.OUT}/grades/{a.model}.again.official.jsonl")}
+        return batch(a.model, "again", [(k, q, q["published"]) for k, q in qs.items() if k not in have])
+    qs, tries = T.questions("lme" if a.test == "blind" else a.test), 0
+    while True:
+        said = {r["key"]: r["answer"] for r in T.rows(f"{T.OUT}/answers/{a.test}.{a.model}.jsonl")}
+        have = {r["key"] for r in T.rows(f"{T.OUT}/grades/{a.test}.{a.model}.official.jsonl")}
+        todo = [(k, qs[k], t) for k, t in said.items() if k not in have]
+        if todo and (len(todo) >= 40 or len(said) == len(qs) or not a.follow):
+            batch(a.test, a.model, todo)
+            tries += len(said) == len(qs)
+        if not a.follow or len(have) == len(qs) or tries > 3:
+            return
+        time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

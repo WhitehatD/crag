@@ -8,9 +8,8 @@ How the text gets in ("way"):
   user     as the program's own prompt argument: it is the user's message, word for word, as the published runs sent it
   system   as the system prompt, with "Answer now." typed: for a text too long for a Windows command line (32,767 characters)
 
-At most three test sessions run at once on this laptop, whoever started them: slot() counts them, and while the real-work test
-(../../ab, in any worktree) says it is busy, its own number is held free for it."""
-import contextlib, glob, json, os, re, shutil, sys, time, uuid
+Six sessions at once, fewer while the laptop is short of memory or busy, eight when it has plenty left: place()."""
+import contextlib, json, os, re, shutil, sys, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
 AB_CC = os.path.normpath(os.path.join(HERE, "../../ab/cc")).replace("\\", "/")
@@ -25,72 +24,54 @@ from terminal import Ended, Terminal  # noqa: E402
 
 CFG = settings()
 ROOT = CFG["world"]["root"].rstrip("/")
-MOST = 3
-PILOTS = "D:/playground/crag-wt/*/bench/ab/out-*"
 SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|BASE_URL|BEDROCK|VERTEX|FOUNDRY", re.I)
 
 
-# ---- three at once, over every run on this laptop ------------------------------------------------
+# ---- places ------------------------------------------------------------------------------------
+# Six sessions at once, eight while the laptop has plenty left; only the load decides (the lead, 22 December 2026, 23:52). One fewer for
+# every look at which memory is short or the processor has been over 90% for a minute, and one more for every look at which neither is.
 
-def running():
-    """The test sessions alive now: a Claude Code started with a harness's own settings file. A child of one is not another."""
-    found = {}
-    for p in psutil.process_iter(["name", "cmdline", "ppid"]):
-        if "claude" in (p.info["name"] or "").lower() and re.search(r"harness\.json", " ".join(p.info["cmdline"] or [])):
-            found[p.pid] = p.info["ppid"]
-    return [p for p, up in found.items() if up not in found]
+USUAL, MOST = 6, 8
+_places, _held, _now, _look, _busy = threading.Condition(), [0], [USUAL], [0.0], [None]
 
 
-def reserved():
-    """How many sessions a real-work test that is busy now may open at any moment."""
-    n = 0
-    for f in glob.glob(PILOTS + "/busy*.json"):
-        held = read_json(f) or {}
-        try:
-            alive = abs(psutil.Process(held["pid"]).create_time() - held["started"]) < 1
-        except (psutil.Error, KeyError):
-            alive = False
-        if alive and re.match(r"(judge|run)\.py", held.get("what", "")):
-            toml = os.path.join(os.path.dirname(f), "local.toml")
-            m = re.search(r"^sessions\s*=\s*(\d+)", open(toml, encoding="utf-8").read(), re.M) if os.path.exists(toml) else None
-            n = max(n, int(m.group(1)) if m else 1)
-    return n
+def allowed():
+    """How many places may be used now. The load is looked at every 15 seconds."""
+    now = time.time()
+    if now - _look[0] > 15:
+        _look[0] = now
+        cpu, free = psutil.cpu_percent(None), psutil.virtual_memory().available / 1e9
+        _busy[0] = (_busy[0] or now) if cpu > 90 else None
+        if free < 2.5 or (_busy[0] and now - _busy[0] >= 60):
+            _now[0] = max(1, _now[0] - 1)
+        elif _now[0] < USUAL or (_now[0] < MOST and free > 5 and cpu < 65):
+            _now[0] += 1
+        elif _now[0] > USUAL and (free < 4 or cpu > 85):
+            _now[0] -= 1
+    return _now[0]
 
 
 @contextlib.contextmanager
-def door():
-    """One at a time through here, so that two starts cannot both see the last free place. A lock whose owner is gone is taken over."""
-    path = os.path.normpath(HERE + "/../out-slots.lock")
-    while True:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL))
-            break
-        except (FileExistsError, PermissionError):
-            with contextlib.suppress(OSError):
-                if time.time() - os.path.getmtime(path) > 60:
-                    os.remove(path)
-            time.sleep(0.2)
+def place(stop=None):
+    with _places:
+        while _held[0] >= allowed():
+            if stop and stop():
+                raise InterruptedError("stopped while waiting for a place")
+            _places.wait(2)
+        _held[0] += 1
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            os.remove(path)
+        with _places:
+            _held[0] -= 1
+            _places.notify()
 
 
-def open_session(command, cwd, env, stop=None):
-    """Wait for a free place, then start the program."""
-    while True:
-        with door():
-            ours = len(running())
-            if max(ours, reserved()) < MOST and psutil.virtual_memory().available > 3e9:
-                t = Terminal(command, cwd, env)
-                with contextlib.suppress(psutil.Error):
-                    psutil.Process(t.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-                time.sleep(0.3)  # until it is there to be counted
-                return t
-        if stop and stop():
-            raise InterruptedError("stopped while waiting for a place")
-        time.sleep(1.5)
+def start(command, cwd, env):
+    t = Terminal(command, cwd, env)
+    with contextlib.suppress(psutil.Error):
+        psutil.Process(t.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    return t
 
 
 # ---- one question ------------------------------------------------------------------------------
@@ -123,11 +104,16 @@ def record(path):
 
 
 def ask(model, effort, text, way="user", day="", keep="", stop=None):
+    with place(stop):
+        return _ask(model, effort, text, way, day, keep)
+
+
+def _ask(model, effort, text, way, day, keep):
     """The answer to `text`. `day`: the date the program tells the model, in place of today's (2023-05-30). `keep`: a file for the whole record."""
     home = f"{ROOT}/s/{uuid.uuid4().hex[:8]}"
     config, marks, cwd, sid = home + "/.claude", home + "/m", home + "/w", str(uuid.uuid4())
     os.makedirs(marks), os.makedirs(cwd)
-    t = None
+    t, entered = None, time.time()
     try:
         write(config + "/.claude.json", json.dumps({"hasCompletedOnboarding": True, "projects": {cwd: {"hasTrustDialogAccepted": True}}}))
         mark_ = f'"{slash(sys.executable)}" -I "{AB_CC}/gate.py" mark "{marks}" "{cwd}" 0'
@@ -149,35 +135,36 @@ def ask(model, effort, text, way="user", day="", keep="", stop=None):
             write(home + "/question.txt", text)
             command += ["--system-prompt-file", home + "/question.txt"]
         began = time.time()
-        t = open_session(command, cwd, env, stop)
-        opened = time.time()
+        t = start(command, cwd, env)
         mark = lambda e: read_json(f"{marks}/{e}")
         if way != "user":
             t.wait(lambda: mark("SessionStart") and re.search(r"^\s*❯", t.text(), re.M) and t.still(0.8), 90, "the prompt box")
             t.type("Answer now.")
         got = t.wait(lambda: mark("UserPromptSubmit"), 90, "the question to be taken")
-        if way == "user" and got["prompt"].strip() != text.strip():
+        # the program turns a line separator into a new line (one question) and drops zero-width spaces (three): nothing one can see
+        one = lambda x: x.replace(chr(0x2028), chr(10)).replace(chr(0x200b), "").strip()
+        if way == "user" and one(got["prompt"]) != one(text):
             raise Ended("the question did not arrive as it was")
+        taken = time.time()
         r = t.wait(lambda: mark("Stop") or mark("StopFailure"), CFG["channel"]["seconds"], "the answer")
         answered = time.time()
         if "last_assistant_message" not in r:
             words = json.dumps(r)
             raise LimitReached(words[:300]) if LIMIT.search(words) else Ended("the turn failed: " + words[-300:])
         find = lambda: next((slash(os.path.join(d, sid + ".jsonl")) for d, _, fs in os.walk(config + "/projects") if sid + ".jsonl" in fs), None)
-        limits = lambda: ((mark("Status") or {}).get("rate_limits") or {}).get("seven_day") or {}
-        stop_at = time.time() + 2
-        while time.time() < stop_at and not limits():
+        stop_at = time.time() + 5
+        while time.time() < stop_at and not ((path := find()) and (got := record(path))["stops"] and got["route"] and got["said"] == r["last_assistant_message"].strip()):
             time.sleep(0.1)
-        week = limits().get("used_percentage")
-        t.close()
-        path = find()
+        week = (((mark("Status") or {}).get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
+        t.close(polite=False)  # its record is written; /exit is switched off with every other command, and waiting for it took 15 s
+        closed = time.time()
         if keep:
             os.makedirs(os.path.dirname(keep), exist_ok=True)
             shutil.copy(path, keep)
         got = record(path)
         said = got.pop("said")
         why = wrong(got, model) or (None if r["last_assistant_message"].strip() == said else "the record holds another answer than the one that was given")
-        return {"text": said, **got, "effort": effort, "way": way, "week": week, "waited": round(opened - began, 1), "seconds": round(answered - opened, 1), "void": why}
+        return {"text": said, **got, "effort": effort, "way": way, "week": week, "seconds": round(answered - began, 1), "steps": [round(x - entered, 1) for x in (began, taken, answered, closed, time.time())], "void": why}
     finally:
         try:
             if t:
