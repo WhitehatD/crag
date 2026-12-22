@@ -1,0 +1,26 @@
+[package]
+name = "crag-crypto"
+description = "The cryptography every crag crate uses: a small API over ring, or over AWS-LC in FIPS mode."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Every operation runs in the AWS-LC FIPS module instead of ring. Building it
+# needs CMake, Go and a C compiler; the README says what was tested.
+fips = ["dep:aws-lc-rs"]
+
+[dependencies]
+thiserror.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+ring = "0.17"
+subtle = "2.6"
+aws-lc-rs = { version = "1.20", optional = true, default-features = false, features = ["alloc", "fips"] }
+
+[dev-dependencies]
+serde_json.workspace = true

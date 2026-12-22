@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag"]
+members = ["crates/crag-core", "crates/crag", "crates/crag-crypto"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -28,6 +28,8 @@ toml = "0.8"
 toml_edit = "0.22"
 ureq = { version = "2", features = ["tls", "json"], default-features = false }
 url = "2"
+# Clears key material from memory when it is dropped.
+zeroize = "1.8"
 # Local time for the minute a hook or recall says it checked, and the clock
 # time a session rule names a call at.
 time = { version = "0.3", features = ["local-offset"] }
