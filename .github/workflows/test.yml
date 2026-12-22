@@ -43,6 +43,7 @@ jobs:
               - 'agents.json'
               - '.github/e2e/small_machine.py'
               - '.github/e2e/counts.py'
+              - '.github/e2e/privacy.py'
               - '.github/workflows/test.yml'
             install:
               - 'install.sh'
@@ -108,6 +109,15 @@ jobs:
           cargo build -p crag --locked
           . /etc/os-release
           python3 .github/e2e/small_machine.py target/debug/crag "ubuntu:$VERSION_ID"
+
+      # A folder that is kept out, a pause, a session and a folder that are
+      # forgotten, for every agent. On all three systems: each has its own idea of
+      # what a path is called.
+      - name: What crag leaves alone
+        shell: bash
+        run: |
+          cargo build -p crag --locked
+          "$(command -v python3 || command -v python)" .github/e2e/privacy.py target/debug/crag
 
       # What leaves the computer before a yes, after a no, and twice in a day:
       # nothing. The real program, with a server of our own.

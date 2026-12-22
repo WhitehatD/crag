@@ -110,6 +110,18 @@ pub fn has_erased_in_log(conn: &Connection) -> Result<bool> {
     Ok(view::in_log(conn)?.is_some())
 }
 
+/// Says that the files can hold erased words from now on, for a change that erases
+/// something that is not in the record.
+pub(crate) fn may_be_in_log(conn: &Connection) -> Result<()> {
+    view::is_in_log(conn)
+}
+
+/// Empties the write-ahead log when it can hold erased words, and says whether it
+/// still can.
+pub(crate) fn empty_log(conn: &Connection) -> Result<bool> {
+    view::empty_log(conn)
+}
+
 /// Runs `f` in the caller's [`Change`], or in one of its own when there is none.
 /// After an error the caller drops its change.
 fn within<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

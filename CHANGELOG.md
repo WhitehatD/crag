@@ -26,8 +26,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a name. It needs a yes that names the account. The hourly heartbeat is
   gone, and so is the exact number of projects it held.
 
+- The daemon's log no longer has the first words of every search and prompt. `crag
+  forget` empties the log an earlier version left.
+- `crag uninstall` ends recording at once, also in agents that are still open. Until
+  now they went on until they were closed.
+
+### Fixed
+
+- `crag core delete-note` left a note's words in the ledger's file when the search
+  index had grown in a certain way: SQLite's own merge of an index can keep a deleted
+  word. The index is made anew now.
+
 ### Added
 
+- `crag keep-out add <folder>` keeps crag out of a folder and everything in it.
+  Nothing there is recorded, no agent gets notes there, and saving and searching are
+  refused. `crag keep-out add --repo` writes `.crag/keep-out`, which a repository can
+  carry for everybody who has it. It holds for all eleven agents, through links and in
+  any letter case, and for what a session elsewhere reads in the folder.
+- `crag pause [30m|2h|1d]` and `crag resume`. A pause with a time ends by itself.
+- `crag forget last`, `crag forget session <number>` and `crag forget folder <folder>`
+  erase what was recorded, from the tables, the search index and the file itself, and
+  no import brings it back. It shows what it found and asks first. With `--notes` the
+  notes saved there go too.
+- `crag status` says whether crag records and what it leaves alone.
 - `crag telemetry status` prints your answer, when you gave it, and the next
   report as it will be sent. `crag status` says in one line what becomes of the
   counts.

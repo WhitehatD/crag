@@ -25,11 +25,16 @@
 //!   repository. A daemon that is not there is said plainly where memory
 //!   would have been delivered (`crag: daemon down; ...`), and is no failure.
 //!
+//! One question comes before all of this: whether crag was told to leave this
+//! moment alone ([`crag_core::keep`]). Then the hook opens no ledger, asks no
+//! daemon and counts nothing, and says so to the agent once in a session.
+//!
 //! What every moment prints is a deliberate change of what every agent sees:
 //! the golden tests in `mod contract` pin it whole.
 
 use crate::harness::{self, Event, Harness, Incoming};
 use anyhow::Result;
+use crag_core::keep::{self, Moment, Said as Words, Why};
 use crag_core::store::{DeviceRoots, Store};
 use crag_core::words::clip;
 use std::io::Read;
@@ -442,8 +447,11 @@ pub fn run(
         raw.clear();
     }
     let attempt = Attempt::new(harness_name);
+    let crag_home = crate::crag_home();
     let out = guarded(event, &attempt, |attempt| {
-        try_run(&raw, attempt, event, db, roots, captures, daemon_url)
+        try_run(
+            &raw, attempt, event, &crag_home, db, roots, captures, daemon_url,
+        )
     });
     if !out.is_empty() {
         use std::io::Write;
@@ -474,6 +482,8 @@ pub(crate) struct Attempt {
     failed: std::cell::Cell<bool>,
     /// Why it failed, as one of [`crag_core::usage::FAIL_REASONS`].
     reason: std::cell::Cell<Option<&'static str>>,
+    /// crag leaves the moment alone, so nothing is tallied either.
+    left_alone: std::cell::Cell<bool>,
 }
 
 impl Attempt {
@@ -485,6 +495,7 @@ impl Attempt {
             session: std::cell::RefCell::new(None),
             failed: std::cell::Cell::new(false),
             reason: std::cell::Cell::new(None),
+            left_alone: std::cell::Cell::new(false),
         }
     }
 }
@@ -499,6 +510,9 @@ pub(crate) fn tally_via_daemon(
     elapsed: std::time::Duration,
 ) {
     use crag_core::harness::Reading;
+    if attempt.left_alone.get() {
+        return;
+    }
     // A daemon this run could not connect to cannot take its tally either:
     // the run is counted in a file the daemon reads when it next reports.
     if DAEMON_DOWN.with(|d| d.replace(false)) {
@@ -604,28 +618,92 @@ fn failure_reason(e: &anyhow::Error) -> String {
     one_line.chars().take(REASON_MAX_CHARS).collect()
 }
 
+/// What the hook prints where crag leaves the moment alone ([`keep::may_begin`]),
+/// and `None` where it does not. It comes before everything else a run does, for a
+/// payload that cannot be read as well: then the folder the hook was started in
+/// says where the session is.
+fn left_alone(
+    crag_home: &Path,
+    harness: Harness,
+    event: Event,
+    payload: Option<&serde_json::Value>,
+    incoming: &Incoming,
+) -> Option<String> {
+    let mut places = incoming.places.clone();
+    if places.is_empty() {
+        places.extend(std::env::current_dir());
+    }
+    let mut arguments = incoming.arguments.clone();
+    let mut text = match event {
+        Event::Prompt => incoming.prompt.clone(),
+        Event::Reply => incoming.reply.clone(),
+        Event::PreTool | Event::PostTool => incoming.response.clone(),
+    }
+    .unwrap_or_default();
+    // Nobody knows where such a payload says what. It would be kept whole.
+    if let Some(payload) = payload.filter(|_| !understood(event, incoming)) {
+        arguments.extend(harness::strings(payload));
+        text = arguments.join("\n");
+    }
+    let prompt = incoming.prompt.as_deref();
+    let m = Moment {
+        agent: Some(harness.name()),
+        session: incoming.session_id.as_deref(),
+        places: &places,
+        typed: event == Event::Prompt && !prompt.is_some_and(from_the_harness),
+        said: Words {
+            command: &incoming.whole_command,
+            values: &arguments,
+            text: &text,
+        },
+        at: None,
+    };
+    let why = keep::may_begin(crag_home, &m).err()?;
+    let d = harness.dialect();
+    let is_heard = match event {
+        Event::Prompt => d.prompt_context,
+        Event::PostTool => d.tool_context,
+        // A turn's end reads JSON on stdout in Codex ([`try_run`]).
+        Event::Reply => return Some("{}".into()),
+        Event::PreTool => false,
+    };
+    let is_told = is_heard && why != Why::Uninstalled;
+    Some(
+        match is_told && keep::tell_once(crag_home, m.session, &why) {
+            true => harness::render_context(harness, event, &why.for_the_agent()),
+            false => String::new(),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_run(
     raw: &str,
     attempt: &Attempt,
     event: Event,
+    crag_home: &Path,
     db: &Path,
     roots_override: Option<PathBuf>,
     captures: Option<&Path>,
     daemon_url: &str,
 ) -> Result<String> {
-    let Some(payload) = parse_payload(raw) else {
+    let payload = parse_payload(raw);
+    // Which harness, from what it sent rather than from what it was told: a
+    // fork keeps its parent's payload shape.
+    let harness = attempt.harness.get().unwrap_or_else(|| {
+        harness::detect_from_payload(payload.as_ref().unwrap_or(&serde_json::Value::Null))
+    });
+    attempt.harness.set(Some(harness));
+    let read = payload.as_ref().map(|p| harness::normalize(harness, p));
+    let mut incoming = read.unwrap_or_default();
+    if let Some(says) = left_alone(crag_home, harness, event, payload.as_ref(), &incoming) {
+        attempt.left_alone.set(true);
+        return Ok(says);
+    }
+    let Some(payload) = payload else {
         return Err(Failed("payload not understood".into()).into());
     };
 
-    // Which harness, from what it sent rather than from what it was told: a
-    // fork keeps its parent's payload shape.
-    let harness = attempt
-        .harness
-        .get()
-        .unwrap_or_else(|| harness::detect_from_payload(&payload));
-    attempt.harness.set(Some(harness));
-
-    let mut incoming = harness::normalize(harness, &payload);
     if event == Event::Prompt {
         incoming.said_by = incoming
             .prompt
@@ -675,7 +753,12 @@ fn try_run(
     if event == Event::PostTool {
         if let (Some(note), Some(session)) = (saved_note(&incoming), &incoming.session_id) {
             let body = serde_json::json!({ "session_id": session, "note": note });
-            let _ = ask_daemon(to_daemon(&format!("{daemon_url}/edited")), &body);
+            let asks = to_daemon(&format!("{daemon_url}/edited"));
+            let asks = match &incoming.cwd {
+                Some(cwd) => located(asks, cwd),
+                None => asks,
+            };
+            let _ = ask_daemon(asks, &body);
         }
     }
 
@@ -3116,6 +3199,7 @@ Shall I rotate the deploy key?"
                 &grep.to_string(),
                 attempt,
                 Event::PostTool,
+                db.parent().unwrap(),
                 &db,
                 None,
                 Some(&captures),
@@ -3412,10 +3496,261 @@ Shall I rotate the deploy key?"
     ) -> String {
         let attempt = Attempt::new(Some(harness));
         let out = guarded(event, &attempt, |attempt| {
-            try_run(raw, attempt, event, db, None, None, daemon_url)
+            let captures = db.parent().unwrap().join("captures");
+            let crag_home = db.ancestors().skip(1).find(|d| d.is_dir()).unwrap();
+            try_run(
+                raw,
+                attempt,
+                event,
+                crag_home,
+                db,
+                None,
+                Some(&captures),
+                daemon_url,
+            )
         });
         tally_via_daemon(daemon_url, &attempt, event, std::time::Duration::ZERO);
         out
+    }
+
+    // --- Where crag leaves a moment alone ------------------------------------
+
+    /// `v` with `value` at a field, dotted for one level.
+    fn put(v: &mut serde_json::Value, field: &str, value: serde_json::Value) {
+        match field.split_once('.') {
+            Some((outer, inner)) => v[outer][inner] = value,
+            None => v[field] = value,
+        }
+    }
+
+    /// What `h` sends at a moment, built from its own declaration, so that an agent
+    /// that is added is tested without a new test.
+    fn payload_of(h: Harness, event: Event, session: &str, folder: &str, file: &str) -> String {
+        let d = h.dialect();
+        let mut v = serde_json::json!({});
+        put(&mut v, d.session_id_at[0], session.into());
+        // Where it is given as a list, as an editor does, the folder is not the first.
+        let cwd = match d.cwd_at.contains(&"workspace_roots") {
+            true => (
+                "workspace_roots",
+                serde_json::json!(["/nowhere/else", folder]),
+            ),
+            false => (d.cwd_at[0], folder.into()),
+        };
+        put(&mut v, cwd.0, cwd.1);
+        match event {
+            Event::Prompt => put(&mut v, d.prompt_at[0], "what is the zanzibarquokka".into()),
+            Event::Reply => put(&mut v, d.reply_at[0], "It is a zanzibarquokka.".into()),
+            Event::PostTool | Event::PreTool => {
+                put(&mut v, d.tool_at[0], "Read".into());
+                put(&mut v, d.touched_at[0], file.into());
+                if let (Some(at), Event::PostTool) = (d.response_at.first(), event) {
+                    put(
+                        &mut v,
+                        at,
+                        serde_json::json!({ "content": "zanzibarquokka" }),
+                    );
+                }
+            }
+        }
+        v.to_string()
+    }
+
+    /// Everything in a folder, and what is in it.
+    fn all_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(all_files(&path));
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+            }
+        }
+        out
+    }
+
+    /// A daemon that nobody may talk to. Each connection is counted.
+    fn untouched_daemon() -> (String, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (
+            format!("http://{}", listener.local_addr().unwrap()),
+            listener,
+        )
+    }
+
+    /// For every agent and every moment it has: no request, no ledger that is
+    /// touched, no capture, nothing written but marks, and one line in a session.
+    #[test]
+    fn no_agent_leaves_a_trace_at_any_moment_where_crag_leaves_it_alone() {
+        use keep::{change, Folder};
+        type Rule = fn(&mut keep::Kept, &str, &Path);
+        let rules: [(&str, Rule); 5] = [
+            ("a folder on the list", |kept, _, dir| {
+                kept.add_folder(Folder::at(&dir.join("acme")).unwrap());
+            }),
+            ("a folder above it", |kept, _, dir| {
+                kept.add_folder(Folder::at(dir).unwrap());
+            }),
+            ("a pause", |kept, _, _| {
+                kept.begin_pause(crag_core::store::stamp::now_micros(), None)
+            }),
+            ("a session that was forgotten", |kept, session, _| {
+                kept.forget_sessions(&[session.into()])
+            }),
+            ("an agent crag was removed from", |kept, _, _| {
+                kept.remove_agents(Harness::ALL.map(Harness::name))
+            }),
+        ];
+        let mut runs = 0;
+        for (n, (what, rule)) in rules.into_iter().enumerate() {
+            let db = never_answered_ledger(&format!("left-alone-{n}"));
+            let home = db.parent().unwrap().to_path_buf();
+            let folder = home.join("acme/src");
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = crag_core::paths::slash(&folder);
+            let file = format!("{folder}/a.rs");
+            for h in Harness::ALL {
+                let session = format!("session-of-{}", h.name());
+                change(&home, |kept| rule(kept, &session, &home)).unwrap();
+                let (url, daemon) = untouched_daemon();
+                let before = all_files(&home);
+                let mut said = Vec::new();
+                for event in Event::ALL.into_iter().filter(|e| e.key_for(h).is_some()) {
+                    for _ in 0..2 {
+                        let raw = payload_of(h, event, &session, &folder, &file);
+                        let out = hook_run(event, h.name(), &db, &raw, &url);
+                        runs += 1;
+                        if event == Event::Reply {
+                            assert_eq!(out, "{}", "{what}, {}", h.name());
+                        } else if !out.is_empty() {
+                            said.push(out);
+                        }
+                    }
+                }
+                let name = h.name();
+                assert!(daemon.accept().is_err(), "{what}: {name} called the daemon");
+                let mut after = all_files(&home);
+                after.retain(|path, bytes| {
+                    let is_mark = path.starts_with(home.join("quiet"));
+                    assert!(!is_mark || bytes.is_empty(), "{}", path.display());
+                    !is_mark
+                });
+                let old: Vec<_> = before
+                    .iter()
+                    .filter(|(path, _)| !path.starts_with(home.join("quiet")))
+                    .collect();
+                assert!(after.iter().eq(old), "{what}: {name} wrote something");
+                let is_gone = what == "an agent crag was removed from";
+                assert!(!is_gone || !home.join("quiet").exists());
+                let d = h.dialect();
+                let hears = d.prompt_context || d.tool_context;
+                let told = usize::from(hears && what != "an agent crag was removed from");
+                assert_eq!(said.len(), told, "{what}, {name}: {said:?}");
+                for line in &said {
+                    assert!(
+                        line.contains("Do not call crag's save and recall"),
+                        "{line}"
+                    );
+                    assert!(!line.contains("zanzibarquokka"), "{line}");
+                }
+            }
+        }
+        assert!(runs >= 5 * 2 * 2 * Harness::ALL.len(), "{runs}");
+    }
+
+    /// The same for what goes into such a folder from outside, and the control: the
+    /// next thing that is typed is recorded again.
+    #[test]
+    fn a_session_elsewhere_that_goes_into_a_folder_is_quiet_until_something_is_typed() {
+        let db = never_answered_ledger("left-alone-turn");
+        let home = db.parent().unwrap().to_path_buf();
+        for folder in ["acme", "work"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let base = crag_core::paths::slash(home.canonicalize().unwrap());
+        let base = crag_core::identity::strip_verbatim(&base).to_string();
+        std::fs::write(home.join("acme/key.txt"), "x").unwrap();
+        std::fs::create_dir_all(home.join("acme/.crag")).unwrap();
+        std::fs::write(home.join("acme").join(keep::MARKER), "").unwrap();
+        let work = format!("{base}/work");
+        let url = serve(&db);
+        let seen = || -> i64 {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM observations", [], |r| r.get(0))
+                .unwrap()
+        };
+        let prompt = |text: &str| {
+            let v = serde_json::json!({ "session_id": "s", "cwd": work, "prompt": text });
+            hook_run(Event::Prompt, "claude-code", &db, &v.to_string(), &url)
+        };
+        let tool = |event, input: serde_json::Value, response: &str| {
+            let v = serde_json::json!({
+                "session_id": "s", "cwd": work, "tool_name": "Bash", "tool_input": input,
+                "tool_response": { "stdout": response },
+            });
+            hook_run(event, "claude-code", &db, &v.to_string(), &url)
+        };
+        let reply = || {
+            let v = serde_json::json!({
+                "session_id": "s", "cwd": work, "last_assistant_message": "The key is 12.",
+            });
+            hook_run(Event::Reply, "claude-code", &db, &v.to_string(), &url)
+        };
+        prompt("what is the key");
+        assert_eq!(seen(), 1);
+        let ls = serde_json::json!({ "command": "ls" });
+        tool(Event::PostTool, ls.clone(), "a.txt");
+        assert_eq!(seen(), 2);
+
+        let reads = serde_json::json!({ "command": "cat ../acme/key.txt" });
+        assert_eq!(tool(Event::PreTool, reads.clone(), ""), "", "nothing yet");
+        let out = tool(Event::PostTool, reads, "12");
+        assert!(out.contains("crag leaves this folder alone"), "{out}");
+        tool(Event::PostTool, ls.clone(), "a.txt");
+        assert_eq!(reply(), "{}");
+        // The agent's own notice is nothing a person typed.
+        prompt("<task-notification>The key is 12.</task-notification>");
+        assert_eq!(seen(), 2, "the rest of the turn is not recorded");
+        let marks = std::fs::read_dir(home.join("quiet")).unwrap().count();
+        assert_eq!(marks, 2);
+
+        prompt("thanks, now the tests");
+        tool(Event::PostTool, ls, "a.txt");
+        reply();
+        assert_eq!(seen(), 5);
+
+        // What a tool printed counts as well.
+        let greps = serde_json::json!({ "pattern": "key", "path": ".." });
+        tool(Event::PostTool, greps, "../acme/key.txt:1:12");
+        assert_eq!(seen(), 5);
+        // A payload crag cannot read is not kept whole either.
+        let odd = serde_json::json!({
+            "session_id": "odd", "cwd": work, "call": { "cmd": "cat ../acme/key.txt" },
+        });
+        hook_run(Event::PostTool, "claude-code", &db, &odd.to_string(), &url);
+        assert!(!home.join("captures").exists());
+        let odd = odd
+            .to_string()
+            .replace("acme", "beta")
+            .replace("\"odd\"", "\"even\"");
+        hook_run(Event::PostTool, "claude-code", &db, &odd, &url);
+        assert_eq!(std::fs::read_dir(home.join("captures")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_payload_that_is_no_json_is_left_alone_in_a_pause_and_told_of_nowhere() {
+        let db = never_answered_ledger("left-alone-garbage");
+        let home = db.parent().unwrap();
+        keep::change(home, |kept| kept.begin_pause(0, None)).unwrap();
+        let (url, daemon) = untouched_daemon();
+        for event in Event::ALL {
+            let out = hook_run(event, "claude-code", &db, "not json", &url);
+            let nothing = if event == Event::Reply { "{}" } else { "" };
+            assert_eq!(out, nothing);
+        }
+        assert!(daemon.accept().is_err());
     }
 
     #[test]

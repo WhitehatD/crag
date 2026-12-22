@@ -41,6 +41,42 @@ crag runs on a developer's machine, as the user who installed it.
   private keys, passwords in URLs) are replaced, but a secret the scrubber
   does not recognise is kept as it was typed or printed. Treat the ledger
   like your shell history.
+- **You decide what it leaves alone.** One function decides whether a moment may
+  be recorded and notes may be handed over in it (`crates/crag-core/src/keep`).
+  Every hook of every agent, the MCP bridge, the daemon's writers and an import of
+  old transcripts ask it before anything else. Where it says no, crag opens no
+  ledger, calls no daemon and counts nothing.
+  - *A folder*, from a list on this computer (`crag keep-out add`) or by a file in
+    it that a repository can carry (`.crag/keep-out`). It holds for everything
+    below the folder, in any letter case, by either slash, through links, and for
+    the worktrees of a repository. A call from a session elsewhere that names
+    something in it is not recorded, and neither is anything after it until you
+    type again. crag reads the words of a command for that. It cannot see a folder
+    that a command reaches only through a variable, a script or an alias, or by
+    searching the folder above it without printing names. A session that stands in
+    the folder is always covered.
+  - *A pause* (`crag pause`), for a time or until `crag resume`. Nothing is sent or
+    synced by itself in it either.
+  - The rules are in `~/.crag/privacy.toml`. If crag cannot read that file, it
+    records nothing.
+  - An agent that starts crag's MCP bridge in another folder than it works in, and
+    does not tell its folders when it is asked, can still save a note from there
+    by itself. Its hooks stay silent.
+- **What you forget leaves the file.** `crag forget` erases a session or everything
+  about a folder: the rows in every table, the search indexes, and what beside the
+  ledger can hold some of it. SQLite would keep deleted words in unused parts of the
+  file. So the change overwrites them, the indexes are made anew, the whole ledger is
+  written anew, and its log is emptied. That took 5 seconds for a ledger of 168 MB and
+  28 seconds for one of 819 MB, with up to three times its size of disk space for that
+  time. Whatever else is recorded waits and is not lost. If it is cut off, `crag status` says so and
+  the next `crag forget`, or the daemon when it starts, finishes it. A session that
+  was forgotten records nothing more, and its id is kept only as a hash. Notes stay
+  unless you add `--notes`; the words of a signed one then go from every computer that
+  has its core, when that syncs. crag cannot reach the agent's own history, backups,
+  what a disk keeps of blocks that were written over, or what the agent sent to its
+  AI company.
+- **`crag uninstall` stops at once**, also for an agent that is still open and a
+  daemon that still runs. The ledger stays.
 - **crag runs nothing it reads.** It never executes a command, a note, or
   anything an agent saved. It reads files only to record the ones a note
   declares (their hash and the commit), and runs `git` read-only to say
@@ -51,6 +87,8 @@ crag runs on a developer's machine, as the user who installed it.
   own permission model is the boundary, not crag.
 - **The hooks are bounded.** Each hook answers within the time its harness
   gives it; with the daemon down they return at once and say nothing.
+- **The daemon's log has no words.** It says how long a search was and how it went,
+  never what was asked.
 - **What leaves the machine.** Nothing from the ledger: no note, prompt,
   file, command or path. Three things use the network:
   - the first start downloads the embedding model

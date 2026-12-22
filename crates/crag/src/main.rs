@@ -10,10 +10,12 @@ mod arrival;
 mod auth;
 mod core_cmd;
 mod daemon;
+mod forget_cmd;
 mod gates;
 mod harness;
 mod hook;
 mod instructions;
+mod keep_cmd;
 mod mcp;
 mod serve;
 mod service;
@@ -56,8 +58,17 @@ USAGE:
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
-    crag status    [--db <path>]            The ledger, the daemon, and how the
-                                            hooks are doing. Read-only
+    crag status    [--db <path>]            The ledger, the daemon, what crag leaves
+                                            alone, and how the hooks are doing.
+                                            Read-only
+    crag keep-out  [add|remove <folder>]    Folders crag leaves alone, with everything
+                                            in them. `crag keep-out -h` says more
+    crag pause     [30m|2h|1d]              Record nothing and hand over no notes for
+                                            a while, or until `crag resume`
+    crag resume                             End the pause
+    crag forget    [last|session <number>|folder <folder>] [--notes] [--yes]
+                                            Erase a session or a folder from the
+                                            record. Alone it lists the last sessions
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
@@ -114,8 +125,15 @@ fn run(args: &[String]) -> Result<i32> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        let core = args[0] == "core";
-        print!("{}", if core { core_cmd::USAGE } else { USAGE });
+        print!(
+            "{}",
+            match args[0].as_str() {
+                "core" => core_cmd::USAGE,
+                "keep-out" => keep_cmd::USAGE,
+                "forget" => forget_cmd::USAGE,
+                _ => USAGE,
+            }
+        );
         return Ok(0);
     }
     // The two commands that change the machine take only the flags they know,
@@ -222,6 +240,36 @@ fn run(args: &[String]) -> Result<i32> {
                     std::process::exit(1)
                 }
             }
+        }
+        Some(name @ ("keep-out" | "pause" | "resume")) => {
+            let rest = strip_flag(&args[1..], "--db");
+            let here = keep_cmd::Here::new(db_of(args))?;
+            let now = crag_core::store::stamp::now_micros();
+            let said = match name {
+                "keep-out" => keep_cmd::keep_out(&rest, &here)?,
+                "pause" => keep_cmd::pause(&rest, &here, now)?,
+                _ => keep_cmd::resume(&rest, &here, now)?,
+            };
+            print!("{said}{}", older_daemon());
+            Ok(())
+        }
+        Some("forget") => {
+            let db = db_of(args);
+            let install = install(&db);
+            let here = forget_cmd::Here {
+                folder: std::env::current_dir()?,
+                home: home_dir(),
+                crag_home: crag_home(),
+                captures: captures_dir(),
+                db,
+                install: &install,
+            };
+            let mut input = std::io::stdin().lock();
+            let person = telemetry::a_person_is_here().then_some(&mut input as _);
+            let rest = strip_flag(&args[1..], "--db");
+            let code = forget_cmd::command(&rest, &here, person, &mut std::io::stdout())?;
+            print!("{}", older_daemon());
+            return Ok(code);
         }
         Some("status") => {
             let here = telemetry::Here::new(db_of(args));
@@ -604,6 +652,24 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
     ))
 }
 
+/// What a person has to know when a daemon of another version still runs: one from
+/// before crag left anything alone does not ask the rules. The hooks do, and so does
+/// every bridge an agent starts from now on.
+fn older_daemon() -> String {
+    let health = ureq::get(&format!("{DAEMON_URL}/health"))
+        .timeout(std::time::Duration::from_millis(500))
+        .call();
+    let body: Option<serde_json::Value> = health.ok().and_then(|r| r.into_json().ok());
+    let version = body.and_then(|b| b["version"].as_str().map(String::from));
+    match version.filter(|v| v != env!("CARGO_PKG_VERSION")) {
+        None => String::new(),
+        Some(other) => format!(
+            "\ncrag {other} is still running in the background. Until the computer starts anew, an\n\
+             agent that was open before this version came can still save and search through it.\n"
+        ),
+    }
+}
+
 /// Attach crag to this machine.
 ///
 /// Machine-level and idempotent: hooks install once into each harness's USER
@@ -712,6 +778,11 @@ fn init(argv: &[String]) -> Result<()> {
         Daemon::Foreign(why) => println!("daemon      {why}"),
     }
 
+    // An agent crag was removed from is one of these again.
+    let names: Vec<&str> = agents.iter().map(|h| h.name()).collect();
+    if let Err(e) = crag_core::keep::change(&crag_home(), |kept| kept.add_agents(&names)) {
+        println!("rules       {e:#}");
+    }
     let mut attached = 0usize;
     for &h in &agents {
         if !h.is_present(&home) {
@@ -900,6 +971,20 @@ fn connect(argv: &[String]) -> Result<()> {
         "{}",
         harness::snippet(h, &home_dir(), &own_exe()?, DAEMON_URL)
     );
+    let rules = crag_core::keep::load(&crag_home());
+    let is_removed = |name| {
+        rules
+            .kept()
+            .is_ok_and(|k| k.uninstalled().iter().any(|a| a == name))
+    };
+    if is_removed(h.name()) {
+        eprintln!(
+            "\ncrag was removed from {} and does nothing there. This connects it again:\n  \
+             crag init --agent {}",
+            h.dialect().display,
+            h.name()
+        );
+    }
     Ok(())
 }
 
@@ -910,6 +995,17 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     let every = agents.len() == harness::Harness::ALL.len();
     let home = home_dir();
     let mut removed = 0usize;
+    // An agent that is open keeps the hooks it started with, and a daemon can stay
+    // for as long as somebody is logged in. This makes both stop at once.
+    let everyone = every.then_some(crag_core::keep::EVERY_AGENT);
+    let names = agents.iter().map(|h| h.name()).chain(everyone);
+    let mut has_stopped = !crag_home().exists();
+    if !has_stopped {
+        match crag_core::keep::change(&crag_home(), |kept| kept.remove_agents(names)) {
+            Ok(()) => has_stopped = true,
+            Err(e) => println!("rules       {e:#}"),
+        }
+    }
     for &h in &agents {
         match harness::uninstall(h, &home) {
             Ok(0) => {}
@@ -947,7 +1043,14 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     if removed == 0 {
         println!("nothing to remove");
     } else {
-        println!("\nThe ledger is untouched.");
+        println!();
+        if has_stopped {
+            println!(
+                "Nothing is recorded {} any more, also not in a session that is still open.",
+                if every { "by crag" } else { "from there" }
+            );
+        }
+        println!("The ledger is untouched.");
     }
     Ok(())
 }

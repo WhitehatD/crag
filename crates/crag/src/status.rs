@@ -1,9 +1,9 @@
 //! `crag status`: what this machine's crag is doing, read without the agent.
 //!
 //! One screen, read-only: the binary, the ledger and its schema version,
-//! whether the daemon answers, whether usage counts are sent, what the memory
-//! holds and what relations agents declared on it, and per harness and moment
-//! how often the hooks ran, how often they failed and how long they took.
+//! whether the daemon answers, whether crag records and what it leaves alone,
+//! whether usage counts are sent, what the memory holds and what relations
+//! agents declared on it, and per harness and moment how often the hooks ran, how often they failed and how long they took.
 //! Nothing here writes; a ledger that cannot be opened is said, and the rest
 //! still prints.
 
@@ -51,6 +51,8 @@ fn render(here: &Here, install: &Install, daemon_url: &str) -> String {
         )),
     }
 
+    let folder = std::env::current_dir().unwrap_or_default();
+    out.push_str(&crate::keep_cmd::status(&here.crag_home(), &folder));
     out.push_str(&format!("counts    {}\n", crate::telemetry::line(here)));
 
     let conn =
@@ -75,6 +77,7 @@ fn render(here: &Here, install: &Install, daemon_url: &str) -> String {
     ));
 
     if version >= latest {
+        out.push_str(&crate::forget_cmd::status(&conn));
         out.push_str(&key_line(&conn, install));
         out.push_str(&record_lines(&conn, install));
         out.push_str(&shared_lines(&conn));

@@ -235,7 +235,9 @@ pub fn rebuild_sessions(conn: &Connection, sessions: &[String]) -> Result<usize>
                 vectors.insert(text, v);
             }
         }
-        n += extend_all(conn, "said_by", "AND session_id = ?1", &[session])?;
+        // What came without a session is under its folder.
+        let own = "AND (session_id = ?1 OR (session_id IS NULL AND folder = ?1))";
+        n += extend_all(conn, "said_by", own, &[session])?;
         // A passage whose words did not change keeps the vector it had.
         let rebuilt: Vec<(i64, String)> = conn
             .prepare("SELECT id, text FROM passages WHERE session_key = ?1")?

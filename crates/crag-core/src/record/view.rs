@@ -733,7 +733,7 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
 /// other, and a daemon that keeps the ledger open can leave them there for weeks.
 const IN_LOG: &str = "erased words in the write-ahead log";
 
-fn is_in_log(conn: &Connection) -> Result<()> {
+pub(super) fn is_in_log(conn: &Connection) -> Result<()> {
     let now = stamp::iso_of_micros(stamp::now_micros());
     conn.prepare_cached("INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)")?
         .execute([IN_LOG, &now])?;

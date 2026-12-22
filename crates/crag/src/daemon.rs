@@ -30,6 +30,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use crag_core::keep::{self, Moment, Why};
 use crag_core::recall::embed::{self, Semantic};
 use crag_core::recall::engine::{EmbedEngine, Priority};
 use crag_core::record::{self, Install, NewNote, Scope};
@@ -42,6 +43,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Engine {
     pub(crate) db: PathBuf,
+    /// crag's own folder, with the rules about what it leaves alone
+    /// ([`crag_core::keep`]). The hook and the bridge ask them first. Everything that
+    /// writes about a session asks them here once more, when nobody else can write.
+    pub(crate) crag_home: PathBuf,
     /// The device-local roots override. Beside the ledger by default; explicit
     /// when the ledger is a copy sitting somewhere else.
     pub(crate) roots: Option<PathBuf>,
@@ -219,6 +224,7 @@ impl Registry {
             .or_default()
             .clone();
         let (db, embed) = (dir.join(format!("{name}.db")), self.embed.clone());
+        let crag_home = self.default.crag_home.clone();
         // Its key is its own, beside it. The person and the machine are the same.
         let install = Install {
             key_file: Some(crag_core::record::file_of(&db)),
@@ -229,7 +235,10 @@ impl Registry {
         let opened = cell
             .get_or_try_init(|| async move {
                 let app = tokio::task::spawn_blocking(move || -> Result<App> {
-                    let app = engine(db, None, install)?;
+                    let mut app = engine(db, None, install)?;
+                    Arc::get_mut(&mut app)
+                        .expect("a fresh engine has one owner")
+                        .crag_home = crag_home;
                     if let Some(embed) = embed {
                         attach(&app, embed)?;
                     }
@@ -381,7 +390,9 @@ fn engine(db: PathBuf, roots: Option<PathBuf>, install: Install) -> Result<App> 
     crag_core::private_file::new_database(&db)
         .with_context(|| format!("creating the ledger at {}", db.display()))?;
     let conn = rusqlite::Connection::open(&db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    // A forget writes the whole file anew ([`crag_core::forget::finish`]), and what
+    // comes meanwhile has to wait for it and not be lost: 22 seconds for 819 MB.
+    conn.busy_timeout(std::time::Duration::from_secs(120))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     // The daemon may be the first thing to ever open this path. Bringing the
     // schema up here means `crag daemon` alone is a complete install, and that
@@ -390,6 +401,9 @@ fn engine(db: PathBuf, roots: Option<PathBuf>, install: Install) -> Result<App> 
     let roots = roots.or_else(|| roots_file(&db));
     let device = crag_core::identity::device_id(&db);
     let engine = Arc::new(Engine {
+        // Beside the ledger, so that a test never asks this computer's own rules.
+        // [`serve`] gives crag's folder.
+        crag_home: db.parent().map(PathBuf::from).unwrap_or_default(),
         db,
         roots,
         device,
@@ -521,9 +535,9 @@ pub fn serve(
     normal_priority();
     raise_open_files();
     let mut engine = engine(db, roots, install)?;
-    Arc::get_mut(&mut engine)
-        .expect("a fresh engine has one owner")
-        .maintains = true;
+    let own = Arc::get_mut(&mut engine).expect("a fresh engine has one owner");
+    own.maintains = true;
+    own.crag_home = crate::crag_home();
     let _ = engine.port.set(port);
     // The model is loaded before the port is bound: no call is ever answered
     // by a daemon still loading it. Without a model, recall is full-text by
@@ -577,6 +591,15 @@ pub fn serve(
     {
         let engine = engine.clone();
         std::thread::spawn(move || {
+            // A forget that was cut off, by the power for one, ends here.
+            {
+                let conn = engine.write.lock().unwrap_or_else(|e| e.into_inner());
+                match crag_core::forget::finish(&conn) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => eprintln!("crag: a forget is not finished: {why}"),
+                    Err(e) => eprintln!("crag: finishing a forget failed: {e:#}"),
+                }
+            }
             settle_authors(&engine, &crate::home_dir());
             settle_sessions(&engine, &crate::home_dir());
             let _ = settled.send(());
@@ -606,6 +629,42 @@ pub fn serve(
 pub const HARNESS_HEADER: &str = "x-crag-harness";
 /// The header carrying the harness's own session id, when the caller has one.
 pub const SESSION_HEADER: &str = "x-crag-session";
+
+/// Runs `write` in one transaction, if crag may keep what it is about
+/// ([`keep::writing`]): something of `session` in `folder`.
+fn kept<T>(
+    app: &Engine,
+    agent: Option<&str>,
+    session: Option<&str>,
+    folder: Option<&str>,
+    write: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<std::result::Result<T, Why>> {
+    let places: Vec<PathBuf> = folder.map(PathBuf::from).into_iter().collect();
+    let m = Moment {
+        agent,
+        session,
+        places: &places,
+        ..Moment::default()
+    };
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    keep::writing(&conn, &app.crag_home, &m, write)
+}
+
+/// The answer to a caller that wants something written or looked up where crag was
+/// told to leave things alone.
+fn left_alone(app: &Engine, headers: &HeaderMap) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    let session = session_of(headers);
+    let agent = session.harness.as_deref();
+    let known = agent.and_then(crate::harness::Harness::of_client);
+    let places: Vec<PathBuf> = folder_of(headers).map(PathBuf::from).into_iter().collect();
+    let m = Moment {
+        agent: known.map(crate::harness::Harness::name).or(agent),
+        session: session.session_id.as_deref(),
+        places: &places,
+        ..Moment::default()
+    };
+    keep::may(&app.crag_home, &m).err().map(fail)
+}
 
 /// Where the caller is working. A call that names no project is scoped to the
 /// repository at this directory, when crag knows one there.
@@ -894,6 +953,10 @@ async fn sync_cores(app: App) {
             return;
         }
         let done = on_ledger(&app, move |app| {
+            // In a pause crag does nothing by itself, on the network either.
+            if keep::load(&app.crag_home).runs().is_err() {
+                return Ok(Vec::new());
+            }
             let reader = app.reader()?;
             let remotes = crate::sync::remotes(reader.conn())?;
             if remotes.is_empty() || (woken && !crate::sync::has_news(reader.conn())?) {
@@ -1291,6 +1354,9 @@ async fn save(
     Json(body): Json<SaveIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
+    if let Some(why) = left_alone(&app, &headers) {
+        return why.into_response();
+    }
     if let Some(id) = body.note {
         return declare_on_note(&app, id, &body).into_response();
     }
@@ -1717,6 +1783,9 @@ async fn recall(
     Json(body): Json<RecallIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
+    if let Some(why) = left_alone(&app, &headers) {
+        return why.into_response();
+    }
     if let Some(id) = body.session.as_deref() {
         if body.source_id.is_some() || body.query.is_some() {
             return fail("give one of query, source_id or session, not several").into_response();
@@ -2382,37 +2451,25 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
     Json(out).into_response()
 }
 
-/// How much of a query the recall log line keeps.
-const LOGGED_QUERY_CHARS: usize = 40;
-
 /// One stderr line per `/recall`, so the similarity floor and the latency
 /// can be read off what recall actually did:
 ///
-/// `recall "<query, 40 chars>" scope=<p,q> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n> ms=<t>`
+/// `recall chars=<n> scope=<p,q> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n> ms=<t>`
+///
+/// The words of the query are not in it: a prompt is one, and what was typed is
+/// kept in the ledger alone, where it can be forgotten.
 ///
 /// `scope` is the projects searched, comma-joined, `-` for every project;
 /// `floor` is `-` for a full-text ranking, as is a hit's `sim` when it has
 /// no vector. `top` is every hit returned, best first, similarity to three
 /// places. `dropped` is how many full-text candidates the floor removed.
-/// `ms` is the whole call, the re-read of the delivered checks included;
-/// ` refresh_failed=<n>` follows when any note's checks could not be read
-/// again. Quotes and line breaks in the query are written as `'` and a
-/// space, so the line stays one line.
+/// `ms` is the whole call.
 fn recall_log_line(
     query: &str,
     scope: &crag_core::Scope,
     r: &embed::Recalled,
     elapsed_ms: u128,
 ) -> String {
-    let q: String = query
-        .chars()
-        .take(LOGGED_QUERY_CHARS)
-        .map(|c| match c {
-            '"' => '\'',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
     let top = r
         .hits
         .iter()
@@ -2424,7 +2481,8 @@ fn recall_log_line(
         .join(", ");
     let floor = r.floor.map_or("-".to_string(), |f| format!("{f:.3}"));
     format!(
-        "recall \"{q}\" scope={} ranking={} top=[{top}] floor={floor} dropped={} ms={elapsed_ms}",
+        "recall chars={} scope={} ranking={} top=[{top}] floor={floor} dropped={} ms={elapsed_ms}",
+        query.chars().count(),
         scope.label(),
         r.ranking.as_str(),
         r.dropped
@@ -2441,12 +2499,15 @@ async fn first_prompt(
     Json(body): Json<crate::arrival::FirstPrompt>,
 ) -> impl IntoResponse {
     let caller = session_of(&headers);
-    match crate::arrival::first_prompt(&app, &caller, &body) {
-        Ok(()) => {
-            {
-                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crag_core::usage::session_started(&conn);
-            }
+    let agent = caller.harness.as_deref();
+    let (session, cwd) = (Some(body.session.as_str()), body.cwd.as_deref());
+    let written = kept(&app, agent, session, cwd, |conn| {
+        crate::arrival::first_prompt(conn, &caller, &body)?;
+        crag_core::usage::session_started(conn)
+    });
+    match written {
+        Ok(Err(why)) => fail(why).into_response(),
+        Ok(Ok(())) => {
             // Where the last session left off: the newest session record of
             // the projects the prompt stands in, opened, never whole.
             let handoff = app
@@ -2517,6 +2578,15 @@ fn crossed(saver: &str, reader: &str) -> bool {
     !saver.is_empty() && !reader.is_empty() && word(saver) != word(reader)
 }
 
+/// `ok`, or why nothing was written.
+fn answer(written: Result<std::result::Result<(), Why>>) -> axum::response::Response {
+    match written {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Err(why)) => fail(why).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
 /// `/delivered`: record what a prompt block put in front of a session, so
 /// the same note is not shown to it again.
 async fn delivered(
@@ -2524,26 +2594,28 @@ async fn delivered(
     headers: HeaderMap,
     Json(body): Json<DeliveredIn>,
 ) -> impl IntoResponse {
-    mark_shown(&app, &headers, &body.notes);
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let now = crag_core::store::stamp::utcnow_iso();
-    let wrote = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
+    let caller = session_of(&headers);
+    let agent = caller.harness.as_deref();
+    let (session, folder) = (Some(body.session_id.as_str()), folder_of(&headers));
+    let wrote = kept(&app, agent, session, folder, |tx| {
+        if let Some(folder) = folder {
+            crag_core::refs::mark_shown(tx, folder, &body.notes)?;
+        }
         for note in &body.notes {
             tx.execute(
                 "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![body.session_id, note, now],
             )?;
         }
-        let usage = |e: anyhow::Error| rusqlite::Error::ToSqlConversionFailure(e.into());
         if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
-            crag_core::usage::prompt_with_memory(&tx).map_err(usage)?;
+            crag_core::usage::prompt_with_memory(tx)?;
         }
         if body.first_with_memory {
-            crag_core::usage::session_with_memory(&tx).map_err(usage)?;
+            crag_core::usage::session_with_memory(tx)?;
         }
         // Notes another agent saved, now in front of this one.
-        if let Some(reader) = session_of(&headers).harness {
+        if let Some(reader) = agent {
             let mut n = 0;
             for note in &body.notes {
                 let saver: Option<String> = tx
@@ -2555,20 +2627,17 @@ async fn delivered(
                         |r| r.get(0),
                     )
                     .ok();
-                if saver.is_some_and(|s| crossed(&s, &reader)) {
+                if saver.is_some_and(|s| crossed(&s, reader)) {
                     n += 1;
                 }
             }
             if n > 0 {
-                crag_core::usage::notes_crossed(&tx, n).map_err(usage)?;
+                crag_core::usage::notes_crossed(tx, n)?;
             }
         }
-        tx.commit()
-    })();
-    match wrote {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+        Ok(())
+    });
+    answer(wrote)
 }
 
 /// `/touch`: record what one tool call left behind — the call in the
@@ -2607,11 +2676,11 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         _ => None,
     };
     let now = crag_core::store::stamp::utcnow_iso();
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let recorded = (|| -> anyhow::Result<()> {
+    let (session, cwd) = (body.session.as_deref(), body.cwd.as_deref());
+    let recorded = kept(&app, Some(&body.harness), session, cwd, |conn| {
         if let Some(r) = reading {
             crag_core::harness::record(
-                &conn,
+                conn,
                 &body.harness,
                 &body.event,
                 r,
@@ -2622,7 +2691,7 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         }
         if body.failed {
             crag_core::harness::record_error(
-                &conn,
+                conn,
                 &body.harness,
                 &body.event,
                 reading.is_none(),
@@ -2630,23 +2699,20 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
             )?;
         }
         if let Some(ms) = body.elapsed_ms {
-            crag_core::harness::record_elapsed(&conn, &body.harness, &body.event, ms)?;
+            crag_core::harness::record_elapsed(conn, &body.harness, &body.event, ms)?;
         }
         crag_core::usage::hook_run(
-            &conn,
+            conn,
             &body.harness,
             &body.event,
             body.failed
                 .then(|| body.reason.as_deref().unwrap_or("other")),
             body.elapsed_ms,
         )?;
-        app.recalls.flush(&conn)?;
+        app.recalls.flush(conn)?;
         Ok(())
-    })();
-    match recorded {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    });
+    answer(recorded)
 }
 
 async fn touch(
@@ -2655,11 +2721,10 @@ async fn touch(
     Json(body): Json<crag_core::read::tool_log::Touch>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::read::tool_log::record_touch(&conn, &body) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    let session = Some(body.session_id.as_str());
+    answer(kept(&app, None, session, folder_of(&headers), |conn| {
+        crag_core::read::tool_log::record_touch(conn, &body)
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2774,14 +2839,28 @@ struct EditedIn {
 /// `/edited`: `session` saved `note`. That is said in what is signed, so the note
 /// is signed now. The files the session edited before the save are recorded as
 /// what the note is about ([`crag_core::files::record_edits`]).
-async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+async fn edited(
+    Ledger(app): Ledger,
+    headers: HeaderMap,
+    Json(body): Json<EditedIn>,
+) -> impl IntoResponse {
     // The hook says which session saved the note: the save itself, made
     // through the MCP bridge, does not know. A note that was signed before this
     // came keeps what it says.
-    if let Err(e) = crag_core::origin::record_session(&conn, body.note, &body.session_id) {
-        eprintln!("crag: recording note {}'s session failed: {e:#}", body.note);
-    }
+    let session = Some(body.session_id.as_str());
+    let files = kept(&app, None, session, folder_of(&headers), |conn| {
+        if let Err(e) = crag_core::origin::record_session(conn, body.note, &body.session_id) {
+            eprintln!("crag: recording note {}'s session failed: {e:#}", body.note);
+        }
+        crag_core::files::record_edits(conn, body.note, &body.session_id)
+    });
+    let files = match files {
+        Ok(Ok(n)) => Ok(n),
+        // The note is signed without its session, once it waited for one in vain.
+        Ok(Err(why)) => return fail(why).into_response(),
+        Err(e) => Err(e),
+    };
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     match record::enter(&conn, &app.install, Scope::Note(body.note), 1) {
         Ok(entered) => {
             if let Some(why) = entered.why {
@@ -2792,7 +2871,7 @@ async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoRes
     }
     say_started_again(&conn);
     app.to_sync.notify_one();
-    match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
+    match files {
         Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
         Err(e) => fail(e).into_response(),
     }
@@ -2804,12 +2883,15 @@ async fn observe(
     Ledger(app): Ledger,
     Json(body): Json<crag_core::observe::Observation>,
 ) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::observe::record(&conn, &body) {
-        Ok(id) => {
+    let (agent, session) = (body.harness.as_deref(), body.session_id.as_deref());
+    match kept(&app, agent, session, Some(&body.folder), |conn| {
+        crag_core::observe::record(conn, &body)
+    }) {
+        Ok(Ok(id)) => {
             app.work.notify_one();
             Json(serde_json::json!({ "ok": true, "id": id })).into_response()
         }
+        Ok(Err(why)) => fail(why).into_response(),
         Err(e) => fail(e).into_response(),
     }
 }
@@ -4831,7 +4913,7 @@ refs: builds on #{mine}") }),
     }
 
     #[test]
-    fn the_recall_log_line_names_the_query_scope_ranking_hits_floor_and_drops() {
+    fn the_recall_log_line_says_how_a_recall_went_and_not_what_was_asked() {
         let r = embed::Recalled {
             hits: vec![logged_hit(5298, Some(0.71234)), logged_hit(12, None)],
             ranking: embed::Ranking::FtsEmbed,
@@ -4847,7 +4929,7 @@ with the hooks and the daemon",
                 412
             ),
             concat!(
-                "recall \"where did we 'leave' off with the hooks \" scope=crag,infra ",
+                "recall chars=54 scope=crag,infra ",
                 "ranking=fts+embed top=[5298:0.712, 12:-] floor=0.550 dropped=3 ms=412"
             )
         );
@@ -4859,8 +4941,138 @@ with the hooks and the daemon",
         };
         assert_eq!(
             recall_log_line("q", &crag_core::Scope::All, &fts, 7),
-            "recall \"q\" scope=- ranking=fts top=[] floor=- dropped=0 ms=7"
+            "recall chars=1 scope=- ranking=fts top=[] floor=- dropped=0 ms=7"
         );
+    }
+
+    /// Hooks and bridges ask first. This is for one that began before the rule was
+    /// made, and for one of an earlier version that asks nothing.
+    #[tokio::test]
+    async fn every_route_that_writes_or_hands_over_asks_the_rules_once_more() {
+        type Rule = fn(&mut keep::Kept);
+        let rules: [Rule; 4] = [
+            |kept| {
+                kept.add_folder(keep::Folder {
+                    path: "/clients/acme".into(),
+                    link: None,
+                });
+            },
+            |kept| kept.begin_pause(0, None),
+            |kept| kept.forget_sessions(&["s".into()]),
+            |kept| kept.remove_agents(["codex", keep::EVERY_AGENT]),
+        ];
+        let cwd = "/clients/acme/src";
+        let calls = [
+            (
+                "/observe",
+                serde_json::json!({ "folder": cwd, "harness": "codex", "session_id": "s",
+                "seen": "message", "text": "zanzibarquokka" }),
+            ),
+            (
+                "/touch",
+                serde_json::json!({ "session_id": "s",
+                "call": { "tool": "Bash", "subject": "zanzibarquokka" },
+                "touched": [{ "project": "acme", "path": "zanzibarquokka", "tool": "Edit" }] }),
+            ),
+            (
+                "/first-prompt",
+                serde_json::json!({ "session": "s", "projects": ["acme"],
+                "cwd": cwd }),
+            ),
+            (
+                "/delivered",
+                serde_json::json!({ "session_id": "s", "notes": [1],
+                "moment": "prompt" }),
+            ),
+            (
+                "/sighting",
+                serde_json::json!({ "harness": "codex", "event": "prompt",
+                "reading": "understood", "cwd": cwd, "session": "s", "elapsed_ms": 3 }),
+            ),
+            (
+                "/edited",
+                serde_json::json!({ "session_id": "s", "note": 1 }),
+            ),
+            (
+                "/save",
+                serde_json::json!({ "story": "zanzibarquokka", "headline": "h",
+                "subject": "s" }),
+            ),
+            (
+                "/save",
+                serde_json::json!({ "note": 1,
+                "refs": [{ "note": 2, "rel": "replaces" }] }),
+            ),
+            ("/recall", serde_json::json!({ "query": "hello" })),
+            ("/recall", serde_json::json!({ "source_id": 1 })),
+            ("/recall", serde_json::json!({ "session": "other" })),
+        ];
+        for (n, rule) in rules.into_iter().enumerate() {
+            let Bed { app, db } = bed(&format!("rules-{n}"));
+            for story in ["hello.one", "hello.two"] {
+                let note =
+                    serde_json::json!({ "story": story, "headline": story, "subject": story });
+                let saved = post_raw(&app, "/save", note).await;
+                assert_eq!(saved["ok"], true, "{saved}");
+            }
+            let ask = |route: &str, body: &serde_json::Value| {
+                let request = Request::post(route)
+                    .header("content-type", "application/json")
+                    .header(HARNESS_HEADER, "codex")
+                    .header(SESSION_HEADER, "s")
+                    .header(CWD_HEADER, cwd)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let app = app.clone();
+                async move {
+                    let reply = app.oneshot(request).await.unwrap();
+                    let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+                }
+            };
+            // Everything the ledger holds, as text.
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let all = || -> String {
+                let tables: Vec<String> = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                let mut out = String::new();
+                for table in tables {
+                    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+                    let columns = stmt.column_count();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        for at in 0..columns {
+                            out += &format!("{table} {:?}\n", row.get_ref(at).unwrap());
+                        }
+                    }
+                }
+                out
+            };
+            keep::change(db.parent().unwrap(), rule).unwrap();
+            let before = all();
+            for (route, body) in &calls {
+                let reply = ask(route, body).await;
+                assert_eq!(reply["ok"], false, "rule {n}, {route}: {reply}");
+                assert!(!reply.to_string().contains("hello"), "{reply}");
+            }
+            let after = all();
+            if after != before {
+                let new = after.lines().find(|line| !before.contains(line));
+                panic!("rule {n}: something was written: {new:?}");
+            }
+            // The control: without the rule each of them does its work.
+            std::fs::remove_file(db.parent().unwrap().join("privacy.toml")).unwrap();
+            for (route, body) in &calls[..8] {
+                let reply = ask(route, body).await;
+                assert_eq!(reply["ok"], true, "{route}: {reply}");
+            }
+            assert_ne!(all(), before);
+        }
     }
 
     #[tokio::test]

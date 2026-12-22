@@ -145,10 +145,7 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// before crag was attached is brought into the stream at the time it was
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
-    let tx = conn.unchecked_transaction()?;
-    let id = insert(&tx, o, seen_at)?;
-    tx.commit()?;
-    Ok(id)
+    crate::store::together(conn, |conn| insert(conn, o, seen_at))
 }
 
 /// The two inserts of one observation, inside the caller's transaction.

@@ -56,6 +56,13 @@ a note, code, or a file or project name in it. `crag telemetry status` prints
 your answer and the next report, and `crag telemetry off` stops every report
 from this machine.
 
+Some work is nobody's business. `crag keep-out add <folder>` keeps crag out of a
+folder and everything in it: nothing there is recorded, and no agent gets notes
+there. With `--repo` a repository says so itself, on every computer that has it.
+`crag pause 2h` stops crag for a while, and `crag forget last` erases the last
+session from the tables, the search index and the file. `crag status` shows what
+crag leaves alone.
+
 An account is optional. `crag login` links the machine to a free crag.sh
 account, whose page lists your machines and says when an update is out. With
 usage counts on, they go to your account, and its page shows how crag is doing
@@ -181,7 +188,13 @@ answering and grading calls go to the model you choose.
 crag init | uninstall          set up or remove crag on this machine
   [--agent <name>]...          only for the agents named, e.g. --agent opencode
 crag agents                    every agent crag supports and what it gets
-crag status                    what the memory holds
+crag status                    what the memory holds, and what crag leaves alone
+crag keep-out                  the folders crag leaves alone
+  add | remove <folder>        change them; add --repo writes .crag/keep-out
+crag pause [30m|2h|1d]         record nothing for a while, or until crag resume
+crag forget                    the last sessions on record
+  last | session <number>      erase one
+  | folder <folder>            erase everything about a folder; --notes its notes too
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag telemetry                 your answer on usage counts, and the next report
   on | off | show              change it, or print what a report holds

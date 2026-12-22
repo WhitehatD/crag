@@ -249,6 +249,8 @@ pub fn send_due(here: &Here, now: u64) -> Option<String> {
     // Before anything is written or read: without a yes nothing happens here.
     here.allowed()?;
     let crag_home = here.crag_home();
+    // Nor in a pause, nor once crag was removed from every agent.
+    crag_core::keep::load(&crag_home).runs().ok()?;
     let mut claim = choice::claim(&crag_home, now)?;
     let next = next(here, &claim.sent, now).ok()??;
     if next.at > now {
@@ -550,9 +552,12 @@ fn status(here: &Here, now: u64) -> String {
             minute(at)
         );
     }
+    let runs = crag_core::keep::load(&here.crag_home()).runs();
     match next(here, &sent, now) {
         Ok(Some(next)) => {
-            let when = if next.at <= now {
+            let when = if runs.is_err() {
+                "once crag is running again".into()
+            } else if next.at <= now {
                 "within the hour".into()
             } else {
                 format!("not before {}", minute(next.at))

@@ -9,6 +9,7 @@
 //! evidence too.
 
 use super::{insert, Observation, Seen};
+use crate::keep::{Moment, Past, Rules, Said};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -30,11 +31,34 @@ pub struct Imported {
 ///
 /// What a user line said, and who wrote it, is read by `record`: the
 /// harness's declaration of its transcripts ([`super::author::Record`]).
+///
+/// What crag was told to leave alone is left out ([`Past`]): folders it is kept out
+/// of, what happened in a pause, and what was forgotten.
 pub fn transcript(
     conn: &Connection,
     path: &std::path::Path,
     record: &super::author::Record,
+    rules: &Rules,
 ) -> Result<Imported> {
+    let mut past = Past::new(rules);
+    // The arguments of a call can name a folder that the record of it does not.
+    let mut may = |o: &Observation, arguments: &Value, at: &str| {
+        let places = [std::path::PathBuf::from(&o.folder)];
+        let values = strings(arguments);
+        past.may(&Moment {
+            agent: o.harness.as_deref(),
+            session: o.session_id.as_deref(),
+            places: &places,
+            typed: o.seen == Seen::Message,
+            said: Said {
+                command: arguments["command"].as_str().unwrap_or_default(),
+                values: &values,
+                text: &o.text,
+            },
+            at: Some(crate::store::stamp::parse_iso_micros(at).unwrap_or(0)),
+        })
+        .is_ok()
+    };
     let file = std::fs::File::open(path)?;
     let mut out = Imported::default();
     let mut calls: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
@@ -65,7 +89,9 @@ pub fn transcript(
                 subject: None,
                 text: prompt,
             };
-            out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+            if may(&obs, &Value::Null, at) {
+                out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+            }
         }
         match (o["type"].as_str(), content) {
             (Some("assistant"), Value::Array(blocks)) => {
@@ -117,7 +143,9 @@ pub fn transcript(
                         subject,
                         text,
                     };
-                    out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+                    if may(&obs, &input, at) {
+                        out.observations += usize::from(insert(&tx, &obs, at)?.is_some());
+                    }
                 }
             }
             _ => {}
@@ -134,6 +162,16 @@ pub fn imported_before(conn: &Connection, session: &str) -> Result<bool> {
         [session],
         |r| r.get(0),
     )?)
+}
+
+/// Every string in the arguments of a call.
+fn strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(all) => all.iter().flat_map(strings).collect(),
+        Value::Object(all) => all.values().flat_map(strings).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn result_text(v: &Value) -> String {
@@ -216,7 +254,8 @@ mod tests {
                 "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"     1\tconst PORT: u16 = 8786;"}]}}),
         ];
         std::fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
-        let got = transcript(&conn, &path, &USER_LINES).unwrap();
+        let rules = crate::keep::load(&dir.join(".crag"));
+        let got = transcript(&conn, &path, &USER_LINES, &rules).unwrap();
         assert_eq!(got.observations, 2);
         let said_by: Option<String> = conn
             .query_row(
@@ -236,6 +275,85 @@ mod tests {
             .unwrap();
         assert_eq!(at, "2026-10-01T10:00:02Z");
         assert_eq!(text, "const PORT: u16 = 8786;");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a person kept out, paused or forgot does not come back out of the
+    /// agent's own transcripts.
+    #[test]
+    fn an_import_brings_back_nothing_crag_was_told_to_leave_alone() {
+        let dir = std::env::temp_dir().join(format!("crag-import-rules-{}", std::process::id()));
+        let crag = dir.join(".crag");
+        std::fs::create_dir_all(&crag).unwrap();
+        let path = dir.join("s.jsonl");
+        let says = |session: &str, at: &str, cwd: &str, text: &str| {
+            serde_json::json!({"type":"user","timestamp":format!("2026-10-01T{at}:00Z"),"cwd":cwd,
+                "sessionId":session,"origin":{"kind":"human"},"message":{"content":text}})
+        };
+        let calls = |session: &str, at: &str, input: Value| {
+            serde_json::json!({"type":"assistant","timestamp":format!("2026-10-01T{at}:00Z"),
+                "cwd":"/work","sessionId":session,
+                "message":{"content":[{"type":"tool_use","id":at,"name":"Grep","input":input}]}})
+        };
+        let returns = |session: &str, at: &str, text: &str| {
+            serde_json::json!({"type":"user","timestamp":format!("2026-10-01T{at}:30Z"),
+                "cwd":"/work","sessionId":session,
+                "message":{"content":[{"type":"tool_result","tool_use_id":at,"content":text}]}})
+        };
+        let lines = [
+            says("s", "09:00", "/work", "stays 1"),
+            calls(
+                "s",
+                "09:01",
+                serde_json::json!({"pattern":"x","path":"/clients/acme"}),
+            ),
+            returns("s", "09:01", "goes: its arguments name the folder"),
+            calls("s", "09:02", serde_json::json!({"pattern":"x"})),
+            returns("s", "09:02", "goes: the same turn"),
+            says("s", "09:03", "/work", "stays 2"),
+            says("s", "10:30", "/work", "goes: in the pause"),
+            says("s", "11:30", "/work", "stays 3"),
+            says("acme", "09:00", "/clients/acme/src", "goes: in the folder"),
+            says("acme", "09:01", "/work", "goes: the session was used there"),
+            says("gone", "09:00", "/work", "goes: the session was forgotten"),
+            says(
+                "beta",
+                "09:00",
+                "/clients/beta",
+                "goes: the folder was forgotten",
+            ),
+            says("beta2", "13:00", "/clients/beta", "stays 4"),
+        ];
+        std::fs::write(&path, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let folder = |path: &str| crate::keep::Folder {
+            path: path.into(),
+            link: None,
+        };
+        let at = |hour: u64| {
+            crate::store::stamp::parse_iso_micros("2026-10-01T00:00:00Z").unwrap()
+                + hour * 3_600_000_000
+        };
+        crate::keep::change(&crag, |kept| {
+            kept.add_folder(folder("/clients/acme"));
+            kept.begin_pause(at(10), Some(at(11)));
+            kept.forget_sessions(&["gone".into()]);
+            kept.forget_folder(&folder("/clients/beta"), at(12));
+        })
+        .unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let rules = crate::keep::load(&crag);
+        let got = transcript(&conn, &path, &USER_LINES, &rules).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT text FROM observations ORDER BY text")
+            .unwrap();
+        let kept: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kept, ["stays 1", "stays 2", "stays 3", "stays 4"]);
+        assert_eq!(got.observations, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

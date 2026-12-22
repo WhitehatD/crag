@@ -27,6 +27,17 @@ pub fn empty_log(conn: &Connection, wait: Duration) -> Result<bool> {
     Ok(!is_blocked)
 }
 
+/// Runs `f` in the caller's transaction, or in one of its own when there is none.
+pub fn together<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let change = conn.unchecked_transaction()?;
+    let done = f(&change)?;
+    change.commit()?;
+    Ok(done)
+}
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,

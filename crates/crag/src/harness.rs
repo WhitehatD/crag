@@ -1229,7 +1229,7 @@ impl Harness {
 
     /// The harness an MCP client is, by the name it gives itself, which can say
     /// more than the harness's own: Codex calls itself `codex-mcp-client`.
-    fn of_client(client: &str) -> Option<Self> {
+    pub fn of_client(client: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|h| {
             let more = client.strip_prefix(h.name());
             more.is_some_and(|more| more.is_empty() || more.starts_with(['-', '_', ' ']))
@@ -1377,6 +1377,9 @@ pub struct Incoming {
     /// Where the agent is standing. Every harness supplies this in some form,
     /// and it is what the project is resolved from.
     pub cwd: Option<PathBuf>,
+    /// Every folder the payload says the session stands in: an editor can have
+    /// several open. What decides whether crag may be there reads all of them.
+    pub places: Vec<PathBuf>,
     pub prompt: Option<String>,
     /// What the agent answered, when its turn ended.
     pub reply: Option<String>,
@@ -1393,6 +1396,10 @@ pub struct Incoming {
     pub call: Option<LoggedCall>,
     /// A shell call's command line, when this payload carries one.
     pub command: Option<String>,
+    /// All of it, for a harness that gives it in parts.
+    pub whole_command: String,
+    /// Every string in the arguments of the call, and the files it touched.
+    pub arguments: Vec<String>,
     /// Why a session started (`startup`, `resume`, ...), when the harness's
     /// prompt payload declares it.
     pub start_source: Option<String>,
@@ -1533,6 +1540,8 @@ pub fn normalize_with(
         _ => t,
     });
     let cwd = first(v, d.cwd_at).map(PathBuf::from);
+    let named = d.cwd_at.iter().filter_map(|f| raw_at(v, f));
+    let places = named.flat_map(strings).map(PathBuf::from).collect();
     // `apply_patch` names its files inside the patch text rather than in a
     // field, so the text is read for them: every file of a multi-file patch,
     // joined onto the payload's cwd when written relative.
@@ -1583,9 +1592,18 @@ pub fn normalize_with(
         }),
         _ => None,
     };
+    let arguments = d.arguments_at.iter().find_map(|f| raw_at(v, f));
+    let mut arguments = arguments.map(strings).unwrap_or_default();
+    arguments.extend(touched.iter().map(crag_core::paths::slash));
+    let command = d.command_at.iter().find_map(|f| raw_at(v, f));
+    let command = command.filter(|v| !v.is_object());
+    let whole_command = command.filter(|_| patched.is_none()).map(strings);
     Incoming {
         session_id: first(v, d.session_id_at),
         cwd,
+        places,
+        whole_command: whole_command.unwrap_or_default().join("\n"),
+        arguments,
         prompt: first(v, d.prompt_at),
         reply: first(v, d.reply_at),
         touched,
@@ -1646,6 +1664,11 @@ pub fn canonical(v: Value) -> Value {
 /// inside it, depth first, one per line. A file read is its content and a
 /// shell call its output, without the JSON around them.
 pub fn response_text(v: &Value) -> String {
+    strings(v).join("\n")
+}
+
+/// Every string inside `v` that says something, depth first.
+pub fn strings(v: &Value) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
@@ -1656,7 +1679,7 @@ pub fn response_text(v: &Value) -> String {
     }
     let mut out = Vec::new();
     walk(v, &mut out);
-    out.join("\n")
+    out
 }
 
 /// Codex's file-editing tool. Its `tool_input.command` is the patch text,
@@ -4265,10 +4288,7 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
         Author::Recorded(record) | Author::Typed(Some(record)) => record,
         Author::Unrecorded | Author::Typed(None) => return (Vec::new(), 0),
     };
-    let mut files = Vec::new();
-    for dir in record.kept_in {
-        jsonl_below(&join_rel(home, dir), &mut files);
-    }
+    let files = transcripts(harness, home);
     let mut turns: Vec<_> = files
         .iter()
         .flat_map(|f| crag_core::observe::author::turns(f, &record))
@@ -4289,6 +4309,18 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
         }
     }
     (turns, read)
+}
+
+/// The transcripts `harness` keeps under `home`, one file a session, as far as crag
+/// knows where.
+pub fn transcripts(harness: Harness, home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Author::Recorded(record) | Author::Typed(Some(record)) = harness.dialect().author {
+        for dir in record.kept_in {
+            jsonl_below(&join_rel(home, dir), &mut files);
+        }
+    }
+    files
 }
 
 /// Gives a ledger's old notes the sessions the Claude Code and Codex transcripts
@@ -4322,6 +4354,9 @@ where
             }
         }
     }
+    // The id of a session that was forgotten does not come back this way.
+    let rules = crag_core::keep::load(&home.join(".crag"));
+    found.retain(|saved| !rules.forgot(&saved.session));
     origin::settle_sessions(&conn(), &found)
 }
 

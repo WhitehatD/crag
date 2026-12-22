@@ -39,6 +39,13 @@ pub mod refs;
 /// Where a note was saved: the tool and the session.
 pub mod origin;
 
+// Folders, a pause and sessions crag leaves alone: whether it may keep a moment.
+pub mod keep;
+
+// Erasing what was recorded of a session or a folder, and getting it out of the
+// files of the ledger.
+pub mod forget;
+
 /// Memory cores: the named memory each note belongs to, and `.crag/core`.
 pub mod cores;
 

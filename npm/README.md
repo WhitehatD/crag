@@ -26,6 +26,9 @@ To connect or detach only some agents, name them: `crag init --agent opencode`,
 `crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
+To keep crag out of a folder: `crag keep-out add <folder>`. To stop it for a while:
+`crag pause 2h`. To erase the last session: `crag forget last`.
+
 The first run downloads the crag binary for your machine from
 [GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its
 SHA-256 and puts it in `~/.crag/bin`. Without npm:
