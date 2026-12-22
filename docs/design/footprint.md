@@ -407,15 +407,12 @@ one built the same way, without the model.
 - **A save is all or nothing.** The note, its relations, its files, its place in the index and the record that
   it was tried are one transaction. Before, a relation that could not be written was only logged, and a headline
   was kept beside relations that were refused. What git, folders and the system are asked comes before it.
-- **Nothing under `calls/` can name an HTTP type**: crag builds with neither feature, and then holds no axum,
-  tokio or hyper. CI checks both. The tests hold the daemon and the server whatever is built, so no test
-  depends on a feature.
-- **What the bridge and the hooks say to a daemon** (header names, the token) is in `crag/src/wire.rs`. It goes
-  with `daemon.rs`, `auth.rs`, the feature `daemon` and the one `cfg_attr` in `main.rs`, all at once, in step 5.
+- **Nothing under `calls/` can name an HTTP type**: crag builds without `server`, and then holds no axum,
+  tokio or hyper. CI checks both. The tests hold the server whatever is built, so no test depends on a feature.
 - **Until step 3 is merged a build with the model does not use it to answer**: what was said is found by its
   words. That is why 3 comes before 4.
-- **Git itself has no time limit.** A deadline is looked at between two questions to git, never during one, and
-  `past::find` is not given one. A git that hangs still holds up the call that asked it.
+- **A deadline is looked at between two questions to git**, never during one, and `past::find` is not given one. One
+  git may take 10 s at most (`read/git.rs`).
 
 ## What step 5 settled
 
@@ -512,8 +509,6 @@ Changed at the seams:
 - `index::notes::held` and `index::seen::held` are new: how many notes, and passages, have each word. The second
   reads today's `passages` and is written again for `seen_list` when step 3 is merged.
 - Before a tool nothing is written, so usage reports no longer count those runs, unless one failed.
-- `crates/crag/src/stand_in.rs` is for this branch's own tests and goes when step 4 is merged; `daemon.rs`, `auth.rs`,
-  `wire.rs` and the feature `daemon` go when step 6 is.
 
 ## What step 6 settled
 
@@ -556,6 +551,39 @@ finding on the ledger with the new tables in it, and packing waited. 1.0.8 then 
 `crag unpack` wrote. The Windows build passed the tests of the move and of the kills under Wine; that Windows
 itself answers what the listing of processes asks was seen on a Windows 11. **Not checked:** the Task
 Scheduler and launchd themselves. `.github/e2e/old_service.py` does that, on a CI machine of each system.
+
+## What joining steps 4, 5 and 6 settled
+
+The daemon is gone from the code: `daemon.rs`, `auth.rs`, `wire.rs`, the feature `daemon`, and step 5's stand-in for
+save and recall. The hooks' and the bridge's tests run against the real calls. Steps 3 and 7 are not in it, so what
+was said is still found by the old index, `crag tidy` says that three of its jobs are not built, and no ledger is packed.
+
+From one Daytona sandbox (Linux, 4 vCPU), on a made-up ledger in the format of crag 1.0 with 5,590 notes, 38,892
+things seen and 14,620 passages. "Before" is the commit the steps began from, with its daemon. Both without the model,
+by turns. This table has the old search of passages in it; step 5's has steps 3 and 7 instead.
+
+| | Limit | Before | Joined |
+|---|---|---|---|
+| public questions whose score moved | | | 0 of 1,360 |
+| prompt, own p95 | 10 ms | 60.8 | **41.4, not met** |
+| after a tool / before a tool / turn end, own p95 | 10 ms | 7.7 / 4.1 / 6.6 | 7.4 / 1.6 / 7.1 |
+| prompt, 10 at once, own p95 | | 1,314 | 93 |
+| recall / save in an open bridge, own p95 | | 22.4 / 10.4 | 14.5 / 23.5 |
+| peak memory of a hook | 40 MB | 61, with its daemon | **47, not met** |
+| running when nobody uses it | nothing | 16 MB | nothing |
+| 1,200 hooks, 200 at a time | | | 0 failed, 960 of 960 kept, slowest 1.2 s |
+| a minute of random kills | | | 0 of 4,635 answered saves lost, nothing left running |
+| program, static | 8 MB | 12.3 | **11.3, not met** |
+
+**The passages are part of both misses of a prompt.** Forty plain prompts on the same ledger with them peak at 35 MB
+and take 23.0 ms at the p95; without them 24 MB and 17.5 ms. So step 3, which replaces that search, should bring the
+memory under its limit, and the time not by itself.
+
+**The 20 places of step 8** pass once the three jobs of step 3 are left out of `tidy::JOBS`. As the branch stands, the
+13 that begin with `crag index` stop there, because it ends with 1 when a job fails.
+
+Two gaps no step owned are closed. **A git that hangs is ended after 10 s**; before, it held an open bridge's call for
+ever. **The end of a reply in `session_now` loses its lines with credentials**, like all else that is recorded.
 
 ## The steps
 
@@ -610,13 +638,13 @@ than the arm of a command of theirs.
 | a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4, built |
 | a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4, built |
 | the past beside a recall's notes | `calls::past::find(conn, &Ask, meaning)` | 3; built on today's index |
-| a moment read or recorded | `calls::moments::{first_prompt, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
+| a moment read or recorded | `calls::moments::{begun, handoff, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
 | the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
 | a session's row | `crag_core::session::{read, before, write}` | 5, built |
 | background work | `tidy::JOBS` runs one function of each step | 5 runs it; 2, 3 and 6 fill it |
-| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5 |
-| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6 |
-| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6 |
+| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5, built |
+| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6, built; packs nothing until 3 is in |
+| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6, built |
 | the words of a block | `say::{prompt, after_tool, before_tool, left_off_paragraph, handoff_paragraph}` | 7; built with today's words |
 | how much a prompt asks for | `say::PROMPT_ASKS` | 7 |
 | what the server says of itself | `say::{INSTRUCTIONS, tool_defs}` | 7 |
@@ -640,9 +668,8 @@ than the arm of a command of theirs.
 6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
    `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
    its own tables, in place: no ledger outside a temp folder has them.
-7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. Step 4 put `axum` and
-   `tokio` behind two features: `server`, for `crag serve`, and `daemon`, on by default, for `crag daemon`
-   until step 5 takes that feature out of the device's program, and `futures-util` with it. A conflict in `Cargo.lock` is settled by building again, never by hand.
+7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. `axum` and `tokio`
+   come only with the feature `server`, for `crag serve`. A conflict in `Cargo.lock` is settled by building again, never by hand.
 8. **Documents.** Only step 8 edits `README.md`, `AGENTS.md` and `CHANGELOG.md`. The others put the lines
    they want there in their result, and report their numbers here, under a heading of their own.
 9. An `#[allow(dead_code)]` with a reason goes with the call it waits for.
