@@ -10,7 +10,9 @@ use crag_mls::{
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
+use std::fs::File;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 const CORE: &str = "acme/notes";
@@ -22,6 +24,8 @@ struct Team {
     known: RwLock<Vec<Member>>,
     /// Who may only read, and since which epoch.
     readers: RwLock<Vec<(&'static str, u64)>>,
+    /// Who may add devices of their own, and change nothing else.
+    own_only: RwLock<Vec<&'static str>>,
 }
 
 impl AuthenticationService for Team {
@@ -34,11 +38,14 @@ impl AuthenticationService for Team {
         }
     }
 
-    fn may(&self, _core: &str, epoch: u64, by: &String, _op: &Op) -> bool {
+    fn may(&self, _core: &str, epoch: u64, by: &String, op: &Op) -> bool {
         let readers = self.readers.read().unwrap();
-        !readers
+        let reads = readers
             .iter()
-            .any(|(who, since)| who == by && *since <= epoch)
+            .any(|(who, since)| who == by && *since <= epoch);
+        let own_only = self.own_only.read().unwrap().iter().any(|who| who == by);
+        let own = matches!(op, Op::Add(member) if person(member) == *by);
+        !reads && (own || !own_only)
     }
 }
 
@@ -68,7 +75,7 @@ impl Server {
     /// Each device has a connection of its own, as each process would.
     fn connect(&self) -> Connection {
         let mut db = Connection::open(self.dir.path().join("cores.db")).unwrap();
-        db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+        db.busy_timeout(Duration::from_secs(30)).unwrap();
         db.set_transaction_behavior(TransactionBehavior::Immediate);
         db
     }
@@ -154,6 +161,15 @@ impl Device {
         assert_eq!(new.sync().len(), 1);
     }
 
+    /// Makes everything the device has on disk this old.
+    fn ages(&self, days: u32) {
+        let time = SystemTime::now() - Duration::from_secs(24 * 3600) * days;
+        for file in std::fs::read_dir(self.dir.path()).unwrap() {
+            let file = File::options().write(true).open(file.unwrap().path());
+            file.unwrap().set_modified(time).unwrap();
+        }
+    }
+
     fn epoch(&self) -> u64 {
         self.keys.epoch(CORE).unwrap()
     }
@@ -195,12 +211,15 @@ enum Trouble {
 
 /// A device's way to the server, and its handler there.
 struct Line {
+    core: &'static str,
     db: Mutex<Connection>,
     team: Arc<Team>,
     /// Whose token comes with the requests.
     caller: String,
     member: Member,
     trouble: Mutex<Trouble>,
+    /// What the server says every commit does, when it lies.
+    says: Mutex<Option<Op>>,
     /// What others do just before this device's next commit arrives.
     #[allow(clippy::type_complexity)]
     before_post: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -211,11 +230,13 @@ struct Line {
 impl Line {
     fn new(server: &Server, member: Member) -> Line {
         Line {
+            core: CORE,
             db: Mutex::new(server.connect()),
             team: server.team.clone(),
             caller: person(&member),
             member,
             trouble: Mutex::new(Trouble::None),
+            says: Mutex::default(),
             before_post: Mutex::default(),
             requests: Mutex::default(),
         }
@@ -225,7 +246,7 @@ impl Line {
         &self,
         request: impl FnOnce(&Session<'_, Team>, &Transaction<'_>) -> Result<T, server::Error>,
     ) -> Result<T, server::Error> {
-        let session = Session::open(&*self.team, CORE, &self.caller, &self.member)?;
+        let session = Session::open(&*self.team, self.core, &self.caller, &self.member)?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let answer = request(&session, &tx)?;
@@ -254,9 +275,12 @@ fn sent<T: Serialize + DeserializeOwned>(value: &T) -> T {
 
 impl DeliveryService for Line {
     fn fetch(&self, core: &str, at: Option<u64>) -> Result<News, ServerError> {
-        assert_eq!(core, CORE);
+        assert_eq!(core, self.core);
         self.count(0);
         let mut news = sent(&self.ask(|session, tx| session.fetch(tx, at))?);
+        if let Some(op) = &*self.says.lock().unwrap() {
+            news.commits.iter_mut().for_each(|c| c.op = op.clone());
+        }
         let trouble = *self.trouble.lock().unwrap();
         match trouble {
             Trouble::Shuffled => {
@@ -512,6 +536,60 @@ fn a_last_resort_serves_more_than_once() {
     assert_eq!(dan.core_keys(), ana.core_keys());
 }
 
+/// Dan's device was off for months when it finds the welcome, and by then its
+/// key packages are due for new ones.
+#[test]
+fn a_last_resort_opens_a_welcome_that_waited() {
+    let server = Server::new();
+    let (ana, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    dan.sync();
+    for _ in 0..2 {
+        cat.line.key_package(CORE, &dan.keys.member()).unwrap();
+    }
+    ana.add(&dan).unwrap();
+    dan.ages(95);
+    let published = dan.line.requests()[1];
+    assert_eq!(dan.sync().len(), 1);
+    assert_eq!(dan.line.requests()[1], published + 1);
+    ben.sync();
+    cat.sync();
+    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+}
+
+/// Dan's device leaves new key packages for another core. Until it does so for
+/// this one, the server hands out the old last resort.
+#[test]
+fn a_last_resort_outlives_new_key_packages_for_another_core() {
+    const OTHER: &str = "acme/other";
+    let server = Server::new();
+    let (ana, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    let line = Line {
+        core: OTHER,
+        ..Line::new(&server, dan.keys.member())
+    };
+    let other = Client {
+        keys: &dan.keys,
+        server: &line,
+        team: &*server.team,
+    };
+    other.sync(OTHER).unwrap();
+    dan.sync();
+    for _ in 0..2 {
+        cat.line.key_package(CORE, &dan.keys.member()).unwrap();
+    }
+    dan.ages(91);
+    other.sync(OTHER).unwrap();
+    assert_eq!((line.requests()[1], dan.line.requests()[1]), (2, 1));
+
+    ana.add(&dan).unwrap();
+    assert_eq!(dan.sync().len(), 1);
+    ben.sync();
+    cat.sync();
+    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+}
+
 #[test]
 fn commits_are_applied_in_order_however_they_come() {
     let server = Server::new();
@@ -593,6 +671,14 @@ fn a_removed_members_commits_are_refused() {
         let news = cat.line.fetch(CORE, at).unwrap();
         assert_eq!((news.epoch, news.commits.len()), (None, commits));
         assert!(news.commits.iter().all(|commit| commit.epoch <= 3));
+    }
+    // She could count the later epochs by their fingerprints. Those of the
+    // epochs she was there for are how her device sees where it is.
+    let fingerprint = |device: &Device, at| device.line.fetch(CORE, Some(at)).unwrap().fingerprint;
+    assert_eq!(server.epoch(), Some(4));
+    for at in 1..=5 {
+        assert_eq!(fingerprint(&cat, at).is_some(), at < 3, "{at}");
+        assert_eq!(fingerprint(&ana, at).is_some(), at < 5, "{at}");
     }
 
     // Her device finds out, and sends nothing any more.
@@ -753,6 +839,42 @@ fn the_team_decides_on_the_server_and_on_every_device() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Ben may add his own devices and nobody else's. He adds Dan, and the server,
+/// which is in on it, says that he added his phone.
+#[test]
+fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
+    let server = Server::new();
+    let (ana, mut ben, _cat) = server.three();
+    let (dan, phone) = (server.device("dan/pc"), server.device("ben/phone"));
+    dan.sync();
+    server.team.own_only.write().unwrap().push("ben");
+    ben.lets_in(&phone);
+    ana.sync();
+    assert!(matches!(ben.add(&dan), Err(Error::Refused)));
+
+    let package = ana.line.key_package(CORE, &dan.keys.member()).unwrap();
+    let known = server.team.known.read().unwrap().clone();
+    ben.line.team = Arc::new(Team {
+        known: known.into(),
+        ..Team::default()
+    });
+    let commit = ben
+        .keys
+        .add_member(CORE, &dan.keys.member(), &package.unwrap());
+    let posted = ben.line.post(CORE, &commit.unwrap()).unwrap();
+    assert_eq!(posted, Posted::Accepted);
+    for device in [&ana, &dan] {
+        assert!(matches!(device.client().sync(CORE), Err(Error::Refused)));
+        *device.line.says.lock().unwrap() = Some(Op::Add(phone.keys.member()));
+        match device.client().sync(CORE) {
+            Err(Error::Invalid(why)) => assert!(why.contains("does not do what it says"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(ana.epoch(), 3);
+    assert!(matches!(dan.keys.epoch(CORE), Err(Error::NotAMember)));
 }
 
 /// Cat's device was off while Ben made a change, lost the right to, and left.
@@ -995,9 +1117,8 @@ fn a_commit_nobody_can_apply_is_taken_back() {
 fn a_device_ahead_of_the_server_is_told() {
     let server = Server::new();
     let (ana, ben, cat) = server.three();
-    let (dan, eve) = (server.device("dan/pc"), server.device("eve/pc"));
+    let dan = server.device("dan/pc");
     dan.sync();
-    eve.sync();
     ana.add(&dan).unwrap();
     cat.sync();
     let mut db = server.connect();
@@ -1010,8 +1131,9 @@ fn a_device_ahead_of_the_server_is_told() {
     };
     lost(&cat);
     lost(&ana);
-    // Ben was not there yet, and carries on from where the server is.
-    ben.add(&eve).unwrap();
+    // Ben was not there yet, and carries on from where the server is: Cat is
+    // out at the epoch she believes to be in.
+    ben.remove(&cat).unwrap();
     assert_eq!((cat.epoch(), ben.epoch()), (3, 3));
     assert_ne!(cat.core_keys()[3], ben.core_keys()[3]);
     lost(&cat);
@@ -1026,8 +1148,7 @@ fn a_device_ahead_of_the_server_is_told() {
         device.sync();
     }
     ana.sync();
-    eve.sync();
-    assert_together(&server, &[&ana, &ben, &cat, &eve]);
+    assert_together(&server, &[&ana, &ben, &cat]);
 }
 
 #[test]

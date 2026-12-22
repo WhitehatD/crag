@@ -35,11 +35,14 @@ const FORMAT: u8 = 1;
 /// OpenMLS checks it when a member processes the addition, not only when it is
 /// made. A device that was off until after that cannot follow and has to be
 /// added again, so the time is long.
+///
+/// The secret half is kept for as long, that of a last resort too. RFC 9750
+/// (section 5.1) would delete that one when a new one takes its place. But a
+/// welcome made with it may be waiting, and new key packages are for one core:
+/// for the others the server still hands out the old ones.
 const LIFETIME: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// How old a set of key packages gets before a new one takes its place, and
-/// how long the secret half of a last resort is kept after that at least: one
-/// may be on its way in a welcome (RFC 9750, section 5.1).
+/// How old a set of key packages gets before a new one takes its place.
 const CURRENT: Duration = Duration::from_secs(90 * 24 * 3600);
 
 /// One-time key packages in a set: one for the addition, and one for a member
@@ -243,8 +246,9 @@ impl GroupKeys for OpenMls {
 
     fn key_packages(&self) -> Result<KeyPackages, Error> {
         let lock = self.dir.lock()?;
-        self.dir.remove_older(&lock, PACKAGE, LIFETIME)?;
-        self.dir.remove_older(&lock, LAST_RESORT, CURRENT)?;
+        for kind in [PACKAGE, LAST_RESORT] {
+            self.dir.remove_older(&lock, kind, LIFETIME)?;
+        }
         let one_time = (0..ONE_TIME)
             .map(|_| Ok(self.new_key_package(&lock, PACKAGE, LIFETIME)?.1))
             .collect::<Result<_, Error>>()?;
@@ -398,6 +402,10 @@ impl GroupKeys for OpenMls {
         let epoch = context.epoch().as_u64();
         if epoch != commit.epoch {
             return Err(invalid("the welcome is to another epoch than it says"));
+        }
+        // `approve` may go by what the server says was done.
+        if commit.op != Op::Add(self.member()) {
+            return Err(invalid("a commit that does not do what it says"));
         }
         let change = Change {
             epoch,
@@ -983,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn a_last_resort_stays_until_it_is_old() {
+    fn a_last_resort_stays_for_as_long_as_it_lasts() {
         let (ana, ben) = (device("ana"), device("ben"));
         assert!(!ben.keys.is_current(b"").unwrap());
         let first = ben.keys.key_packages().unwrap();
@@ -1000,23 +1008,29 @@ mod tests {
         join("acme/one").unwrap();
         join("acme/two").unwrap();
 
-        // After three months it is time for another. That one's first day is
-        // the old one's last.
-        let files = || std::fs::read_dir(ben.dir.path()).unwrap().count();
-        let before = files();
-        let file = package_file(LAST_RESORT, &first.set);
-        let file = std::fs::File::options()
-            .write(true)
-            .open(ben.dir.path().join(file));
-        let time = std::time::SystemTime::now() - CURRENT - CLOCK_SKEW;
-        file.unwrap().set_modified(time).unwrap();
+        // After three months it is time for another. Whoever has the old one
+        // can still add Ben with it, until it runs out.
+        let is_now = |age: Duration| {
+            let file = package_file(LAST_RESORT, &first.set);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(ben.dir.path().join(file));
+            let time = std::time::SystemTime::now() - age - CLOCK_SKEW;
+            file.unwrap().set_modified(time).unwrap();
+        };
+        is_now(CURRENT);
         assert!(!ben.keys.is_current(&first.set).unwrap());
-        join("acme/three").unwrap();
         let second = ben.keys.key_packages().unwrap();
         assert!(ben.keys.is_current(&second.set).unwrap());
+        join("acme/three").unwrap();
+
+        let files = || std::fs::read_dir(ben.dir.path()).unwrap().count();
+        let before = files();
+        is_now(LIFETIME);
+        ben.keys.key_packages().unwrap();
         refused(join("acme/four"), "no key package of this device");
-        // One core more and one new set for one last resort.
-        assert_eq!(files(), before + 1 + ONE_TIME);
+        // One new set for one last resort.
+        assert_eq!(files(), before + ONE_TIME);
     }
 
     #[test]

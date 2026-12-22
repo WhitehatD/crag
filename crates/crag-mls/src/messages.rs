@@ -72,7 +72,7 @@ pub struct News {
     /// it: not yet, or no longer.
     pub epoch: Option<u64>,
     /// The [`Commit::fingerprint`] of the epoch the device is at, if the
-    /// server has one.
+    /// server has one and has not removed the device before.
     #[serde(with = "bytes::option")]
     pub fingerprint: Option<Vec<u8>>,
     /// The commits after the device's epoch, or the first of them. If the

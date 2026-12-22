@@ -476,12 +476,22 @@ fn what_the_server_changes_is_refused() {
             ..commit.clone()
         };
         assert!(matches!(process(&old), Err(Error::History)));
-        // It does not do what the server would have been told.
-        let other = Commit {
-            op: Op::Remove(dan.keys.member()),
-            ..commit.clone()
-        };
-        assert!(matches!(process(&other), Err(Error::Invalid(_))));
+        // It does not do what the server says, and nobody is asked about it.
+        for op in [Op::Remove(dan.keys.member()), Op::Add(ben.keys.member())] {
+            let other = Commit {
+                op,
+                ..commit.clone()
+            };
+            let never = |_: &Change| panic!("it was refused before");
+            for refused in [
+                ben.keys.process(CORE, &other, &never),
+                dan.keys.join(CORE, &other, &never),
+            ] {
+                assert!(
+                    matches!(refused, Err(Error::Invalid(why)) if why.contains("what it says"))
+                );
+            }
+        }
 
         // After all that both still take the real ones.
         ben.sync(&server);

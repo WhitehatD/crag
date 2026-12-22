@@ -173,7 +173,8 @@ What it protects against:
   welcome off as another's.
 - **A member who was removed.** The next key comes from a secret that is
   encrypted to everyone but them. The server takes no commit of theirs, gives
-  them none after the one that removed them, and gives them no key packages.
+  them none after the one that removed them and no sign that there are any, and
+  gives them no key packages.
 - **Someone who says they are another's device.** The server asks the
   authentication service whose the key is before it does anything.
 - **A key package that is not the person's.** `add_member` takes the name and
@@ -181,8 +182,9 @@ What it protects against:
 - **A member who misbehaves.** A commit adds one member or removes one, and
   says so to the server. One that does something else, that its author has no
   right to, that gives its author another name or key, or that passes on false
-  earlier keys is refused by every other member. Nobody can let themselves in
-  from outside.
+  earlier keys is refused by every other member. The one it adds checks that it
+  says so, and the author's right to do it. Nobody can let themselves in from
+  outside.
 - **Two changes at once.** The server takes one commit for each epoch, and what
   belongs to the other, its welcome too, is never handed out.
 - **A crash, or an answer that is lost.** A change is one file replaced whole
@@ -213,8 +215,10 @@ What it does not:
 - **A member who uses up another's key packages.** They can then be added with
   the last resort alone until their device leaves new ones, which it does at its
   next `sync`. RFC 9750 (section 5.1) advises to renew a member's keys after a
-  last resort was used, and this crate does not: whoever has the old ones has
-  the device's directory, and with it the core's whole history.
+  last resort was used, and to delete the last resort's secret half when a new
+  one takes its place. This crate does neither: whoever has the old ones has
+  the device's directory, and with it the core's whole history. The secret half
+  stays because a welcome made with it may still be waiting.
 - **Another user with administrator rights**, or a program running as the same
   user. The files are for their owner only and are not encrypted.
 - **A quantum computer.** Both cipher suites use elliptic curves.
@@ -287,12 +291,13 @@ in the workspace's `Cargo.toml`.
 | State on disk, alone in a core | 1,537 | 1,643 |
 | State on disk, for each further member | 196 | 269 |
 | State on disk, for each epoch | 32 | 32 |
-| Key packages on disk, for each core | 1,149 | 1,491 |
+| Key packages on disk, for each set of the last year | 1,149 | 1,491 |
 
 A commit's name, key and fingerprint add about 90 bytes to it, or 125, and
 JSON a third to all of it. An author gets their own commit back like everyone
 else. A device leaves a new set of key packages every three months, or when the
-one-time ones are used up.
+one-time ones are used up. Where nobody uses them up that comes to five sets on
+disk for a core, or 5.7 KB with Ed25519.
 
 The server keeps a history with every commit, so they add up with the square of
 the number of changes: 160 KB after 100, 16 MB after 1,000.
@@ -300,15 +305,16 @@ the number of changes: 160 KB after 100, 16 MB after 1,000.
 ## On disk
 
 The directory holds one file for each core and one for each key package. That of
-a one-time package goes when it is used, or after a year. That of a last resort
-stays until there is a new one and it is three months old. Only the user it was made by can open it (mode 0700; on Windows, an
-access list with that one entry). It must not be shared between machines or
-restored from a backup. Two devices in one place in the group, or one that went
-back in time, cannot follow it; add the device again instead.
+a key package goes after a year, and that of a one-time package as soon as it is
+used. Only the user it was made by can open the directory (mode 0700; on
+Windows, an access list with that one entry). It must not be shared between
+machines or restored from a backup. Two devices in one place in the group, or
+one that went back in time, cannot follow it; add the device again instead.
 
 A key package lasts a year. A device that is off when a member is added, and
 stays off until that member's key package has run out, cannot apply the
-addition any more and is added again.
+addition any more and is added again. So is one that was added itself, and does
+not come to join until its own has run out.
 
 OpenMLS lays out most of a core's file and may change that in a new version.
 A test reads a file saved by the first version of this crate, and fails if
@@ -319,8 +325,9 @@ that happens.
 - Devices and the server together, with JSON between them and a database on
   disk: `tests/delivery.rs`. Two commits at once, four members and three
   processes of one device all at once, commits that arrive backwards, twice or
-  not at all, lost requests and answers, key packages that are used up, a
-  removed member who goes on sending, a server that lost its last commits.
+  not at all, lost requests and answers, key packages that are used up or months
+  old, a removed member who goes on sending, a server that lost its last commits
+  or lies about what one does.
 - The keys alone, in both cipher suites: `tests/members.rs`.
 - What a hostile member could send, and key packages that run out:
   `src/device.rs`.

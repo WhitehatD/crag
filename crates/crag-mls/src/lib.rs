@@ -107,9 +107,9 @@ pub trait GroupKeys {
     fn member(&self) -> Member;
 
     /// Makes a set of key packages to publish: what others need to add this
-    /// member to a core while it is offline. They last a year. The secret
-    /// halves stay here: that of a one-time package until it is used, that of
-    /// a last resort until it is replaced and three months old.
+    /// member to a core while it is offline. They last a year, and for that
+    /// long the secret halves stay here, even if a new set takes this one's
+    /// place. That of a one-time package goes when it is used.
     fn key_packages(&self) -> Result<KeyPackages, Error>;
 
     /// Whether the set with this name was made here in the last three months.
@@ -143,8 +143,9 @@ pub trait GroupKeys {
     /// again.
     fn discard(&self, core: &str, commit: &Commit) -> Result<(), Error>;
 
-    /// Joins a core from the commit that added this member, if `approve`
-    /// accepts who is in it: [`Change::added`] is everyone.
+    /// Joins a core from the commit that added this member, if its
+    /// [`op`](Commit::op) says that it did and `approve` accepts who is in the
+    /// core: [`Change::added`] is everyone.
     ///
     /// A member that fell behind and cannot catch up is removed, added again,
     /// and joins the same way. The keys it had must be among the ones it gets;

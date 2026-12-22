@@ -201,7 +201,8 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
     ///
     /// Someone who was added gets the commit that did it, with its welcome,
     /// until they say they are past it. Someone who was removed gets the commits
-    /// up to the one that did that, and nobody else gets any.
+    /// up to the one that did that, and cannot tell whether there are later
+    /// ones. Nobody else gets any.
     pub fn fetch(&self, tx: &Transaction<'_>, at: Option<u64>) -> Result<News, Error> {
         let (one_time_left, set) = self.packages(tx)?;
         let mut news = News {
@@ -219,7 +220,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
         if inside {
             news.epoch = epoch(tx, self.core)?;
         }
-        if let Some(at) = at {
+        if let Some(at) = at.filter(|at| inside || *at < since) {
             let sql = "SELECT fingerprint FROM mls_commits WHERE core = ?1 AND epoch = ?2";
             let print = tx.query_row(sql, params![self.core, at], |row| row.get(0));
             news.fingerprint = print
