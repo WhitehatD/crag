@@ -1,6 +1,6 @@
 [package]
 name = "crag-record"
-description = "The format of crag's signed record: canonical payloads, headers, ids, signatures and export lines. Bytes in, bytes out."
+description = "The format of crag's signed record: entries, the rules they are judged by, the heads of a subject, and sealing. Bytes in, bytes out."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

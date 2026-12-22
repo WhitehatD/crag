@@ -16,26 +16,36 @@
 //! both are erased the header, its signature and every link to it still verify.
 //!
 //! [`sign`] makes an entry, [`Entry::check`] checks one alone, and
-//! [`line`](mod@line) writes and reads it as a line of an export.
+//! [`line`](mod@line) writes and reads it as a line of an export. [`judge`] and
+//! [`cuts`] say whether an entry counts, [`heads`] which notes answer a
+//! subject, and [`replaced`] which no longer do. [`seal`](seal::seal) makes the
+//! form in which an entry goes to a server that must not read it.
 //!
 //! Nothing here opens a file or a connection, reads a clock or the
 //! environment, starts a thread or asks for randomness: a caller passes the
-//! time and the random bytes in. The crate therefore runs wherever Rust does,
-//! `wasm32-unknown-unknown` included.
+//! time and the random bytes in. The one exception is the nonce of a sealed
+//! text, which `crag-crypto` draws itself. The crate therefore runs wherever
+//! Rust does, `wasm32-unknown-unknown` included.
 
 #![forbid(unsafe_code)]
 
 mod entry;
 mod header;
+mod heads;
 pub mod json;
 pub mod line;
 mod payload;
+mod rules;
+pub mod seal;
 
 pub use entry::{sign, Body, Draft, Entry};
 pub use header::{id_of, Header, Kind};
+pub use heads::{heads, replaced, stands_over, under, Links};
 pub use payload::{
     FileSeen, Genesis, Late, LetIn, Link, Note, Payload, Rel, Removed, Role, Vouched,
 };
+pub use rules::{cuts, judge, Chains, Cuts, Judged, Linked, Removal, Seat, State};
+pub use seal::ENVELOPE_MAX;
 
 use crag_crypto::encoding::{hex, unhex};
 use crag_crypto::Domain;
@@ -60,6 +70,26 @@ const PAYLOAD: Domain = Domain::new("crag-record/payload/v2");
 const ENTRY: Domain = Domain::new("crag-record/entry/v2");
 /// What a writer signs: the id.
 const SIGNATURE: Domain = Domain::new("crag-record/signature/v2");
+/// What the keys of an envelope's two parts are derived for.
+const HEADER_KEY: Domain = Domain::new("crag-record/seal-header-key/v2");
+const PAYLOAD_KEY: Domain = Domain::new("crag-record/seal-payload-key/v2");
+/// What each sealed text of an envelope is: its two parts, and the key of one
+/// entry under the key of the core.
+const SEALED_HEADER: Domain = Domain::new("crag-record/sealed-header/v2");
+const SEALED_PAYLOAD: Domain = Domain::new("crag-record/sealed-payload/v2");
+const WRAPPED_DATA_KEY: Domain = Domain::new("crag-record/wrapped-data-key/v2");
+/// What stands for a payload part in the sealer's signature.
+const PAYLOAD_PART: Domain = Domain::new("crag-record/payload-part/v2");
+/// What a sealer signs.
+const ENVELOPE: Domain = Domain::new("crag-record/envelope/v2");
+/// What the key is derived for that hands an epoch key to a member, and what
+/// the epoch key is once it is wrapped.
+const EPOCH_KEY: Domain = Domain::new("crag-record/epoch-key/v2");
+const WRAPPED_EPOCH_KEY: Domain = Domain::new("crag-record/wrapped-epoch-key/v2");
+/// What the maker of a core signs to put it on a server.
+const SHARE: Domain = Domain::new("crag-record/share/v2");
+/// What a key signs to be registered with a server.
+const REGISTER: Domain = Domain::new("crag-record/register/v2");
 
 /// The hash of a header, which names its entry. A core's id is that of its
 /// genesis entry.

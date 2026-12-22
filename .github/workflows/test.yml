@@ -81,6 +81,12 @@ jobs:
       - name: Clippy, without the embedding model
         run: cargo clippy -p crag --no-default-features --all-targets --locked -- -D warnings
 
+      # crag-record's tests also run verify_core.py, the program that checks a
+      # core without crag. Without this package they skip that.
+      - name: Python's cryptography package
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y python3-cryptography
+
       - name: Test
         run: cargo test --workspace --locked
 

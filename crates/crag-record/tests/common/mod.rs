@@ -1,0 +1,76 @@
+//! What the test files share: the exports, and a reader of whole files.
+
+use crag_crypto::encoding::unhex;
+use crag_record::{line, Entry, Error, Place};
+use serde_json::Value;
+
+pub const SAMPLE: &[u8] = include_bytes!("../vectors/sample.jsonl");
+
+/// An export with one thing wrong.
+pub struct Refused {
+    pub case: String,
+    pub file: Vec<u8>,
+    /// The line at fault, counted from 1, and what is wrong with it.
+    pub why: (usize, String),
+}
+
+pub fn refused() -> Vec<Refused> {
+    let refused: Value = serde_json::from_str(include_str!("../vectors/refused.json")).unwrap();
+    let text = |case: &Value, field: &str| case[field].as_str().unwrap().to_string();
+    let cases = refused["cases"].as_array().unwrap().iter().map(|case| {
+        let mut file = text(case, "file").into_bytes();
+        if let Some(at) = case["at"].as_array() {
+            let byte = unhex(at[0].as_str().unwrap()).unwrap();
+            let stands_for = byte.repeat(at[1].as_u64().unwrap() as usize);
+            let place = file.iter().position(|b| *b == b'@').unwrap();
+            file.splice(place..=place, stands_for);
+        }
+        Refused {
+            case: text(case, "case"),
+            file,
+            why: (case["line"].as_u64().unwrap() as usize, text(case, "why")),
+        }
+    });
+    cases.collect()
+}
+
+/// Reads a whole export: the core, and each entry with its place. `Err` has
+/// the number of the line that is refused and why.
+pub fn read(file: &[u8]) -> Result<Vec<(Place, Entry)>, (usize, String)> {
+    let mut lines = file.strip_suffix(b"\n").unwrap().split(|b| *b == b'\n');
+    let head = std::str::from_utf8(lines.next().unwrap()).unwrap();
+    let core = line::read_head(head).unwrap();
+    let mut entries: Vec<(Place, Entry)> = Vec::new();
+    for (number, line) in (2..).zip(lines) {
+        let checked = line::read(line).and_then(|e| Ok((e.check(&core)?, e)));
+        let ((id, header), entry) = checked.map_err(|e| (number, program_says(&e).to_string()))?;
+        let height = header.height;
+        let place = Place { height, id };
+        if entries.last().is_some_and(|(last, _)| *last >= place) {
+            return Err((number, "the lines are not in order".into()));
+        }
+        entries.push((place, entry));
+    }
+    Ok(entries)
+}
+
+/// What the program that checks a core without crag says where crag-record
+/// gives this error.
+fn program_says(e: &Error) -> &'static str {
+    match e {
+        Error::Form("its line has another form") => "not an entry",
+        Error::Form("its line is not UTF-8") => "the line is not canonical",
+        Error::Form("its words are not canonical JSON") => "the line is not canonical",
+        Error::Crypto(crag_crypto::Error::Encoding(_)) => "the line is not canonical",
+        Error::Form("its header is malformed") => "not a version 2 header",
+        Error::Form("its time is out of range") => "its time is out of range",
+        Error::Crypto(crag_crypto::Error::Key(_)) => "the signature does not verify",
+        Error::Signature => "the signature does not verify",
+        Error::Core => "an entry of another core",
+        Error::Missing => "its words are missing",
+        Error::TooLong(..) => "its words are too long",
+        Error::Form("its blinder is not 32 bytes") => "the words are not the ones signed",
+        Error::Words => "the words are not the ones signed",
+        other => panic!("{other:?} has no text in the program"),
+    }
+}

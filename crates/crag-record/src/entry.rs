@@ -3,6 +3,7 @@
 use crate::{id_of, json, Error, Header, Id, Kind, Payload};
 use crate::{PAYLOAD, PAYLOAD_MAX, SIGNATURE, SMALL_MAX};
 use crag_crypto::ed25519::{SigningKey, VerifyingKey};
+use crag_crypto::Message;
 
 /// The words of an entry, and what hides them in its commitment. They are kept
 /// and erased together.
@@ -95,6 +96,13 @@ fn commitment(blinder: &[u8; 32], payload: &[u8]) -> [u8; 32] {
     crag_crypto::sha256(PAYLOAD.over(&[blinder, payload]))
 }
 
+/// Refuses a signature `key` did not make, and a key no honest signer has.
+pub(crate) fn verify(key: &[u8; 32], message: Message, signature: &[u8]) -> Result<(), Error> {
+    VerifyingKey::from_bytes(key)?
+        .verify(message, signature)
+        .map_err(|_| Error::Signature)
+}
+
 /// Refuses a payload above the limit of its kind.
 fn fits(kind: u8, payload: &[u8]) -> Result<(), Error> {
     let most = if Kind::may_lose_words(kind) {
@@ -119,33 +127,26 @@ impl Entry {
     /// entries it links to can tell.
     pub fn check(&self, core: &Id) -> Result<(Id, Header), Error> {
         let header = Header::from_bytes(&self.header)?;
-        let writer = VerifyingKey::from_bytes(&header.writer)?;
         let id = id_of(&self.header);
-        writer
-            .verify(SIGNATURE.over(&[&id.0]), &self.signature)
-            .map_err(|_| Error::Signature)?;
-
-        // A core is named by its genesis entry, which cannot hold its own id.
-        let of_this_core = match header.known() {
-            Some(Kind::Genesis) => header.core == Id::NONE && id == *core,
-            _ => header.core == *core,
-        };
-        if !of_this_core {
-            return Err(Error::Core);
-        }
-
-        match &self.body {
-            Some(body) => {
-                fits(header.kind, &body.payload)?;
-                json::decode(&body.payload)?;
-                if commitment(&body.blinder, &body.payload) != header.commitment {
-                    return Err(Error::Words);
-                }
+        verify(&header.writer, SIGNATURE.over(&[&id.0]), &self.signature)?;
+        header.is_of(&id, core)?;
+        self.words_in_form(header.kind)?;
+        if let Some(body) = &self.body {
+            json::decode(&body.payload)?;
+            if commitment(&body.blinder, &body.payload) != header.commitment {
+                return Err(Error::Words);
             }
-            None if Kind::may_lose_words(header.kind) => {}
-            None => return Err(Error::Missing),
         }
         Ok((id, header))
+    }
+
+    /// Whether an entry of this kind may have words of this length, or none.
+    pub(crate) fn words_in_form(&self, kind: u8) -> Result<(), Error> {
+        match &self.body {
+            Some(body) => fits(kind, &body.payload),
+            None if Kind::may_lose_words(kind) => Ok(()),
+            None => Err(Error::Missing),
+        }
     }
 }
 

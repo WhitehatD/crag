@@ -93,6 +93,9 @@ pub struct Header {
 }
 
 impl Header {
+    /// The most bytes in a header: one with 255 parents.
+    pub(crate) const MAX: usize = FIXED + 32 * u8::MAX as usize;
+
     /// The bytes that are hashed. Panics with more than 255 parents, which
     /// [`sign`](crate::sign) refuses and [`Header::from_bytes`] never gives.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -135,6 +138,27 @@ impl Header {
         };
         header.time_in_range()?;
         Ok(header)
+    }
+
+    /// The header `bytes` start with, and what follows it: a header says how
+    /// long it is.
+    pub(crate) fn split_from(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+        let parents = bytes.get(146).ok_or(MALFORMED)?;
+        let len = FIXED + 32 * usize::from(*parents);
+        bytes.split_at_checked(len).ok_or(MALFORMED)
+    }
+
+    /// Refuses an entry of another core. A core is named by its genesis entry,
+    /// which cannot hold its own id.
+    pub(crate) fn is_of(&self, id: &Id, core: &Id) -> Result<(), Error> {
+        let of_this_core = match self.known() {
+            Some(Kind::Genesis) => self.core == Id::NONE && id == core,
+            _ => self.core == *core,
+        };
+        if !of_this_core {
+            return Err(Error::Core);
+        }
+        Ok(())
     }
 
     pub(crate) fn time_in_range(&self) -> Result<(), Error> {
@@ -181,7 +205,10 @@ impl Header {
                 ascending && parents.len() <= 2 && usize::from(self.behind) <= parents.len()
             }
             Some(Kind::Note) => ascending,
-            Some(Kind::Relation) => parents.len() == 2 && parents[0] != parents[1],
+            // The third is the relation this one corrects.
+            Some(Kind::Relation) => {
+                matches!(parents, [note, to] | [note, to, _] if note != to)
+            }
             Some(Kind::Deletion) => parents.len() == 1,
         };
         of_its_kind
@@ -328,8 +355,9 @@ mod tests {
         assert!(fits(3, 1, &[1]) && fits(3, 1, &[1, 2]) && fits(3, 2, &[1, 2]));
         assert!(!fits(3, 1, &[]) && !fits(3, 2, &[1]) && !fits(3, 1, &[1, 2, 3]));
         // The first of a relation's parents is the note that relates.
-        assert!(fits(4, 0, &[1, 2]) && fits(4, 0, &[2, 1]));
-        assert!(!fits(4, 0, &[1]) && !fits(4, 0, &[1, 1]) && !fits(4, 0, &[1, 2, 3]));
+        assert!(fits(4, 0, &[1, 2]) && fits(4, 0, &[2, 1]) && fits(4, 0, &[2, 1, 3]));
+        assert!(!fits(4, 0, &[1]) && !fits(4, 0, &[1, 1]) && !fits(4, 0, &[1, 1, 3]));
+        assert!(!fits(4, 0, &[1, 2, 3, 4]));
         assert!(fits(5, 0, &[1]));
         assert!(!fits(5, 0, &[]) && !fits(5, 0, &[1, 2]));
         // Only a note is behind another.
