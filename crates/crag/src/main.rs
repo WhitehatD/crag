@@ -8,6 +8,7 @@
 mod account;
 mod arrival;
 mod auth;
+mod check;
 mod core_cmd;
 mod daemon;
 mod gates;
@@ -53,6 +54,10 @@ USAGE:
                                             a repository saves to, who wrote what,
                                             and checking all of it. `crag core -h`
                                             lists the commands
+    crag check     [--base <commit>] [--head <commit>] [--warn]
+                                            The decisions about the files a change
+                                            touches, and who has to answer before it
+                                            is merged. `crag check -h` lists the rest
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
@@ -78,8 +83,12 @@ fn main() -> Result<()> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        let core = args[0] == "core";
-        print!("{}", if core { core_cmd::USAGE } else { USAGE });
+        let usage = match args[0].as_str() {
+            "core" => core_cmd::USAGE,
+            "check" => check::USAGE,
+            _ => USAGE,
+        };
+        print!("{usage}");
         return Ok(());
     }
     // The two commands that change the machine take only the flags they know,
@@ -160,6 +169,7 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
         }
+        Some("check") => std::process::exit(check::command(&args[1..])),
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
             let data = flag(&args[1..], "--data")

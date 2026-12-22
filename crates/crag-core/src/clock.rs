@@ -87,9 +87,25 @@ pub fn date(iso: &str) -> &str {
     iso.get(0..10).unwrap_or(iso)
 }
 
+/// The day of an instant in microseconds since the epoch, as a letter writes it:
+/// `December 21, 2026`. In UTC, so it is the same wherever it is written.
+pub fn long_date(micros: u64) -> String {
+    OffsetDateTime::from_unix_timestamp((micros / 1_000_000) as i64)
+        .map(|at| format!("{} {}, {}", at.month(), at.day(), at.year()))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_is_written_as_in_a_letter() {
+        let day = |iso: &str| long_date(crate::store::stamp::parse_iso_micros(iso).unwrap());
+        assert_eq!(day("2026-12-21T23:59:59+00:00"), "December 21, 2026");
+        assert_eq!(day("2026-01-02"), "January 2, 2026");
+        assert_eq!(long_date(u64::MAX), "");
+    }
 
     #[test]
     fn a_stored_timestamp_reads_back_as_seconds() {

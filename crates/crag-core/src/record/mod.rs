@@ -23,11 +23,14 @@
 //!   [`remove`] say who may write to such a core.
 //! - [`Install`] is who writes: the ledger's key, the person, the machine.
 //!   [`writers`] and [`about`] say who wrote.
+//! - [`decisions`] finds the notes about files somebody changes, for
+//!   [`crate::check`].
 //!
 //! Everything takes a connection and works in a process that lives for one
 //! call. Nothing here knows the daemon.
 
 mod accept;
+mod decisions;
 mod enter;
 mod file;
 mod key;
@@ -42,6 +45,8 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
+pub use decisions::{decisions, named_files};
+pub use decisions::{Decision, Decisions, NamedFile, Newer, Replaced};
 pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
 pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};

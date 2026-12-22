@@ -1,0 +1,616 @@
+//! What `crag check` says: for a person at a terminal, for a program, and as a
+//! comment on a pull request.
+//!
+//! The words of a note are somebody else's. In a terminal they stay on one line
+//! and cannot move the cursor. In a comment they stay words: [`plain`] keeps them
+//! from being markup, from calling anybody and from linking anything.
+
+use crate::core_cmd::wrapped;
+use crag_core::check::{names, How, Judged, Report, Standing, Touched, Who, Why};
+use crag_core::clock::long_date;
+use crag_core::record::{Decision, Id};
+use crag_core::store::stamp::iso_of_micros;
+use crag_core::words::{many, one_line, printable, visible};
+use serde_json::{json, Value};
+
+/// What came of a check, with what it looked at.
+pub struct Shown {
+    pub report: Report,
+    pub core: String,
+    pub core_id: Option<Id>,
+    /// The commit the change began at.
+    pub base: String,
+    /// `None` when the files here were looked at.
+    pub head: Option<String>,
+    pub is_warning: bool,
+    /// Whether the numbers of notes are those of a ledger people use.
+    pub is_numbered: bool,
+}
+
+/// The first line of the comment, which finds it again. Nobody sees it.
+pub const MARK: &str = "<!-- crag check -->";
+
+/// How many decisions a comment writes out, and whether with the whole of each
+/// note, from the fullest that is tried to the shortest.
+const ROOM: [(usize, bool); 4] = [(20, true), (20, false), (5, false), (0, false)];
+
+/// GitHub takes 65,536 characters.
+const COMMENT_MAX: usize = 60_000;
+
+/// How many files are named one by one.
+const FILES: usize = 5;
+
+// --- Said the same everywhere
+
+/// What was decided, on one line.
+fn words_of(decision: &Decision) -> String {
+    printable(match decision.headline.as_deref() {
+        Some(headline) if !headline.trim().is_empty() => headline,
+        _ => &decision.story,
+    })
+}
+
+fn date_of(decision: &Decision) -> Option<u64> {
+    decision.saved_at.or(decision.at)
+}
+
+fn day_of(decision: &Decision) -> String {
+    date_of(decision).map_or("No date".into(), long_date)
+}
+
+fn signed(decision: &Decision) -> &'static str {
+    match (decision.entry, decision.entered) {
+        (None, _) => "Not signed",
+        (_, Some(_)) => "Signed later",
+        _ => "Signed",
+    }
+}
+
+fn name(who: Option<&Who>) -> &str {
+    who.map_or("somebody", |who| &who.name)
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn list(names: &[&str], and: &str) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [most @ .., last] => format!("{} {and} {last}", most.join(", ")),
+    }
+}
+
+/// `is` for one, `are` for more.
+fn verb<'a>(count: usize, one: &'a str, more: &'a str) -> &'a str {
+    match count {
+        1 => one,
+        _ => more,
+    }
+}
+
+/// A file a decision is about, with the names written by `show`.
+fn about(file: &Touched, show: &dyn Fn(&str) -> String) -> String {
+    let path = show(&file.path);
+    match (&file.named, file.how) {
+        (Some(named), _) => format!("{path}, which the note calls {}", show(named)),
+        (None, How::Deleted) => format!("{path}, which this change deletes"),
+        (None, _) => path,
+    }
+}
+
+/// What is said about a note itself.
+fn about_note(judged: &Judged) -> Vec<String> {
+    let mut said = Vec::new();
+    let decision = &judged.decision;
+    if let [(kind, writer), ..] = &decision.written_by[..] {
+        let person = decision
+            .written_by
+            .iter()
+            .find(|(kind, _)| kind == "person");
+        let writer = match person {
+            Some((_, person)) => printable(person),
+            None => format!("{} {}", printable(kind), printable(writer)),
+        };
+        said.push(format!(
+            "{} put this note here and says {writer} wrote it.",
+            name(judged.by.as_ref())
+        ));
+    }
+    let answers = decision.open_with.len() + 1;
+    if answers > 1 {
+        let count = match answers {
+            2 => "Two".into(),
+            n => n.to_string(),
+        };
+        said.push(format!(
+            "{count} answers stand, and nobody has said which holds."
+        ));
+    }
+    said
+}
+
+/// What is said about who answers for a decision, or has. `is_only` when it is the
+/// only one, and what holds the whole check is said once under it.
+fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
+    let by = name(judged.by.as_ref());
+    let mut said = Vec::new();
+    match &judged.standing {
+        Standing::Waiting if is_only => {}
+        Standing::Waiting => said.push(format!("Waiting for {by}.")),
+        Standing::Reviewed(_) if is_only => {}
+        Standing::Reviewed(who) => said.push(approved(who, by) + "."),
+        Standing::Replaced(who) => {
+            let at = judged.newer.as_ref().map(|(_, newer)| day_of(newer));
+            let at = at.map(|day| format!(" on {day}")).unwrap_or_default();
+            said.push(format!("{} replaced it{at}.", who.name));
+        }
+        Standing::Own => said.push(format!("{by} opened this change, so nobody else is asked.")),
+        Standing::Shown(Why::NotSigned) => said
+            .push("It is not signed, so crag cannot be sure who wrote it. Nobody is asked.".into()),
+        Standing::Shown(Why::Subject) => {
+            said.push("This repository only shows decisions like this one. Nobody is asked.".into())
+        }
+        Standing::Shown(Why::WarnOnly) => {}
+    }
+    if judged.standing != Standing::Waiting {
+        return said;
+    }
+    if let Some((who, _)) = &judged.newer {
+        said.push(match who {
+            Some(Who { name, github }) if github.is_some() => format!(
+                "{name} opened this change and saved that something newer holds. {by} is still \
+                 asked."
+            ),
+            Some(Who { name, .. }) => format!(
+                "{name} saved that something newer holds, and could be whoever opened this change. \
+                 {by} is still asked."
+            ),
+            None => format!("A newer note is here, but it is not signed. {by} is still asked."),
+        });
+    }
+    if judged.has_left {
+        said.push(format!("{by} has left the team."));
+    }
+    let others: Vec<&str> = judged.stand_in.iter().map(|who| &*who.name).collect();
+    if !others.is_empty() {
+        said.push(format!(
+            "{} may answer in the place of {by}.",
+            list(&others, "or")
+        ));
+    } else if judged.has_left {
+        said.push(
+            "Nobody is named to answer instead. A newer note from somebody else on the team \
+             replaces this one."
+                .into(),
+        );
+    }
+    said
+}
+
+/// `Josh Miller approved the change for Emily Carter`.
+fn approved(who: &Who, by: &str) -> String {
+    match who.name == by {
+        true => format!("{by} approved the change"),
+        false => format!("{} approved the change for {by}", who.name),
+    }
+}
+
+// --- For a person
+
+pub fn text(shown: &Shown) -> String {
+    let report = &shown.report;
+    let count = report.decisions.len();
+    let mut out = String::new();
+    if count > 0 {
+        let applies = verb(count, "applies", "apply");
+        out.push_str(&format!(
+            "{} {applies} to this change.\n\n",
+            many(count, "decision")
+        ));
+    }
+    for judged in &report.decisions {
+        let decision = &judged.decision;
+        let mut who = match &judged.by {
+            Some(by) => format!("{}, {}. {}", by.name, day_of(decision), signed(decision)),
+            None => format!("{}. {}", day_of(decision), signed(decision)),
+        };
+        if shown.is_numbered {
+            who.push_str(&format!(". Note #{}", decision.note));
+        }
+        let mut lines = vec![words_of(decision), who];
+        for file in judged.files.iter().take(FILES) {
+            lines.push(format!("About {}", about(file, &printable)));
+        }
+        if judged.files.len() > FILES {
+            let more = judged.files.len() - FILES;
+            lines.push(format!("And about {}", many(more, "more file")));
+        }
+        let said = about_note(judged).into_iter();
+        for sentence in said.chain(about_answer(judged, false)) {
+            // One sentence alone on its line is as good as a label.
+            let alone = sentence.strip_suffix('.').filter(|s| !s.contains(". "));
+            lines.push(alone.unwrap_or(&sentence).into());
+        }
+        if let (Standing::Replaced(_), Some((_, newer))) = (&judged.standing, &judged.newer) {
+            lines.push(format!("It now says {}", words_of(newer)));
+        }
+        for line in lines {
+            out.push_str(&wrapped(2, &line));
+        }
+        out.push('\n');
+    }
+    out.push_str(&report.says());
+    out.push('\n');
+    for remark in &report.remarks {
+        out.push('\n');
+        out.push_str(&wrapped(0, remark));
+    }
+    out
+}
+
+/// Why it could not look: what is wrong, and then each reason for that.
+pub fn failed_text(says: &str, why: &anyhow::Error) -> String {
+    format!("{says}.\n{}\n", reasons(why))
+}
+
+fn reasons(why: &anyhow::Error) -> String {
+    let sentence = |reason: String| {
+        let reason = reason.trim().trim_end_matches('.');
+        let is_name = ["crag ", "git "].iter().any(|n| reason.starts_with(n));
+        let mut letters = reason.chars();
+        match letters.next() {
+            Some(first) if !is_name => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+            _ => format!("{reason}."),
+        }
+    };
+    let all = why
+        .chain()
+        .map(|reason| sentence(visible(&reason.to_string())));
+    all.collect::<Vec<_>>().join(" ")
+}
+
+// --- For a program
+
+pub fn json(shown: &Shown) -> String {
+    let report = &shown.report;
+    let waiting_for = report.waiting_for();
+    let waiting_for: Vec<&String> = waiting_for
+        .iter()
+        .filter_map(|w| w.github.as_ref())
+        .collect();
+    printed(json!({
+        "crag_check": 1,
+        "state": if report.is_waiting() { "waiting" } else { "passed" },
+        "says": report.says(),
+        "core": shown.core,
+        "core_id": shown.core_id.map(|id| id.to_string()),
+        "base": shown.base,
+        "head": shown.head,
+        "warn": shown.is_warning,
+        "decisions": report.decisions.iter().map(json_of).collect::<Vec<_>>(),
+        "waiting_for": waiting_for,
+        "remarks": report.remarks,
+    }))
+}
+
+pub fn failed_json(says: &str, why: &anyhow::Error, warn: bool) -> String {
+    printed(json!({
+        "crag_check": 1,
+        "state": "unreadable",
+        "says": says,
+        "warn": warn,
+        "decisions": [],
+        "waiting_for": [],
+        "remarks": [reasons(why)],
+    }))
+}
+
+fn printed(value: Value) -> String {
+    format!("{value:#}\n")
+}
+
+fn json_of(judged: &Judged) -> Value {
+    let decision = &judged.decision;
+    let (state, answered_by) = match &judged.standing {
+        Standing::Waiting => ("waiting", None),
+        Standing::Reviewed(who) => ("reviewed", Some(who)),
+        Standing::Replaced(who) => ("replaced", Some(who)),
+        Standing::Own => ("own", None),
+        Standing::Shown(_) => ("shown", None),
+    };
+    let mut value = json!({ "entry": decision.entry.map(|id| id.to_string()) });
+    // The number of a signed note is another one in every ledger.
+    if decision.entry.is_none() {
+        value["note"] = json!(decision.note);
+    }
+    let files = judged
+        .files
+        .iter()
+        .map(|file| json!({ "path": file.path, "named": file.named, "change": file.how.as_str() }));
+    let open_with = decision.open_with.iter().map(|(note, entry)| match entry {
+        Some(entry) => entry.to_string(),
+        None => format!("#{note}"),
+    });
+    let rest = json!({
+        "subject": decision.subject,
+        "words": words_of(decision),
+        "by": json_who(judged.by.as_ref(), decision, judged.has_left),
+        "date": json_date(decision),
+        "signed": match signed(decision) {
+            "Signed" => "yes",
+            "Signed later" => "later",
+            _ => "no",
+        },
+        "files": files.collect::<Vec<_>>(),
+        "state": state,
+        "answered_by": answered_by.map(json_name),
+        "stand_in": judged.stand_in.iter().map(json_name).collect::<Vec<_>>(),
+        "open_with": open_with.collect::<Vec<_>>(),
+        "newer": judged.newer.as_ref().map(|(who, newer)| json!({
+            "entry": newer.entry.map(|id| id.to_string()),
+            "words": words_of(newer),
+            "by": who.as_ref().map(json_name),
+            "date": json_date(newer),
+        })),
+    });
+    if let (Value::Object(value), Value::Object(rest)) = (&mut value, rest) {
+        value.extend(rest);
+    }
+    value
+}
+
+fn json_who(who: Option<&Who>, decision: &Decision, has_left: bool) -> Value {
+    who.map_or(Value::Null, |who| {
+        json!({
+            "name": who.name,
+            "github": who.github,
+            "writer": decision.writer,
+            "has_left": has_left,
+        })
+    })
+}
+
+fn json_name(who: &Who) -> Value {
+    json!({ "name": who.name, "github": who.github })
+}
+
+fn json_date(decision: &Decision) -> Value {
+    let day = |at| crag_core::clock::date(&iso_of_micros(at)).to_string();
+    json!(date_of(decision).map(day))
+}
+
+// --- For a pull request
+
+pub fn markdown(shown: &Shown) -> String {
+    let mut out = String::new();
+    for (most, is_whole) in ROOM {
+        out = comment(&shown.report, most, is_whole);
+        if out.len() <= COMMENT_MAX {
+            break;
+        }
+    }
+    out
+}
+
+fn comment(report: &Report, most: usize, is_whole: bool) -> String {
+    let decisions = &report.decisions;
+    if decisions.is_empty() {
+        return format!("{MARK}\n{}.\n", report.says());
+    }
+    let mut files: Vec<&str> = Vec::new();
+    for file in decisions.iter().flat_map(|judged| &judged.files) {
+        if !files.contains(&file.path.as_str()) {
+            files.push(&file.path);
+        }
+    }
+    let shown_files: Vec<String> = files.iter().take(FILES).map(|path| code(path)).collect();
+    let mut named: Vec<&str> = shown_files.iter().map(String::as_str).collect();
+    let more = many(files.len().saturating_sub(FILES), "more file");
+    if files.len() > FILES {
+        named.push(&more);
+    }
+    let mut parts = vec![format!(
+        "This pull request changes {}. Your team made {} about {}.",
+        list(&named, "and"),
+        match decisions.len() {
+            1 => "a decision".into(),
+            n => many(n, "decision"),
+        },
+        verb(files.len(), "that file", "those files")
+    )];
+    let is_only = decisions.len() == 1;
+    for judged in decisions.iter().take(most) {
+        parts.push(quoted(judged, is_whole));
+        let mut said = Vec::new();
+        for file in judged.files.iter().take(FILES) {
+            if files.len() > 1 || file.named.is_some() || file.how == How::Deleted {
+                said.push(format!("About {}.", about(file, &code)));
+            }
+        }
+        let others = about_note(judged).into_iter();
+        let others = others.chain(about_answer(judged, is_only));
+        said.extend(others.map(|sentence| plain(&sentence)));
+        if !said.is_empty() {
+            parts.push(said.join(" "));
+        }
+    }
+    if decisions.len() > most {
+        parts.push(left_out(&decisions[most..]));
+    }
+    parts.extend(last(report).map(|sentence| plain(&sentence)));
+    parts.extend(report.remarks.iter().map(|remark| plain(remark)));
+    format!("{MARK}\n{}\n", parts.join("\n\n"))
+}
+
+/// A decision in a frame, and the one that took its place in another.
+fn quoted(judged: &Judged, is_whole: bool) -> String {
+    let frame = |decision: &Decision, by: Option<&Who>, is_gone: bool| {
+        let by = by.map(|by| format!("**{}**, ", plain(&by.name)));
+        let by = by.unwrap_or_default();
+        let (day, signed) = (day_of(decision), signed(decision));
+        let words = words_of(decision);
+        let mut lines = if is_gone {
+            vec![
+                format!("{by}{day}. Replaced"),
+                String::new(),
+                format!("<del>{}</del>", plain(&words)),
+            ]
+        } else {
+            vec![format!("{by}{day}. {signed}"), String::new(), plain(&words)]
+        };
+        if is_whole && !is_gone && one_line(&visible(&decision.story)) != words {
+            lines.push(String::new());
+            lines.push("<details><summary>Read the whole note</summary>".into());
+            lines.push(String::new());
+            lines.extend(visible(&decision.story).trim().lines().map(plain));
+            lines.push(String::new());
+            lines.push("</details>".into());
+        }
+        let line = |line: String| format!("> {line}").trim_end().to_string();
+        lines.into_iter().map(line).collect::<Vec<_>>().join("\n")
+    };
+    let by = judged.by.as_ref();
+    match (&judged.standing, &judged.newer) {
+        (Standing::Replaced(_), Some((who, newer))) => format!(
+            "{}\n\n{}",
+            frame(&judged.decision, by, true),
+            frame(newer, who.as_ref(), false)
+        ),
+        _ => frame(&judged.decision, by, false),
+    }
+}
+
+/// The decisions there is no room for, counted by who made them.
+fn left_out(rest: &[Judged]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for judged in rest {
+        let by = name(judged.by.as_ref());
+        match counts.iter_mut().find(|(name, _)| *name == by) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((by, 1)),
+        }
+    }
+    let shown: Vec<String> = counts
+        .iter()
+        .take(FILES)
+        .map(|(name, count)| format!("{count} by {}", plain(name)))
+        .collect();
+    let mut shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    if counts.len() > FILES {
+        shown.push("others by more people");
+    }
+    format!(
+        "{} {}, {}.",
+        many(rest.len(), "more decision"),
+        verb(rest.len(), "applies", "apply"),
+        list(&shown, "and")
+    )
+}
+
+/// The last sentence: what this check waits for, or why it passes.
+fn last(report: &Report) -> Option<String> {
+    let decisions = &report.decisions;
+    let waiting = |judged: &&Judged| judged.standing == Standing::Waiting;
+    let waiting: Vec<&Judged> = decisions.iter().filter(waiting).collect();
+    if waiting.iter().any(|judged| judged.has_left) {
+        let [only] = waiting[..] else {
+            return Some("This check passes when each of these decisions is answered.".into());
+        };
+        let others: Vec<&str> = only.stand_in.iter().map(|who| &*who.name).collect();
+        return Some(match others[..] {
+            [] => "This check passes when a newer note replaces the decision.".into(),
+            _ => format!(
+                "This check passes when {} approves the change, or a newer note replaces the \
+                 decision.",
+                list(&others, "or")
+            ),
+        });
+    }
+    let who = report.waiting_for();
+    if !who.is_empty() {
+        let names: Vec<&str> = who.iter().map(|who| &*who.name).collect();
+        let (approve, replace) = match who.len() {
+            1 => ("approves", "replaces"),
+            _ => ("approve", "replace"),
+        };
+        let decision = verb(waiting.len(), "decision", "decisions");
+        return Some(format!(
+            "This check passes when {} {approve} the change or {replace} the {decision}.",
+            list(&names, "and")
+        ));
+    }
+    let reviewed = decisions
+        .iter()
+        .filter_map(|judged| match &judged.standing {
+            Standing::Reviewed(who) => Some((who, name(judged.by.as_ref()))),
+            _ => None,
+        });
+    let reviewed: Vec<(&Who, &str)> = reviewed.collect();
+    match reviewed[..] {
+        [] => None,
+        [(who, by)] => Some(format!("{}, so this check passes.", approved(who, by))),
+        _ => {
+            let mut who: Vec<&Who> = reviewed.iter().map(|(who, _)| *who).collect();
+            who.dedup();
+            Some(format!(
+                "{} approved the change, so this check passes.",
+                names(&who)
+            ))
+        }
+    }
+}
+
+/// A path as code, whatever is in it.
+fn code(path: &str) -> String {
+    let path = printable(path);
+    let ticks = path.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(ticks + 1);
+    let space = match path.starts_with('`') || path.ends_with('`') {
+        true => " ",
+        false => "",
+    };
+    format!("{fence}{space}{path}{space}{fence}")
+}
+
+/// Nothing anybody sees, and enough to keep what is around it apart: GitHub makes
+/// links of names and numbers after the markup is read, so a backslash does not
+/// stop it.
+const APART: &str = "&#8203;";
+
+/// One line of `text` for a comment, where it shows as it is and does nothing: no
+/// markup, no picture, no link, and nobody is called.
+fn plain(text: &str) -> String {
+    let text = one_line(&visible(text));
+    let mut out = String::with_capacity(text.len() + 16);
+    // What makes a list or a line only does so where a line starts.
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marker = match digits.starts_with(['.', ')']) {
+        true => Some(text.len() - digits.len()),
+        false => text.starts_with(['-', '+', '=']).then_some(0),
+    };
+    for (at, c) in text.char_indices() {
+        let next = text[at + c.len_utf8()..].chars().next();
+        let is_joined = next.is_some_and(|next| next != ' ');
+        let follows = |word: &str| text[..at].to_ascii_lowercase().ends_with(word);
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '$' => out.push_str("<span>$</span>"),
+            // People, issues, addresses and pictures of faces.
+            '@' | '#' | ':' if is_joined => out.push_str(&format!("{c}{APART}")),
+            '.' if is_joined && follows("www") => out.push_str(&format!("{APART}{c}")),
+            '-' if is_joined && follows("gh") => out.push_str(&format!("{c}{APART}")),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '|' | '#' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => {
+                if marker == Some(at) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}

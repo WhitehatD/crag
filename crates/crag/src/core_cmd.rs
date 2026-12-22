@@ -770,7 +770,7 @@ impl Here<'_> {
 
 /// The name of a core without what this machine added to tell two of one name
 /// apart: what everybody else calls it.
-fn plain(name: &str) -> &str {
+pub(crate) fn plain(name: &str) -> &str {
     name.split('~').next().unwrap_or(name)
 }
 
@@ -829,7 +829,7 @@ pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
 }
 
 /// `text` in lines of at most 92 characters, each after `indent` spaces.
-fn wrapped(indent: usize, text: &str) -> String {
+pub(crate) fn wrapped(indent: usize, text: &str) -> String {
     let mut out = String::new();
     let mut line = String::new();
     for word in text.split(' ') {

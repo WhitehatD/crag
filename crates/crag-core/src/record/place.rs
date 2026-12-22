@@ -69,9 +69,9 @@ impl Placed {
 }
 
 /// The columns a [`Placed`] is read from.
-const PLACED: &str = "i.id, o.entry, o.held IS NOT NULL, o.unsigned_why IS NULL";
+pub(super) const PLACED: &str = "i.id, o.entry, o.held IS NOT NULL, o.unsigned_why IS NULL";
 
-fn placed(r: &rusqlite::Row) -> rusqlite::Result<Placed> {
+pub(super) fn placed(r: &rusqlite::Row) -> rusqlite::Result<Placed> {
     Ok(Placed {
         id: r.get(0)?,
         entry: r.get(1)?,
@@ -108,6 +108,24 @@ fn live_and(
           ORDER BY {SAVED_ORDER}"
     ))?;
     let notes = stmt.query_map(params![core, subject, project, also], placed)?;
+    Ok(notes.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The notes on a subject that are live and those that were replaced, in saved
+/// order.
+pub(super) fn live_or_replaced(
+    conn: &Connection,
+    core: i64,
+    project: &str,
+    subject: &str,
+) -> Result<Vec<Placed>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {PLACED} FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
+          WHERE i.subject = ?2 AND COALESCE(i.project, '') = ?3 AND COALESCE(o.core, 1) = ?1
+            AND i.origin = 'ledger' AND i.status IN ('active', 'superseded')
+          ORDER BY {SAVED_ORDER}"
+    ))?;
+    let notes = stmt.query_map(params![core, subject, project], placed)?;
     Ok(notes.collect::<rusqlite::Result<_>>()?)
 }
 

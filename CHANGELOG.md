@@ -5,6 +5,19 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `crag check` shows the decisions about the files a change touches, and waits
+  for whoever made them. It compares two commits, or the files in the folder
+  with where the branch left the default branch, and reads this machine's ledger
+  or a file `crag core export` wrote. It exits with 0 when nobody has to answer,
+  1 while it waits and 2 when it could not look; `--warn` holds nothing back.
+  `--json` and `--markdown` print the same for a program and for a comment.
+  `.crag/check.toml` on the default branch says who is who on GitHub, who may
+  stand in for whom, which paths to leave out and which subjects wait.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

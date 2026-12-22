@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What an entry costs, on disk and in work.
 mod cost;
+/// The decisions about files, and what was said over them.
+mod decisions;
 /// Notes that have no entry: signing, relating, deleting and moving them.
 mod enter;
 /// Cores as files, the full check, and what a person is shown.

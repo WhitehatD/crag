@@ -474,7 +474,7 @@ fn replacing(conn: &Connection, id: i64) -> Result<Vec<i64>> {
 
 /// Of those, the notes its own core knows of, or will once they are signed. An
 /// entry says it only of two notes of one core.
-fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+pub(super) fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
     let known = "COALESCE(o.core, 1) =
                  COALESCE((SELECT core FROM note_origin WHERE note_id = ?1), 1)
              AND (o.entry IS NOT NULL OR o.unsigned_why IS NULL)";

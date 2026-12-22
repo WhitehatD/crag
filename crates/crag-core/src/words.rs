@@ -59,13 +59,18 @@ pub fn one_line(text: &str) -> String {
 /// core gives the names in it, and the subject, the project and the headline of
 /// each note. Those of a note saved here have been held to less than this.
 pub fn printable(text: &str) -> String {
+    untagged(&clip(&visible(text), 300))
+}
+
+/// `text` without what a terminal acts on or what turns the direction of the text
+/// around it. Its lines stay.
+pub fn visible(text: &str) -> String {
     let turns = |c: char| {
         matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                   | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
     let shown = |c: &char| c.is_whitespace() || !(c.is_control() || turns(*c));
-    let text: String = text.chars().filter(shown).collect();
-    untagged(&clip(&text, 300))
+    text.chars().filter(shown).collect()
 }
 
 /// `text` without any tag that a harness, or crag, puts around what it hands an
