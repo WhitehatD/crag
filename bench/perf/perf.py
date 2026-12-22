@@ -1023,8 +1023,8 @@ def main():
     r.add_argument("--no-models", action="store_true", help="the binary needs no model files")
     r.add_argument("--work", help="where copies and private text are kept (default: a folder in the system's temp)")
     r.add_argument("--only", default="speed,weight,offline,tokens,quality", help="comma separated parts")
-    r.add_argument("--sets", default="own,silence,seen,public",
-                   help="comma separated parts of quality; public needs no private ledger and runs on any machine")
+    r.add_argument("--sets", default="own,silence,seen,public,past",
+                   help="comma separated parts of quality; public and past need no private ledger and run on any machine")
     r.add_argument("--quick", action="store_true", help="a look in a few minutes; too little to judge a change by")
     r.add_argument("--baseline", help="a rows file of an earlier run to compare quality with, instead of --against")
     r.add_argument("--out", help="the JSON file (default: in the work folder)")

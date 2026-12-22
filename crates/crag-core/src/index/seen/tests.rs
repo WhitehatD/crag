@@ -1,0 +1,574 @@
+use super::*;
+use crate::observe::{self, record_at, Observation, Seen};
+
+fn ledger() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::store::schema::ensure(&conn).unwrap();
+    conn
+}
+
+fn seen(folder: &str, session: &str, seen: Seen, text: &str) -> Observation {
+    Observation {
+        folder: folder.into(),
+        project: Some("p".into()),
+        harness: Some("codex".into()),
+        session_id: Some(session.into()),
+        seen,
+        tool: (seen == Seen::Tool).then(|| "Bash".into()),
+        subject: (seen == Seen::Tool).then(|| "cat notes.txt".into()),
+        text: text.into(),
+        said_by: None,
+    }
+}
+
+/// Record `o` a minute after the one before, and say its number.
+fn keep(conn: &Connection, o: &Observation) -> i64 {
+    let last = "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'observations'";
+    let n: i64 = conn.query_row(last, [], |r| r.get(0)).unwrap();
+    let (day, hour, minute) = (1 + n / 1440, n / 60 % 24, n % 60);
+    let at = format!("2026-01-{day:02}T{hour:02}:{minute:02}:00Z");
+    record_at(conn, o, &at).unwrap().unwrap()
+}
+
+/// `n` tool results of a few hundred words, no two alike.
+fn fill(conn: &Connection, n: usize) {
+    let from = all(conn).len();
+    for i in from..from + n {
+        let line = format!("step {i} of the build wrote file{i}.o as it should\n");
+        let session = format!("s{}", i % 3);
+        keep(
+            conn,
+            &seen("/w/crag", &session, Seen::Tool, &line.repeat(40)),
+        );
+    }
+}
+
+fn all(conn: &Connection) -> Vec<Row> {
+    let mut out = Vec::new();
+    each(conn, 0, |r| {
+        out.push(r);
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn count(conn: &Connection, of: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {of}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn fold_all(conn: &Connection) {
+    while fold(conn, 1).unwrap() {}
+    assert_eq!(count(conn, "observations"), 0);
+}
+
+fn ask(query: &str) -> Ask<'_> {
+    Ask {
+        query,
+        ..Default::default()
+    }
+}
+
+/// The numbers of what is found, and what is shown of each.
+fn found(conn: &Connection, a: &Ask) -> Vec<(i64, String)> {
+    let got = search(conn, a, 5).unwrap();
+    got.into_iter().map(|f| (f.row.id, f.part)).collect()
+}
+
+#[test]
+fn every_row_comes_back_whole_and_in_order_wherever_it_is() {
+    let conn = ledger();
+    let text = "é\u{0} and a line\n\nmore 日本語";
+    let mut odd = seen("/w", "s", Seen::Message, text);
+    (odd.project, odd.harness, odd.session_id) = (None, None, None);
+    odd.said_by = Some("task-notification".into());
+    keep(&conn, &odd);
+    fill(&conn, 200);
+    let mut empty = seen("/w", "s", Seen::Tool, "");
+    empty.subject = Some("true".into());
+    keep(&conn, &empty);
+    let before = all(&conn);
+    assert_eq!(before.len(), 202);
+    assert_eq!(before[0].text, text);
+    assert!(fold(&conn, WAITING).unwrap());
+    assert!(
+        count(&conn, "observations") > 0,
+        "a block's worth at a time"
+    );
+    assert_eq!(all(&conn), before, "some packed, some not");
+    fold_all(&conn);
+    assert_eq!(all(&conn), before);
+    let mut after = Vec::new();
+    each(&conn, 150, |r| {
+        after.push(r.id);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(after, (151..=202).collect::<Vec<i64>>());
+    // The next row takes a number of its own.
+    assert_eq!(keep(&conn, &empty), 203);
+}
+
+#[test]
+fn few_rows_wait_and_many_are_folded() {
+    let conn = ledger();
+    fill(&conn, WAITING - 1);
+    assert!(!fold(&conn, WAITING).unwrap());
+    fill(&conn, 1);
+    assert!(fold(&conn, WAITING).unwrap());
+    assert!(!fold(&ledger(), 1).unwrap(), "nothing to fold");
+}
+
+/// The originals leave only when what the block gives back is what they are.
+#[test]
+fn rows_that_do_not_come_back_as_they_were_stay() {
+    let conn = ledger();
+    fill(&conn, 10);
+    let before = all(&conn);
+    let spoiled = |f: fn(&mut Vec<Row>)| {
+        fold_with(&conn, 1, move |rows| {
+            let mut rows = rows.to_vec();
+            f(&mut rows);
+            rows::to_block(&rows)
+        })
+    };
+    let one_letter = spoiled(|r| r[7].text.truncate(3));
+    let why = one_letter.unwrap_err().to_string();
+    assert!(why.contains("1 to 10 do not come back"), "{why}");
+    assert!(spoiled(|r| drop(r.pop())).is_err(), "one is missing");
+    assert!(spoiled(|r| r[3].said_by = Some("me".into())).is_err());
+    let cut = fold_with(&conn, 1, |rows| {
+        let mut b = rows::to_block(rows)?;
+        b.truncate(b.len() / 2);
+        Ok(b)
+    });
+    assert!(cut.is_err(), "a block that is damaged");
+    assert_eq!(count(&conn, "observations"), 10);
+    assert_eq!(count(&conn, "seen_block") + count(&conn, "seen_part"), 0);
+    assert_eq!(all(&conn), before);
+    fold_all(&conn);
+    assert_eq!(all(&conn), before);
+}
+
+/// A row signed between the packing and the writing is folded another time.
+#[test]
+fn a_row_that_changed_while_it_was_packed_stays() {
+    let conn = ledger();
+    keep(&conn, &seen("/w", "s", Seen::Message, "is the kettle on?"));
+    let folded = fold_with(&conn, 1, |rows| {
+        sign(&conn, &[(1, observe::OPERATOR.into())])?;
+        rows::to_block(rows)
+    });
+    assert!(folded.unwrap(), "there is still something to fold");
+    assert_eq!(count(&conn, "observations"), 1);
+    fold_all(&conn);
+    assert_eq!(all(&conn)[0].said_by.as_deref(), Some(observe::OPERATOR));
+}
+
+#[test]
+fn a_ledger_that_is_folded_answers_as_it_did_before() {
+    let conn = ledger();
+    fill(&conn, 150);
+    let kettle = "the kettle listens on port 5433";
+    let id = keep(&conn, &seen("/w/crag", "s1", Seen::Tool, kettle));
+    fill(&conn, 150);
+    let asks = [
+        ask("which port does the kettle listen on"),
+        ask("what did step 77 write"),
+        Ask {
+            folder: Some("/w/crag"),
+            but: Some("s2"),
+            ..ask("the build of file12.o")
+        },
+    ];
+    let answers = |conn: &Connection| -> Vec<_> { asks.iter().map(|a| found(conn, a)).collect() };
+    let before = answers(&conn);
+    assert_eq!(before[0][0].0, id);
+    assert!(before[0][0].1.contains(kettle));
+    assert!(before[1][0].1.contains("step 77 "), "{:?}", before[1]);
+    while fold(&conn, 1).unwrap() {
+        for (now, then) in answers(&conn).iter().zip(&before) {
+            assert_eq!(now[0], then[0]);
+        }
+    }
+    assert_eq!(answers(&conn), before);
+    assert!(found(&conn, &ask("zebra")).is_empty());
+    assert!(found(&conn, &ask("? -- ")).is_empty());
+}
+
+#[test]
+fn parts_are_joined_and_nothing_is_left_of_the_old_ones() {
+    let conn = ledger();
+    let stray = "seen_list WHERE part NOT IN (SELECT id FROM seen_part)";
+    let clean = |conn: &Connection| {
+        assert_eq!(count(conn, stray), 0);
+        assert_eq!(count(conn, "seen_part WHERE rows = 0"), 0);
+    };
+    let one = |conn: &Connection, text: &str| {
+        keep(conn, &seen("/w", "s", Seen::Tool, text));
+        assert!(fold(conn, 1).unwrap());
+    };
+    for i in 0..70 {
+        let half = i / 2;
+        one(
+            &conn,
+            &format!("kettle number{i} boiled, and so did kettle number{half}"),
+        );
+        assert!(count(&conn, "seen_part") <= 2 * parts::TOGETHER as i64);
+    }
+    assert_eq!(count(&conn, "seen_block"), 70, "blocks are never joined");
+    clean(&conn);
+    assert_eq!(found(&conn, &ask("number61"))[0].0, 62);
+    let kettles = |conn: &Connection| search(conn, &ask("kettle"), 100).unwrap().len();
+    assert_eq!(kettles(&conn), 70);
+    // What a killed process left unfinished is passed over, then thrown away.
+    conn.execute_batch(
+        "INSERT INTO seen_part VALUES (900, 0, 1, 0, 0, x'', x'');
+         INSERT INTO seen_list VALUES (900, 5, x'00'), (900, 6, x'00'), (901, 6, x'00');",
+    )
+    .unwrap();
+    assert_eq!(kettles(&conn), 70);
+    for i in 0..20 {
+        one(&conn, &format!("teapot {i}"));
+    }
+    clean(&conn);
+    assert_eq!(kettles(&conn), 70);
+}
+
+#[test]
+fn what_was_seen_nearby_comes_first_and_is_found_from_anywhere() {
+    let conn = ledger();
+    let say = |folder: &str, project: &str, text: &str| {
+        let mut o = seen(folder, "s", Seen::Tool, text);
+        o.project = Some(project.into());
+        keep(&conn, &o)
+    };
+    let ours = say("/w/crag/src", "crag", "the release deadline is 7 Dec");
+    let loan = say("/w/bank", "bank", "the loan deadline is 6 Dec");
+    let copy = say("/tmp/copy", "crag", "the review deadline is 9 Dec");
+    let far = say("/else/where", "x", "the journey deadline is 8 Dec");
+    for _ in 0..2 {
+        let here = ["crag".to_string()];
+        let from = Ask {
+            folder: Some(r"/w\crag"),
+            here: &here,
+            ..ask("which deadline is in Dec")
+        };
+        let ids: Vec<i64> = found(&conn, &from).iter().map(|f| f.0).collect();
+        assert_eq!((ids[0], ids[3]), (ours, far), "{ids:?}");
+        assert!(ids.contains(&loan) && ids.contains(&copy));
+        let loans = Ask {
+            query: "loan",
+            ..from
+        };
+        assert_eq!(found(&conn, &loans)[0].0, loan);
+        fold_all(&conn);
+    }
+}
+
+#[test]
+fn the_very_same_seen_again_is_given_once_with_when_else() {
+    let conn = ledger();
+    for _ in 0..6 {
+        keep(&conn, &seen("/w", "s", Seen::Tool, "the kettle is blue"));
+    }
+    let got = search(&conn, &ask("kettle"), 5).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].row.id, got[0].also.len()), (6, ALSO));
+    assert_eq!(got[0].also[0], "2026-01-01T00:04:00Z");
+}
+
+/// What a ledger of an older crag holds is found before it is packed, by the
+/// full-text index it came with, and beside it what was seen since.
+#[test]
+fn a_ledger_being_moved_over_answers_from_the_index_it_came_with() {
+    let conn = ledger();
+    fill(&conn, 300);
+    let port = |what: &str| {
+        seen(
+            "/w",
+            what,
+            Seen::Tool,
+            &format!("the {what} is on port 5433"),
+        )
+    };
+    let old = keep(&conn, &port("kettle"));
+    conn.execute_batch(
+        "INSERT INTO observations_fts (rowid, subject, text)
+         SELECT id, subject, text FROM observations;",
+    )
+    .unwrap();
+    let new = keep(&conn, &port("teapot"));
+    loop {
+        let got = found(&conn, &ask("which port is the kettle on"));
+        assert_eq!((got[0].0, got[1].0), (old, new), "{got:?}");
+        let got = found(&conn, &ask("which port has the teapot"));
+        assert_eq!(got[0].0, new, "{got:?}");
+        let got = found(&conn, &ask("step 77 of the build"));
+        assert!(got[0].1.contains("step 77 "), "{got:?}");
+        if !fold(&conn, 1).unwrap() {
+            break;
+        }
+    }
+    assert_eq!(count(&conn, "observations"), 0);
+}
+
+// What was said.
+
+const PHOTOS: &str = "They go in the cellar, in the blue chest beside the wine.";
+
+fn talk(conn: &Connection) {
+    use Seen::{Message, Reply, Tool};
+    for (session, what, text) in [
+        ("a", Message, "where shall we keep the old photographs?"),
+        ("b", Message, "the train to Lyon leaves at six"),
+        ("a", Reply, PHOTOS),
+        ("b", Tool, "a blue chest, seen by a tool"),
+        ("b", Reply, "Then we should leave at five."),
+    ] {
+        keep(conn, &seen("/w", session, what, text));
+    }
+}
+
+fn said_of(conn: &Connection, a: &Ask) -> Vec<String> {
+    let got = said(conn, a, 5).unwrap();
+    got.into_iter().map(|f| f.row.text).collect()
+}
+
+fn read_all(conn: &Connection) {
+    let encoder = Encoder::open();
+    while read_some(conn, &encoder, 50).unwrap() > 0 {}
+    assert_eq!(unread_count(conn).unwrap(), 0);
+}
+
+#[test]
+fn turns_of_a_session_are_one_passage_until_it_is_full() {
+    let conn = ledger();
+    talk(&conn);
+    let photos = format!("where shall we keep the old photographs?\nreply: {PHOTOS}");
+    let got = said(&conn, &ask("what is in the blue chest"), 5).unwrap();
+    let first = &got[0];
+    assert_eq!(first.row.text, photos);
+    assert_eq!(
+        (first.row.id, first.row.session_id.as_deref()),
+        (1, Some("a"))
+    );
+    assert_eq!(first.until, "2026-01-01T00:02:00Z");
+    assert!(first.part.contains("blue chest"));
+    assert!(!got.iter().any(|f| f.row.text.contains("seen by a tool")));
+    // A long turn does not fit beside it, and is cut in two of its own.
+    let long = "one more word about nothing at all ".repeat(30);
+    keep(&conn, &seen("/w", "a", Seen::Reply, &long));
+    keep(&conn, &seen("/w", "a", Seen::Message, "and the zebra?"));
+    assert_eq!(said_of(&conn, &ask("blue chest"))[0], photos);
+    let zebra = &said_of(&conn, &ask("zebra"))[0];
+    assert!(zebra.contains("at all\nand the zebra?"), "{zebra}");
+    let count = count(
+        &conn,
+        "seen_new WHERE session = (SELECT session FROM seen_new WHERE row = 64)",
+    );
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn what_was_said_is_found_the_same_read_folded_and_packed() {
+    let conn = ledger();
+    talk(&conn);
+    let questions = [
+        "what is in the blue chest",
+        "when does the train to Lyon leave",
+    ];
+    let answers = |conn: &Connection| questions.map(|q| said_of(conn, &ask(q))[0].clone());
+    let before = answers(&conn);
+    assert!(before[1].starts_with("the train to Lyon"), "{before:?}");
+    assert_eq!(unread_count(&conn).unwrap(), 2);
+    read_all(&conn);
+    assert_eq!(answers(&conn), before);
+    // The encoder knows what a question would say that nobody said.
+    let railway = said_of(&conn, &ask("railway"));
+    assert!(railway[0].contains("Lyon"), "{railway:?}");
+    fold_all(&conn);
+    assert_eq!(answers(&conn), before);
+    // Enough passages make a part, and parts are joined.
+    for i in 0..600 {
+        let text = format!("guest {i} asked for tea");
+        keep(&conn, &seen("/w", &format!("t{i}"), Seen::Message, &text));
+    }
+    assert_eq!(answers(&conn), before);
+    read_all(&conn);
+    assert!(count(&conn, "seen_new") < 64);
+    assert!(count(&conn, "seen_part WHERE said = 1") < parts::TOGETHER as i64);
+    assert_eq!(answers(&conn), before);
+    let guest = said_of(&conn, &ask("guest 431"));
+    assert_eq!(guest[0], "guest 431 asked for tea");
+    fold_all(&conn);
+    assert_eq!(answers(&conn), before);
+    let not_a = Ask {
+        but: Some("a"),
+        ..ask(questions[0])
+    };
+    assert!(!said_of(&conn, &not_a).contains(&before[0]), "its own");
+}
+
+#[test]
+fn what_was_said_is_among_what_was_seen_and_given_once() {
+    let conn = ledger();
+    talk(&conn);
+    read_all(&conn);
+    for _ in 0..2 {
+        let ids = |q: &str| -> Vec<i64> { found(&conn, &ask(q)).iter().map(|f| f.0).collect() };
+        // A tool's row, then a passage: the reply in it, row 3, is not given too.
+        assert_eq!(ids("blue chest"), [4, 1]);
+        // The reply first: the passage it is in has nothing to add.
+        assert_eq!(ids("beside the wine")[0], 3);
+        assert!(!ids("beside the wine").contains(&1));
+        // No row has this word; the encoder gave it to the passage.
+        let railway = search(&conn, &ask("railway"), 1).unwrap();
+        assert!(railway[0].row.text.contains("Lyon"), "{railway:?}");
+        fold_all(&conn);
+    }
+}
+
+#[test]
+fn a_passage_that_was_read_and_grows_is_read_again() {
+    let conn = ledger();
+    keep(&conn, &seen("/w", "a", Seen::Message, "the kettle is blue"));
+    read_all(&conn);
+    keep(
+        &conn,
+        &seen("/w", "a", Seen::Reply, "And the teapot is green."),
+    );
+    assert_eq!(unread_count(&conn).unwrap(), 1);
+    let both = "the kettle is blue\nreply: And the teapot is green.";
+    assert_eq!(said_of(&conn, &ask("teapot")), [both]);
+    read_all(&conn);
+    assert_eq!(said_of(&conn, &ask("teapot")), [both]);
+    assert_eq!(count(&conn, "seen_new"), 1);
+}
+
+#[test]
+fn a_turn_says_whose_it_is_once_that_is_known_packed_or_not() {
+    let conn = ledger();
+    let notice = "<task-notification>the kettle boiled</task-notification>";
+    let [first, second, third] = ["keep going", notice, "and the teapot?"]
+        .map(|text| keep(&conn, &seen("/w", "a", Seen::Message, text)));
+    let text = || said_of(&conn, &ask("kettle"))[0].clone();
+    assert_eq!(text(), format!("keep going\n{notice}\nand the teapot?"));
+    sign(&conn, &[(second, "task-notification".into())]).unwrap();
+    let marked = format!("keep going\ntask-notification: {notice}\nand the teapot?");
+    assert_eq!(text(), marked);
+    fold_all(&conn);
+    assert_eq!(text(), marked);
+    let by = [(first, observe::OPERATOR.into()), (third, "peer".into())];
+    sign(&conn, &by).unwrap();
+    assert_eq!(text(), marked.replace("\nand", "\npeer: and"));
+    let by = all(&conn).into_iter().map(|r| r.said_by.unwrap());
+    let by: Vec<String> = by.collect();
+    assert_eq!(by, [observe::OPERATOR, "task-notification", "peer"]);
+}
+
+/// A ledger from before there were passages: its turns wait for the encoder, the
+/// newest first, and those an older crag goes on writing are found too.
+#[test]
+fn the_turns_of_an_older_ledger_are_cut_once_and_read_after() {
+    let conn = ledger();
+    conn.execute_batch("DROP TRIGGER said_added;").unwrap();
+    let insert = |session: &str, seen: &str, text: &str| {
+        conn.execute(
+            "INSERT INTO observations (seen_at, folder, session_id, seen, text)
+             VALUES ('2026-01-01T00:00:00Z', '/w', ?1, ?2, ?3)",
+            [session, seen, text],
+        )
+        .unwrap();
+    };
+    insert("a", "message", "where shall we keep the old photographs?");
+    insert("a", "tool", "nothing");
+    insert("a", "reply", PHOTOS);
+    insert("b", "message", "the train to Lyon leaves at six");
+    ensure(&conn).unwrap();
+    ensure(&conn).unwrap();
+    assert_eq!(unread_count(&conn).unwrap(), 2, "a passage a session");
+    assert!(said_of(&conn, &ask("blue chest")).is_empty(), "not read");
+    assert_eq!(found(&conn, &ask("blue chest"))[0].0, 3, "but seen");
+    let encoder = Encoder::open();
+    assert_eq!(read_some(&conn, &encoder, 1).unwrap(), 1);
+    assert_eq!(said_of(&conn, &ask("train")).len(), 1, "the newest first");
+    assert!(said_of(&conn, &ask("chest")).is_empty());
+    read_all(&conn);
+    assert!(said_of(&conn, &ask("blue chest"))[0].ends_with(PHOTOS));
+    // Written past this crag: the trigger marks it, and it joins its session.
+    insert("b", "reply", "We leave at five, by bicycle.");
+    read_all(&conn);
+    let bicycle = said_of(&conn, &ask("bicycle"));
+    assert!(bicycle[0].starts_with("the train to Lyon"), "{bicycle:?}");
+}
+
+#[test]
+fn a_turn_whose_row_is_gone_is_passed_over() {
+    let conn = ledger();
+    talk(&conn);
+    conn.execute("DELETE FROM observations WHERE session_id = 'a'", [])
+        .unwrap();
+    assert!(!said_of(&conn, &ask("blue chest"))
+        .concat()
+        .contains("chest"));
+    read_all(&conn);
+    assert_eq!(said_of(&conn, &ask("train")).len(), 1);
+}
+
+/// Packed or not, `observe` says the same of a session, a folder and a harness.
+#[test]
+fn what_is_packed_is_still_where_a_session_and_a_folder_stood() {
+    let conn = ledger();
+    let mut other = seen("/w/crag-ops", "x", Seen::Message, "beside");
+    other.harness = Some("claude-code".into());
+    keep(&conn, &other);
+    for (folder, session, what, text) in [
+        ("/w/crag/src", "old", Seen::Message, "fix the kettle"),
+        ("/w/crag", "old", Seen::Tool, "done"),
+        ("/w/crag", "old", Seen::Reply, "It is fixed."),
+        ("/w/crag", "new", Seen::Message, "where were we?"),
+    ] {
+        keep(&conn, &seen(folder, session, what, text));
+    }
+    let since = "2026-01-01T00:00:30Z";
+    let left = |asking| observe::left_off(&conn, "/w/crag", Some(asking)).unwrap();
+    let of_old = || {
+        (
+            observe::session(&conn, "old").unwrap(),
+            observe::last_reply(&conn, "old").unwrap(),
+            observe::last_prompt_at(&conn, "old").unwrap(),
+        )
+    };
+    let there = || {
+        (
+            observe::recent(&conn, "/w/crag/", 3).unwrap(),
+            observe::folders_of(&conn, "codex", since, 5).unwrap(),
+        )
+    };
+    let before = (left("new"), of_old(), there());
+    let last = before.0.as_ref().unwrap();
+    assert_eq!(last.session_id.as_deref(), Some("old"));
+    assert_eq!(before.1 .1.as_deref(), Some("It is fixed."));
+    assert_eq!(before.1 .2.as_deref(), Some("2026-01-01T00:01:00Z"));
+    assert_eq!(before.2 .1, ["/w/crag", "/w/crag/src"]);
+    assert_eq!(before.2 .0.len(), 3);
+    for _ in 0..2 {
+        assert_eq!((left("new"), of_old(), there()), before);
+        assert_eq!(left("old"), None);
+        assert_eq!(observe::last_reply(&conn, "new").unwrap(), None);
+        fold_all(&conn);
+    }
+    assert!(observe::import::imported_before(&conn, "old").unwrap());
+    assert!(!observe::import::imported_before(&conn, "never").unwrap());
+    // Some packed, some not.
+    keep(
+        &conn,
+        &seen("/w/crag/src", "old", Seen::Reply, "Fixed again."),
+    );
+    let folders = observe::folders_of(&conn, "codex", since, 1).unwrap();
+    assert_eq!(folders, ["/w/crag/src"]);
+    let reply = observe::last_reply(&conn, "old").unwrap();
+    assert_eq!(reply.as_deref(), Some("Fixed again."));
+}

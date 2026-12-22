@@ -2,18 +2,30 @@
 //!
 //! A row of `observations` waits as it is until enough have gathered. Then they
 //! are folded: their text packed into a block, and for each word the list of
-//! the rows it is in. Rows that were said (a prompt, a reply) also get the word
-//! pieces the encoder gives them, as notes do, so that past talk is found by
-//! more than its own words. Nothing is ever dropped.
+//! the rows it is in. What was said (a prompt, a reply) is also kept as passages
+//! ([`talk`]), with the word pieces the encoder gives them, as notes have, so that
+//! past talk is found by more than its own words. Nothing is ever dropped.
 //!
 //! Only this module and [`crate::observe`] name these tables, or `observations`:
 //! a row may be in either place, and nobody else has to know.
 
+mod parts;
+mod rows;
+mod search;
+mod talk;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use rows::{last_in_folders, newest, sign, Which};
+
+use super::at_one_moment;
+use crate::store::together;
 use anyhow::Result;
-use crag_find::Encoder;
-use rusqlite::Connection;
+use crag_find::{words, Encoder};
+use rusqlite::{params, Connection};
 
 /// Migration 66. Every table named `seen_...` belongs to this module.
+/// A part with no rows is one that is being made.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS seen_block (
@@ -23,10 +35,12 @@ pub fn ensure(conn: &Connection) -> Result<()> {
          );
          CREATE TABLE IF NOT EXISTS seen_part (
              id    INTEGER PRIMARY KEY,
+             said  INTEGER NOT NULL,
              first INTEGER NOT NULL,
              rows  INTEGER NOT NULL,
              words INTEGER NOT NULL,
-             facts BLOB    NOT NULL
+             facts BLOB    NOT NULL,
+             who   BLOB    NOT NULL
          );
          CREATE TABLE IF NOT EXISTS seen_list (
              part INTEGER NOT NULL,
@@ -35,16 +49,23 @@ pub fn ensure(conn: &Connection) -> Result<()> {
              PRIMARY KEY (part, term)
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS seen_new (
-             row  INTEGER PRIMARY KEY,
-             read INTEGER NOT NULL,
-             doc  BLOB    NOT NULL
+             row     INTEGER PRIMARY KEY,
+             read    INTEGER NOT NULL,
+             session INTEGER NOT NULL DEFAULT 0,
+             turns   BLOB    NOT NULL DEFAULT x'',
+             doc     BLOB    NOT NULL DEFAULT x''
          );
+         CREATE INDEX IF NOT EXISTS idx_seen_new_read ON seen_new (read, row);
+         CREATE INDEX IF NOT EXISTS idx_seen_new_session ON seen_new (session, row);
          CREATE TABLE IF NOT EXISTS seen_folder (
-             id   INTEGER PRIMARY KEY,
-             name TEXT NOT NULL UNIQUE
+             id      INTEGER PRIMARY KEY,
+             name    TEXT NOT NULL,
+             project TEXT NOT NULL,
+             harness TEXT NOT NULL,
+             UNIQUE (name, project, harness)
          );",
     )?;
-    Ok(())
+    talk::watch(conn)
 }
 
 /// How many rows wait before they are folded.
@@ -78,7 +99,8 @@ pub struct Ask<'a> {
     pub but: Option<&'a str>,
 }
 
-/// A row a search found.
+/// A row a search found; of what was said, a passage: the row of its first turn,
+/// with the text of all its turns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
     pub row: Row,
@@ -87,27 +109,77 @@ pub struct Found {
     pub score: f32,
     /// When else the very same was seen.
     pub also: Vec<String>,
+    /// When the last turn of a passage was said; for a row, when it was seen.
+    pub until: String,
 }
 
-/// The best `most` rows of all that was seen.
-pub fn search(_conn: &Connection, _ask: &Ask, _most: usize) -> Result<Vec<Found>> {
-    Err(crate::not_built(3, "what was seen, by the new index"))
+/// The most times said of one thing that was seen again and again.
+const ALSO: usize = 3;
+
+/// `f` was seen at `at` too.
+fn again(f: &mut Found, at: String) {
+    if f.also.len() < ALSO {
+        f.also.push(at);
+    }
 }
 
-/// The best `most` rows of what was said: prompts and replies, by their words
+/// The best `most` of all that was seen: rows by their words, and by turns with
+/// them passages of what was said ([`said`]), which are found by more than that.
+pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
+    at_one_moment(conn, |conn| {
+        let rows = search::search(conn, ask, most)?;
+        Ok(by_turns(rows, talk::said(conn, ask, most)?, most))
+    })
+}
+
+/// Rows and passages by turns, a row first. Nothing is given twice: a passage with
+/// a turn that was given as a row is passed over, and so is a row that a passage
+/// has given.
+fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize) -> Vec<Found> {
+    let mut given = std::collections::HashSet::new();
+    let (mut rows, mut talk) = (rows.into_iter(), talk.into_iter());
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        if let Some(r) = rows.find(|r| !given.contains(&r.row.id)) {
+            given.insert(r.row.id);
+            out.push(r);
+        }
+        let new = |t: &talk::Talk| !given.contains(&t.0.row.id) && given.is_disjoint(&t.1);
+        if let Some((passage, turns)) = talk.find(new) {
+            given.insert(passage.row.id);
+            given.extend(turns);
+            out.push(passage);
+        }
+        if out.len() >= most || out.len() == before {
+            out.truncate(most);
+            return out;
+        }
+    }
+}
+
+/// The best `most` passages of what was said, prompts and replies, by their words
 /// and by the pieces the encoder gave them. There is no floor on the score.
-pub fn said(_conn: &Connection, _ask: &Ask, _most: usize) -> Result<Vec<Found>> {
-    Err(crate::not_built(3, "what was said, by the new index"))
+pub fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
+    let talk = talk::said(conn, ask, most)?;
+    Ok(talk.into_iter().map(|t| t.0).collect())
 }
 
-/// Have the encoder read at most `most` of the rows that were said and that it
+/// Make what was just recorded findable, in the transaction that recorded it.
+pub(crate) fn heard(conn: &Connection) -> Result<()> {
+    talk::cut(conn, true)
+}
+
+/// How many passages of what was said the encoder has yet to read.
+pub fn unread_count(conn: &Connection) -> Result<i64> {
+    talk::unread_count(conn)
+}
+
+/// Have the encoder read at most `most` of the passages of what was said that it
 /// has not read, newest first. Returns how many it read; 0 when none is left.
 /// The writer's place is taken only to put down what is ready.
-pub fn read_some(_conn: &Connection, _encoder: &Encoder, _most: usize) -> Result<usize> {
-    Err(crate::not_built(
-        3,
-        "the encoder's reading of what was said",
-    ))
+pub fn read_some(conn: &Connection, encoder: &Encoder, most: usize) -> Result<usize> {
+    talk::read_some(conn, encoder, most)
 }
 
 /// Fold the oldest rows that wait, once `waiting` of them do: at most one
@@ -115,76 +187,158 @@ pub fn read_some(_conn: &Connection, _encoder: &Encoder, _most: usize) -> Result
 /// `observations`, in one transaction. Whether any were folded. `crag tidy`
 /// calls it with [`WAITING`]; moving an old ledger over calls it with 1 until
 /// it says no.
-pub fn fold(_conn: &Connection, _waiting: usize) -> Result<bool> {
-    Err(crate::not_built(3, "packing what was seen"))
+pub fn fold(conn: &Connection, waiting: usize) -> Result<bool> {
+    fold_with(conn, waiting, rows::to_block)
+}
+
+/// [`fold`], packed by `pack`: a test packs badly.
+fn fold_with(
+    conn: &Connection,
+    waiting: usize,
+    pack: impl Fn(&[Row]) -> Result<Vec<u8>>,
+) -> Result<bool> {
+    let some = at_one_moment(conn, |conn| {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM observations", [], |r| r.get(0))?;
+        match count as usize >= waiting.max(1) {
+            true => oldest(conn, i64::MAX),
+            false => Ok(Vec::new()),
+        }
+    })?;
+    if let (Some(first), Some(last)) = (some.first(), some.last()) {
+        let block = pack(&some)?;
+        anyhow::ensure!(
+            rows::from_block(&block)? == some,
+            "rows {} to {} do not come back from a block as they are, so they stay",
+            first.id,
+            last.id
+        );
+        let words = Words::of(&some)?;
+        together(conn, |conn| put(conn, &some, &block, words))?;
+    }
+    parts::gather(conn, parts::Of::Rows)?;
+    Ok(!some.is_empty())
+}
+
+/// The oldest rows that wait, up to number `last`, one block's worth.
+fn oldest(conn: &Connection, last: i64) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {} FROM observations WHERE id <= ?1 ORDER BY id",
+        rows::COLUMNS
+    ))?;
+    let mut found = stmt.query([last])?;
+    let (mut out, mut size) = (Vec::new(), 0);
+    while let Some(r) = found.next()? {
+        let r = rows::row(r)?;
+        size += r.size();
+        if size > rows::BLOCK && !out.is_empty() {
+            break;
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The words of some rows: what is known of each, and for each word the list of
+/// the rows it is in.
+struct Words {
+    facts: Vec<rows::Fact>,
+    lists: Vec<(u32, Vec<u8>)>,
+    count: u64,
+}
+
+impl Words {
+    fn of(some: &[Row]) -> Result<Words> {
+        let (mut facts, mut lists) = (Vec::with_capacity(some.len()), Vec::new());
+        let (mut all, mut count) = (Vec::new(), 0);
+        for (at, r) in some.iter().enumerate() {
+            let mut n = 0u64;
+            for text in [r.subject.as_deref().unwrap_or_default(), &r.text] {
+                words::each(text, |w, _, _| {
+                    all.push((w, at as u64));
+                    n += 1;
+                });
+            }
+            count += n;
+            let seen_at = crate::clock::unix_seconds(&r.seen_at).unwrap_or(0);
+            facts.push(rows::Fact {
+                id: u32::try_from(r.id)?,
+                at: seen_at.clamp(0, i64::from(u32::MAX)) as u32,
+                session: r.session_id.as_deref().map_or(0, rows::number),
+                place: 0,
+                words: n.min(u64::from(u16::MAX)) as u16,
+                seen: rows::kind(r),
+            });
+        }
+        all.sort_unstable();
+        all.dedup();
+        for same in all.chunk_by(|a, b| a.0 == b.0) {
+            let (mut list, mut before) = (Vec::with_capacity(same.len()), 0);
+            for (_, at) in same {
+                rows::put(&mut list, at - before);
+                before = *at;
+            }
+            lists.push((same[0].0, list));
+        }
+        Ok(Words {
+            facts,
+            lists,
+            count,
+        })
+    }
+}
+
+/// Put `block` in the place of the rows it was made from. If they are no longer
+/// what it holds (one was signed meanwhile, or another folded them) nothing is
+/// done, and they are folded another time.
+fn put(conn: &Connection, some: &[Row], block: &[u8], words: Words) -> Result<()> {
+    let (first, last) = (some[0].id, some[some.len() - 1].id);
+    if oldest(conn, last)? != some {
+        return Ok(());
+    }
+    let mut part = parts::Part {
+        first,
+        rows: some.len(),
+        words: words.count,
+        lists: words.lists,
+        ..Default::default()
+    };
+    for (mut fact, row) in words.facts.into_iter().zip(some) {
+        fact.place = rows::place(conn, row)?;
+        fact.put(&mut part.facts);
+    }
+    part.put(conn, parts::Of::Rows)?;
+    conn.prepare_cached("INSERT INTO seen_block (first, rows, data) VALUES (?1, ?2, ?3)")?
+        .execute(params![first, some.len() as i64, block])?;
+    let left = conn
+        .prepare_cached("DELETE FROM observations WHERE id <= ?1")?
+        .execute([last])?;
+    anyhow::ensure!(left == some.len(), "a row would leave that is in no block");
+    Ok(())
 }
 
 /// Every row there is after number `after`, in order, wherever it is kept:
 /// what `crag unpack` writes out again. Stops at the first error of `f`.
 pub fn each(conn: &Connection, after: i64, mut f: impl FnMut(Row) -> Result<()>) -> Result<()> {
-    let packed: i64 = conn.query_row("SELECT COUNT(*) FROM seen_block", [], |r| r.get(0))?;
-    if packed > 0 {
-        return Err(crate::not_built(3, "reading what is packed"));
-    }
-    let mut stmt = conn.prepare(
-        "SELECT id, seen_at, folder, project, harness, session_id, seen, tool, subject, text, said_by
-           FROM observations WHERE id > ?1 ORDER BY id",
-    )?;
-    let mut rows = stmt.query([after])?;
-    while let Some(r) = rows.next()? {
-        f(Row {
-            id: r.get(0)?,
-            seen_at: r.get(1)?,
-            folder: r.get(2)?,
-            project: r.get(3)?,
-            harness: r.get(4)?,
-            session_id: r.get(5)?,
-            seen: r.get(6)?,
-            tool: r.get(7)?,
-            subject: r.get(8)?,
-            text: r.get(9)?,
-            said_by: r.get(10)?,
-        })?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::observe::{record_at, Observation, Seen};
-
-    #[test]
-    fn every_row_comes_back_whole_and_in_order() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::store::schema::ensure(&conn).unwrap();
-        for (i, seen) in [Seen::Message, Seen::Tool, Seen::Reply]
-            .into_iter()
-            .enumerate()
-        {
-            let o = Observation {
-                folder: "/w".into(),
-                project: Some("p".into()),
-                harness: Some("codex".into()),
-                session_id: Some("s".into()),
-                seen,
-                tool: (seen == Seen::Tool).then(|| "Bash".into()),
-                subject: None,
-                text: format!("text {i}"),
-                said_by: None,
-            };
-            record_at(&conn, &o, "2026-01-01T00:00:00Z").unwrap();
+    at_one_moment(conn, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT data FROM seen_block WHERE first >=
+               COALESCE((SELECT MAX(first) FROM seen_block WHERE first <= ?1), 0) ORDER BY first",
+        )?;
+        let mut blocks = stmt.query([after])?;
+        while let Some(b) = blocks.next()? {
+            let rows = rows::from_block(b.get_ref(0)?.as_blob()?)?;
+            rows.into_iter()
+                .filter(|r| r.id > after)
+                .try_for_each(&mut f)?;
         }
-        let mut got = Vec::new();
-        each(&conn, 1, |r| {
-            got.push(r);
-            Ok(())
-        })
-        .unwrap();
-        let texts: Vec<&str> = got.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(texts, ["text 1", "text 2"]);
-        let r = &got[0];
-        let kept = (r.harness.as_deref(), r.tool.as_deref(), r.seen.as_str());
-        assert_eq!(kept, (Some("codex"), Some("Bash"), "tool"));
-    }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM observations WHERE id > ?1 ORDER BY id",
+            rows::COLUMNS
+        ))?;
+        let mut waiting = stmt.query([after])?;
+        while let Some(r) = waiting.next()? {
+            f(rows::row(r)?)?;
+        }
+        Ok(())
+    })
 }

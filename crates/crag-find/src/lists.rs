@@ -85,7 +85,7 @@ impl Doc {
 }
 
 /// What `term` weighs in the note `bytes` hold.
-pub(crate) fn weight_in(bytes: &[u8], term: u32) -> Option<u8> {
+pub fn weight_in(bytes: &[u8], term: u32) -> Option<u8> {
     let (terms, _) = bytes.get(FACTS..)?.as_chunks::<TERM>();
     let i = terms.binary_search_by_key(&term, |t| u32_at(t, 0)).ok()?;
     Some(terms[i][4])

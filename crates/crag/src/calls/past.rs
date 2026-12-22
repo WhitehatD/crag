@@ -1,8 +1,10 @@
 //! What was seen and said that bears on a question, as a recall answers it.
 
+use crate::harness;
 use anyhow::Result;
-use crag_core::recall::embed::Semantic;
-use crag_core::Hit;
+use crag_core::files::disk::{Disk, There};
+use crag_core::files::named;
+use crag_core::index::seen::{self, Found, Row};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -12,9 +14,11 @@ pub(crate) const PASSAGES: usize = 10;
 /// The most passages one recall may ask for.
 pub(crate) const PASSAGES_MAX: usize = 50;
 
-/// The model that finds what was said near a question, while there is one, with
-/// the question as it read it.
-pub(crate) type Meaning<'a> = Option<(&'a Semantic, &'a [f32])>;
+/// The most files named of one thing seen.
+const FILES: usize = 3;
+
+/// The most words of one file's name in a patch.
+const NAME_WORDS: usize = 6;
 
 /// What is asked of the past.
 pub(crate) struct Ask<'a> {
@@ -23,8 +27,9 @@ pub(crate) struct Ask<'a> {
     /// The folder and the projects asked from: what was seen there ranks higher.
     pub(crate) folder: Option<&'a str>,
     pub(crate) here: &'a [String],
-    /// The notes the question found, best first.
-    pub(crate) hits: &'a [Hit],
+    /// The session that what is found is put in front of unasked: what was said in
+    /// it is passed over, since its agent has that already.
+    pub(crate) but: Option<&'a str>,
     /// How many things seen, and how many things said, are wanted.
     pub(crate) seen: usize,
     pub(crate) said: usize,
@@ -32,84 +37,324 @@ pub(crate) struct Ask<'a> {
 
 /// What of the past a recall answers with, each best first.
 pub(crate) struct Past {
-    /// `id`, `seen_at`, `folder`, `seen`, `tool`, `subject`, `snippet`, and
-    /// `since` when the file it was read from has changed.
+    /// `id`, `seen_at`, `folder`, `seen`, `tool`, `subject` and `snippet`;
+    /// `files`, the whole paths of the files the call was about, when it was about
+    /// any ([`files_of`]); `also`, when else the very same was seen; `since`, when
+    /// the file it was read from has changed. Passages of what was said are among
+    /// them, as the message or the reply each begins with.
     pub(crate) seen: Vec<Value>,
-    /// `id`, `session_id`, `folder`, `project`, `first_at`, `last_at`, `text`
-    /// and `similarity`, which is null without a model.
+    /// `id`, `session_id`, `folder`, `project`, `first_at`, `last_at`, `text` and
+    /// `part`, the up to 200 characters of it that answer; `also`, when else the
+    /// very same was said.
     pub(crate) said: Vec<Value>,
 }
 
 /// Find it. Reads. What cannot be searched is said in the log and left out: the
 /// notes are still an answer.
-pub(crate) fn find(conn: &Connection, ask: &Ask, meaning: Meaning) -> Past {
-    let or_none = |what: &str, found: Result<Vec<Value>>| {
+pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
+    let past = seen::Ask {
+        query: ask.asked,
+        folder: ask.folder,
+        here: ask.here,
+        but: ask.but,
+    };
+    let or_none = |what: &str, found: Result<Vec<Found>>| {
         found.unwrap_or_else(|e| {
             eprintln!("crag: searching what was {what}: {e:#}");
             Vec::new()
         })
     };
+    let seen = or_none("seen", seen::search(conn, &past, ask.seen));
+    let said = or_none("said", seen::said(conn, &past, ask.said));
+    let mut disk = Disk::default();
+    let home = crag_core::paths::slash(crate::home_dir());
     Past {
-        seen: or_none("seen", seen(conn, ask)),
-        said: or_none("said", said(conn, ask, meaning)),
+        seen: seen.into_iter().map(|f| row(f, &home, &mut disk)).collect(),
+        said: said.into_iter().map(passage).collect(),
     }
 }
 
-/// What was seen, from any folder, ranked nearest the caller first: the record
-/// the notes were made from, and everything no note was made of.
-fn seen(conn: &Connection, ask: &Ask) -> Result<Vec<Value>> {
-    if ask.seen == 0 {
-        return Ok(Vec::new());
+/// One thing seen: the record the notes were made from, and everything no note
+/// was made of.
+fn row(f: Found, home: &str, disk: &mut Disk) -> Value {
+    let r = f.row;
+    let files = files_of(&r, home, disk);
+    let mut out = json!({
+        "id": r.id,
+        "seen_at": r.seen_at,
+        "folder": r.folder,
+        "seen": r.seen,
+        "tool": r.tool,
+        "subject": r.subject,
+        "snippet": f.part,
+    });
+    if !f.also.is_empty() {
+        out["also"] = json!(f.also);
     }
-    let found = crag_core::observe::search(conn, ask.asked, ask.folder, ask.seen)?;
-    let as_json = |f: crag_core::observe::Found| {
-        let o = f.observation;
-        let mut seen = json!({
-            "id": o.id,
-            "seen_at": o.seen_at,
-            "folder": o.folder,
-            "seen": o.seen,
-            "tool": o.tool,
-            "subject": o.subject,
-            "snippet": f.snippet,
-        });
-        // A file read then may hold something else now: said from the disk and
-        // git, so an old value is not taken as current.
-        let path = o.tool.as_ref().and(o.subject.as_deref());
-        if let Some(since) = path.and_then(|p| crag_core::files::seen_since(p, &o.seen_at)) {
-            seen["since"] = json!(since);
+    // A file read then may hold something else now: said from the disk and
+    // git, so an old value is not taken as current.
+    let read = r.tool.as_deref().filter(|t| harness::is_file_tool(t));
+    if let Some(path) = read.and(files.first()) {
+        // An agent that has no name for its argument kept it as it was sent.
+        out["subject"] = json!(path);
+        let here = disk.there(path) != There::Away;
+        let since = here.then(|| crag_core::files::seen_since(path, &r.seen_at));
+        if let Some(since) = since.flatten() {
+            out["since"] = json!(since);
         }
-        seen
-    };
-    Ok(found.into_iter().map(as_json).collect())
+    }
+    if !files.is_empty() {
+        out["files"] = json!(files);
+    }
+    out
 }
 
-/// What was said, by meaning and words, ranked like the notes: what no note kept
-/// is still found.
-fn said(conn: &Connection, ask: &Ask, meaning: Meaning) -> Result<Vec<Value>> {
-    use crag_core::observe::passages;
-    if ask.said == 0 {
-        return Ok(Vec::new());
-    }
-    // The notes ranked first lead to the passages near them.
-    let leading: Vec<Vec<f32>> = meaning
-        .map(|(sem, _)| {
-            let near = ask.hits.iter().filter_map(|h| sem.note_vector(h.id));
-            near.take(passages::LEADING_NOTES).collect()
-        })
-        .unwrap_or_default();
-    let found = passages::recall(conn, meaning, &leading, ask.asked, ask.here, ask.said)?;
-    let as_json = |p: passages::Passage| {
-        json!({
-            "id": p.id,
-            "session_id": p.session_id,
-            "folder": p.folder,
-            "project": p.project,
-            "first_at": p.first_at,
-            "last_at": p.last_at,
-            "text": p.text,
-            "similarity": p.similarity,
-        })
+/// The files a call was about, whole, in the order it names them.
+///
+/// For a tool that opens or changes files they are what it was given, there now
+/// or not. For any other they are the first [`FILES`] of the files its command,
+/// or an argument that is a path, names and that are on this machine's disk now.
+fn files_of(r: &Row, home: &str, disk: &mut Disk) -> Vec<String> {
+    let (Some(tool), Some(subject)) = (r.tool.as_deref(), r.subject.as_deref()) else {
+        return Vec::new();
     };
-    Ok(found.into_iter().map(as_json).collect())
+    let whole = |path: &str| named::full(path, &r.folder);
+    if harness::is_patch_tool(tool) {
+        return patched(subject, &whole, disk);
+    }
+    let is_file_tool = harness::is_file_tool(tool);
+    if subject.starts_with("{\"") {
+        let mut files: Vec<String> = arguments(subject).iter().map(|p| whole(p)).collect();
+        files.truncate(FILES);
+        files.retain(|f| is_file_tool || disk.is_file(f));
+        return files;
+    }
+    match is_file_tool {
+        true => vec![whole(subject)],
+        false => named::in_command(subject, &r.folder, Some(home), disk, FILES),
+    }
+}
+
+/// The paths among a call's arguments, which are kept as JSON where nothing
+/// shorter says what the call was about. They may have been cut short, so each is
+/// looked for by its name.
+fn arguments(json: &str) -> Vec<String> {
+    let value = |name: &str| {
+        let (_, after) = json.split_once(&format!("\"{name}\":"))?;
+        let mut values = serde_json::Deserializer::from_str(after).into_iter::<Value>();
+        let value = values.next()?.ok()?;
+        value.as_str().filter(|v| !v.is_empty()).map(str::to_string)
+    };
+    let names = harness::path_arguments();
+    names.into_iter().filter_map(value).collect()
+}
+
+/// The files of a patch. They are kept with a space between them, so a name with
+/// spaces of its own is known by being there.
+fn patched(subject: &str, whole: &dyn Fn(&str) -> String, disk: &mut Disk) -> Vec<String> {
+    let words: Vec<&str> = subject.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < words.len() && out.len() < FILES {
+        let longest = NAME_WORDS.min(words.len() - at);
+        let name = |n: usize| whole(&words[at..at + n].join(" "));
+        let n = (1..=longest).find(|n| disk.is_file(&name(*n))).unwrap_or(1);
+        out.push(name(n));
+        at += n;
+    }
+    out
+}
+
+/// One passage of what was said: what no note kept is still found.
+fn passage(f: Found) -> Value {
+    let r = f.row;
+    let mut out = json!({
+        "id": r.id,
+        "session_id": r.session_id,
+        "folder": r.folder,
+        "project": r.project,
+        "first_at": r.seen_at,
+        "last_at": f.until,
+        "text": r.text,
+        "part": f.part,
+    });
+    if !f.also.is_empty() {
+        out["also"] = json!(f.also);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{Event, Harness};
+    use crag_core::paths::slash;
+
+    /// What each agent's hook is sent when it opens a file, changes one and runs
+    /// a command, as captured from it or taken from its documentation: made by
+    /// `tests/install/tools.py` and, for OpenCode, by crag's own plugin. The
+    /// folder it works in is written `@SHOP@`.
+    const CAPTURED: &str = include_str!("captured.json");
+
+    /// A folder as deep as a worktree of an agent is, with two files in it.
+    fn shop(tag: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "crag-past-{tag}-{}/worktrees/feature-that-has-a-long-name/packages/shop",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for file in ["src/refunds.py", "src/two words.py"] {
+            std::fs::write(dir.join(file), "TAX = 0.2\n").unwrap();
+        }
+        slash(dir)
+    }
+
+    fn seen(folder: &str, tool: &str, subject: &str) -> Value {
+        let row = Row {
+            seen_at: "2026-12-20T10:00:00+00:00".into(),
+            folder: folder.into(),
+            seen: "tool".into(),
+            tool: Some(tool.into()),
+            subject: Some(subject.into()),
+            ..Default::default()
+        };
+        as_answered(row)
+    }
+
+    fn as_answered(row: Row) -> Value {
+        let found = Found {
+            row,
+            part: "TAX = 0.2".into(),
+            score: 1.0,
+            also: Vec::new(),
+            until: String::new(),
+        };
+        super::row(found, "/home/nobody", &mut Disk::default())
+    }
+
+    #[test]
+    fn every_agents_calls_name_the_file_they_were_about() {
+        let dir = shop("agents");
+        let file = format!("{dir}/src/refunds.py");
+        let text = CAPTURED.replace("@SHOP@", &dir);
+        let captured: serde_json::Map<String, Value> = serde_json::from_str(&text).unwrap();
+        let mut met = Vec::new();
+        for (agent, calls) in &captured {
+            let agent = agent.split(' ').next().unwrap();
+            let h = Harness::parse(agent).unwrap();
+            met.push(h);
+            // As the hook reads it, keeps it, and a recall finds it.
+            let answered = |payload: &Value| {
+                let env = |name: &str| (name == "DEVIN_PROJECT_DIR").then(|| dir.clone());
+                let incoming = harness::normalize_with(h, payload, &env);
+                let o = crate::hook::observation_of(h, Event::PostTool, &incoming, None)?;
+                Some(as_answered(Row {
+                    folder: o.folder,
+                    tool: o.tool,
+                    subject: o.subject,
+                    ..Default::default()
+                }))
+            };
+            let edits = calls["edited"].as_array().unwrap();
+            for payload in std::iter::once(&calls["opened"]).chain(edits) {
+                let got = answered(payload).unwrap();
+                assert_eq!(got["files"], json!([file]), "{agent}: {payload}");
+                let tool = got["tool"].as_str().unwrap();
+                let listed = harness::is_file_tool(tool) || harness::is_patch_tool(tool);
+                assert_eq!(listed, tool != "Bash", "{agent}: {tool}");
+            }
+            // Its shell, by the name it has for it, given a file to print.
+            let mut ran = calls["ran"].clone();
+            let at = ["tool_input", "toolInput", "toolArgs"];
+            let Some(at) = at.into_iter().find(|a| ran[*a].is_object()) else {
+                continue;
+            };
+            ran[at]["command"] = json!("cd src && head -5 refunds.py gone.py");
+            if h.dialect().arguments_at.is_empty() {
+                // Its commands are not recorded: there is nothing to find.
+                assert_eq!(answered(&ran), None, "{agent}");
+                continue;
+            }
+            let got = answered(&ran).unwrap();
+            assert_eq!(got["files"], json!([file]), "{agent}: {ran}");
+        }
+        for h in Harness::ALL {
+            assert!(met.contains(&h), "no captured call of {}", h.name());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_kept_as_its_arguments_names_the_file_among_them() {
+        let dir = shop("arguments");
+        let file = format!("{dir}/src/refunds.py");
+        let args = |v: Value| v.to_string();
+        // As crag before 1.1 kept a Grok read, a search of one file, and a
+        // notebook whose arguments were cut short.
+        let got = seen(&dir, "read_file", &args(json!({ "target_file": file })));
+        assert_eq!(
+            (&got["files"], &got["subject"]),
+            (&json!([file]), &json!(file))
+        );
+        let got = seen(
+            &dir,
+            "Grep",
+            &args(json!({ "path": file, "pattern": "TAX" })),
+        );
+        assert_eq!(got["files"], json!([file]));
+        let cut = r#"{"notebook_path":"/w/a.ipynb","new_source":"x… (+90 chars)"#;
+        assert_eq!(
+            seen("/w", "NotebookEdit", cut)["files"],
+            json!(["/w/a.ipynb"])
+        );
+        // A folder searched is no file, and neither is a word that says `path`.
+        for v in [
+            json!({ "path": dir, "pattern": "TAX" }),
+            json!({ "prompt": "say \"path\": \"src/refunds.py\"" }),
+            json!({ "path": 7 }),
+            json!({ "query": "tax" }),
+        ] {
+            assert!(
+                seen(&dir, "Grep", &args(v.clone()))["files"].is_null(),
+                "{v}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_tool_names_its_file_there_or_not_on_either_system() {
+        for (folder, subject, want) in [
+            ("D:/w", r"D:\w\a b\c.rs", "D:/w/a b/c.rs"),
+            ("/w", "/w/a b/c.rs", "/w/a b/c.rs"),
+            ("/w", "src/c.rs", "/w/src/c.rs"),
+            ("/w", "//server/share/c.rs", "//server/share/c.rs"),
+        ] {
+            let got = seen(folder, "Read", subject);
+            assert_eq!(got["files"], json!([want]), "{subject}");
+            assert_eq!(got["subject"], json!(want));
+        }
+        assert!(seen("/w", "Bash", "npm test")["files"].is_null());
+        let said = Row {
+            seen: "message".into(),
+            text: "see /etc/hosts".into(),
+            ..Default::default()
+        };
+        assert!(as_answered(said)["files"].is_null());
+    }
+
+    #[test]
+    fn a_patch_names_each_of_its_files() {
+        let dir = shop("patch");
+        let got = seen(
+            &dir,
+            "apply_patch",
+            "src/two words.py src/new.py src/refunds.py",
+        );
+        let want = ["src/two words.py", "src/new.py", "src/refunds.py"];
+        let want: Vec<String> = want.iter().map(|f| format!("{dir}/{f}")).collect();
+        assert_eq!(got["files"], json!(want));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
