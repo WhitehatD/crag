@@ -83,14 +83,16 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
         let mut changes = self.catch_up(core)?;
         if let (Some(commit), Some(_)) = (left, self.at(core)?) {
             let settled = self.settle(core, &commit.op, commit.epoch - 1, &mut changes);
-            // This process applied what the change was overtaken by, or it had
-            // the device join again and cannot know what was done before.
+            // This process is who hears that another member decided otherwise.
+            // Or it had the device join again, and cannot know what was done
+            // before.
             let (member, this) = (commit.op.member(), self.keys.member());
-            let mine = |c: &Change| c.touches(member) || c.touches(&this);
+            let news = |c: &Change| c.by != this && c.touches(member) || c.touches(&this);
             match settled {
-                // Another process of this device did. That one was told, or it
-                // finished the change before someone undid it.
-                Err(Error::Overtaken) if !changes.iter().any(mine) => {}
+                // This device undid the change itself. Or another process of it
+                // is who heard, and was told, unless it finished the change
+                // before someone undid it.
+                Err(Error::Overtaken) if !changes.iter().any(news) => {}
                 settled => settled?,
             }
         }

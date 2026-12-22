@@ -1013,21 +1013,28 @@ fn a_member_removed_while_a_process_waited_stays_out() {
 }
 
 /// The daemon finishes a change, and then Ben has it make the opposite. The
-/// hook knows of the first alone.
+/// hook knows of the first alone. Nobody else decided anything, so there is
+/// nothing to complain of, even if the hook is who hears that the second is
+/// made.
 #[test]
 fn a_change_the_same_device_undid_is_not_made_again() {
-    let server = Server::new();
-    let (emily, [daemon, hook], dan) = server.two_processes();
-    daemon.line.will(Trouble::PostLost);
-    assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
-    hook.line.meanwhile(Request::Fetch, move || {
-        assert_eq!(daemon.sync()[0].added, [dan.keys.member()]);
-        daemon.remove(&dan).unwrap();
-    });
-    assert!(hook.sync().is_empty());
-    assert_eq!(server.epoch(), Some(3));
-    emily.sync();
-    assert_together(&server, &[&emily, &hook]);
+    for heard in [true, false] {
+        let server = Server::new();
+        let (emily, [daemon, hook], dan) = server.two_processes();
+        daemon.line.will(Trouble::PostLost);
+        assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
+        hook.line.meanwhile(Request::Fetch, move || {
+            assert_eq!(daemon.sync()[0].added, [dan.keys.member()]);
+            if !heard {
+                daemon.line.will(Trouble::AnswerLost);
+            }
+            assert_eq!(daemon.remove(&dan).is_ok(), heard);
+        });
+        assert_eq!(hook.sync().len(), usize::from(!heard));
+        assert_eq!(server.epoch(), Some(3));
+        emily.sync();
+        assert_together(&server, &[&emily, &hook]);
+    }
 }
 
 /// Emily took Dan out again, and Ben's device for a while. It joins without
