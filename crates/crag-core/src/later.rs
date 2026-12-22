@@ -172,7 +172,8 @@ pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
 /// words that carry the most of `query` ([`window`]). A replaced note is never delivered alone, so the note that
 /// replaced it carries what it said: the old value stays in front of the
 /// agent with its date, under the new one. A note the record does not count
-/// ([`crate::record`]) is never quoted.
+/// ([`crate::record`]) is never quoted, and one whose words were erased has
+/// nothing to quote.
 pub fn earlier(
     conn: &Connection,
     id: i64,
@@ -192,7 +193,7 @@ pub fn earlier(
          )
          SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
            JOIN insights i ON i.id = c.ref_id
-          WHERE COALESCE(i.status, '') NOT IN ('waiting', 'refused')
+          WHERE COALESCE(i.status, '') NOT IN ('waiting', 'refused', 'deleted')
           GROUP BY c.ref_id
           ORDER BY c.depth ASC,
                    CASE c.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,

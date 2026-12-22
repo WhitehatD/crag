@@ -69,7 +69,10 @@ use std::ops::Deref;
 
 /// The transaction everything that writes to the record runs in ([`begin`]).
 /// Dropped without [`Change::commit`], it changes nothing.
-pub struct Change<'c>(Transaction<'c>);
+pub struct Change<'c> {
+    transaction: Transaction<'c>,
+    conn: &'c Connection,
+}
 
 /// Starts a [`Change`]. It takes the ledger's write lock at once, so no other
 /// process takes the same place in a chain or makes a second key.
@@ -83,15 +86,28 @@ pub fn begin(conn: &Connection) -> Result<Change<'_>> {
     // by default.
     conn.set_prepared_statement_cache_capacity(64);
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    Ok(Change(transaction))
+    Ok(Change { transaction, conn })
 }
 
 impl Change<'_> {
-    /// Keeps the change, without a trace of the words it erased.
+    /// Keeps the change, without a trace of the words it erased: in the
+    /// full-text index, and in the write-ahead log unless somebody is reading
+    /// from that ([`has_erased_in_log`]).
     pub fn commit(self) -> Result<()> {
-        view::merge_index(&self.0)?;
-        Ok(self.0.commit()?)
+        view::merge_index(&self.transaction)?;
+        self.transaction.commit()?;
+        // The change is kept whatever comes of this, and the next one tries
+        // again.
+        let _ = view::empty_log(self.conn);
+        Ok(())
     }
+}
+
+/// Whether the ledger's file, or the write-ahead log beside it, can still hold
+/// words that were erased, because somebody was reading. The next change to the
+/// ledger overwrites them.
+pub fn has_erased_in_log(conn: &Connection) -> Result<bool> {
+    Ok(view::in_log(conn)?.is_some())
 }
 
 /// Runs `f` in the caller's [`Change`], or in one of its own when there is none.
@@ -117,7 +133,7 @@ impl Deref for Change<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        &self.0
+        &self.transaction
     }
 }
 
@@ -257,7 +273,9 @@ fn rest_of(stored: &[u8], header: &Header) -> Result<Note> {
     }
 }
 
-/// The number of the entry with this id, when it is here.
+/// The number of the entry with this id, when it is here. Asked for what an
+/// entry links to once that no longer waits, it is one of the same core: an entry
+/// that names one of another core waits for good.
 fn number(conn: &Connection, id: &Id) -> Result<Option<i64>> {
     Ok(conn
         .prepare_cached("SELECT n FROM record_entries WHERE id = ?1")?

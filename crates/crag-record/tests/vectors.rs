@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{read, refused, SAMPLE};
+use common::{read, read_alone, refused, SAMPLE};
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{hex, unhex};
 use crag_crypto::{sha256, Domain, Message};
@@ -145,10 +145,10 @@ fn the_readme_shows_the_first_entry() {
 fn a_bad_export_is_refused_at_its_line_for_its_reason() {
     let cases = refused();
     for case in &cases {
-        let got = read(&case.file).map(|entries| entries.len());
+        let got = read_alone(&case.file).map(|entries| entries.len());
         assert_eq!(got.as_ref(), Err(&case.why), "{}", case.case);
     }
-    assert_eq!(cases.len(), 39);
+    assert_eq!(cases.len(), 44);
 }
 
 /// Every byte of an entry is changed to every other value.

@@ -94,6 +94,7 @@ fn released(sql: &str) -> Machine {
     schema::before_the_record(&conn);
     conn.execute_batch(sql).unwrap();
     schema::ensure(&conn).unwrap();
+    crate::origin::settle_sessions(&conn, &[]).unwrap();
     personal(Machine::over(conn, install("laptop", Some(seed(1)), None)))
 }
 
@@ -232,7 +233,7 @@ pub(super) fn link(kind: &str, name: &str) -> Link {
 /// The program names a subject by its key alone.
 fn assert_the_program_agrees_in(m: &Machine, project: &str) {
     let export = m.export();
-    let Some((uncounted, heads)) = program(&export) else {
+    let Some((uncounted, _, heads)) = program(&export) else {
         return;
     };
     assert_eq!(uncounted, BTreeSet::new());
@@ -824,6 +825,76 @@ fn a_headline_and_a_subject_are_set_only_before_a_note_is_signed() {
 
 // --- Deleting
 
+/// A note that replaced others says what they said. Of one whose words are gone
+/// there is nothing to say, and what that one said of others went with them.
+#[test]
+fn a_replaced_note_without_words_is_not_quoted() {
+    use Relation::{See, Supersedes};
+    let m = Machine::new("laptop", 1);
+    let first = m.save("s", "the first value", &[]);
+    let gone = m.save("s", "a password", &[(Supersedes, first)]);
+    let other = m.save("t", "something else", &[]);
+    let id = m.save("s", "the new value", &[(Supersedes, gone), (See, other)]);
+    let quoted = |limit: usize| -> Vec<(i64, String)> {
+        let earlier = crate::later::earlier(&m.conn, m.number(id), limit, 200, None).unwrap();
+        earlier.into_iter().map(|e| (e.id, e.story)).collect()
+    };
+    let says = |id: Id, story: &str| (m.number(id), story.to_string());
+    let [gone_says, other_says] = [says(gone, "a password"), says(other, "something else")];
+    assert_eq!(quoted(2), [gone_says, other_says.clone()]);
+    m.delete(gone);
+    // It does not take the place of one that has something to say.
+    for limit in [1, 5] {
+        assert_eq!(quoted(limit), std::slice::from_ref(&other_says));
+    }
+}
+
+/// Nothing can be added to a note once it is signed. So whoever signs first, a
+/// command or a save over an old note, waits until the transcripts were asked for
+/// the sessions of old notes.
+#[test]
+fn nothing_is_signed_before_old_notes_have_their_sessions() {
+    let conn = Connection::open_in_memory().unwrap();
+    schema::before_the_record(&conn);
+    conn.execute_batch(
+        "INSERT INTO insights (id, project, type, content, status, created_at, origin, subject)
+         VALUES (1, 'p', 'decision', 'an old note', 'active', '2026-06-01T10:00:00Z', 'ledger', 's')",
+    )
+    .unwrap();
+    schema::ensure(&conn).unwrap();
+    let m = personal(Machine::over(conn, install("laptop", Some(seed(1)), None)));
+    let new = NewNote {
+        session: Some("s2"),
+        ..note_on("s", "saved over it")
+    };
+    let saved = save(&m.conn, &m.install, &new).unwrap();
+    assert_eq!(saved.unsigned, None, "it only waits");
+    for scope in [Scope::All, Scope::Core(1), Scope::Ready(1), Scope::Note(1)] {
+        let entered = super::enter(&m.conn, &m.install, scope, 100).unwrap();
+        assert_eq!((entered.signed, entered.why), (0, None), "{scope:?}");
+        assert!(entered.left > 0, "{scope:?}");
+    }
+    assert_eq!(heads_by_number(&m, "s"), [saved.id]);
+
+    let found = [crate::origin::SavedIn {
+        note: 1,
+        session: "s1".into(),
+        harness: "codex",
+        at: "2026-06-01T10:00:01Z".into(),
+    }];
+    let filled = crate::origin::settle_sessions(&m.conn, &found).unwrap();
+    assert_eq!((filled, m.enter()), (1, 2));
+    let chain = |id| words_of(&m, id).chain;
+    assert_eq!(chain(1), [link("agent", "codex"), link("session", "s1")]);
+    assert_eq!(chain(saved.id), [link("session", "s2")]);
+    assert_eq!(place_of(&m, saved.id), (vec![1], None));
+
+    // A ledger without old notes waits for nothing, also when an older crag adds
+    // one later.
+    assert!(!crate::origin::awaits_sessions(&ledger()).unwrap());
+    assert!(!crate::origin::awaits_sessions(&m.conn).unwrap());
+}
+
 #[test]
 fn deleting_a_note_that_is_not_signed_leaves_nothing_of_it() {
     use Relation::Supersedes;
@@ -839,6 +910,7 @@ fn deleting_a_note_that_is_not_signed_leaves_nothing_of_it() {
         signed: false,
         stands_again: vec![old],
         owed: None,
+        left: vec![],
     };
     assert_eq!(deleted, expected);
     assert_eq!(m.export(), entries, "nothing is signed for it");
@@ -1038,6 +1110,57 @@ fn a_moved_note_of_somebody_else_says_who_wrote_it() {
     assert_eq!(heads_by_number(&personal(ben), "t"), [id]);
 }
 
+/// The words of a note that was moved out of a core this ledger was removed from
+/// are in the ledger twice. Deleting it erases both.
+#[test]
+fn deleting_a_moved_note_erases_what_it_left_behind() {
+    let ana = Machine::new("laptop", 1);
+    let seat = ana.let_in(public(2), "ben", Role::Writer);
+    let hers = ana.save("t", "the password is Xylophon", &[]);
+    let mut ben = Machine::new("desktop", 2);
+    ben.pull(&ana);
+    ana.remove(seat, None);
+    ben.pull(&ana);
+    let id = ben.number(hers);
+    assert!(put(&ben.conn, &ben.install, id, 1).unwrap().left.is_some());
+    assert_eq!(ben.export().matches("Xylophon").count(), 1);
+
+    let removed = "acme/backend";
+    let deleted = delete(&ben.conn, &ben.install, id).unwrap();
+    assert_eq!((&deleted.core[..], &deleted.owed), ("personal", &None));
+    assert_eq!(deleted.left, [removed]);
+    assert!(!ben.export().contains("Xylophon"));
+    let kept = "SELECT COUNT(*) FROM record_entries WHERE instr(payload, ?1) > 0";
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 0);
+    let shown = "SELECT COUNT(*) FROM insights WHERE instr(content, ?1) > 0";
+    assert_eq!(ben.one::<i64>(shown, "Xylophon"), 0);
+    let found = assert_verifies(&ben);
+    assert_eq!(found.wordless, 0, "a deletion is owed");
+    // They do not come back with the next copy that has them.
+    ben.pull(&ana);
+    assert!(!ben.export().contains("Xylophon"));
+    assert!(ana.export().contains("Xylophon"));
+    // Asked again it says the same, and nothing is signed while nothing can be.
+    let again = delete(&ben.conn, &ben.install, id).unwrap();
+    assert_eq!(again.left, [removed]);
+
+    // Let in again, this ledger signs the deletion before anything else, and
+    // then the words go everywhere.
+    ana.let_in(public(3), "ben", Role::Writer);
+    ben.install.given = Some(format!("{} {}", seed(3), seed(2)));
+    ben.pull(&ana);
+    assert_eq!(ben.enter(), 0);
+    ana.pull(&ben);
+    assert_eq!(ana.status(hers), "deleted");
+    assert_eq!(ana.export(), ben.export());
+    let left = "SELECT COUNT(*) FROM note_left WHERE note_id = ?1";
+    assert_eq!(ben.one::<i64>(left, id), 0);
+    let done = delete(&ben.conn, &ben.install, id).unwrap_err().to_string();
+    assert!(done.contains("has no words here any more"), "{done}");
+    assert_verifies(&ben);
+    assert_the_program_agrees(&ana);
+}
+
 /// The first core starts again while a note is on its way out of it.
 #[test]
 fn a_note_leaves_a_core_whose_key_is_lost() {
@@ -1212,6 +1335,18 @@ fn a_copy_of_a_real_ledger_is_signed_in_seconds() {
             .collect::<String>()
     );
     let (before, current) = (notes_but(&m, &circle), current(&m));
+    let recalled = || -> Vec<Vec<i64>> {
+        let ask = |words: &&str| {
+            let scope = crate::recall::Scope::project(None);
+            let hits = crate::recall::recall(&m.conn, words, &scope, 20).unwrap();
+            hits.iter().map(|hit| hit.id).collect()
+        };
+        let questions = ["deploy server port", "which model", "release notes", "test"];
+        questions.iter().map(ask).collect()
+    };
+    let found = recalled();
+    // What this machine's transcripts say is asked in `crag`. Here nothing is.
+    crate::origin::settle_sessions(&m.conn, &[]).unwrap();
     let size = "SELECT SUM(pgsize) FROM dbstat WHERE name LIKE 'record_%'
                    OR name LIKE 'sqlite_autoindex_record_%'";
     let size = || m.conn.query_row(size, [], |r| r.get::<_, Option<i64>>(0));
@@ -1231,14 +1366,45 @@ fn a_copy_of_a_real_ledger_is_signed_in_seconds() {
     if let Ok(Some(bytes)) = size() {
         println!("{} bytes a note", bytes / signed as i64);
     }
-    let found = unsigned(&m.conn, &m.install, None).unwrap();
-    println!("cannot be signed: {:?}", found.cannot);
-    assert_eq!(found.waiting, 0);
+    let left = unsigned(&m.conn, &m.install, None).unwrap();
+    println!("cannot be signed: {:?}", left.cannot);
+    assert_eq!(left.waiting, 0);
     assert_eq!(notes_but(&m, &circle), before);
     let mut heads = all_heads(&m);
     println!("{} subjects, {} replace each other", heads.len(), circle);
+    let open = heads.values().filter(|heads| heads.len() > 1).count();
+    println!("{open} subjects are open");
     heads.retain(|subject, _| current.contains_key(subject));
     assert_eq!(heads, current);
+
+    // Each note that has its words has one entry, which says when it was saved.
+    let notes = "SELECT id FROM insights WHERE origin = 'ledger' AND status IS NOT 'deleted'";
+    let notes = numbers(&m, notes);
+    assert_eq!(notes.len(), signed + left.cannot.len());
+    let entries = "SELECT COUNT(*) FROM record_entries WHERE kind = ?1";
+    assert_eq!(m.one::<i64>(entries, Kind::Note as u8), signed as i64);
+    let mut undated = 0;
+    for id in notes {
+        let entry = "SELECT entry FROM note_origin WHERE note_id = ?1";
+        if m.one::<Option<i64>>(entry, id).is_none() {
+            continue;
+        }
+        let saved = "SELECT created_at FROM insights WHERE id = ?1";
+        let saved: Option<String> = m.one(saved, id);
+        let words = words_of(&m, id);
+        assert_eq!(words.entered, Some(Late::Migration), "#{id}");
+        let expected = saved.as_deref().and_then(stamp::parse_iso_micros);
+        assert_eq!(words.saved_at, expected, "#{id} saved {saved:?}");
+        undated += usize::from(expected.is_none());
+    }
+    println!("{undated} notes have no date that can be read");
+    // It is done: another call writes nothing.
+    let rows = m.conn.total_changes();
+    let again = enter(&m.conn, &m.install, Scope::All, 500).unwrap();
+    assert_eq!((again.signed, again.left), (0, 0));
+    assert_eq!(m.conn.total_changes(), rows);
+    assert_eq!(recalled(), found, "a recall finds what it found");
+
     let start = std::time::Instant::now();
     let verified = assert_verifies(&m);
     println!(

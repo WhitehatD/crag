@@ -28,12 +28,16 @@
 //! Every action that changes who may reach a core, or the core itself, is
 //! written to the core's audit log with the member that did it. Each token is
 //! rate limited; each core holds at most its quota of sealed bytes.
+//!
+//! The process runs in 64 MB. So it is known who is asking, and that they may,
+//! before a body is read; and what bodies and pages take in memory is shared out,
+//! so that no member and no account can take all of it ([`Memory`]).
 
 use crate::auth::new_token;
 use crate::wire::{self, Event, ForMember, Page, Pushed, Wrapped};
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -41,12 +45,13 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use crag_core::cores;
 use crag_core::private_file;
-use crag_core::store::stamp;
+use crag_core::store::{self, stamp};
 use crag_crypto::ed25519::VerifyingKey;
 use crag_crypto::encoding::{hex, unbase64, unbase64url};
 use crag_crypto::Message;
 use crag_record::seal::{check_key, check_share, Envelope, Form};
 use crag_record::Id;
+use futures_util::StreamExt;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
@@ -54,9 +59,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Requests a token may make in a minute, and all callers together that name
 /// none this server knows.
@@ -68,12 +74,40 @@ const GRANT_MAX_SECS: i64 = 600;
 const INVITE: Duration = Duration::from_secs(7 * 86_400);
 /// The most keys one member registers.
 const KEYS_MAX: i64 = 16;
-/// The longest form of a wrapped epoch key.
-const WRAPPED_MAX: usize = 1024;
-/// How many pushes are held in memory at once. Another one waits.
-const BODIES: usize = 4;
-/// How long a body may take to arrive.
-const BODY_WAIT: Duration = Duration::from_secs(120);
+/// The size of a wrapped epoch key.
+const WRAPPED: usize = 60;
+/// The most invites to one core that are open at once.
+const INVITES_MAX: i64 = 100;
+/// How far past its quota a core may still change its key: an owner can always
+/// remove somebody.
+const ROTATE_ROOM: i64 = 1 << 20;
+/// What all bodies and pages in flight may take in memory. Every byte of one
+/// counts twice: as it comes or goes, and as what it is read into or made from.
+const MEMORY: usize = 40 << 20;
+/// The bytes in a second below which a body comes too slowly.
+const SLOWEST: usize = 32 << 10;
+/// How much of a page is handed to the connection at a time.
+const PART: usize = 64 << 10;
+/// How long a program that reads the database is waited for when something was
+/// dropped.
+const LOG_WAIT: Duration = Duration::from_secs(1);
+
+/// How long this server waits for others.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// A request for its turn to take memory.
+    turn: Duration,
+    /// What a body may take besides what it needs at [`SLOWEST`].
+    body: Duration,
+    /// Somebody who was sent a page, to read it.
+    page: Duration,
+}
+
+const PATIENCE: Patience = Patience {
+    turn: Duration::from_secs(5),
+    body: Duration::from_secs(10),
+    page: Duration::from_secs(120),
+};
 
 #[derive(Clone)]
 struct Server {
@@ -84,8 +118,113 @@ struct Server {
     grant_key: Option<VerifyingKey>,
     /// Where this server is reached, as [`wire::address`] writes it.
     url: Option<String>,
-    bodies: Arc<Semaphore>,
+    memory: Memory,
+    patience: Patience,
     window: Arc<Mutex<Window>>,
+    /// Whether the write-ahead log can still hold what was dropped.
+    in_log: Arc<AtomicBool>,
+}
+
+/// What bodies and pages take in memory, shared out. A caller has one of them at
+/// a time, and an account, with all members of all its cores, at most half of
+/// everything.
+#[derive(Clone)]
+struct Memory {
+    /// In KiB, like the share of each account.
+    all: Arc<Semaphore>,
+    shares: Arc<Mutex<HashMap<Share, Arc<Semaphore>>>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Share {
+    Caller([u8; 32]),
+    Account(String),
+}
+
+/// Who a body or a page is for.
+#[derive(Clone)]
+struct Who {
+    /// The hash of the token, or what stands for it.
+    token: [u8; 32],
+    /// The account that made the core, or the core where there is none.
+    account: String,
+}
+
+/// Memory that is taken until this is dropped.
+struct Held {
+    _turn: OwnedSemaphorePermit,
+    taken: [OwnedSemaphorePermit; 2],
+}
+
+/// What `bytes` of a body or a page take, in KiB.
+fn takes(bytes: usize) -> u32 {
+    u32::try_from((2 * bytes).div_ceil(1 << 10)).unwrap_or(u32::MAX)
+}
+
+impl Who {
+    /// Whoever has the admin token, or asks a server that is open.
+    fn the_operator() -> Who {
+        Who {
+            token: [0; 32],
+            account: String::new(),
+        }
+    }
+}
+
+impl Memory {
+    fn new() -> Memory {
+        Memory {
+            all: Arc::new(Semaphore::new(MEMORY >> 10)),
+            shares: Default::default(),
+        }
+    }
+
+    /// The share of one caller or account. One that nobody uses is forgotten.
+    fn share(&self, whose: Share, size: usize) -> Arc<Semaphore> {
+        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        shares.retain(|_, share| Arc::strong_count(share) > 1);
+        let new = || Arc::new(Semaphore::new(size));
+        shares.entry(whose).or_insert_with(new).clone()
+    }
+
+    /// Takes what a body or a page of `bytes` needs, once it is free. A caller
+    /// waits for its own requests first, so what it holds up is its own.
+    async fn take(&self, who: &Who, bytes: usize, patience: Duration) -> Answer<Held> {
+        let until = tokio::time::Instant::now() + patience;
+        let take = |from: Arc<Semaphore>, n: u32, status, why: &'static str| async move {
+            match tokio::time::timeout_at(until, from.acquire_many_owned(n)).await {
+                Ok(taken) => taken.map_err(failed),
+                Err(_) => refuse(status, why),
+            }
+        };
+        let (mine, busy) = (
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        let own = self.share(Share::Caller(who.token), 1);
+        let why = "another request with this token is not done yet: send one at a time";
+        let _turn = take(own, 1, mine, why).await?;
+        let n = takes(bytes);
+        let theirs = self.share(Share::Account(who.account.clone()), MEMORY >> 11);
+        let why = "too many large requests for the cores of this account: try again in a minute";
+        let theirs = take(theirs, n, mine, why).await?;
+        let why = "this server is busy: try again in a minute";
+        let all = take(self.all.clone(), n, busy, why).await?;
+        Ok(Held {
+            _turn,
+            taken: [theirs, all],
+        })
+    }
+}
+
+impl Held {
+    /// Gives back all but what `bytes` need.
+    fn keep(&mut self, bytes: usize) {
+        for taken in &mut self.taken {
+            let more = taken.num_permits().saturating_sub(takes(bytes) as usize);
+            drop(taken.split(more));
+        }
+    }
 }
 
 /// The requests of one minute.
@@ -271,28 +410,52 @@ struct Member {
     name: String,
     label: String,
     is_owner: bool,
-    /// The hash of its token.
-    token: [u8; 32],
+    who: Who,
+}
+
+fn not_a_member<T>() -> Answer<T> {
+    refuse(StatusCode::UNAUTHORIZED, "not a member of this core")
 }
 
 impl Caller {
-    fn member(&self, core: &[u8; 32]) -> Answer<&Member> {
+    /// The member who asks, of whichever core its token is for. A call that names
+    /// its core in the body asks this before it reads that.
+    fn someone(&self) -> Answer<&Member> {
         match self {
-            Caller::Member(member) if member.id == *core => Ok(member),
+            Caller::Member(member) => Ok(member),
             Caller::Invited(_) => refuse(
                 StatusCode::UNAUTHORIZED,
                 "this is the token of an invite: join with it first",
             ),
-            _ => refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
+            _ => not_a_member(),
         }
     }
 
-    fn owner(&self, core: &[u8; 32]) -> Answer<&Member> {
-        let member = self.member(core)?;
+    /// [`Caller::someone`], when that is the owner of its core.
+    fn some_owner(&self) -> Answer<&Member> {
+        let member = self.someone()?;
         if !member.is_owner {
             return refuse(StatusCode::FORBIDDEN, "only the core's owner may do this");
         }
         Ok(member)
+    }
+
+    fn member(&self, core: &[u8; 32]) -> Answer<&Member> {
+        self.someone()?.of(core)
+    }
+
+    fn owner(&self, core: &[u8; 32]) -> Answer<&Member> {
+        self.member(core)?;
+        self.some_owner()
+    }
+}
+
+impl Member {
+    fn of(&self, core: &[u8; 32]) -> Answer<&Member> {
+        if self.id != *core {
+            return not_a_member();
+        }
+        Ok(self)
     }
 }
 
@@ -313,8 +476,51 @@ impl Server {
             admin,
             grant_key,
             url,
-            bodies: Arc::new(Semaphore::new(BODIES)),
+            memory: Memory::new(),
+            patience: PATIENCE,
             window: Default::default(),
+            in_log: Default::default(),
+        }
+    }
+
+    /// The body of a request as JSON, with the memory it takes until it is
+    /// answered. Whether the caller may ask is known by then.
+    async fn said<T: DeserializeOwned>(&self, who: &Who, req: Request) -> Answer<(T, Held)> {
+        let (body, held) = self.read(who, req, wire::JSON_MAX).await?;
+        let said = serde_json::from_slice(&body);
+        let said =
+            said.map_err(|why| bad(format!("the body is not what this call takes: {why}")))?;
+        Ok((said, held))
+    }
+
+    /// The body of a request, when it has at most `most` bytes and does not come
+    /// too slowly: whoever sends it holds memory that others wait for.
+    async fn read(&self, who: &Who, req: Request, most: usize) -> Answer<(Vec<u8>, Held)> {
+        let too_long = || {
+            refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("this call takes at most {most} bytes"),
+            )
+        };
+        let length = req.headers().get(header::CONTENT_LENGTH);
+        let length = length.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if length.is_some_and(|length| length > most as u64) {
+            return too_long();
+        }
+        let length = length.map_or(most, |length| length as usize);
+        let held = self.memory.take(who, length, self.patience.turn).await?;
+        let mut body = Vec::new();
+        let mut parts = req.into_body().into_data_stream();
+        let start = tokio::time::Instant::now() + self.patience.body;
+        loop {
+            let needs = Duration::from_millis((body.len() * 1000 / SLOWEST) as u64);
+            match tokio::time::timeout_at(start + needs, parts.next()).await {
+                Ok(None) => return Ok((body, held)),
+                Ok(Some(Ok(part))) if body.len() + part.len() > most => return too_long(),
+                Ok(Some(Ok(part))) => body.extend_from_slice(&part),
+                Ok(Some(Err(why))) => return Err(bad(format!("the body broke off: {why}"))),
+                Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body comes too slowly"),
+            }
         }
     }
 
@@ -323,10 +529,25 @@ impl Server {
         &self,
         f: impl FnOnce(&mut Connection) -> Answer<T> + Send + 'static,
     ) -> Answer<T> {
-        let db = self.db.clone();
-        tokio::task::spawn_blocking(move || f(&mut db.lock().unwrap_or_else(|e| e.into_inner())))
-            .await
-            .map_err(failed)?
+        let (db, in_log) = (self.db.clone(), self.in_log.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
+            let was_in_log = in_log.load(Ordering::Relaxed);
+            let done = f(&mut db);
+            // The log keeps what was dropped until it is written into the file.
+            // Only a program that copies the database can stand in the way of
+            // that, and then the next request tries again.
+            if in_log.load(Ordering::Relaxed) {
+                let wait = if was_in_log { Duration::ZERO } else { LOG_WAIT };
+                match store::empty_log(&db, wait) {
+                    Ok(is_empty) => in_log.store(!is_empty, Ordering::Relaxed),
+                    Err(why) => log(json!({ "event": "failed", "why": format!("{why:#}") })),
+                }
+            }
+            done
+        })
+        .await
+        .map_err(failed)?
     }
 
     /// Who a token belongs to. `None` when this server does not know it.
@@ -347,13 +568,16 @@ impl Server {
                             name: r.get(2)?,
                             label: r.get(3)?,
                             is_owner: r.get(4)?,
-                            token,
+                            who: Who {
+                                token,
+                                account: r.get(5)?,
+                            },
                         })
                     })
                     .optional()
             };
             let member = read(
-                "SELECT c.n, c.id, c.name, m.label, m.owner
+                "SELECT c.n, c.id, c.name, m.label, m.owner, COALESCE(c.account, hex(c.id))
                    FROM members m JOIN cores c ON c.n = m.core
                   WHERE m.token_hash = ?1 AND m.revoked_at IS NULL",
             )?;
@@ -361,7 +585,7 @@ impl Server {
                 return Ok(Some(Caller::Member(member)));
             }
             let invited = read(
-                "SELECT c.n, c.id, c.name, i.label, 0
+                "SELECT c.n, c.id, c.name, i.label, 0, COALESCE(c.account, hex(c.id))
                    FROM invites i JOIN cores c ON c.n = i.core WHERE i.token_hash = ?1",
             )?;
             Ok(invited.map(Caller::Invited))
@@ -415,7 +639,7 @@ async fn admitted(s: Server, mut req: Request, next: Next) -> Answer<Response> {
         None => Some(Caller::Nobody),
     };
     let token = match &caller {
-        Some(Caller::Member(member) | Caller::Invited(member)) => Some(member.token),
+        Some(Caller::Member(member) | Caller::Invited(member)) => Some(member.who.token),
         // No token has this hash.
         Some(Caller::Admin) => Some([0; 32]),
         Some(Caller::Nobody) | None => None,
@@ -432,47 +656,15 @@ async fn admitted(s: Server, mut req: Request, next: Next) -> Answer<Response> {
             "this server does not know that token",
         );
     };
+    // A core is made with a grant, or with nothing at all on an open server.
+    if matches!(caller, Caller::Nobody) && req.uri().path() != "/v2/cores" {
+        return refuse(StatusCode::UNAUTHORIZED, "this call needs a token");
+    }
     req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
 }
 
 // --- Reading what is asked
-
-/// The body of a request, when it has at most `most` bytes.
-async fn read(req: Request, most: usize) -> Answer<Bytes> {
-    let too_long = || {
-        refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("this call takes at most {most} bytes"),
-        )
-    };
-    let length = req.headers().get(header::CONTENT_LENGTH);
-    let length = length.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if length.is_some_and(|length| length > most as u64) {
-        return too_long();
-    }
-    let read = axum::body::to_bytes(req.into_body(), most);
-    match tokio::time::timeout(BODY_WAIT, read).await {
-        Ok(Ok(body)) => Ok(body),
-        Ok(Err(_)) => too_long(),
-        Err(_) => refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come in time"),
-    }
-}
-
-/// A body of JSON.
-struct Said<T>(T);
-
-#[axum::async_trait]
-impl<S: Sync, T: DeserializeOwned> FromRequest<S> for Said<T> {
-    type Rejection = Refusal;
-
-    async fn from_request(req: Request, _: &S) -> Answer<Said<T>> {
-        let body = read(req, wire::JSON_MAX).await?;
-        let said = serde_json::from_slice(&body);
-        said.map(Said)
-            .map_err(|why| bad(format!("the body is not what this call takes: {why}")))
-    }
-}
 
 /// What the calls without a body of JSON are asked with.
 #[derive(Deserialize)]
@@ -515,7 +707,7 @@ async fn health(State(s): State<Server>) -> Answer<Json<Value>> {
 
 const SCHEMA: &str = "
 -- `n` is never used again: the audit log keeps it. `bytes` is what the entries
--- of the core take now.
+-- of the core and the keys left for its members take now.
 CREATE TABLE cores (
     n           INTEGER PRIMARY KEY AUTOINCREMENT,
     id          BLOB NOT NULL UNIQUE,
@@ -639,6 +831,8 @@ fn open_db(path: &Path) -> Result<Connection> {
         ),
     }
     tx.commit()?;
+    // What was dropped right before this server last stopped.
+    store::empty_log(&conn, LOG_WAIT)?;
     Ok(conn)
 }
 
@@ -774,7 +968,14 @@ async fn create(
         (None, _) | (_, Caller::Admin) => None,
         _ => Some(s.grant(req.headers()).map_err(|why| needs(&why))?),
     };
-    let Said(b) = Said::<wire::Share>::from_request(req, &()).await?;
+    let who = match &grant {
+        Some(grant) => Who {
+            token: wire::token_hash(&grant.account),
+            account: grant.account.clone(),
+        },
+        None => Who::the_operator(),
+    };
+    let (b, _held) = s.said::<wire::Share>(&who, req).await?;
     let name = cores::normalise(&b.name).map_err(bad)?;
     if !name.contains('/') {
         return Err(bad(format!(
@@ -875,9 +1076,11 @@ fn add_member(
 async fn invite(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Invite>,
+    req: Request,
 ) -> Answer<Json<wire::Invited>> {
-    let owner = caller.owner(&b.core)?.clone();
+    let owner = caller.some_owner()?.clone();
+    let (b, _held) = s.said::<wire::Invite>(&owner.who, req).await?;
+    owner.of(&b.core)?;
     let label = cores::label(&b.label).map_err(bad)?;
     s.on_db(move |db| {
         let tx = begin(db)?;
@@ -914,6 +1117,15 @@ async fn invite(
                     );
                 }
                 take_back(&tx, core, &label)?;
+                let open = "SELECT COUNT(*) FROM invites
+                             WHERE core = ?1 AND used_by IS NULL AND expires_at > ?2";
+                let open: i64 = tx.query_row(open, params![core, now], |r| r.get(0))?;
+                if open >= INVITES_MAX {
+                    return refuse(
+                        StatusCode::CONFLICT,
+                        format!("{} has {open} invites that nobody used yet", owner.name),
+                    );
+                }
                 let until = stamp::now_micros() + INVITE.as_micros() as u64;
                 let expires_at = stamp::iso_of_micros(until);
                 tx.execute(
@@ -925,9 +1137,19 @@ async fn invite(
                 expires_at
             }
         };
+        // The owner can have made the next key and not have sent it yet.
+        let last = epoch(&tx, core)?.saturating_add(1);
+        let mut given = HashSet::new();
         for Wrapped { epoch, key } in &b.envelopes {
+            if *epoch > last || !given.insert(*epoch) {
+                return Err(bad(format!(
+                    "{} has no key number {epoch}, or it was sent twice",
+                    owner.name
+                )));
+            }
             leave_key(&tx, core, &label, *epoch, key)?;
         }
+        within_quota(&tx, core, &owner.name, 0)?;
         tx.commit()?;
         Ok(Json(wire::Invited { expires_at }))
     })
@@ -937,6 +1159,15 @@ async fn invite(
 /// Takes back every invite with this label, used or not, and the keys left for
 /// it.
 fn take_back(tx: &Connection, core: i64, label: &str) -> Answer<()> {
+    tx.execute(
+        &format!(
+            "UPDATE cores SET bytes = bytes -
+                    (SELECT COALESCE(SUM({KEY_SIZE}), 0) FROM key_envelopes
+                      WHERE core = ?1 AND label = ?2)
+              WHERE n = ?1"
+        ),
+        params![core, label],
+    )?;
     for table in ["invites", "key_envelopes"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE core = ?1 AND label = ?2"),
@@ -947,33 +1178,64 @@ fn take_back(tx: &Connection, core: i64, label: &str) -> Answer<()> {
 }
 
 /// Leaves an epoch key for a member, wrapped so that only that member opens it.
+/// It counts against the quota of the core, like an entry.
 fn leave_key(tx: &Connection, core: i64, label: &str, epoch: u32, key: &[u8]) -> Answer<()> {
-    if key.len() > WRAPPED_MAX {
-        return Err(bad("a wrapped key is not that long"));
+    if key.len() != WRAPPED {
+        return Err(bad(format!("a wrapped key has {WRAPPED} bytes")));
     }
-    tx.execute(
+    let known = "SELECT 1 FROM key_envelopes WHERE core = ?1 AND label = ?2 AND epoch = ?3";
+    let is_known = tx
+        .prepare_cached(known)?
+        .exists(params![core, label, epoch])?;
+    tx.prepare_cached(
         "INSERT OR REPLACE INTO key_envelopes (core, label, epoch, blob) VALUES (?1, ?2, ?3, ?4)",
-        params![core, label, epoch, key],
-    )?;
+    )?
+    .execute(params![core, label, epoch, key])?;
+    if !is_known {
+        tx.prepare_cached(&format!(
+            "UPDATE cores SET bytes = bytes +
+                    (SELECT {KEY_SIZE} FROM key_envelopes
+                      WHERE core = ?1 AND label = ?2 AND epoch = ?3)
+              WHERE n = ?1"
+        ))?
+        .execute(params![core, label, epoch])?;
+    }
+    Ok(())
+}
+
+/// Refuses what took a core more than `room` bytes past its quota.
+fn within_quota(tx: &Connection, core: i64, name: &str, room: i64) -> Answer<()> {
+    let sql = "SELECT quota_bytes, bytes FROM cores WHERE n = ?1";
+    let (quota, bytes): (i64, i64) = tx.query_row(sql, [core], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if quota > 0 && bytes > quota.saturating_add(room) {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{name} may take {quota} bytes, and this would take it past that"),
+        );
+    }
     Ok(())
 }
 
 async fn join(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Join>,
+    req: Request,
 ) -> Answer<Json<Value>> {
-    let invited = match caller {
-        Caller::Invited(invited) if invited.id == b.core => invited,
-        _ => return refuse(StatusCode::UNAUTHORIZED, "this is no invite to that core"),
+    let no_invite = || refuse(StatusCode::UNAUTHORIZED, "this is no invite to that core");
+    let Caller::Invited(invited) = caller else {
+        return no_invite();
     };
+    let (b, _held) = s.said::<wire::Join>(&invited.who, req).await?;
+    if invited.id != b.core {
+        return no_invite();
+    }
     prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
     s.on_db(move |db| {
         let tx = begin(db)?;
         let invite: Option<(String, Option<[u8; 32]>)> = tx
             .query_row(
                 "SELECT expires_at, used_by FROM invites WHERE token_hash = ?1",
-                [invited.token],
+                [invited.who.token],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -989,16 +1251,14 @@ async fn join(
             Some((_, None)) => return gone("has expired"),
             None => return gone("was taken back"),
         };
-        let member = Member {
-            token: b.token_hash,
-            ..invited.clone()
-        };
+        let mut member = invited.clone();
+        member.who.token = b.token_hash;
         if is_new {
-            must_be_new(&tx, &member.token)?;
-            add_member(&tx, member.core, &member.label, false, &member.token)?;
+            must_be_new(&tx, &b.token_hash)?;
+            add_member(&tx, member.core, &member.label, false, &b.token_hash)?;
             tx.execute(
                 "UPDATE invites SET used_by = ?2 WHERE token_hash = ?1",
-                params![invited.token, member.token],
+                params![invited.who.token, b.token_hash],
             )?;
             event(&tx, member.core, &member.label, "joined", None)?;
         }
@@ -1024,7 +1284,7 @@ fn register(tx: &Connection, member: &Member, key: &[u8; 32]) -> Answer<()> {
         return Ok(());
     }
     let count = "SELECT COUNT(*) FROM member_keys WHERE token_hash = ?1";
-    let count: i64 = tx.query_row(count, [member.token], |r| r.get(0))?;
+    let count: i64 = tx.query_row(count, [member.who.token], |r| r.get(0))?;
     if count >= KEYS_MAX {
         return refuse(
             StatusCode::CONFLICT,
@@ -1035,7 +1295,7 @@ fn register(tx: &Connection, member: &Member, key: &[u8; 32]) -> Answer<()> {
         "INSERT INTO member_keys (core, key, token_hash, added_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (core, key) DO UPDATE
             SET token_hash = excluded.token_hash, added_at = excluded.added_at",
-        params![member.core, key, member.token, stamp::utcnow_iso()],
+        params![member.core, key, member.who.token, stamp::utcnow_iso()],
     )?;
     let start = hex(&key[..4]);
     let (core, who) = (member.core, &member.label);
@@ -1049,17 +1309,19 @@ fn key_number(db: &Connection, member: &Member, key: &[u8; 32]) -> Answer<Option
             "SELECT k.k FROM member_keys k JOIN members m ON m.token_hash = k.token_hash
               WHERE k.core = ?1 AND k.key = ?2 AND k.token_hash = ?3 AND m.revoked_at IS NULL",
         )?
-        .query_row(params![member.core, key, member.token], |r| r.get(0))
+        .query_row(params![member.core, key, member.who.token], |r| r.get(0))
         .optional()?)
 }
 
 async fn add_writer(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Register>,
+    req: Request,
 ) -> Answer<Json<Value>> {
-    let member = caller.member(&b.core)?.clone();
-    prove(&b.core, &b.key, &b.proof, &member.token)?;
+    let member = caller.someone()?.clone();
+    let (b, _held) = s.said::<wire::Register>(&member.who, req).await?;
+    member.of(&b.core)?;
+    prove(&b.core, &b.key, &b.proof, &member.who.token)?;
     s.on_db(move |db| {
         let tx = begin(db)?;
         register(&tx, &member, &b.key)?;
@@ -1076,9 +1338,11 @@ async fn add_writer(
 async fn rotate(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Rotate>,
+    req: Request,
 ) -> Answer<Json<wire::Rotated>> {
-    let owner = caller.owner(&b.core)?.clone();
+    let owner = caller.some_owner()?.clone();
+    let (b, _held) = s.said::<wire::Rotate>(&owner.who, req).await?;
+    owner.of(&b.core)?;
     s.on_db(move |db| {
         let tx = begin(db)?;
         let core = owner.core;
@@ -1100,7 +1364,7 @@ async fn rotate(
         let stay: HashSet<&str> = b.envelopes.iter().map(|e| e.label.as_str()).collect();
         let mut removed: Vec<String> = Vec::new();
         for (token, label) in &holders {
-            if *token == owner.token || stay.contains(label.as_str()) {
+            if *token == owner.who.token || stay.contains(label.as_str()) {
                 continue;
             }
             tx.execute(
@@ -1118,6 +1382,7 @@ async fn rotate(
                 leave_key(&tx, core, label, b.epoch, key)?;
             }
         }
+        within_quota(&tx, core, &owner.name, ROTATE_ROOM)?;
         let sql = "UPDATE cores SET epoch = ?2 WHERE n = ?1";
         tx.execute(sql, params![core, b.epoch])?;
         let number = b.epoch.to_string();
@@ -1169,6 +1434,8 @@ fn epoch(db: &Connection, core: i64) -> Answer<u32> {
 /// What an entry takes of its core's quota: the size of its envelope as far as it
 /// is still here.
 const SIZE: &str = "171 + length(header) + CASE WHEN payload IS NULL THEN 0 ELSE payload_len END";
+/// What a wrapped key takes of it.
+const KEY_SIZE: &str = "20 + length(CAST(label AS BLOB)) + length(blob)";
 
 async fn push(
     State(s): State<Server>,
@@ -1205,8 +1472,7 @@ async fn take_in(
     let who = member.clone();
     // Nothing of the body is read for a key the caller has not registered.
     s.on_db(move |db| registered(db, &who, &sealer)).await?;
-    let _held = s.bodies.clone().acquire_owned().await.map_err(failed)?;
-    let body = read(req, wire::PUSH_MAX).await?;
+    let (body, _held) = s.read(&member.who, req, wire::PUSH_MAX).await?;
     let core = Id(member.id);
     let envelopes = tokio::task::spawn_blocking(move || checked(&body, &core, &sealer))
         .await
@@ -1365,11 +1631,52 @@ async fn pull(
 ) -> Answer<Response> {
     let member = caller.member(&q.core()?)?.clone();
     let after = q.after()?;
-    let body = s
+    // How large the page is shows only once it is made.
+    let turn = s.patience.turn;
+    let mut held = s.memory.take(&member.who, wire::PAGE_MAX, turn).await?;
+    let page = s
         .on_db(move |db| Ok(page(db, member.core, after)?.to_bytes()))
         .await?;
-    let kind = [(header::CONTENT_TYPE, wire::ENTRIES_TYPE)];
-    Ok((kind, Body::from(body)).into_response())
+    held.keep(page.len());
+    let about = [
+        (header::CONTENT_TYPE, wire::ENTRIES_TYPE.to_string()),
+        (header::CONTENT_LENGTH, page.len().to_string()),
+    ];
+    let body = Body::from_stream(parts_of(page, held, s.patience.page));
+    Ok((about, body).into_response())
+}
+
+/// A page in parts, each made when the connection has room for it. The page and
+/// the memory it takes go once it is read, or after `patience`: whoever has not
+/// read it by then gets an error.
+fn parts_of(
+    page: Vec<u8>,
+    held: Held,
+    patience: Duration,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    let len = page.len();
+    let kept = Arc::new(Mutex::new(Some((page, held))));
+    let late = Arc::downgrade(&kept);
+    tokio::spawn(async move {
+        tokio::time::sleep(patience).await;
+        if let Some(kept) = late.upgrade() {
+            kept.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    });
+    let part = move |at: usize| {
+        if at >= len {
+            return None;
+        }
+        let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+        Some(match kept.as_ref() {
+            Some((page, _)) => {
+                let end = len.min(at + PART);
+                (Ok(Bytes::copy_from_slice(&page[at..end])), end)
+            }
+            None => (Err(std::io::ErrorKind::TimedOut.into()), len),
+        })
+    };
+    futures_util::stream::unfold(0, move |at| std::future::ready(part(at)))
 }
 
 /// The entries of a core after a position, as many as fit in one reply.
@@ -1428,14 +1735,17 @@ fn page(db: &Connection, core: i64, after: i64) -> Answer<Page> {
 async fn forget(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Forget>,
+    req: Request,
 ) -> Answer<Json<wire::Dropped>> {
-    let member = caller.member(&b.core)?.clone();
+    let member = caller.someone()?.clone();
+    let (b, _held) = s.said::<wire::Forget>(&member.who, req).await?;
+    member.of(&b.core)?;
     if b.ids.len() > wire::IDS_MAX {
         return Err(bad(format!("at most {} ids a call", wire::IDS_MAX)));
     }
     let ids = b.ids.iter().map(|id| id_of(id).map(Id));
     let ids = ids.collect::<Answer<Vec<Id>>>()?;
+    let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
         let core = member.core;
@@ -1463,6 +1773,7 @@ async fn forget(
         if !dropped.is_empty() {
             let which = few(&dropped);
             event(&tx, core, &member.label, "words dropped", Some(&which))?;
+            in_log.store(true, Ordering::Relaxed);
         }
         tx.commit()?;
         Ok(Json(wire::Dropped {
@@ -1557,12 +1868,16 @@ fn erase_core(tx: &Connection, core: i64, who: &str) -> Answer<()> {
 async fn delete_core(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
-    Said(b): Said<wire::Delete>,
+    req: Request,
 ) -> Answer<Json<Value>> {
-    let owner = caller.owner(&b.core)?.clone();
+    let owner = caller.some_owner()?.clone();
+    let (b, _held) = s.said::<wire::Delete>(&owner.who, req).await?;
+    owner.of(&b.core)?;
+    let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
         erase_core(&tx, owner.core, &owner.label)?;
+        in_log.store(true, Ordering::Relaxed);
         tx.commit()?;
         Ok(Json(json!({})))
     })
@@ -1584,7 +1899,8 @@ async fn delete_account(
     if !matches!(caller, Caller::Admin) {
         return refuse(StatusCode::UNAUTHORIZED, "the admin token is required");
     }
-    let Said(b) = Said::<AccountIn>::from_request(req, &()).await?;
+    let (b, _held) = s.said::<AccountIn>(&Who::the_operator(), req).await?;
+    let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
         let cores: Vec<(i64, String)> = tx
@@ -1593,6 +1909,7 @@ async fn delete_account(
             .collect::<rusqlite::Result<_>>()?;
         for (core, _) in &cores {
             erase_core(&tx, *core, "account deleted")?;
+            in_log.store(true, Ordering::Relaxed);
         }
         tx.commit()?;
         let names: Vec<String> = cores.into_iter().map(|(_, name)| name).collect();
@@ -1605,8 +1922,12 @@ async fn delete_account(
 /// and [`ADMIN`] as its admin token. Returns its URL.
 #[cfg(test)]
 pub(crate) fn for_test(db: &Path) -> String {
-    let db = open_db(db).unwrap();
-    start(Server::new(db, Some(ADMIN.into()), None, None))
+    start(test_server(db))
+}
+
+#[cfg(test)]
+fn test_server(db: &Path) -> Server {
+    Server::new(open_db(db).unwrap(), Some(ADMIN.into()), None, None)
 }
 
 #[cfg(test)]
@@ -1730,6 +2051,13 @@ mod tests {
         }
     }
 
+    /// What stands for a key that is wrapped for `label`.
+    fn wrapped(label: &str, epoch: u32) -> Vec<u8> {
+        let mut key = format!("{label} {epoch}").into_bytes();
+        key.resize(WRAPPED, b'.');
+        key
+    }
+
     fn bytes(envelopes: &[Envelope]) -> Vec<u8> {
         envelopes.iter().flat_map(Envelope::to_bytes).collect()
     }
@@ -1755,11 +2083,16 @@ mod tests {
 
     impl Bed {
         fn new(name: &str) -> Bed {
+            Bed::with(name, PATIENCE)
+        }
+
+        fn with(name: &str, patience: Patience) -> Bed {
             let dir =
                 std::env::temp_dir().join(format!("crag-serve-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let url = for_test(&dir.join("cores.db"));
+            let server = test_server(&dir.join("cores.db"));
+            let url = start(Server { patience, ..server });
             let bed = Bed {
                 db: Connection::open(dir.join("cores.db")).unwrap(),
                 ana: Ledger::new(1, "acme/backend"),
@@ -1827,15 +2160,20 @@ mod tests {
         }
 
         fn invite(&self, label: &str, token: &str, epochs: u32) -> (u16, Value) {
-            let wrapped = |epoch| Wrapped {
-                epoch,
-                key: format!("{label} {epoch}").into_bytes(),
+            let epochs: Vec<u32> = (0..epochs).collect();
+            self.invite_with(label, token, &epochs)
+        }
+
+        fn invite_with(&self, label: &str, token: &str, epochs: &[u32]) -> (u16, Value) {
+            let envelope = |epoch: &u32| Wrapped {
+                epoch: *epoch,
+                key: wrapped(label, *epoch),
             };
             let body = wire::Invite {
                 core: self.ana.id.0,
                 label: label.into(),
                 token_hash: wire::token_hash(token),
-                envelopes: (0..epochs).map(wrapped).collect(),
+                envelopes: epochs.iter().map(envelope).collect(),
             };
             self.post("/v2/members", OWNER, &body)
         }
@@ -1876,7 +2214,7 @@ mod tests {
         fn rotate(&self, token: &str, epoch: u32, stay: &[&str]) -> (u16, Value) {
             let envelope = |label: &&str| ForMember {
                 label: label.to_string(),
-                key: format!("{label} {epoch}").into_bytes(),
+                key: wrapped(label, epoch),
             };
             let body = wire::Rotate {
                 core: self.ana.id.0,
@@ -1899,8 +2237,31 @@ mod tests {
                 envelope.to_bytes().len() - if dropped { 32 } else { 0 }
             });
             let kept = self.one("SELECT bytes FROM cores");
-            assert_eq!(kept, self.one(&counted));
-            assert_eq!(kept, sent.sum::<usize>() as i64);
+            let keys = format!("SELECT COALESCE(SUM({KEY_SIZE}), 0) FROM key_envelopes");
+            let keys = self.one(&keys);
+            assert_eq!(kept, self.one(&counted) + keys);
+            assert_eq!(kept, sent.sum::<usize>() as i64 + keys);
+        }
+
+        /// Whether these bytes are anywhere in the files of the database, as they
+        /// are while the server runs.
+        fn has_on_disk(&self, bytes: &[u8]) -> bool {
+            ["cores.db", "cores.db-wal"].iter().any(|file| {
+                let file = std::fs::read(self.dir.join(file)).unwrap();
+                file.windows(bytes.len()).any(|at| at == bytes)
+            })
+        }
+
+        /// Begins a request whose body never comes.
+        fn stalled(&self, path: &str, token: &str, length: usize) -> std::net::TcpStream {
+            let addr = self.url.strip_prefix("http://").unwrap();
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\
+                 content-length: {length}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            stream
         }
 
         fn log(&self) -> Vec<String> {
@@ -2097,6 +2458,8 @@ mod tests {
     #[test]
     fn who_may_not_ask_is_refused_before_the_body_is_read() {
         let bed = Bed::new("body");
+        bed.member("ben", 2);
+        assert_eq!(bed.invite("cleo", "invite cleo", 0).0, 200);
         let (core, own) = (bed.ana.id, hex(&bed.ana.sealer().key()));
         let other = hex(&bed.key(9).key());
         let push = format!("/v2/push?core={core}&sealer=");
@@ -2111,11 +2474,29 @@ mod tests {
             ("/v2/forget".into(), "made up", 401),
             ("/v2/cores".into(), OWNER, 401),
             ("/v1/admin/delete-account".into(), OWNER, 401),
+            // One without a token at all, for every call with a body.
+            ("/v2/cores".into(), "", 401),
+            (format!("{push}{own}"), "", 401),
+            ("/v2/members".into(), "", 401),
+            ("/v2/join".into(), "", 401),
+            ("/v2/writers".into(), "", 401),
+            ("/v2/rotate".into(), "", 401),
+            ("/v2/forget".into(), "", 401),
+            ("/v2/cores/delete".into(), "", 401),
+            ("/v1/admin/delete-account".into(), "", 401),
+            // What only an owner may, and what only an invite may.
+            ("/v2/members".into(), "ben", 403),
+            ("/v2/rotate".into(), "ben", 403),
+            ("/v2/cores/delete".into(), "ben", 403),
+            ("/v2/join".into(), "ben", 401),
+            ("/v2/forget".into(), "invite cleo", 401),
         ] {
-            let request = format!(
-                "POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\
-                 content-length: 900000\r\n\r\n"
-            );
+            let who = match token {
+                "" => String::new(),
+                token => format!("authorization: Bearer {token}\r\n"),
+            };
+            let request =
+                format!("POST {path} HTTP/1.1\r\nhost: x\r\n{who}content-length: 900000\r\n\r\n");
             let said = answer(&bed.url, &request);
             assert!(
                 said.starts_with(&format!("HTTP/1.1 {status} ")),
@@ -2170,6 +2551,149 @@ mod tests {
     }
 
     // --- Members
+
+    /// Someone who sends a body slowly holds memory that others wait for. It can
+    /// cost their own token and account something, and nobody else, and not for
+    /// long.
+    #[test]
+    fn a_body_that_does_not_come_holds_up_nobody_else() {
+        let bed = Bed::with(
+            "stalled",
+            Patience {
+                turn: Duration::from_millis(300),
+                body: Duration::from_secs(3),
+                page: Duration::from_secs(120),
+            },
+        );
+        let (ana, ben) = (bed.ana.sealer(), bed.member("ben", 2));
+        let other = Ledger::new(7, "acme/other");
+        let share = other.share("theirs", &bed.url);
+        assert_eq!(bed.post("/v2/cores", ADMIN, &share).0, 200);
+
+        let path = |sealer: &Sealer| {
+            let (core, sealer) = (bed.ana.id, hex(&sealer.key()));
+            format!("/v2/push?core={core}&sealer={sealer}")
+        };
+        let mut stalled = bed.stalled(&path(&ana), OWNER, wire::PUSH_MAX);
+        // Its own token waits for it, and is told so.
+        let busy = loop {
+            let tried = bed.push(OWNER, &ana, &[]);
+            if tried.0 != 200 {
+                break tried;
+            }
+        };
+        assert_eq!(busy.0, 429);
+        assert!(why(&busy).contains("one at a time"), "{busy:?}");
+        // So does what is as large for the same account.
+        let mut second = bed.stalled(&path(&ben), "ben", wire::PUSH_MAX);
+        let mut said = [0; 64];
+        let n = second.read(&mut said).unwrap();
+        assert!(said[..n].starts_with(b"HTTP/1.1 429 "));
+        // Small ones pass, and so does everybody else.
+        assert_eq!(bed.push("ben", &ben, &[]).0, 200);
+        let body = wire::Forget {
+            core: other.id.0,
+            ids: vec![],
+        };
+        assert_eq!(bed.post("/v2/forget", "theirs", &body).0, 200);
+
+        let n = stalled.read(&mut said).unwrap();
+        assert!(said[..n].starts_with(b"HTTP/1.1 408 "), "it is given up");
+        assert_eq!(bed.push(OWNER, &ana, &[]).0, 200);
+    }
+
+    /// A page takes memory until it was read. Someone who does not read it keeps
+    /// that for a while and no longer.
+    #[tokio::test]
+    async fn a_page_nobody_reads_is_let_go_of() {
+        let memory = Memory::new();
+        let who = Who {
+            token: [1; 32],
+            account: "ana".into(),
+        };
+        let all = memory.all.available_permits();
+        let wait = Duration::from_millis(100);
+        let take = |bytes| memory.take(&who, bytes, wait);
+        let mut held = take(wire::PAGE_MAX).await.ok().unwrap();
+        assert!(take(1).await.is_err(), "one at a time");
+        let page = vec![7; 3 * PART + 1];
+        held.keep(page.len());
+        assert_eq!(
+            memory.all.available_permits(),
+            all - takes(page.len()) as usize
+        );
+        let read = parts_of(page.clone(), held, Duration::from_secs(60));
+        let read: Vec<Bytes> = read.map(|part| part.unwrap()).collect().await;
+        assert_eq!((read.len(), read.concat()), (4, page.clone()));
+        assert_eq!(memory.all.available_permits(), all, "it was read");
+
+        let held = take(page.len()).await.ok().unwrap();
+        let mut unread = Box::pin(parts_of(page, held, wait));
+        assert!(unread.next().await.unwrap().is_ok());
+        tokio::time::sleep(wait * 5).await;
+        assert_eq!(memory.all.available_permits(), all, "it is let go of");
+        assert!(take(1).await.is_ok());
+        assert!(unread.next().await.unwrap().is_err());
+        assert!(unread.next().await.is_none());
+    }
+
+    #[test]
+    fn the_keys_left_for_members_count_and_have_an_end() {
+        let bed = Bed::new("wrapped");
+        bed.member("ben", 2);
+        bed.assert_counted();
+        // Only the numbers a core has had, or is about to have, each once.
+        for epochs in [&[2][..], &[0, 0], &[0, 1, 7]] {
+            let refused = bed.invite_with("cleo", "invite cleo", epochs);
+            assert_eq!(refused.0, 400, "{epochs:?}: {refused:?}");
+        }
+        for size in [0, 59, 61, 1024] {
+            let body = wire::Invite {
+                core: bed.ana.id.0,
+                label: "cleo".into(),
+                token_hash: wire::token_hash("invite cleo"),
+                envelopes: vec![Wrapped {
+                    epoch: 0,
+                    key: vec![1; size],
+                }],
+            };
+            let refused = bed.post("/v2/members", OWNER, &body);
+            assert_eq!(refused.0, 400, "{size}");
+            assert!(why(&refused).contains("has 60 bytes"), "{refused:?}");
+        }
+        assert_eq!(
+            bed.one("SELECT COUNT(*) FROM invites WHERE used_by IS NULL"),
+            0
+        );
+        // The same invite sent again adds nothing.
+        for _ in 0..3 {
+            assert_eq!(bed.invite("cleo", "invite cleo", 2).0, 200);
+            bed.assert_counted();
+        }
+
+        // A core that is full takes no more members, and can still remove one.
+        let sql = "UPDATE cores SET quota_bytes = bytes + 10";
+        bed.db.execute(sql, []).unwrap();
+        let full = bed.invite("dan", "invite dan", 1);
+        assert_eq!(full.0, 413);
+        assert!(why(&full).contains("would take it past that"), "{full:?}");
+        let done = bed.rotate(OWNER, 1, &["cleo"]);
+        assert_eq!(done.1["removed"], json!(["ben"]));
+        bed.assert_counted();
+        let sql = "UPDATE cores SET quota_bytes = 1, bytes = bytes + ?1";
+        bed.db.execute(sql, [ROTATE_ROOM]).unwrap();
+        assert_eq!(bed.rotate(OWNER, 2, &["cleo"]).0, 413, "not without end");
+
+        let sql = "UPDATE cores SET quota_bytes = 0";
+        bed.db.execute(sql, []).unwrap();
+        for i in 1..INVITES_MAX {
+            let label = format!("member {i}");
+            assert_eq!(bed.invite(&label, &label, 0).0, 200, "{label}");
+        }
+        let refused = bed.invite("one more", "one more", 0);
+        assert_eq!(refused.0, 409);
+        assert!(why(&refused).contains("100 invites that nobody used yet"));
+    }
 
     #[test]
     fn an_invite_is_exchanged_once_for_a_token_and_only_that_gets_the_keys() {
@@ -2239,7 +2763,8 @@ mod tests {
             .iter()
             .map(|k| (k.epoch, &k.key[..]))
             .collect();
-        assert_eq!(keys, [(0, &b"ben 0"[..]), (1, b"ben 1")]);
+        let sent = [wrapped("ben", 0), wrapped("ben", 1)];
+        assert_eq!(keys, [(0, &sent[0][..]), (1, &sent[1][..])]);
 
         // One that nobody used in time is no good, and its label is free again.
         assert_eq!(bed.invite("cleo", "invite 3", 1).0, 200);
@@ -2449,6 +2974,9 @@ mod tests {
             };
             bed.post("/v2/forget", token, &body)
         };
+        // The salt of the note, without which nobody opens it, and the rest.
+        let sealed = &all[2].payload;
+        assert!(bed.has_on_disk(&sealed[1..33]) && bed.has_on_disk(&sealed[60..92]));
         // The entries that say who may write have nothing to drop, and an id
         // nobody pushed is not remembered.
         let done = forget("ben", &[ids[0], ids[1], ids[2], Id([7; 32])]);
@@ -2457,6 +2985,8 @@ mod tests {
             json!({ "dropped": 2 }),
             "who the key is, and the note"
         );
+        // Nor is any of it left in a file, while the server goes on.
+        assert!(!bed.has_on_disk(&sealed[1..33]) && !bed.has_on_disk(&sealed[60..92]));
         assert_eq!(forget("ben", &ids[..3]).1, json!({ "dropped": 0 }));
         assert_eq!(forget("made up", &ids).0, 401);
         bed.assert_counted();
@@ -2608,11 +3138,15 @@ mod tests {
         let bed = Bed::new("delete");
         let ana = bed.ana.sealer();
         bed.ana.note("the words");
-        assert_eq!(bed.push(OWNER, &ana, &bed.ana.sealed(0, 0)).0, 200);
+        let all = bed.ana.sealed(0, 0);
+        assert_eq!(bed.push(OWNER, &ana, &all).0, 200);
         bed.member("ben", 2);
         let body = wire::Delete { core: bed.ana.id.0 };
         assert_eq!(bed.post("/v2/cores/delete", "ben", &body).0, 403);
+        let last = &all[all.len() - 1];
+        assert!(bed.has_on_disk(&last.header) && bed.has_on_disk(&last.payload[60..]));
         assert_eq!(bed.post("/v2/cores/delete", OWNER, &body).0, 200);
+        assert!(!bed.has_on_disk(&last.header) && !bed.has_on_disk(&last.payload[60..]));
         for table in [
             "cores",
             "members",

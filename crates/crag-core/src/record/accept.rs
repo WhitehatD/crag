@@ -5,8 +5,12 @@
 //! copy holds and never from the order they came in: merging two copies is
 //! taking in each other's entries.
 //!
-//! The usual entry costs one read for each link. Only a removal reads the core
-//! again, once for each seat that has ended.
+//! The usual entry costs one read for each link. A removal reads the entries of
+//! the seat it ends as well, and only the removal of an owner reads what every
+//! seat that has ended wrote.
+//!
+//! A ledger holds several cores, and an entry can name any id. It is only ever
+//! judged by entries of its own core: one of another core is as good as missing.
 
 use super::{core_id, header_of, links, number, state_of, view};
 use crate::store::stamp;
@@ -14,7 +18,7 @@ use anyhow::{Context, Result};
 use crag_record::{cuts, id_of, json, judge, stands_over, Chains, Entry, Header, Id, Kind};
 use crag_record::{LetIn, Linked, Payload, Place, Removal, Removed, Role, Seat, State};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What became of an entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,8 +137,10 @@ pub(super) fn put(
     let mut waits = false;
     for link in linked_ids(header) {
         let settled = conn
-            .prepare_cached("SELECT 1 FROM record_entries WHERE id = ?1 AND state != 1")?
-            .exists([link.0])?;
+            .prepare_cached(
+                "SELECT 1 FROM record_entries WHERE id = ?1 AND core = ?2 AND state != 1",
+            )?
+            .exists(params![link.0, core])?;
         if !settled {
             waits = true;
             conn.prepare_cached("INSERT OR IGNORE INTO record_waiting (on_id, n) VALUES (?1, ?2)")?
@@ -142,7 +148,7 @@ pub(super) fn put(
         }
     }
     if !waits {
-        settle(conn, n)?;
+        settle(conn, core, n)?;
     }
     Ok((n, writer))
 }
@@ -209,15 +215,20 @@ fn state(conn: &Connection, n: i64) -> Result<State> {
     state_of(state)
 }
 
-/// Settles an entry that waits for nothing, then every entry whose last wait
-/// that was, and so on.
-fn settle(conn: &Connection, first: i64) -> Result<()> {
+/// Settles an entry of core `core` that waits for nothing, then every entry
+/// whose last wait that was, and so on. One of another core that names it goes
+/// on waiting: it never comes there.
+fn settle(conn: &Connection, core: i64, first: i64) -> Result<()> {
     let mut ready = vec![first];
     while let Some(n) = ready.pop() {
         let id = settle_one(conn, n)?;
         let waited: Vec<i64> = conn
-            .prepare_cached("DELETE FROM record_waiting WHERE on_id = ?1 RETURNING n")?
-            .query_map([id.0], |r| r.get(0))?
+            .prepare_cached(
+                "DELETE FROM record_waiting WHERE on_id = ?1
+                    AND (SELECT core FROM record_entries e WHERE e.n = record_waiting.n) = ?2
+                 RETURNING n",
+            )?
+            .query_map(params![id.0, core], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for n in waited {
             if !still_waits(conn, n)? {
@@ -295,7 +306,9 @@ fn settle_one(conn: &Connection, n: i64) -> Result<Id> {
                 seat(conn, n, found.core, label, *role, cut)?;
             }
         }
-        Some(Kind::WriterRemoved) if state == State::Counts => remove(conn, found.core)?,
+        Some(Kind::WriterRemoved) if state == State::Counts => {
+            end_seat(conn, found.core, n, header)?;
+        }
         _ => take_effect(conn, n)?,
     }
     Ok(*id)
@@ -384,9 +397,9 @@ pub(super) fn judged(conn: &Connection, n: i64) -> Result<Found> {
     let prev = if genesis {
         None
     } else {
-        link(conn, &header.prev)?
+        link(conn, core, &header.prev)?
     };
-    let parents = header.parents.iter().map(|parent| link(conn, parent));
+    let parents = header.parents.iter().map(|parent| link(conn, core, parent));
     let parents = parents.collect::<Result<Vec<_>>>()?;
     let seat = |rank: &Id| {
         let prev = prev.as_ref();
@@ -419,7 +432,8 @@ pub(super) fn judged(conn: &Connection, n: i64) -> Result<Found> {
     })
 }
 
-fn link(conn: &Connection, id: &Id) -> Result<Option<Link>> {
+/// The entry with this id, when core `core` has it here.
+fn link(conn: &Connection, core: i64, id: &Id) -> Result<Option<Link>> {
     type Row = (
         i64,
         Vec<u8>,
@@ -437,9 +451,9 @@ fn link(conn: &Connection, id: &Id) -> Result<Option<Link>> {
                FROM record_entries e
                LEFT JOIN record_entries made ON made.n = e.seat
                LEFT JOIN record_seats s ON s.n = e.seat
-              WHERE e.id = ?1",
+              WHERE e.id = ?1 AND e.core = ?2",
         )?
-        .query_row([id.0], |r| {
+        .query_row(params![id.0, core], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -561,6 +575,14 @@ impl Chains for Stored<'_> {
         Ok(Id(made))
     }
 
+    fn last(&mut self, removal: &Id) -> Result<Vec<Id>> {
+        let header: Vec<u8> = self
+            .0
+            .prepare_cached("SELECT header FROM record_entries WHERE id = ?1")?
+            .query_row([removal.0], |r| r.get(0))?;
+        Ok(Header::from_bytes(&header)?.parents)
+    }
+
     fn leads(&mut self, last: &Id, id: &Id) -> Result<bool> {
         let seat = self.seat(last)?;
         let mut at = *last;
@@ -598,7 +620,7 @@ pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
     let mut chains = Stored(conn);
     let list = removals.iter().map(|(removal, _)| removal.clone());
     let cuts = cuts(&genesis, list.collect(), &mut chains)?;
-    let ended: HashMap<&Id, &[Id]> = cuts.seats().collect();
+    let ended: HashMap<&Id, &BTreeSet<Id>> = cuts.seats().collect();
 
     let seats: Vec<(i64, [u8; 32], bool)> = conn
         .prepare(
@@ -615,8 +637,8 @@ pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
         let last = ended.get(&id).copied();
         let cut = last.is_some() || !made;
         if was_cut || cut {
-            let last = if made { last.unwrap_or_default() } else { &[] };
-            let last = last.iter().map(|id| number(conn, id));
+            let last = last.filter(|_| made).into_iter().flatten();
+            let last = last.map(|id| number(conn, id));
             ends.push(End {
                 n,
                 was_cut,
@@ -634,8 +656,85 @@ pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
     Ok((ends, floor))
 }
 
-/// Applies the removals of a core again, now that there is another one, and
-/// lets every entry whose state that changes take effect.
+/// Applies removal `n`, which counts: its own seat has not ended, so none that
+/// is here can undo it.
+///
+/// Whoever makes a file can fill it with removals. So one that keeps nothing the
+/// seat had lost costs no more than what it names, and a writer's seat, which
+/// lets nobody in and removes nobody, is ended without a look at any other. The
+/// removal of an owner can change what other removals do, and takes all of them.
+fn end_seat(conn: &Connection, core: i64, n: i64, header: &Header) -> Result<()> {
+    let Some(Payload::WriterRemoved(Removed { seat, epoch })) = words(conn, n, header)? else {
+        return Ok(());
+    };
+    // What is sealed after a removal is sealed with a key its member never had.
+    conn.execute(
+        "UPDATE cores SET epoch_floor = MAX(epoch_floor, ?2) WHERE n = ?1",
+        params![core, epoch],
+    )?;
+    let (seat, is_owner, is_cut, is_made): (i64, bool, bool, bool) = conn
+        .prepare_cached(
+            "SELECT s.n, s.owner, s.cut, e.state = 0
+               FROM record_seats s JOIN record_entries e ON e.n = s.n
+              WHERE e.id = ?1 AND e.core = ?2",
+        )?
+        .query_row(params![seat.0, core], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    // With the entry that made it all of a seat has ended, whatever is named.
+    if !is_made {
+        return Ok(());
+    }
+    let last = header.parents.iter().map(|id| number(conn, id));
+    let last: Vec<i64> = last.filter_map(Result::transpose).collect::<Result<_>>()?;
+    let last = serde_json::to_string(&last)?;
+    let given = params![seat, last];
+    // Of a seat that had ended, an entry that counts was kept with all before it.
+    // Each cross join keeps SQLite from starting with every entry there is.
+    let lost = "WITH RECURSIVE lost (n) AS (
+             SELECT e.n FROM json_each(?2) last CROSS JOIN record_entries e ON e.n = last.value
+              WHERE e.seat = ?1 AND e.state != 0
+             UNION
+             SELECT p.n FROM lost CROSS JOIN record_entries e ON e.n = lost.n
+               CROSS JOIN record_entries p ON p.id = substr(e.header, 83, 32)
+              WHERE p.seat = ?1 AND p.state != 0
+         )";
+    if is_cut {
+        let any = format!(
+            "{lost} SELECT 1 FROM lost CROSS JOIN record_entries e ON e.n = lost.n
+                     WHERE e.state = 3"
+        );
+        if !conn.prepare_cached(&any)?.exists(given)? {
+            return Ok(());
+        }
+    }
+    if is_owner {
+        return remove(conn, core);
+    }
+    let sql = if is_cut {
+        format!(
+            "{lost} UPDATE record_entries SET state = 0
+                     WHERE state = 3 AND n IN (SELECT n FROM lost) RETURNING n"
+        )
+    } else {
+        conn.execute("UPDATE record_seats SET cut = 1 WHERE n = ?1", [seat])?;
+        format!(
+            "{KEPT} UPDATE record_entries SET state = 3
+                     WHERE seat = ?1 AND state = 0 AND n NOT IN (SELECT n FROM kept) RETURNING n"
+        )
+    };
+    let changed: Vec<i64> = conn
+        .prepare_cached(&sql)?
+        .query_map(given, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for n in changed {
+        take_effect(conn, n)?;
+    }
+    Ok(())
+}
+
+/// Applies the removals of a core again, all of them, and lets every entry whose
+/// state that changes take effect.
 fn remove(conn: &Connection, core: i64) -> Result<()> {
     let (ends, floor) = ends(conn, core)?;
     let mut changed: Vec<i64> = Vec::new();
@@ -644,9 +743,8 @@ fn remove(conn: &Connection, core: i64) -> Result<()> {
             "UPDATE record_seats SET cut = ?2 WHERE n = ?1",
             params![end.n, end.cut],
         )?;
-        changed.extend(mark(conn, core, end)?);
+        changed.extend(mark(conn, end)?);
     }
-    // What is sealed after a removal is sealed with a key its member never had.
     conn.execute(
         "UPDATE cores SET epoch_floor = MAX(epoch_floor, ?2) WHERE n = ?1",
         params![core, floor],
@@ -657,7 +755,8 @@ fn remove(conn: &Connection, core: i64) -> Result<()> {
     Ok(())
 }
 
-/// The removals of a core that rules 1 to 7 let through, each with its epoch.
+/// The removals of a core that rules 1 to 7 let through, each with its epoch,
+/// and without what it names: [`Chains::last`] reads that when it is applied.
 fn removals(conn: &Connection, core: i64) -> Result<Vec<(Removal, u32)>> {
     type Row = ([u8; 32], Vec<u8>, Vec<u8>, u32, [u8; 32]);
     let mut stmt = conn.prepare(
@@ -680,46 +779,45 @@ fn removals(conn: &Connection, core: i64) -> Result<Vec<(Removal, u32)>> {
             place: place(header.height, id),
             rank: place(height, made),
             seat,
-            last: header.parents,
         };
         removals.push((removal, epoch));
     }
     Ok(removals)
 }
 
-/// The entries a seat keeps, for a query about the one with the number `?2`
-/// whose last ones are `?4`: those, and what is reached from one by following
+/// The entries a seat keeps, for a query about the one with the number `?1`
+/// whose last ones are `?2`: those, and what is reached from one by following
 /// `prev`.
 const KEPT: &str = "WITH RECURSIVE kept (n) AS (
-         SELECT e.n FROM record_entries e JOIN json_each(?4) last ON e.n = last.value
-          WHERE e.seat = ?2
+         SELECT e.n FROM json_each(?2) last CROSS JOIN record_entries e ON e.n = last.value
+          WHERE e.seat = ?1
          UNION
-         SELECT p.n FROM kept JOIN record_entries e ON e.n = kept.n
-           JOIN record_entries p ON p.id = substr(e.header, 83, 32)
-          WHERE p.seat = ?2
+         SELECT p.n FROM kept CROSS JOIN record_entries e ON e.n = kept.n
+           CROSS JOIN record_entries p ON p.id = substr(e.header, 83, 32)
+          WHERE p.seat = ?1
      )";
 
 /// The entries of the seat whose state says the opposite of what it should. When
 /// the seat is cut those count that it keeps, and otherwise all do.
-const WRONG: &str = "core = ?1 AND seat = ?2
+const WRONG: &str = "seat = ?1
      AND state = CASE WHEN ?3 = 0 OR n IN (SELECT n FROM kept) THEN 3 ELSE 0 END";
 
 /// Sets which entries of a seat count. Returns those whose state changed.
-fn mark(conn: &Connection, core: i64, end: &End) -> Result<Vec<i64>> {
+fn mark(conn: &Connection, end: &End) -> Result<Vec<i64>> {
     let sql =
         format!("{KEPT} UPDATE record_entries SET state = 3 - state WHERE {WRONG} RETURNING n");
-    of_seat(conn, &sql, core, end)
+    of_seat(conn, &sql, end)
 }
 
 /// The entries of a seat that count and should not, or do not and should.
-pub(super) fn wrong(conn: &Connection, core: i64, end: &End) -> Result<Vec<i64>> {
+pub(super) fn wrong(conn: &Connection, end: &End) -> Result<Vec<i64>> {
     let sql = format!("{KEPT} SELECT n FROM record_entries WHERE {WRONG}");
-    of_seat(conn, &sql, core, end)
+    of_seat(conn, &sql, end)
 }
 
-fn of_seat(conn: &Connection, sql: &str, core: i64, end: &End) -> Result<Vec<i64>> {
+fn of_seat(conn: &Connection, sql: &str, end: &End) -> Result<Vec<i64>> {
     let last = serde_json::to_string(&end.last)?;
-    let mut stmt = conn.prepare(sql)?;
-    let found = stmt.query_map(params![core, end.n, end.cut, last], |r| r.get(0))?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let found = stmt.query_map(params![end.n, last, end.cut], |r| r.get(0))?;
     Ok(found.collect::<rusqlite::Result<_>>()?)
 }

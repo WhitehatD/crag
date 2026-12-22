@@ -246,6 +246,36 @@
    "line": 3,
    "why": "the signature does not verify",
    "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n{\"b\":\"wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAQAAAAEABkaIDIgAAHBApIvu_-fgzzgRi2hxxcNk13iIuxTk6Ml12ognl8vD_hNI5xe5T5EHIZqJFTVimasMHE3l7gi9dXUbsbOgEOEAAA\",\"p\":{\"story\":\"s\",\"type\":\"t\"},\"s\":\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABg5p51wPWPsHAiHDHz-SRA4lkYWPJfpyuPuMYMtnzPCw\"}\n"
+  },
+  {
+   "case": "a note at height 0",
+   "line": 2,
+   "why": "its height is not one its kind has",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4E5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUAAAAAQAAAAAABkaIDJdCQHBApIvu_-fgzzgRi2hxxcNk13iIuxTk6Ml12ognl8vD6TEOdlVbZIZHtNjM2Zibju7pYBPsygGOH77AEId0dv0AAA\",\"p\":{\"story\":\"3\",\"type\":\"t\"},\"s\":\"mpVQF1SRQu4aiel1ZPU8HZk3SiK4VoB8ujrMXLGUyBGDNW1U_9EjkxLLpiL4hreYEkAT1n0S2gFyKJSSmWozCg\"}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a genesis entry at height 1",
+   "line": 2,
+   "why": "its height is not one its kind has",
+   "file": "{\"core\":\"67aaac385883642b676b406835eabdd9b7a2f49e8b4d3224700125814d5f6299\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAEABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"M0ILgMDdgnOdxfs2prupTGsv2JtjMOX3ak8HxH8TneiX_oP2sXpWLsWZP0kNu1B08ayllA4eEStlDVtxoNQDBQ\"}\n"
+  },
+  {
+   "case": "a genesis entry that names a core",
+   "line": 2,
+   "why": "an entry of another core",
+   "file": "{\"core\":\"ec2fed9d517a5594135aadca97e2b56e1831a2ff7608af9fcdd3c8f769db07b3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"vInpfHScgMYGkveSqaZvzfvGP2t69wMBI6o0F5JXEUcnjLmDeECncHT4qseL9tRevpvVkhowW1ktbBovTquQCQ\"}\n"
+  },
+  {
+   "case": "a file without the first entry of its core",
+   "line": 2,
+   "why": "the first entry of the core is missing",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAQAAAAEABkaIDJdCQHBApIvu_-fgzzgRi2hxxcNk13iIuxTk6Ml12ognl8vDWucd8n-3oLvhqd3yT0BuHeyMfgoNWARWggXEnrhjIloAAA\",\"p\":{\"story\":\"s\",\"type\":\"t\"},\"s\":\"sl5yJcAXiDemmM5XYL9kzPhxk8eu9erPJ1ZaAIzjBVe_V2OW1xLi-FIF4b6JYSBhMVI55u_Be2EmvF4DicphCw\"}\n"
+  },
+  {
+   "case": "a file with nothing but the id of its core",
+   "line": 2,
+   "why": "the first entry of the core is missing",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n"
   }
  ]
 }

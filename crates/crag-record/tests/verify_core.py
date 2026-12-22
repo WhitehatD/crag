@@ -80,6 +80,7 @@ def read(line, core):
     try: Ed25519PublicKey.from_public_bytes(e["writer"]).verify(signature, message("signature", e["id"]))
     except Exception: raise ValueError("the signature does not verify")
     need(e["id"] == core and not any(e["core"]) if e["kind"] == "genesis" else e["core"] == core, "an entry of another core")
+    need((e["kind"] == "genesis") == (e["height"] == 0), "its height is not one its kind has")
     need("p" in v or e["kind"] in MAY_LOSE_WORDS, "its words are missing")
     if "p" in v:
         words = canonical(v["p"]).encode()
@@ -158,10 +159,13 @@ def verify(path):
     for number, line in enumerate(lines, 2):
         try:
             e = read(line, core)
+            need(seen or e["id"] == core, "the first entry of the core is missing")
             need(last < e["place"], "the lines are not in order")
         except Exception as why: sys.exit(f"line {number}: {why}. Nothing was read.")
         last = e["place"]; seen[e["id"]] = e
         for i in {e["prev"], *e["parents"]} if e["kind"] != "genesis" else (): above.setdefault(i, []).append(e)
+
+    if not seen: sys.exit("line 2: the first entry of the core is missing. Nothing was read.")
 
     # Judge each entry once everything it links to is judged. What is never reached waits.
     left = {e["id"]: len({e["prev"], *e["parents"]}) if e["kind"] != "genesis" else 0 for e in seen.values()}
@@ -211,9 +215,17 @@ def verify(path):
     def replaced(note): return any(note not in leading_to(i) for i in leading_to(note))
     live = {i: ((e["says"].get("project") or ""), e["says"].get("subject")) for i, e in notes.items() if e["says"] and not replaced(i)}
 
+    # A key that signed two entries with one number was copied, restored or stolen (6.4).
+    numbers, forks = set(), {}
+    for e in seen.values():
+        key, seq = e["writer"], e["seq"]
+        if (key, seq) in numbers: forks[key] = min(seq, forks.get(key, seq))
+        numbers.add((key, seq))
+
     print(f"{len(seen)} entries verify. Not counted: {len(seen) - len(counted)}. Deleted: {len(deleted)}.")
     for e in seen.values():
         if not counts(e): print(f"  {e['id'].hex()[:8]} ({e['kind']}) does not count: {e['why'] or 'its writer had been removed'}")
+    for key, seq in sorted(forks.items()): print(f"  {key.hex()[:8]} signed two entries numbered {seq}")
     for subject in sorted({s for s in live.values() if s[1] is not None}):
         same = [i for i in live if live[i] == subject]
         heads = [i.hex()[:8] for i in same if not stands_over([x for x in same if x != i], i, seen)]

@@ -185,6 +185,14 @@ fn record(conn: &Connection) -> Result<()> {
         before("harness"),
         before("session_id"),
     ))?;
+    // The sessions of the others may be in this machine's transcripts, which are
+    // asked before anything is signed. A ledger without such notes has nothing
+    // to wait for.
+    conn.execute(
+        "INSERT OR IGNORE INTO jobs_done (name, done_at)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM note_origin WHERE session_id IS NULL)",
+        [crate::origin::SETTLED, &super::stamp::utcnow_iso()],
+    )?;
     Ok(())
 }
 
@@ -232,6 +240,15 @@ CREATE TABLE note_origin (
 CREATE INDEX idx_note_origin_unsigned ON note_origin (note_id) WHERE entry IS NULL;
 CREATE INDEX idx_note_origin_owed ON note_origin (note_id) WHERE deletion_owed IS NOT NULL;
 
+-- The entries notes left behind in a core this ledger could not write to when
+-- they were moved out of it. The words are in them as well, and are erased with
+-- the note's. `deletion_owed` is 1 once they were, until a deletion says so.
+CREATE TABLE note_left (
+    entry         INTEGER PRIMARY KEY,
+    note_id       INTEGER NOT NULL,
+    deletion_owed INTEGER
+);
+
 -- The record. `payload` is NULL once the words are gone. For a note it is
 -- the payload without the keys `insights` holds. `writer` is
 -- record_writers.w, `seat` the n of the entry that made its seat, and `about`,
@@ -261,6 +278,8 @@ CREATE TABLE record_entries (
 CREATE INDEX record_entries_chain ON record_entries (writer, seq);
 CREATE INDEX record_entries_order ON record_entries (core, height);
 CREATE INDEX record_entries_about ON record_entries (about) WHERE about IS NOT NULL;
+-- What was written from a seat, for a removal of it.
+CREATE INDEX record_entries_seat ON record_entries (seat);
 CREATE INDEX record_entries_wordless ON record_entries (core) WHERE on_server = 2;
 -- Who a key says it is, asked before each write. Without it that would read
 -- back through every note the key has signed since.
@@ -1802,6 +1821,7 @@ mod tests {
                 "line_reasons",
                 "note_edits",
                 "note_files",
+                "note_left",
                 "note_origin",
                 "note_refs",
                 "note_sentences",

@@ -53,6 +53,18 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `text` from somebody else, as it can be shown in a terminal: on one line, not
+/// too long, and without what a terminal acts on or what turns the direction of
+/// the text around it. Whoever writes a core gives the names in it.
+pub fn printable(text: &str) -> String {
+    let turns = |c: char| {
+        matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                  | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let shown = |c: &char| c.is_whitespace() || !(c.is_control() || turns(*c));
+    clip(&text.chars().filter(shown).collect::<String>(), 300)
+}
+
 /// At most `n` characters of `text`, on one line, with `...` when cut.
 pub fn clip(text: &str, n: usize) -> String {
     let flat = one_line(text);
@@ -66,6 +78,14 @@ pub fn clip(text: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_somebody_else_wrote_is_one_plain_line() {
+        assert_eq!(printable("a\u{1b}[2Jb\r\nc\u{7}"), "a[2Jb c");
+        assert_eq!(printable("a\u{202e}b\u{2028}c\u{200b}"), "ab c");
+        assert_eq!(printable("Zoë 🦀"), "Zoë 🦀");
+        assert_eq!(printable(&"x".repeat(1000)).len(), 300);
+    }
 
     #[test]
     fn a_count_is_read_at_a_glance() {

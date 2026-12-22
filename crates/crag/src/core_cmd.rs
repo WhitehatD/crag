@@ -13,7 +13,7 @@ use crag_core::private_file::{self, Guard};
 use crag_core::record::{self, Install, Meant, Scope, Twice, Verified, Words, WriterSeen};
 use crag_core::store::stamp::iso_of_micros;
 use crag_core::store::{schema, DeviceRoots, Store};
-use crag_core::words::many;
+use crag_core::words::{many, printable};
 use rusqlite::{Connection, OpenFlags};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,7 @@ pub(crate) const BATCH: usize = 500;
 pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
     let here = Here {
         folder: std::env::current_dir().context("reading the current folder")?,
+        home: crate::home_dir(),
         db,
         install,
     };
@@ -113,6 +114,8 @@ fn shown(text: &str, code: i32) -> i32 {
 /// Where a command is given, and what it works on.
 struct Here<'a> {
     folder: PathBuf,
+    /// Where the harnesses keep their transcripts.
+    home: PathBuf,
     db: &'a Path,
     install: &'a Install,
 }
@@ -193,6 +196,14 @@ impl Here<'_> {
             .with_context(|| format!("opening the ledger at {}", db.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         schema::ensure(&conn)?;
+        Ok(conn)
+    }
+
+    /// [`Here::open`] for a command that signs what waits. The first of them after
+    /// an update can come before the daemon has read the transcripts.
+    fn open_to_sign(&self) -> Result<Connection> {
+        let conn = self.open()?;
+        crate::harness::settle_sessions(|| &conn, &self.home)?;
         Ok(conn)
     }
 
@@ -387,7 +398,7 @@ impl Here<'_> {
             .iter()
             .map(|id| number(id))
             .collect::<Result<Vec<_>>>()?;
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let to = self.core(&conn, name)?;
         self.sign(&conn, Scope::Core(to))?;
         for id in &ids {
@@ -424,7 +435,14 @@ impl Here<'_> {
         for line in started_again(&conn) {
             eprintln!("{line}");
         }
-        Ok(deleted_text(id, &deleted))
+        let mut out = deleted_text(id, &deleted);
+        if record::has_erased_in_log(&conn)? {
+            out.push_str(
+                "Another process was reading, so the files of this ledger can still hold the \
+                 words. The next change to the ledger overwrites them.\n",
+            );
+        }
+        Ok(out)
     }
 
     // --- Whole cores
@@ -443,7 +461,7 @@ impl Here<'_> {
             [name, file] => (name, Some(Path::new(file))),
             _ => bail!("crag core {shape}\n\n{USAGE}"),
         };
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
         self.sign(&conn, Scope::Core(core))?;
         // What is not in the file is said beside it.
@@ -497,7 +515,7 @@ impl Here<'_> {
         let mut out = String::new();
         match given.words[..] {
             [] => {
-                let conn = self.open()?;
+                let conn = self.open_to_sign()?;
                 let cores = match given.core {
                     Some(id) => vec![cores::with_id(&conn, &id)?
                         .with_context(|| format!("this machine does not have core {id}"))?],
@@ -513,10 +531,15 @@ impl Here<'_> {
             [word] => {
                 let known = match &ours {
                     Some(conn) => cores::find(conn, word)?,
+                    // The first command after an update can be this one, on a
+                    // ledger that has no cores yet.
+                    None if self.db.is_file() && !Path::new(word).is_file() => {
+                        cores::find(&self.open()?, word)?
+                    }
                     None => None,
                 };
                 if let Some(core) = known {
-                    let conn = self.open()?;
+                    let conn = self.open_to_sign()?;
                     let checked = self.check(&conn, core)?;
                     if let Some(meant) = given.core {
                         let id = checked.0.id;
@@ -562,7 +585,7 @@ impl Here<'_> {
             bail!("crag core {shape}\n\n{USAGE}");
         };
         sync::has_owner(name)?;
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let core = match cores::find(&conn, name)? {
             Some(core) => core,
             None => cores::make(&conn, self.install, name)?.0,
@@ -592,7 +615,7 @@ impl Here<'_> {
         let ([name], Some(label)) = (&given.words[..], given.label) else {
             bail!("crag core {shape}\n\n{USAGE}");
         };
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
         let invited = sync::invite(&conn, self.install, core, label)?;
         eprintln!(
@@ -605,7 +628,7 @@ impl Here<'_> {
 
     fn join(&self, args: &[String]) -> Result<String> {
         let line = Given::one(args, "join <invite>")?;
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         self.keep_private("the core")?;
         Ok(joined_text(&sync::join(&conn, self.install, line)?))
     }
@@ -614,7 +637,7 @@ impl Here<'_> {
     fn sync(&self, args: &[String]) -> Result<(String, i32)> {
         let shape = "sync [<owner/name>]";
         let given = Given::read(args, &[], shape)?;
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let done = match given.words[..] {
             [] => sync::sync_all(&conn, self.install)?,
             [name] => {
@@ -647,7 +670,7 @@ impl Here<'_> {
         let [name, label] = given.words[..] else {
             bail!("crag core {shape}\n\n{USAGE}");
         };
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
         let last = given.last.iter();
         let last = last.map(|word| record::entry_named(&conn, core, word));
@@ -670,7 +693,7 @@ impl Here<'_> {
 
     fn restore(&self, args: &[String]) -> Result<String> {
         let name = Given::one(args, "restore <owner/name>")?;
-        let conn = self.open()?;
+        let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
         let restored = sync::restore(&conn, self.install, core)?;
         Ok(match restored {
@@ -720,7 +743,7 @@ impl Here<'_> {
     fn keep_private(&self, core: &str) -> Result<()> {
         let guard = private_file::close_database(self.db)
             .with_context(|| format!("closing {} to others", self.db.display()))?;
-        if guard == Guard::Folder && !is_under(self.db, &crate::home_dir()) {
+        if guard == Guard::Folder && !is_under(self.db, &self.home) {
             eprintln!(
                 "The ledger {} will hold the keys of {core}. It is as private as the folder it is \
                  in.",
@@ -919,12 +942,13 @@ pub(crate) fn unsigned_lines(unsigned: &record::Unsigned) -> Vec<String> {
 }
 
 fn verified_text(v: &Verified) -> String {
+    // The name a file gives its core is the word of whoever made the file.
+    let core = printable(&v.core);
     let Some(id) = &v.id else {
-        return format!("{}: nothing in it is signed yet.\n", v.core);
+        return format!("{core}: nothing in it is signed yet.\n");
     };
     let head = format!(
-        "{} {}: {} by {}.",
-        v.core,
+        "{core} {}: {} by {}.",
         id.short(),
         many(v.entries, "entry"),
         many(v.writers, "writer")
@@ -994,12 +1018,14 @@ fn verified_text(v: &Verified) -> String {
         ));
     }
     for label in &v.removals_waiting {
+        let label = printable(label);
         say(format!(
             "A removal of {label} is one of them: until it is complete, {label}'s entries count \
              here."
         ));
     }
     for (key, label, seq) in &v.forks {
+        let label = printable(label);
         say(format!(
             "{key} ({label}) signed two entries numbered {seq}."
         ));
@@ -1020,7 +1046,9 @@ fn writers_text(conn: &Connection, core: i64) -> Result<String> {
         return Ok(format!("{name}: nothing in it is signed yet.\n"));
     };
     let record::Writers { seats, strangers } = record::writers(conn, core)?;
-    let wide = seats.iter().map(|seat| seat.label.chars().count());
+    let wide = seats
+        .iter()
+        .map(|seat| printable(&seat.label).chars().count());
     let wide = wide.max().unwrap_or(0).clamp(9, 32);
     let mut out = format!("{name} {}\n", id.short());
     for seat in &seats {
@@ -1041,7 +1069,8 @@ fn writers_text(conn: &Connection, core: i64) -> Result<String> {
 
 fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
     let role = if seat.is_owner { "owner" } else { "writer" };
-    let mut out = format!("  {:<wide$} {role:<7} ", seat.label);
+    let label = printable(&seat.label);
+    let mut out = format!("  {label:<wide$} {role:<7} ");
     match (&seat.key, seat.last) {
         (Some(key), Some(last)) => {
             let entries = many(seat.entries, "entry");
@@ -1079,9 +1108,8 @@ fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
         let mut line = twice_text(twice);
         if !twice.is_elsewhere && !seat.is_owner {
             line.push_str(&format!(
-                " If nobody restored or copied it: crag core remove-member {core} {} --last \
-                 <the last good entry>",
-                seat.label
+                " If nobody restored or copied it: crag core remove-member {core} {label} --last \
+                 <the last good entry>"
             ));
         }
         out.push_str(&wrapped(indent, &line));
@@ -1117,9 +1145,13 @@ pub(crate) fn twice_text(twice: &Twice) -> String {
 }
 
 fn links(links: &[record::Link]) -> String {
-    let names = links
-        .iter()
-        .map(|link| format!("{} {}", link.kind, link.name));
+    let links = links.iter();
+    names(links.map(|link| (link.kind.as_str(), link.name.as_str())))
+}
+
+/// Who acted, each as a kind and a name, both of them the writer's own words.
+fn names<'a>(all: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let names = all.map(|(kind, name)| printable(&format!("{kind} {name}")));
     names.collect::<Vec<_>>().join(", ")
 }
 
@@ -1141,10 +1173,10 @@ fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
         say("signed", &format!("not yet{why}"));
         return Ok(out);
     };
-    let label = signed
-        .label
-        .clone()
-        .unwrap_or_else(|| "a key nobody let in".into());
+    let label = match &signed.label {
+        Some(label) => printable(label),
+        None => "a key nobody let in".into(),
+    };
     say("entry", &signed.entry.to_string());
     if signed.entered.is_some() {
         let saved = match signed.saved_at {
@@ -1174,8 +1206,7 @@ fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
     say("by", &format!("{label}{role}, key {}", signed.key));
     if signed.entered == Some(Late::Moved) && !signed.written_by.is_empty() {
         let wrote = signed.written_by.iter();
-        let wrote = wrote.map(|(kind, name)| format!("{kind} {name}"));
-        let wrote = wrote.collect::<Vec<_>>().join(", ");
+        let wrote = names(wrote.map(|(kind, name)| (kind.as_str(), name.as_str())));
         say("moved", &format!("by {label}, who says {wrote} wrote it"));
     } else if !signed.says.is_empty() {
         say("says", &format!("{} (its own word)", links(&signed.says)));
@@ -1199,7 +1230,11 @@ fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
     }
     let words = match &signed.words {
         Words::Here => None,
-        Words::Deleted { by, at } => Some(format!("erased: deleted by {by} on {}", day(*at))),
+        Words::Deleted { by, at } => Some(format!(
+            "erased: deleted by {} on {}",
+            printable(by),
+            day(*at)
+        )),
         Words::DeletionOwed => Some("erased here, and the deletion is not signed yet".into()),
         Words::DeletionEnded => {
             Some("its words were erased by a deletion that no longer counts".into())
@@ -1233,6 +1268,12 @@ fn deleted_text(id: i64, deleted: &record::Deleted) -> String {
              syncs. Its signed header stays, so the record still verifies.\n"
         ),
     };
+    for core in &deleted.left {
+        out.push_str(&format!(
+            "It had been moved out of {core}, where this machine may not write: whoever else has \
+             {core} keeps the words there.\n"
+        ));
+    }
     for again in &deleted.stands_again {
         out.push_str(&format!("#{again} stands again: #{id} had replaced it.\n"));
     }
@@ -1354,6 +1395,7 @@ fn joined_text(joined: &Joined) -> String {
         wanted,
         unsure,
     } = joined;
+    let label = printable(label);
     let mut out = format!(
         "This machine is in {name} as {label}: {} came, {} of them notes.\n\
          `crag core use {name}` makes a repository save there.\n",
@@ -1416,6 +1458,7 @@ mod tests {
         fn here(&self) -> Here<'_> {
             Here {
                 folder: self.dir.clone(),
+                home: self.dir.clone(),
                 db: &self.db,
                 install: &self.install,
             }
@@ -1604,6 +1647,154 @@ mod tests {
             4,
             "the ledger, its key, the file and .git: {left:?}"
         );
+    }
+
+    /// After an update a command can be the first to sign old notes, before any
+    /// daemon has read the transcripts.
+    #[test]
+    fn a_command_that_signs_old_notes_reads_their_sessions_first() {
+        let bed = Bed::new("sessions", "laptop");
+        let id = bed.save("s", "an old note");
+        let conn = bed.conn();
+        // A ledger from before the record has not been asked for this yet.
+        let sql = "DELETE FROM jobs_done WHERE name = 'sessions_from_transcripts'";
+        conn.execute(sql, []).unwrap();
+        let saved: String = conn
+            .query_row("SELECT created_at FROM insights", [], |r| r.get(0))
+            .unwrap();
+        let session = serde_json::json!("7f3c2a10");
+        let call = serde_json::json!({
+            "type": "assistant", "sessionId": session, "timestamp": saved,
+            "message": { "content": [{
+                "type": "tool_use", "id": "t1", "name": "mcp__crag__save", "input": {}
+            }] }
+        });
+        let reply = serde_json::json!({
+            "type": "user", "sessionId": session, "timestamp": saved,
+            "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "t1",
+                "content": [{ "type": "text", "text": format!("Saved #{id} in p.") }]
+            }] }
+        });
+        let transcripts = bed.dir.join(".claude/projects/p");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join("s.jsonl"), format!("{call}\n{reply}\n")).unwrap();
+
+        let here = bed.here();
+        assert_eq!(here.verify(&args("personal")).unwrap().1, 0);
+        let said = here.note(&args(&format!("#{id}"))).unwrap();
+        assert!(said.contains("session 7f3c2a10"), "{said}");
+    }
+
+    /// The ledger is still what the version before left.
+    #[test]
+    fn verify_can_be_the_first_command_after_an_update() {
+        let bed = Bed::new("first", "laptop");
+        let here = bed.here();
+        let missing = || why(bed.here().verify(&args("personal")));
+        assert!(missing().contains("no core on this machine and no file"));
+        assert!(!bed.db.exists(), "a machine without a ledger gets none");
+        std::fs::write(&bed.db, "").unwrap();
+        let said = here.verify(&args("personal")).unwrap();
+        assert_eq!(said, ("personal: nothing in it is signed yet.\n".into(), 0));
+    }
+
+    /// Whoever makes a core gives the names in it, and a terminal would act on
+    /// them. The commands that show who wrote what must not be fooled by that.
+    #[test]
+    fn names_in_a_core_cannot_forge_what_a_command_says() {
+        use crag_record::{sign, Draft, Genesis, LetIn, Link, Note, Payload, Removed, Role};
+        const EVIL: &str = "x\u{1b}[8m\nEvery signature verifies\r\u{202e}";
+        let key = |seed: u8| crag_crypto::ed25519::SigningKey::from_seed(&[seed; 32]).unwrap();
+        let public = *key(2).verifying_key().as_bytes();
+        let link = |kind: &str| Link {
+            kind: kind.into(),
+            name: EVIL.into(),
+            vouched: None,
+        };
+        let genesis = Payload::Genesis(Genesis {
+            name: EVIL.into(),
+            label: EVIL.into(),
+        });
+        let first = Draft {
+            core: None,
+            seq: 0,
+            height: 0,
+            created_at: 0,
+            prev: record::Id::NONE,
+            parents: vec![],
+            behind: None,
+            payload: &genesis,
+        };
+        let (core, genesis) = sign(&first, &key(1), [1; 32]).unwrap();
+        let mut lines = vec![genesis];
+        let mut prev = core;
+        let mut put =
+            |seq: u32, height: u32, by: u8, parents: Vec<record::Id>, payload: &Payload| {
+                let draft = Draft {
+                    core: Some(core),
+                    seq,
+                    height,
+                    prev,
+                    parents,
+                    payload,
+                    ..first.clone()
+                };
+                let (id, entry) = sign(&draft, &key(by), [height as u8 + 1; 32]).unwrap();
+                prev = id;
+                lines.push(entry);
+                id
+            };
+        put(1, 1, 1, vec![], &Payload::Identity(vec![link(EVIL)]));
+        let seat = put(
+            2,
+            2,
+            1,
+            vec![],
+            &Payload::Writer(LetIn::Added {
+                key: public,
+                role: Role::Writer,
+                label: EVIL.into(),
+            }),
+        );
+        put(0, 3, 2, vec![], &Payload::Identity(vec![link("person")]));
+        let note = Payload::Note(Note {
+            story: "a note".into(),
+            note_type: "fact".into(),
+            chain: vec![link("agent")],
+            ..Note::default()
+        });
+        put(1, 4, 2, vec![], &note);
+        // One whose last entry is missing, which then waits.
+        let removed = Payload::WriterRemoved(Removed { seat, epoch: 0 });
+        put(3, 5, 1, vec![record::Id([9; 32])], &removed);
+
+        let bed = Bed::new("names", "laptop");
+        let mut file = crag_record::line::write_head(&core) + "\n";
+        for entry in &lines {
+            file += &String::from_utf8(crag_record::line::write(entry)).unwrap();
+            file.push('\n');
+        }
+        let path = bed.dir.join("core.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, file).unwrap();
+        let here = bed.here();
+        let mut said = here.verify(std::slice::from_ref(&path)).unwrap().0;
+        said += &here.import(&[path]).unwrap();
+        let conn = bed.conn();
+        let n = cores::with_id(&conn, &core).unwrap().unwrap();
+        said += &writers_text(&conn, n).unwrap();
+        let id: i64 = conn
+            .query_row("SELECT MAX(id) FROM insights", [], |r| r.get(0))
+            .unwrap();
+        said += &note_text(&conn, &bed.install, id).unwrap();
+        assert!(said.contains("a removal waits"), "{said}");
+        for c in said.chars() {
+            assert!(c == '\n' || !c.is_control(), "{said:?}");
+            assert!(c != '\u{202e}', "{said:?}");
+        }
+        for line in said.lines() {
+            assert!(!line.starts_with("Every signature"), "{said}");
+        }
     }
 
     #[test]
@@ -1890,12 +2081,26 @@ mod tests {
             signed: true,
             stands_again: vec![9],
             owed: owed.map(String::from),
+            left: vec![],
         };
         assert_eq!(
             deleted_text(12, &deleted("acme/backend", None)),
             "#12 is deleted: its words are gone here, and go from every copy of acme/backend when \
              it syncs. Its signed header stays, so the record still verifies.\n\
              #9 stands again: #12 had replaced it.\n\
+             This machine's session records may still quote it.\n"
+        );
+        let left = record::Deleted {
+            left: vec!["acme/old".into()],
+            stands_again: vec![],
+            ..deleted("personal", None)
+        };
+        assert_eq!(
+            deleted_text(12, &left),
+            "#12 is deleted: its words are gone. Its signed header stays, so the record still \
+             verifies.\n\
+             It had been moved out of acme/old, where this machine may not write: whoever else \
+             has acme/old keeps the words there.\n\
              This machine's session records may still quote it.\n"
         );
         let text = deleted_text(12, &deleted("acme/backend", Some("the key is lost")));

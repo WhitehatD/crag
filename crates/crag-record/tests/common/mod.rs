@@ -1,7 +1,7 @@
 //! What the test files share: the exports, and a reader of whole files.
 
 use crag_crypto::encoding::unhex;
-use crag_record::{line, Entry, Error, Place};
+use crag_record::{line, Entry, Error, Kind, Place};
 use serde_json::Value;
 
 pub const SAMPLE: &[u8] = include_bytes!("../vectors/sample.jsonl");
@@ -32,6 +32,16 @@ pub fn refused() -> Vec<Refused> {
         }
     });
     cases.collect()
+}
+
+/// [`read`] for somebody who has nothing else of the core: without its first
+/// entry nothing of it can count.
+pub fn read_alone(file: &[u8]) -> Result<Vec<(Place, Entry)>, (usize, String)> {
+    let entries = read(file)?;
+    match entries.first() {
+        Some((_, first)) if first.header[1] == Kind::Genesis as u8 => Ok(entries),
+        _ => Err((2, "the first entry of the core is missing".into())),
+    }
 }
 
 /// Reads a whole export: the core, and each entry with its place. `Err` has
@@ -67,6 +77,7 @@ fn program_says(e: &Error) -> &'static str {
         Error::Crypto(crag_crypto::Error::Key(_)) => "the signature does not verify",
         Error::Signature => "the signature does not verify",
         Error::Core => "an entry of another core",
+        Error::Form("its height is not one its kind has") => "its height is not one its kind has",
         Error::Missing => "its words are missing",
         Error::TooLong(..) => "its words are too long",
         Error::Form("its blinder is not 32 bytes") => "the words are not the ones signed",

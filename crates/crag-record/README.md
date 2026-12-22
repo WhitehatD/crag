@@ -152,7 +152,8 @@ A reader refuses anything that is not written this way.
 `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` in
 Python gives these bytes.
 
-An empty list is left out with its key.
+A writer leaves an empty list out with its key. A reader takes one as canonical:
+2.4 says what it means there.
 
 ### 2.4 Payloads
 
@@ -220,8 +221,9 @@ Repeating one renews it. No rule of section 3 reads it.
 
 An entry's payload is **not understood** when a required key is missing, a
 known key has the wrong form, an index is not one of its parents, or a
-genesis, writer or writer_removed payload has a key not listed here. In any
-other kind a key not listed here is kept and ignored, and so is a `rel` not
+genesis, writer or writer_removed payload has a key not listed here. An empty
+list is the wrong form for every key listed here. In any other kind a key not
+listed here is kept and ignored, whatever it holds, and so is a `rel` not
 listed here in a note's `refs`.
 
 A person's full chain is the writer's identity followed by the note's `chain`.
@@ -288,6 +290,10 @@ another spelling of the same base64, an extra key or a space makes it invalid.
 A file with an invalid line, or with lines out of order, is refused whole. So
 there is exactly one file for a set of entries.
 
+The genesis entry is always the second line, because no other entry stands at
+height 0 (3.1). A file without it can be taken in by a copy that has it. By
+itself such a file is refused: nothing in it could count.
+
 ## 3. The rules
 
 ### 3.1 Verified alone, then judged
@@ -299,8 +305,10 @@ of these fails:
   small order nor written in a second way
 - the signature verifies over the id, and its first half, the point `R`, is
   neither of small order nor written in a second way (2.5)
-- the header's core is this core; for a genesis entry, its id is the core id.
-  A second genesis is therefore an entry of another core.
+- the header's core is this core; for a genesis entry, its core field is 32
+  zero bytes and its id is the core id. A second genesis is therefore an entry
+  of another core.
+- the height is 0 in a genesis entry, and above 0 in every other
 - the payload, when it is there, is canonical JSON within its limit (2.3) and
   matches the commitment
 - the payload is there, unless the entry is a note, an identity or of a kind
@@ -327,10 +335,12 @@ An entry is judged once everything it links to is. In a file that is not always
 the order of the lines: an entry whose height is wrong can stand before one it
 links to. The rules are applied in this order, and the first that fails decides:
 
-1. Genesis: seq, height, `behind` and prev are zero; no parents. Its writer
+1. Genesis: seq, `behind` and prev are zero; no parents. Its writer
    gets the first seat: role owner, rank (0, id). Else unadmitted.
 2. Any link absent or waiting: **waits**. Then any link unadmitted:
-   **unadmitted**.
+   **unadmitted**. An entry of another core is absent, also in a copy that
+   holds that core: no key is let in, and nothing is deleted or replaced, by
+   what another core says.
 3. The height is 1 more than the highest among its links, computed so that
    it cannot wrap. A note with `behind` links to one or two entries, both
    notes; `behind` names one of them, and the other, if there is one, is a
@@ -526,6 +536,10 @@ The **heads** are the live notes that no other live note stands over. The
 steps between two live notes may lead through notes that are replaced,
 deleted, on another subject, after removal or not understood: their headers
 are still there, and whoever wrote over them had seen what is under them.
+
+The steps follow the parents of every entry they come to, whatever its kind and
+state, and never `prev`. A note that is not understood can have a relation as a
+parent. It then stands over what that relation links to.
 
 No note can stand over itself. A step to a parent goes to a lower height.
 Putting a note behind another adds a way between two notes only where there
@@ -737,10 +751,13 @@ trust, SHA-256 and Ed25519. Nothing here needs crag's code.
 6. For every other entry, look up what it links to, and apply rules 1 to 7 of
    3.1.
 7. Apply the removals (3.3), then find the heads of each subject (4).
+8. Look for two entries with one writer and one seq. That key is forked: it was
+   copied, restored from a backup or stolen (3.4).
 
-[`tests/verify_core.py`](tests/verify_core.py) does steps 2 to 7 in about 200
+[`tests/verify_core.py`](tests/verify_core.py) does steps 2 to 8 in about 230
 lines of Python, which are short enough to read before trusting them. It shares
-no code with crag and refuses what crag refuses. If the two disagree about
+no code with crag and refuses what crag refuses of a file alone, one without its
+first entry included. If the two disagree about
 anything in an export, one of them has a bug. It needs Python 3.11 and the
 `cryptography` package, reads the whole file into memory, and takes about 6
 seconds for 5,600 entries. The first step is yours: the program cannot know
@@ -763,12 +780,15 @@ and the second
 17 entries verify. Not counted: 2. Deleted: 1.
   7c10fa61 (writer) does not count: its writer had been removed
   64859f7c (note) does not count: its writer had been removed
+  ed4928c6 signed two entries numbered 0
   deploy.key: stands at d72745a5
 ```
 
 It stops at the first line that is refused, with the line's number and the
 reason, and exits 1. Entries that do not count are not an error: they are listed
-with the reason.
+with the reason. Nor is a forked key, which is named by the first characters of
+the key with the lowest number it used twice. In this file that is the key of an
+invite.
 
 One entry by hand, the genesis of that file. Its line has this header, blinder,
 payload and signature:
@@ -904,7 +924,8 @@ written. The crate has to make the same bytes, and read them back.
 |---|---|
 | `record.json` | 17 entries of one core, of every kind, with the seeds of the keys, the blinders, and every header, commitment, id and signature. Then three envelopes, one of them with algorithm 02, a wrapped epoch key, the proofs a server asks for and the leaf of a log. |
 | `sample.jsonl` | the export of those 17 entries, with entry 10 without its words. Its SHA-256 is `56eb54cf8ad899bca93836cb31584906efaf151a6cd5fc04d36dc26a64edd141`. |
-| `refused.json` | 39 exports with one thing wrong in each, the line at fault and the reason verify_core.py gives. An `@` in a file stands for the byte in `at`, repeated as often as it says. |
+| `refused.json` | 44 exports with one thing wrong in each, the line at fault and the reason verify_core.py gives. An `@` in a file stands for the byte in `at`, repeated as often as it says. |
+| `read.json` | 4 exports that are read, each on a point where this page can be misread, with what verify_core.py prints of them. |
 
 `tests/rules.rs` builds a core for every way an entry can fail each rule, and
 for each attack on them that is known, and 100 random ones. It gives all of them

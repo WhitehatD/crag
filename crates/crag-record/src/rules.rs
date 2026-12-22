@@ -7,7 +7,8 @@
 //!
 //! 1. A genesis entry starts from nothing. Its writer gets the first seat.
 //! 2. An entry waits while one it links to is missing or waits itself, and
-//!    falls with one whose key was never let in.
+//!    falls with one whose key was never let in. An entry of another core is
+//!    missing here.
 //! 3. Its height is one more than the highest it links to. A note is put behind
 //!    another only where that one already stands over what this one does.
 //! 4. A writer's first entry follows the one that let its key in.
@@ -22,7 +23,7 @@
 //! came in.
 
 use crate::{json, Header, Id, Kind, LetIn, Payload, Place, Role};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What an entry is worth. The numbers are the format's.
 #[repr(u8)]
@@ -114,14 +115,17 @@ pub fn judge<E>(
     stands: impl FnOnce(&Id, &Id) -> Result<bool, E>,
 ) -> Result<Judged, E> {
     let stop = |state| Ok(Judged { state, seat: None });
-    let here: Vec<&Linked> = parents.iter().flatten().collect();
+    // Whoever holds several cores can find the entry of another one by its id.
+    // What that says of a key or a note says nothing in this core.
+    let is_here = |link: &&Linked| link.header.is_of(&link.id, &h.core).is_ok();
+    let here: Vec<&Linked> = parents.iter().flatten().filter(is_here).collect();
     let seat = if h.known() == Some(Kind::Genesis) {
         let rank = Place { height: 0, id: *id };
         let role = Role::Owner;
         h.links_in_form().then_some(Seat { role, rank })
     } else {
         let missing = here.len() < h.parents.len();
-        let Some(prev) = prev.filter(|_| !missing) else {
+        let Some(prev) = prev.filter(is_here).filter(|_| !missing) else {
             return stop(State::Waits);
         };
         let any = |state| prev.state == state || here.iter().any(|p| p.state == state);
@@ -239,8 +243,6 @@ pub struct Removal {
     pub rank: Place,
     /// The seat it removes.
     pub seat: Id,
-    /// Its parents: the last entries that seat keeps.
-    pub last: Vec<Id>,
 }
 
 /// What the eighth rule asks of the entries a copy holds.
@@ -249,6 +251,10 @@ pub trait Chains {
 
     /// The seat an entry was written from.
     fn seat(&mut self, id: &Id) -> Result<Id, Self::Error>;
+
+    /// The parents of a removal: the last entries its seat keeps. A core can
+    /// hold many removals, and each can name 255.
+    fn last(&mut self, removal: &Id) -> Result<Vec<Id>, Self::Error>;
 
     /// Whether `id` is `last`, or is reached from it by following `prev`
     /// through entries of one seat.
@@ -259,7 +265,7 @@ pub trait Chains {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cuts {
     core: Id,
-    last: BTreeMap<Id, Vec<Id>>,
+    last: BTreeMap<Id, BTreeSet<Id>>,
 }
 
 /// Applies the removals of a core, those of the first owner first. One applies
@@ -277,10 +283,8 @@ pub fn cuts<C: Chains>(
     };
     for removal in removals {
         if cuts.keeps(&removal.place.id, chains)? {
-            let kept = cuts.last.entry(removal.seat).or_default();
-            kept.extend(removal.last);
-            kept.sort();
-            kept.dedup();
+            let last = chains.last(&removal.place.id)?;
+            cuts.last.entry(removal.seat).or_default().extend(last);
         }
     }
     Ok(cuts)
@@ -309,13 +313,18 @@ impl Cuts {
             if seat == self.core {
                 return Ok(true);
             }
+            // Only the first entry of a core makes the seat it was written
+            // from, and this one is of another core.
+            if seat == id {
+                return Ok(false);
+            }
             id = seat;
         }
     }
 
     /// Each seat that was removed, with the last entries it keeps.
-    pub fn seats(&self) -> impl Iterator<Item = (&Id, &[Id])> {
-        self.last.iter().map(|(seat, last)| (seat, last.as_slice()))
+    pub fn seats(&self) -> impl Iterator<Item = (&Id, &BTreeSet<Id>)> {
+        self.last.iter()
     }
 }
 
@@ -377,6 +386,56 @@ mod tests {
         assert_eq!(state(&next(0), &prev, &[], never), Ok(State::Unadmitted));
     }
 
+    /// Somebody who holds two cores looks a link up by its id alone. An entry
+    /// that takes its seat from the other core has none here.
+    #[test]
+    fn a_link_into_another_core_is_missing() {
+        let other = Id([5; 32]);
+        let genesis = |id: Id| Linked {
+            header: Header {
+                core: Id::NONE,
+                prev: Id::NONE,
+                ..header(Kind::Genesis, 0, 0, &[])
+            },
+            ..linked(id, 0)
+        };
+        let never = |_: &Id, _: &Id| panic!("nothing is behind anything");
+        let h = header(Kind::Note, 1, 0, &[]);
+        assert_eq!(state(&h, &genesis(h.core), &[], never), Ok(State::Counts));
+        assert_eq!(state(&h, &genesis(other), &[], never), Ok(State::Waits));
+
+        let mut theirs = linked(Id([3; 32]), 0);
+        let over = |note: &Linked| {
+            let h = header(Kind::Note, 1, 0, &[note.id]);
+            state(&h, &genesis(h.core), &[Some(note.clone())], never)
+        };
+        assert_eq!(over(&theirs), Ok(State::Counts));
+        theirs.header.core = other;
+        assert_eq!(over(&theirs), Ok(State::Waits));
+    }
+
+    /// A caller that let such an entry in all the same gets an answer.
+    #[test]
+    fn a_seat_of_another_core_is_never_kept() {
+        struct Own;
+        impl Chains for Own {
+            type Error = std::convert::Infallible;
+            fn seat(&mut self, id: &Id) -> Result<Id, Self::Error> {
+                Ok(*id)
+            }
+            fn last(&mut self, _: &Id) -> Result<Vec<Id>, Self::Error> {
+                panic!("nothing is removed")
+            }
+            fn leads(&mut self, _: &Id, _: &Id) -> Result<bool, Self::Error> {
+                panic!("no seat has ended")
+            }
+        }
+        let [core, other] = [Id([1; 32]), Id([2; 32])];
+        let cuts = cuts(&core, vec![], &mut Own).unwrap();
+        assert_eq!(cuts.keeps(&core, &mut Own), Ok(true));
+        assert_eq!(cuts.keeps(&other, &mut Own), Ok(false));
+    }
+
     /// `Entry::check` refuses such an entry before it gets here.
     #[test]
     fn only_a_note_or_an_identity_is_let_through_without_words() {
@@ -417,6 +476,9 @@ mod tests {
             fn seat(&mut self, _: &Id) -> Result<Id, &'static str> {
                 Err("the disk is gone")
             }
+            fn last(&mut self, _: &Id) -> Result<Vec<Id>, &'static str> {
+                Err("the disk is gone")
+            }
             fn leads(&mut self, _: &Id, _: &Id) -> Result<bool, &'static str> {
                 Err("the disk is gone")
             }
@@ -430,12 +492,7 @@ mod tests {
             height: 5,
             id: seat,
         };
-        let removal = Removal {
-            place,
-            rank,
-            seat,
-            last: vec![seat],
-        };
+        let removal = Removal { place, rank, seat };
         let none = cuts(&core, vec![], &mut Broken).unwrap();
         assert_eq!(none.seats().count(), 0);
         let failed = cuts(&core, vec![removal], &mut Broken);

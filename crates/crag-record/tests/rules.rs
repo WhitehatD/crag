@@ -6,15 +6,16 @@
 
 mod common;
 
-use common::{read, refused, SAMPLE};
+use common::{read, read_alone, refused, SAMPLE};
 use crag_crypto::ed25519::SigningKey;
+use crag_crypto::encoding::hex;
 use crag_crypto::{sha256, Domain};
 use crag_record::{
     cuts, heads, id_of, json, judge, line, replaced, stands_over, Body, Chains, Cuts, Entry,
     Header, Id, Judged, Kind, LetIn, Linked, Links, Note, Payload, Place, Rel, Removal, Removed,
     Role, State,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path;
 use std::process::Command;
@@ -395,7 +396,6 @@ impl Reading {
                     place: held.place,
                     rank: held.judged.seat.unwrap().rank,
                     seat: removed.seat,
-                    last: held.header.parents.clone(),
                 });
             }
         }
@@ -479,6 +479,17 @@ impl Reading {
         live
     }
 
+    /// Each key that signed two entries with one number, and the lowest such.
+    fn forks(&self) -> BTreeMap<[u8; 32], u32> {
+        let mut times: BTreeMap<([u8; 32], u32), usize> = BTreeMap::new();
+        for held in self.held.values() {
+            let at = (held.header.writer, held.header.seq);
+            *times.entry(at).or_default() += 1;
+        }
+        let twice = times.into_iter().rev().filter(|(_, times)| *times > 1);
+        twice.map(|((key, seq), _)| (key, seq)).collect()
+    }
+
     /// What the program prints for the same file, with states for its reasons.
     fn report(&self) -> String {
         const KINDS: [&str; 7] = [
@@ -502,6 +513,10 @@ impl Reading {
             let kind = KINDS.get(kind).unwrap_or(&"unknown");
             out += &format!("  {} ({kind}) does not count: {state:?}\n", id.short());
         }
+        for (key, seq) in self.forks() {
+            let key = hex(&key[..4]);
+            out += &format!("  {key} signed two entries numbered {seq}\n");
+        }
         for ((_, subject), heads) in self.subjects() {
             let verb = ["stands at", "open between"][usize::from(heads.len() > 1)];
             let heads: Vec<String> = heads.iter().map(Id::short).collect();
@@ -516,6 +531,10 @@ impl Chains for &Reading {
 
     fn seat(&mut self, id: &Id) -> Result<Id, Infallible> {
         Ok(self.held[id].judged.seat.unwrap().rank.id)
+    }
+
+    fn last(&mut self, removal: &Id) -> Result<Vec<Id>, Infallible> {
+        Ok(self.held[removal].header.parents.clone())
     }
 
     fn leads(&mut self, last: &Id, id: &Id) -> Result<bool, Infallible> {
@@ -617,13 +636,18 @@ fn state_for(why: &str) -> State {
 /// Asserts that the program says of each file what crag-record says.
 fn assert_agrees(files: &[Vec<u8>]) {
     for (file, said) in files.iter().zip(program(files).unwrap_or_default()) {
-        const WHY: &str = "does not count: ";
-        let said = said.lines().map(|line| match line.split_once(WHY) {
-            Some((entry, why)) => format!("{entry}{WHY}{:?}\n", state_for(why)),
-            None => format!("{line}\n"),
-        });
-        assert_eq!(Reading::of(file).report(), said.collect::<String>());
+        assert_eq!(Reading::of(file).report(), with_states(&said));
     }
+}
+
+/// What the program printed, with states in place of its reasons.
+fn with_states(said: &str) -> String {
+    const WHY: &str = "does not count: ";
+    let said = said.lines().map(|line| match line.split_once(WHY) {
+        Some((entry, why)) => format!("{entry}{WHY}{:?}\n", state_for(why)),
+        None => format!("{line}\n"),
+    });
+    said.collect()
 }
 
 // --- The fixed vectors
@@ -639,7 +663,8 @@ fn the_sample_core_is_read_as_the_program_reads_it() {
     assert_eq!(after, ["7c10fa61", "64859f7c"]);
     let report = reading.report();
     assert!(report.starts_with("17 entries verify. Not counted: 2. Deleted: 1.\n"));
-    assert!(report.ends_with("  deploy.key: stands at d72745a5\n"));
+    assert!(report
+        .ends_with("  ed4928c6 signed two entries numbered 0\n  deploy.key: stands at d72745a5\n"));
     assert_eq!(report.matches("AfterRemoval").count(), 2);
 
     // Before the note that settles the subject.
@@ -654,6 +679,26 @@ fn the_sample_core_is_read_as_the_program_reads_it() {
          deploy.key: open between 6c27c633, e1b55104\n"
     );
     assert_agrees(&[SAMPLE.to_vec(), early]);
+}
+
+/// The points on which the format page can be misread.
+#[test]
+fn the_cores_of_read_json_are_read_as_it_says() {
+    let read: serde_json::Value = serde_json::from_str(include_str!("vectors/read.json")).unwrap();
+    let cases = read["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let lines = case["says"].as_array().unwrap().iter();
+        let says: String = lines
+            .map(|line| format!("{}\n", line.as_str().unwrap()))
+            .collect();
+        let file = case["file"].as_str().unwrap().as_bytes().to_vec();
+        let report = Reading::of(&file).report();
+        assert_eq!(report, with_states(&says), "{}", case["case"]);
+        if let Some(said) = program(&[file]) {
+            assert_eq!(said, [says], "{}", case["case"]);
+        }
+    }
 }
 
 #[test]
@@ -708,9 +753,8 @@ fn every_kind_counts() {
 
 #[test]
 fn a_genesis_entry_that_does_not_start_from_nothing_admits_nobody() {
-    let changes: [fn(&mut Header); 5] = [
+    let changes: [fn(&mut Header); 4] = [
         |h| h.seq = 1,
-        |h| h.height = 1,
         |h| h.behind = 1,
         |h| h.prev = Id([1; 32]),
         |h| h.parents = vec![Id([1; 32])],
@@ -753,7 +797,15 @@ fn an_entry_waits_for_everything_it_links_to() {
 fn a_core_without_its_genesis_entry_waits() {
     let mut core = Core::new();
     let note = core.note(ANA, &[]);
-    core.without(&[core.id]).expect(&[(note, Waits)], &[]);
+    let file = core.without(&[core.id]).export();
+    assert_eq!(Reading::of(&file).uncounted(), [(note, Waits)]);
+    // A copy that has the first entry takes such a file. Read by itself it is
+    // refused.
+    let why = "the first entry of the core is missing";
+    assert_eq!(read_alone(&file).unwrap_err(), (2, why.into()));
+    if let Some(said) = program(&[file]) {
+        assert_eq!(said, [format!("line 2: {why}. Nothing was read.\n")]);
+    }
 }
 
 #[test]
@@ -779,7 +831,7 @@ fn a_height_is_one_more_than_the_highest_below() {
     let mut bad = Vec::new();
     // Over what its writer wrote before, and over a parent above that.
     for (by, over) in [(ANA, vec![]), (BEN, vec![high])] {
-        for height in [0, 1, 3, 5, u32::MAX] {
+        for height in [1, 3, 5, u32::MAX] {
             let right = core.header(&high).unwrap().height + 1;
             assert_eq!(right, 4);
             bad.push(core.raw(by, 3, NOTE, &over, |h| h.height = height));
@@ -1088,7 +1140,7 @@ fn the_creators_key_let_in_twice_does_not_expose_the_creator() {
     core.expect(&[(second, AfterRemoval)], &[note]);
     let cuts = Reading::of(&core.export()).cuts();
     let seats: Vec<_> = cuts.seats().collect();
-    assert_eq!(seats, [(&again, &[again][..])]);
+    assert_eq!(seats, [(&again, &BTreeSet::from([again]))]);
 }
 
 #[test]
@@ -1198,7 +1250,7 @@ fn a_second_removal_can_keep_more() {
     core.expect(&[(three, AfterRemoval)], &[two]);
     let cuts = Reading::of(&core.export()).cuts();
     let seats: Vec<_> = cuts.seats().collect();
-    assert_eq!(seats, [(&ben, ascending(&[ben, one, two]).as_slice())]);
+    assert_eq!(seats, [(&ben, &BTreeSet::from([ben, one, two]))]);
 }
 
 #[test]
@@ -1490,7 +1542,7 @@ fn random_core(seed: u64) -> Core {
                 let what = dice.roll(8);
                 let bad = core.raw(by, kind, NOTE, &[any], |h| match what {
                     0 => h.height += 1,
-                    1 => h.height -= 1,
+                    1 => h.height = (h.height - 1).max(1),
                     2 => h.seq += 1,
                     3 => h.prev = any,
                     4 => h.behind = 1,

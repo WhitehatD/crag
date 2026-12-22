@@ -69,6 +69,10 @@ pub struct Entered {
 /// A note that cannot be signed for a reason of its own is passed over, and
 /// `note_origin.unsigned_why` says why. What keeps all of them from being signed
 /// is in [`Entered::why`].
+///
+/// While old notes wait for the sessions the transcripts show, nothing is signed
+/// ([`crate::origin::awaits_sessions`]): a new note is signed over them, and
+/// would take them with it as they are.
 pub fn enter(conn: &Connection, install: &Install, scope: Scope, limit: usize) -> Result<Entered> {
     within(conn, |conn| {
         if matches!(scope, Scope::All | Scope::Core(_)) {
@@ -86,8 +90,14 @@ pub fn enter(conn: &Connection, install: &Install, scope: Scope, limit: usize) -
                 try_again(conn, None)?;
             }
         }
-        let mut signing = Signing::new(conn, install);
         let waiting = Waiting::of(scope);
+        if crate::origin::awaits_sessions(conn)? {
+            return Ok(Entered {
+                left: waiting.left(conn, &[])?,
+                ..Entered::default()
+            });
+        }
+        let mut signing = Signing::new(conn, install);
         let mut why = None;
         let mut closed: Vec<i64> = Vec::new();
         for core in waiting.cores(conn)? {
@@ -245,8 +255,11 @@ impl Waiting {
             cores.push(core?);
         }
         if let Some(core) = self.relations {
-            let sql = "SELECT DISTINCT core FROM note_origin
-                        WHERE deletion_owed IS NOT NULL AND (?1 IS NULL OR core = ?1)";
+            let sql = "SELECT core FROM note_origin
+                        WHERE deletion_owed IS NOT NULL AND (?1 IS NULL OR core = ?1)
+                       UNION
+                       SELECT e.core FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+                        WHERE l.deletion_owed IS NOT NULL AND (?1 IS NULL OR e.core = ?1)";
             for core in conn.prepare(sql)?.query_map([core], |r| r.get(0))? {
                 cores.push(core?);
             }
@@ -914,7 +927,7 @@ fn move_to(
             let whole = payload_of(conn, n)?;
             let sql = "UPDATE record_entries SET payload = ?2 WHERE n = ?1";
             conn.execute(sql, params![n, whole])?;
-            old = Some(id_of(conn, n)?);
+            old = Some((n, id_of(conn, n)?));
         }
         let held = given.as_ref().map(|given| &given.held);
         let held = held.map(serde_json::to_string).transpose()?;
@@ -941,7 +954,7 @@ fn move_to(
         signing.sign(core, id, above, |_| Ok(said))?;
 
         let mut left = None;
-        if let Some(old) = old {
+        if let Some((n, old)) = old {
             let deleted = match signing.writer(from)? {
                 Err(why) => Err(anyhow!(why)),
                 Ok(writer) => writer.attempt(conn, |writer| {
@@ -952,7 +965,13 @@ fn move_to(
             };
             match deleted {
                 Err(e) if is_failure(&e) => return Err(e),
-                Err(e) => left = Some(format!("{e:#}")),
+                Err(e) => {
+                    left = Some(format!("{e:#}"));
+                    // Its words are in this ledger twice now, and whoever
+                    // deletes the note means both.
+                    let sql = "INSERT INTO note_left (entry, note_id) VALUES (?1, ?2)";
+                    conn.execute(sql, [n, id])?;
+                }
                 Ok(_) => {}
             }
         }

@@ -206,6 +206,37 @@ pub fn fill_sessions(conn: &Connection, found: &[SavedIn]) -> Result<usize> {
     Ok(filled)
 }
 
+/// What `jobs_done` says once this machine's transcripts were asked for the
+/// sessions of the notes older than the record, or there was nothing to ask.
+/// Migration 63 says it of a ledger without such notes.
+pub(crate) const SETTLED: &str = "sessions_from_transcripts";
+
+/// Whether notes that were saved before crag kept their session still wait to be
+/// given it. Nothing can be added to a note once it is signed, so until then
+/// [`crate::record::enter`] signs none, whoever asks.
+pub fn awaits_sessions(conn: &Connection) -> Result<bool> {
+    let settled = "SELECT 1 FROM jobs_done WHERE name = ?1";
+    if conn.prepare_cached(settled)?.exists([SETTLED])? {
+        return Ok(false);
+    }
+    let old = "SELECT 1 FROM note_origin
+                WHERE entry IS NULL AND held IS NULL AND session_id IS NULL";
+    Ok(conn.prepare_cached(old)?.exists([])?)
+}
+
+/// Gives old notes the sessions that transcripts show ([`fill_sessions`]), and
+/// lets everything be signed: a ledger waits for this once.
+pub fn settle_sessions(conn: &Connection, found: &[SavedIn]) -> Result<usize> {
+    let change = crate::record::begin(conn)?;
+    let filled = fill_sessions(&change, found)?;
+    change.execute(
+        "INSERT OR IGNORE INTO jobs_done (name, done_at) VALUES (?1, ?2)",
+        [SETTLED, &crate::store::stamp::utcnow_iso()],
+    )?;
+    change.commit()?;
+    Ok(filled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

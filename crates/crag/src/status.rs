@@ -235,7 +235,8 @@ fn shared_lines(conn: &rusqlite::Connection) -> String {
             Some(at) => format!("last synced {}", crag_core::clock::local_minute(at)),
             None => "never synced to the end".into(),
         };
-        format!("{} through {} as {}, {how}", r.name, r.url, r.label)
+        let label = crag_core::words::printable(&r.label);
+        format!("{} through {} as {label}, {how}", r.name, r.url)
     };
     let lines = match crate::sync::remotes(conn) {
         Ok(remotes) => remotes.into_iter().map(line).collect(),

@@ -5,24 +5,26 @@ use rusqlite::ffi;
 /// How many pages of the ledger `f` reads, from memory or from the file. It is
 /// the same on every machine.
 fn pages<T>(m: &Machine, f: impl FnOnce() -> T) -> i64 {
-    let read = || -> i64 {
-        let counters = [
-            ffi::SQLITE_DBSTATUS_CACHE_HIT,
-            ffi::SQLITE_DBSTATUS_CACHE_MISS,
-        ];
-        let read = counters.map(|counter| {
-            let (mut now, mut most) = (0, 0);
-            // SAFETY: the connection is open, and both numbers outlive the call.
-            let done =
-                unsafe { ffi::sqlite3_db_status(m.conn.handle(), counter, &mut now, &mut most, 0) };
-            assert_eq!(done, ffi::SQLITE_OK);
-            i64::from(now)
-        });
-        read.iter().sum()
-    };
-    let before = read();
+    let before = pages_read(m);
     f();
-    read() - before
+    pages_read(m) - before
+}
+
+/// How many pages of the ledger its connection has read.
+fn pages_read(m: &Machine) -> i64 {
+    let counters = [
+        ffi::SQLITE_DBSTATUS_CACHE_HIT,
+        ffi::SQLITE_DBSTATUS_CACHE_MISS,
+    ];
+    let read = counters.map(|counter| {
+        let (mut now, mut most) = (0, 0);
+        // SAFETY: the connection is open, and both numbers outlive the call.
+        let done =
+            unsafe { ffi::sqlite3_db_status(m.conn.handle(), counter, &mut now, &mut most, 0) };
+        assert_eq!(done, ffi::SQLITE_OK);
+        i64::from(now)
+    });
+    read.iter().sum()
 }
 
 /// The bytes the record takes in the ledger, with every index.
@@ -148,4 +150,180 @@ fn nothing_that_is_here_is_checked_again() {
     // What the two link to is damaged, and the new one links to them alone.
     let found = verify(&m.conn, m.core).unwrap();
     assert_eq!(found.damaged as i64, entries(&m) - 1);
+}
+
+/// A core whose owner removes writers again and again, entry by entry: whoever
+/// makes a file is its owner, and can fill it with that.
+struct Removing {
+    m: Machine,
+    key: crag_crypto::ed25519::SigningKey,
+    /// The place of the owner's last entry, and its number.
+    last: (Place, u32),
+}
+
+impl Removing {
+    fn new() -> Removing {
+        let m = Machine::new("reader", 9);
+        let key = crag_crypto::ed25519::SigningKey::from_seed(&[1; 32]).unwrap();
+        let mut made = Removing {
+            m,
+            key,
+            last: (
+                Place {
+                    height: 0,
+                    id: Id::NONE,
+                },
+                0,
+            ),
+        };
+        let genesis = Payload::Genesis(crag_record::Genesis {
+            name: "acme/backend".into(),
+            label: "laptop".into(),
+        });
+        made.owner(&genesis, vec![]);
+        made
+    }
+
+    /// Signs the owner's next entry and has the reader take it in. Returns its
+    /// place.
+    fn owner(&mut self, payload: &Payload, parents: Vec<Place>) -> Place {
+        let (last, seq) = self.last;
+        let is_first = matches!(payload, Payload::Genesis(_));
+        let place = self.put(1, seq, last, payload, parents, is_first);
+        self.last = (place, seq + 1);
+        place
+    }
+
+    fn put(
+        &self,
+        by: u8,
+        seq: u32,
+        prev: Place,
+        payload: &Payload,
+        parents: Vec<Place>,
+        is_first: bool,
+    ) -> Place {
+        let highest = parents.iter().map(|parent| parent.height);
+        let highest = highest.fold(prev.height, u32::max);
+        let height = if is_first { 0 } else { highest + 1 };
+        let mut ids: Vec<Id> = parents.iter().map(|parent| parent.id).collect();
+        ids.sort();
+        let draft = Draft {
+            core: (!is_first).then(|| self.m.id()),
+            seq,
+            height,
+            created_at: 0,
+            prev: prev.id,
+            parents: ids,
+            behind: None,
+            payload,
+        };
+        let key = crag_crypto::ed25519::SigningKey::from_seed(&[by; 32]).unwrap();
+        let key = if by == 1 { &self.key } else { &key };
+        let (id, entry) = crag_record::sign(&draft, key, [7; 32]).unwrap();
+        if is_first {
+            self.m.name_core(id);
+        }
+        assert_eq!(
+            accept(&self.m.conn, self.m.core, &entry, 0).unwrap(),
+            Taken::New
+        );
+        Place { height, id }
+    }
+
+    fn let_in(&mut self, key: u8) -> Place {
+        let payload = Payload::Writer(LetIn::Added {
+            key: public(key),
+            role: Role::Writer,
+            label: format!("writer {key}"),
+        });
+        self.owner(&payload, vec![])
+    }
+
+    /// The first `n` notes of a key that was let in at `seat`.
+    fn notes(&self, by: u8, seat: Place, n: u32) -> Vec<Place> {
+        let payload = Payload::Note(Note {
+            story: "a note".into(),
+            note_type: "fact".into(),
+            ..Note::default()
+        });
+        let mut prev = seat;
+        let mut notes = Vec::new();
+        for seq in 0..n {
+            prev = self.put(by, seq, prev, &payload, vec![], false);
+            notes.push(prev);
+        }
+        notes
+    }
+
+    /// Ends the seat made at `seat` after these entries, or before its first.
+    fn remove(&mut self, seat: Place, last: &[Place]) -> Place {
+        let last = if last.is_empty() { &[seat] } else { last };
+        let removed = Removed {
+            seat: seat.id,
+            epoch: 1,
+        };
+        self.owner(&Payload::WriterRemoved(removed), last.to_vec())
+    }
+
+    fn counted(&self) -> i64 {
+        let sql = "SELECT COUNT(*) FROM record_entries WHERE state = 0 AND kind = ?1";
+        self.m.one(sql, Kind::Note as u8)
+    }
+}
+
+/// Whatever they do, the last removals of a long file cost what its first ones
+/// did.
+#[test]
+fn a_removal_costs_the_same_after_hundreds_of_others() {
+    const TIMES: usize = 500;
+    fn assert_even(what: &str, core: &mut Removing, one: impl Fn(&mut Removing, usize)) {
+        let mut costs = Vec::new();
+        for i in 0..TIMES {
+            let before = pages_read(&core.m);
+            one(core, i);
+            costs.push(pages_read(&core.m) - before);
+        }
+        let hundreds = costs.chunks(100).map(|costs| costs.iter().sum::<i64>());
+        let hundreds: Vec<i64> = hundreds.collect();
+        // Trees grow by a level. Nothing else grows.
+        let (first, last) = (hundreds[0], hundreds[hundreds.len() - 1]);
+        assert!(last * 4 < first * 5, "{what}: {hundreds:?} pages");
+        enter::assert_verifies(&core.m);
+    }
+
+    // The same seat with the same last entry, which keeps nothing new.
+    let mut core = Removing::new();
+    let seat = core.let_in(2);
+    let notes = core.notes(2, seat, 50);
+    core.remove(seat, &[notes[9]]);
+    assert_eq!(core.counted(), 10);
+    assert_even("the same again", &mut core, |core, _| {
+        core.remove(seat, &[notes[9]]);
+    });
+    assert_eq!(core.counted(), 10);
+
+    // Each keeps one entry more than the one before.
+    let mut core = Removing::new();
+    let seat = core.let_in(2);
+    let notes = core.notes(2, seat, TIMES as u32 + 1);
+    core.remove(seat, &[notes[0]]);
+    assert_eq!(core.counted(), 1);
+    assert_even("one more each", &mut core, |core, i| {
+        core.remove(seat, &[notes[i + 1]]);
+    });
+    assert_eq!(core.counted(), TIMES as i64 + 1);
+
+    // Another seat each time. Some of the first had written something.
+    let mut core = Removing::new();
+    for key in 10..60 {
+        let seat = core.let_in(key);
+        core.notes(key, seat, 2);
+        core.remove(seat, &[]);
+    }
+    assert_eq!(core.counted(), 0);
+    assert_even("another seat each", &mut core, |core, _| {
+        let seat = core.let_in(3);
+        core.remove(seat, &[]);
+    });
 }

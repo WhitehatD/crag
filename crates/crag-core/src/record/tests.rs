@@ -552,9 +552,9 @@ impl Snapshot {
 type Heads = BTreeMap<String, BTreeSet<String>>;
 
 /// What `crag-record`'s `verify_core.py` says of an export: the entries that do
-/// not count, by the first 8 characters of their ids, and the heads. `None`
-/// where it cannot run.
-fn program(export: &str) -> Option<(BTreeSet<String>, Heads)> {
+/// not count, by the first 8 characters of their ids, the keys that signed two
+/// entries with one number, and the heads. `None` where it cannot run.
+fn program(export: &str) -> Option<(BTreeSet<String>, BTreeMap<String, u32>, Heads)> {
     let folder = Folder::new();
     let file = folder.0.join("core.jsonl");
     std::fs::write(&file, export).unwrap();
@@ -583,10 +583,13 @@ fn program(export: &str) -> Option<(BTreeSet<String>, Heads)> {
         String::from_utf8_lossy(&out.stderr)
     );
     let mut uncounted = BTreeSet::new();
+    let mut forks = BTreeMap::new();
     let mut heads = Heads::new();
     for line in said.lines().skip(1) {
         if let Some((entry, _)) = line.split_once(" does not count: ") {
             uncounted.insert(entry.trim()[..8].to_string());
+        } else if let Some((key, seq)) = line.split_once(" signed two entries numbered ") {
+            forks.insert(key.trim().to_string(), seq.parse().unwrap());
         } else {
             let (subject, stands) = line.trim().split_once(": ").unwrap();
             let named = stands
@@ -596,13 +599,13 @@ fn program(export: &str) -> Option<(BTreeSet<String>, Heads)> {
             heads.insert(subject.to_string(), named);
         }
     }
-    Some((uncounted, heads))
+    Some((uncounted, forks, heads))
 }
 
 /// Asserts that the program says of this ledger's export what the ledger does.
 fn assert_the_program_agrees(m: &Machine) {
     let export = m.export();
-    let Some((uncounted, heads)) = program(&export) else {
+    let Some((uncounted, forks, heads)) = program(&export) else {
         return;
     };
     let snapshot = m.snapshot();
@@ -612,6 +615,13 @@ fn assert_the_program_agrees(m: &Machine) {
         .map(|(id, _)| id.short())
         .collect();
     assert_eq!(ours, uncounted, "what does not count in\n{export}");
+    let twice = snapshot.forks.iter();
+    let twice = twice.filter_map(|(key, (_, seq))| Some((hex(&key[..4]), (*seq)?)));
+    assert_eq!(
+        twice.collect::<BTreeMap<_, _>>(),
+        forks,
+        "the keys of\n{export}"
+    );
     let short = |heads: &BTreeSet<Id>| heads.iter().map(Id::short).collect();
     let ours: Heads = snapshot
         .heads
@@ -1772,6 +1782,260 @@ fn a_strange_note_that_loses_its_words_counts_as_far_as_its_writer_does() {
 
 // --- Removals and deletions
 
+/// Two copies that hold the same entries and the same words say the same, also
+/// of a note nobody understood: one had its words and erased them, the other
+/// never got them. What is said of such a note then has effect in both.
+#[test]
+fn a_note_that_was_not_understood_is_like_any_other_once_its_words_are_gone() {
+    // With a relation the other way as well, neither note is replaced.
+    for in_a_circle in [false, true] {
+        let ana = Machine::new("laptop", 1);
+        let bens = ana.let_in(public(2), "ben", Role::Writer);
+        let cleos = ana.let_in(public(3), "cleo", Role::Writer);
+        let target = ana.save("deploy.key", "in the vault", &[]);
+        let made = Header::from_bytes(&find(&ana, cleos).header).unwrap();
+        let header = Header {
+            kind: Kind::Note as u8,
+            core: ana.id(),
+            seq: 0,
+            height: made.height + 1,
+            prev: cleos,
+            parents: vec![],
+            ..made
+        };
+        let words = br#"{"chain":[["a","b","c"]],"story":"odd","type":"decision"}"#;
+        let (odd, strange) = by_hand(header, words, 3);
+        ana.take(&strange);
+        assert_eq!(ana.state(odd), State::NotUnderstood);
+        let replaces = Payload::Relation(Rel::Replaces);
+        let relate = |note: Id, to: Id| {
+            let parents = vec![note, to];
+            let next = Next {
+                parents,
+                ..Next::now(&replaces)
+            };
+            ana.write(|conn, writer| writer.write(conn, next));
+        };
+        relate(odd, target);
+        let after = Payload::Note(Note {
+            story: "in place of the odd one".into(),
+            note_type: "decision".into(),
+            subject: Some("other".into()),
+            project: Some("p".into()),
+            refs: vec![(Rel::Replaces, 0)],
+            ..Note::default()
+        });
+        if in_a_circle {
+            relate(target, odd);
+        } else {
+            let parents = vec![odd];
+            let next = Next {
+                parents,
+                ..Next::now(&after)
+            };
+            ana.write(|conn, writer| writer.write(conn, next));
+        }
+        // Ben deletes it, and Ana removed him before she heard of that.
+        let ben = Machine::new("desktop", 2);
+        ben.pull(&ana);
+        ben.delete_entry(odd);
+        ana.remove(bens, None);
+        ana.pull(&ben);
+        assert_eq!(ana.status(target), "active", "nothing counts against it");
+
+        let [one, two] = [7, 8].map(|key| Machine::new("another", key));
+        for m in [&one, &two] {
+            m.name_core(ana.id());
+        }
+        let is_wordless = |m: &Machine| {
+            let sql = "SELECT payload IS NULL FROM record_entries WHERE id = ?1";
+            m.one::<bool>(sql, odd.0)
+        };
+        let mut compared = 0;
+        let sent = ana.entries();
+        for seed in 0..100 {
+            let mut dice = Dice(seed);
+            let mut order: Vec<&Entry> = sent.iter().collect();
+            dice.shuffle(&mut order);
+            let first = begin(&one.conn).unwrap();
+            for entry in &order {
+                accept(&first, one.core, entry, 0).unwrap();
+            }
+            let mut held = one.entries();
+            dice.shuffle(&mut held);
+            let second = begin(&two.conn).unwrap();
+            for entry in &held {
+                accept(&second, two.core, entry, 0).unwrap();
+            }
+            if is_wordless(&one) {
+                let said = || format!("seed {seed}, in a circle: {in_a_circle}");
+                two.snapshot().assert_is(&one.snapshot(), said);
+                let status = if in_a_circle { "active" } else { "superseded" };
+                assert_eq!(one.status(target), status, "{}", said());
+                if compared == 0 {
+                    assert_the_program_agrees(&one);
+                    enter::assert_verifies(&one);
+                }
+                compared += 1;
+            }
+            // Its words come back, and nothing is left of that.
+            for entry in &sent {
+                accept(&first, one.core, entry, 0).unwrap();
+            }
+            one.snapshot().assert_is(&ana.snapshot(), String::new);
+        }
+        assert!(compared > 20, "{compared} copies erased it");
+    }
+}
+
+// --- Several cores in one ledger
+
+/// Whoever made one core has a seat there, and none in another core the same
+/// ledger holds. Their entries can name any id, and none of another core is ever
+/// found for them.
+#[test]
+fn an_entry_takes_nothing_from_another_core() {
+    let mut ana = Machine::new("laptop", 1);
+    let bens = ana.let_in(public(2), "ben", Role::Writer);
+    let target = ana.save("s", "by ana", &[]);
+    let eve = Machine::new("eve", 5);
+    let hers = eve.save("s", "by eve", &[]);
+    let let_in = eve.let_in(public(6), "mallory", Role::Owner);
+    let [core, others] = [ana.id(), eve.id()];
+
+    let base = Header {
+        kind: Kind::Note as u8,
+        core,
+        writer: [0; 32],
+        seq: 1,
+        height: 1,
+        created_at: 0,
+        prev: others,
+        commitment: [0; 32],
+        behind: 0,
+        parents: vec![],
+    };
+    let note = br#"{"project":"p","story":"from nobody","subject":"s","type":"decision"}"#;
+    let after = Header::from_bytes(&find(&eve, let_in).header).unwrap();
+    let key = hex(&public(7));
+    let lets = format!(r#"{{"how":"added","key":"{key}","label":"x","role":"owner"}}"#);
+    // In Ana's core: after the first entry of Eve's, with the key Eve let into
+    // her own, a writer Eve lets in, and a removal of Ben.
+    let forged = [
+        by_hand(base.clone(), note, 5),
+        by_hand(
+            Header {
+                seq: 0,
+                height: after.height + 1,
+                prev: let_in,
+                ..base.clone()
+            },
+            note,
+            6,
+        ),
+        by_hand(
+            Header {
+                kind: Kind::Writer as u8,
+                ..base.clone()
+            },
+            lets.as_bytes(),
+            5,
+        ),
+        by_hand(
+            Header {
+                kind: Kind::WriterRemoved as u8,
+                height: 3,
+                parents: vec![bens],
+                ..base.clone()
+            },
+            format!(r#"{{"epoch":9,"seat":"{bens}"}}"#).as_bytes(),
+            5,
+        ),
+    ];
+    // In Eve's core: a deletion of Ana's note, a note that replaces it and a
+    // relation that says so.
+    let at = Header {
+        core: others,
+        seq: after.seq + 1,
+        height: 9,
+        prev: let_in,
+        ..base
+    };
+    let to_ana = [
+        by_hand(
+            Header {
+                kind: Kind::Deletion as u8,
+                parents: vec![target],
+                ..at.clone()
+            },
+            b"{}",
+            5,
+        ),
+        by_hand(
+            Header {
+                parents: vec![target],
+                ..at.clone()
+            },
+            br#"{"refs":[["replaces",0]],"story":"instead","type":"decision"}"#,
+            5,
+        ),
+        by_hand(
+            Header {
+                kind: Kind::Relation as u8,
+                parents: vec![hers, target],
+                ..at
+            },
+            br#"{"rel":"replaces"}"#,
+            5,
+        ),
+    ];
+
+    // Whether the entry it names comes before it or after makes no difference.
+    let home = ana.core;
+    let other = crate::cores::add(&ana.conn, "eve/core").unwrap();
+    for (_, entry) in &forged {
+        assert_eq!(ana.take(entry), Taken::Waits);
+    }
+    ana.core = other;
+    ana.pull(&eve);
+    for (_, entry) in &to_ana {
+        assert_eq!(ana.take(entry), Taken::Waits);
+    }
+    ana.core = home;
+    let late = by_hand(
+        Header {
+            created_at: 1,
+            ..Header::from_bytes(&forged[0].1.header).unwrap()
+        },
+        note,
+        5,
+    );
+    assert_eq!(ana.take(&late.1), Taken::Waits);
+
+    assert_eq!(ana.heads("s"), [target].into());
+    assert_eq!(ana.status(target), "active");
+    let waiting = |n: usize, m: &Machine| {
+        let found = enter::assert_verifies(m);
+        assert_eq!((found.waiting, found.unadmitted), (n, 0));
+        assert_the_program_agrees(m);
+    };
+    waiting(forged.len() + 1, &ana);
+    let labels = |m: &Machine| -> Vec<String> {
+        let seats = writers(&m.conn, m.core).unwrap().seats;
+        seats.into_iter().map(|seat| seat.label).collect()
+    };
+    assert_eq!(labels(&ana), ["laptop", "ben"]);
+    // A removal asks after every seat, and comes to an end.
+    ana.remove(bens, None);
+    waiting(forged.len() + 1, &ana);
+    let floor = "SELECT epoch_floor FROM cores WHERE n = ?1";
+    assert_eq!(ana.one::<u32>(floor, home), 1);
+    ana.core = other;
+    waiting(to_ana.len(), &ana);
+    assert_eq!(labels(&ana), ["eve", "mallory"]);
+    assert_eq!(ana.heads("s"), [hers].into());
+}
+
 #[test]
 fn a_removal_cuts_what_its_owner_did_not_hold_and_a_second_one_can_keep_more() {
     let ana = Machine::new("laptop", 1);
@@ -1923,11 +2187,17 @@ fn erased_words_are_in_no_table_and_not_in_the_file() {
              INSERT INTO source_embeddings VALUES ({note}, 'm', 1, CAST('xylophon' AS BLOB), 't');"
         ))
         .unwrap();
+    // As a daemon does, which has the ledger open for as long as it runs. While
+    // somebody has, SQLite does not write the log into the file by itself.
+    let open = Connection::open(&ledger).unwrap();
+    open.query_row("SELECT COUNT(*) FROM insights", [], |_| Ok(()))
+        .unwrap();
     let is_in_file = |word: &[u8]| {
-        let checkpoint = "PRAGMA wal_checkpoint(TRUNCATE)";
-        m.conn.query_row(checkpoint, [], |_| Ok(())).unwrap();
-        let bytes = std::fs::read(&ledger).unwrap().to_ascii_lowercase();
-        bytes.windows(word.len()).any(|at| at == word)
+        let log = ledger.with_file_name("a.db-wal");
+        [&ledger, &log].iter().any(|file| {
+            let bytes = std::fs::read(file).unwrap().to_ascii_lowercase();
+            bytes.windows(word.len()).any(|at| at == word)
+        })
     };
     let in_file = || is_in_file(b"xylophon");
     assert!(in_file());
@@ -1975,6 +2245,42 @@ fn erased_words_are_in_no_table_and_not_in_the_file() {
     assert_eq!(m.one::<i64>(left, "nothing"), 1);
 }
 
+/// The log cannot be written into the file under somebody who reads. That is
+/// known, and the next change does it.
+#[test]
+fn erased_words_that_a_reader_holds_in_the_files_go_with_the_next_change() {
+    let folder = Folder::new();
+    let ledger = folder.0.join("a.db");
+    let m = Machine::on_disk("laptop", &ledger);
+    m.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let waits = "PRAGMA busy_timeout = 4321";
+    m.conn.query_row(waits, [], |_| Ok(())).unwrap();
+    let id = m.save("s", "the password is Xylophon", &[]);
+    assert!(!has_erased_in_log(&m.conn).unwrap());
+    let reader = Connection::open(&ledger).unwrap();
+    let reading = reader.unchecked_transaction().unwrap();
+    let count = "SELECT COUNT(*) FROM insights";
+    reading.query_row(count, [], |_| Ok(())).unwrap();
+    let is_in = |file: &str| {
+        let bytes = std::fs::read(ledger.with_file_name(file)).unwrap();
+        bytes.windows(8).any(|at| at == b"Xylophon")
+    };
+
+    m.delete(id);
+    assert!(has_erased_in_log(&m.conn).unwrap());
+    assert!(is_in("a.db-wal") || is_in("a.db"));
+    // How long this connection waits for anything else stays as it was.
+    let waits: i64 = m
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(waits, 4321);
+    drop(reading);
+    m.save("s", "nothing to see", &[]);
+    assert!(!has_erased_in_log(&m.conn).unwrap());
+    assert!(!is_in("a.db-wal") && !is_in("a.db"));
+}
+
 /// A secret goes at once. The others hear of it when this ledger can sign.
 #[test]
 fn a_deletion_that_could_not_be_signed_is_signed_before_anything_else() {
@@ -1998,6 +2304,7 @@ fn a_deletion_that_could_not_be_signed_is_signed_before_anything_else() {
             signed: true,
             stands_again: vec![ana.number(old), ana.number(other)],
             owed: Some("this ledger signs with CRAG_WRITER_KEY, which is not set here".into()),
+            left: vec![],
         }
     );
     assert_eq!(ana.status(id), "deleted");

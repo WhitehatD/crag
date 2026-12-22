@@ -10,6 +10,22 @@ pub mod stamp;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Writes the write-ahead log of `conn` into its file, and leaves the log empty.
+///
+/// Until then the log holds whole pages as they were, also where `secure_delete`
+/// has overwritten them in the file. Says whether it is empty now: a read that
+/// began before, or another process that writes, stands in the way, and is waited
+/// for as long as `wait`. A file without such a log has nothing to empty.
+pub fn empty_log(conn: &Connection, wait: Duration) -> Result<bool> {
+    let was: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    conn.busy_timeout(wait)?;
+    let is_blocked = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
+    conn.busy_timeout(Duration::from_millis(was))?;
+    let is_blocked: bool = is_blocked?;
+    Ok(!is_blocked)
+}
 
 pub struct Store {
     conn: Connection,

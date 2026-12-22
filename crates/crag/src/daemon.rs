@@ -233,13 +233,16 @@ impl Registry {
                     if let Some(embed) = embed {
                         attach(&app, embed)?;
                     }
+                    // This machine's transcripts are about its own ledger.
+                    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+                    crag_core::origin::settle_sessions(&conn, &[])?;
+                    drop(conn);
                     Ok(app)
                 })
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("opening ledger {name}: {e:#}"))?;
                 tokio::spawn(maintain(app.clone()));
-                // Its old notes have no transcripts here to wait for.
                 tokio::spawn(sign_notes(app.clone(), std::future::ready(())));
                 tokio::spawn(sync_cores(app.clone()));
                 Ok::<App, String>(app)
@@ -1865,6 +1868,18 @@ fn search(
         Ok(slots) => slots,
         Err(e) => return fail(e).into_response(),
     };
+    let was_shown = |id: i64| {
+        session.session_id.as_deref().is_some_and(|sid| {
+            store
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
+                    rusqlite::params![sid, id],
+                    |_| Ok(()),
+                )
+                .is_ok()
+        })
+    };
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
         let (mut hit, rank) = hit_json(h, store.conn(), &mut slots);
@@ -1879,18 +1894,8 @@ fn search(
         } else {
             rank
         };
-        if let Some(sid) = session.session_id.as_deref() {
-            let shown: bool = store
-                .conn()
-                .query_row(
-                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
-                    rusqlite::params![sid, h.id],
-                    |_| Ok(true),
-                )
-                .unwrap_or(false);
-            if shown {
-                hit["shown"] = serde_json::json!(true);
-            }
+        if was_shown(h.id) {
+            hit["shown"] = serde_json::json!(true);
         }
         out.push((rank, hit));
     }
@@ -1917,36 +1922,32 @@ fn search(
         // Without its place on its subject a hit stands for no other.
         let id = hit["id"].as_i64().filter(|_| hit["subject"].is_string());
         let key = id.and_then(|id| slots.key(id).ok().flatten());
+        let mut as_hit = |id: i64| {
+            let found = crag_core::recall::by_id(store.conn(), query, id);
+            let found = found.ok().flatten()?;
+            let mut hit = hit_json(&found, store.conn(), &mut slots).0;
+            // Shown to this session or not, as the note it is.
+            if was_shown(id) {
+                hit["shown"] = serde_json::json!(true);
+            }
+            Some(hit)
+        };
         let current = hit["current_on_subject"]["id"].as_i64();
-        let hit = match current {
-            Some(cur) => {
-                match crag_core::recall::by_id(store.conn(), query, cur)
-                    .ok()
-                    .flatten()
-                    .map(|h| {
-                        let mut j = hit_json(&h, store.conn(), &mut slots).0;
-                        j["stood_in_for"] = hit["id"].clone();
-                        // Shown to this session or not, as the note it is.
-                        if session.session_id.as_deref().is_some_and(|sid| {
-                            store
-                                .conn()
-                                .query_row(
-                                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
-                                    rusqlite::params![sid, h.id],
-                                    |_| Ok(()),
-                                )
-                                .is_ok()
-                        }) {
-                            j["shown"] = serde_json::json!(true);
-                        }
-                        j
-                    }) {
-                    Some(j) => j,
-                    None => hit,
-                }
+        let hit = match current.and_then(&mut as_hit) {
+            Some(mut current) => {
+                current["stood_in_for"] = hit["id"].clone();
+                current
             }
             None => hit,
         };
+        // A prompt passes over what its session was shown, and with it the line
+        // that says the subject is open. So an answer the session has not seen,
+        // the newest of them, speaks for the subject instead.
+        let unseen = hit["open_on_subject"]["notes"].as_array();
+        let unseen = unseen.filter(|_| body.reports_shown && hit["shown"] == true);
+        let mut unseen = unseen.into_iter().flatten();
+        let unseen = unseen.find_map(|note| note["id"].as_i64().filter(|id| !was_shown(*id)));
+        let hit = unseen.and_then(as_hit).unwrap_or(hit);
         if key.is_some_and(|key| !seen_subjects.insert(key)) {
             continue;
         }
@@ -2815,53 +2816,12 @@ async fn observe(
     }
 }
 
-/// Give every note saved before notes recorded their session the session
-/// that saved it, as the Claude Code and Codex transcripts under `home` show
-/// it ([`crag_core::origin::fill_sessions`]): once per ledger, since every
-/// note saved since has its session from the hook.
+/// Gives old notes the sessions the transcripts under `home` show
+/// ([`crate::harness::settle_sessions`]), which lets this ledger's notes be
+/// signed.
 pub(crate) fn settle_sessions(app: &Engine, home: &std::path::Path) {
-    const JOB: &str = "sessions_from_transcripts";
-    let done = {
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row("SELECT 1 FROM jobs_done WHERE name = ?1", [JOB], |_| Ok(()))
-            .is_ok()
-    };
-    if done {
-        return;
-    }
-    let mut found = Vec::new();
-    for (dir, read) in [
-        (
-            home.join(".claude").join("projects"),
-            crag_core::origin::saves_in_claude_code as fn(&str) -> Vec<_>,
-        ),
-        (
-            home.join(".codex").join("sessions"),
-            crag_core::origin::saves_in_codex,
-        ),
-    ] {
-        let mut files = Vec::new();
-        crate::harness::jsonl_below(&dir, &mut files);
-        for f in files {
-            if let Ok(text) = std::fs::read_to_string(&f) {
-                if text.contains("Saved #") {
-                    found.extend(read(&text));
-                }
-            }
-        }
-    }
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let result = conn.unchecked_transaction().and_then(|tx| {
-        let n = crag_core::origin::fill_sessions(&tx, &found)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO jobs_done (name, done_at) VALUES (?1, ?2)",
-            rusqlite::params![JOB, crag_core::store::stamp::utcnow_iso()],
-        )?;
-        tx.commit()?;
-        Ok(n)
-    });
-    match result {
+    let conn = || app.write.lock().unwrap_or_else(|e| e.into_inner());
+    match crate::harness::settle_sessions(conn, home) {
         Ok(n) if n > 0 => eprintln!("crag: {n} notes given the session that saved them"),
         Ok(_) => {}
         Err(e) => eprintln!("crag: reading which sessions saved notes: {e:#}"),
@@ -4601,6 +4561,50 @@ refs: builds on #{mine}") }),
         let found = block(&ask("CI").await);
         assert!(found.starts_with("#4 backend"), "{found}");
         assert!(!found.contains("open"), "{found}");
+    }
+
+    /// A session works from one answer, and another one comes from a teammate. The
+    /// next prompt says so, whichever of the two its words find.
+    #[tokio::test]
+    async fn an_answer_a_session_has_not_seen_speaks_for_an_open_subject() {
+        let Bed { app, db } = bed("open-unseen");
+        two_answers(&app, &db).await;
+        let shown = |notes: &'static [i64]| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("DELETE FROM notes_shown", []).unwrap();
+            for note in notes {
+                let sql = "INSERT INTO notes_shown (session_id, note_id, shown_at)
+                           VALUES ('s1', ?1, '2026-12-22T10:00:00Z')";
+                conn.execute(sql, [note]).unwrap();
+            }
+        };
+        let ask = |query: &'static str, reports_shown: bool| {
+            let app = app.clone();
+            async move {
+                let body = serde_json::json!({
+                    "query": query, "projects": ["backend"], "reports_shown": reports_shown
+                });
+                let found = post_as(&app, "/recall", &[(SESSION_HEADER, "s1")], body).await;
+                let hits = found["hits"].as_array().unwrap().iter();
+                let hits = hits.map(|hit| {
+                    let open = &hit["open_on_subject"]["notes"];
+                    assert_eq!(open.as_array().unwrap().len(), 2, "{hit}");
+                    assert!(hit["stood_in_for"].is_null(), "it follows neither: {hit}");
+                    (hit["id"].as_i64().unwrap(), hit["shown"] == true)
+                });
+                hits.collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(ask("the vault", true).await, [(1, false)]);
+        // It has seen the note its words find, and not the other.
+        shown(&[1]);
+        assert_eq!(ask("the vault", true).await, [(2, false)]);
+        assert_eq!(ask("the key", true).await, [(2, false)]);
+        // An agent that asks is given what it asked for, open line and all.
+        assert_eq!(ask("the vault", false).await, [(1, true)]);
+        // Once it has seen both there is nothing new to say.
+        shown(&[1, 2]);
+        assert_eq!(ask("the vault", true).await, [(1, true)]);
     }
 
     /// Told apart by the key alone, the lower-ranked of the two would be dropped

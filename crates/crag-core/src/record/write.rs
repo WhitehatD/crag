@@ -467,14 +467,32 @@ impl Writer {
             .query_map([self.core], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (note, id) in owed {
-            let mut deletion = Next::now(&Payload::Deletion);
-            deletion.parents.push(Id(id));
-            self.write(conn, deletion)?;
+            self.delete(conn, Id(id))?;
             conn.execute(
                 "UPDATE note_origin SET deletion_owed = NULL WHERE note_id = ?1",
                 [note],
             )?;
         }
+        // A cross join reads the few notes that left something first, and not
+        // every entry of the core.
+        let left: Vec<(i64, [u8; 32])> = conn
+            .prepare_cached(
+                "SELECT l.entry, e.id FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+                  WHERE l.deletion_owed IS NOT NULL AND e.core = ?1 AND e.state NOT IN (1, 2)",
+            )?
+            .query_map([self.core], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (entry, id) in left {
+            self.delete(conn, Id(id))?;
+            conn.execute("DELETE FROM note_left WHERE entry = ?1", [entry])?;
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, conn: &Connection, id: Id) -> Result<()> {
+        let mut deletion = Next::now(&Payload::Deletion);
+        deletion.parents.push(id);
+        self.write(conn, deletion)?;
         Ok(())
     }
 }
@@ -680,6 +698,7 @@ fn start_again(conn: &Connection, core: i64) -> Result<()> {
         "UPDATE note_refs SET entry = NULL
           WHERE entry IN (SELECT n FROM record_entries WHERE core = ?1)",
         "DELETE FROM record_waiting WHERE n IN (SELECT n FROM record_entries WHERE core = ?1)",
+        "DELETE FROM note_left WHERE entry IN (SELECT n FROM record_entries WHERE core = ?1)",
         "DELETE FROM record_entries WHERE core = ?1",
         "DELETE FROM record_seats WHERE core = ?1",
         "DELETE FROM record_writers WHERE core = ?1",
@@ -1144,18 +1163,24 @@ pub struct Deleted {
     /// Why the deletion could not be signed yet. Whoever else has the core keeps
     /// the words until it is.
     pub owed: Option<String>,
+    /// The cores it was moved out of while this ledger could not write there, and
+    /// still cannot. Whoever else has one of them keeps the words.
+    pub left: Vec<String>,
 }
 
 /// Erases the words of note `id` here, at once and whatever else happens: a
-/// secret must be removable on a machine whose key is lost. A signed note gets a
-/// deletion, or owes one until this ledger can sign.
+/// secret must be removable on a machine whose key is lost. They go from every
+/// entry the note has here, also the ones it left behind when it was moved. A
+/// signed note gets a deletion, or owes one until this ledger can sign.
 pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> {
     within(conn, |conn| {
         type Row = (Option<i64>, i64, bool, bool);
         let row: Option<Row> = conn
             .query_row(
                 "SELECT o.entry, COALESCE(o.core, 1), i.status IS 'deleted',
-                        o.deletion_owed IS NOT NULL
+                        o.deletion_owed IS NOT NULL OR EXISTS
+                            (SELECT 1 FROM note_left l
+                              WHERE l.note_id = i.id AND l.deletion_owed IS NOT NULL)
                    FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
                   WHERE i.id = ?1 AND i.origin = 'ledger'",
                 [id],
@@ -1181,6 +1206,7 @@ pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> 
                 view::note_entry(conn, n)?;
             }
         }
+        let left = erase_left(conn, id)?;
         let mut stands_again = Vec::new();
         for id in replaced {
             if view::is_live(conn, id)? {
@@ -1196,11 +1222,51 @@ pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> 
         };
         let owes = "SELECT 1 FROM note_origin WHERE note_id = ?1 AND deletion_owed IS NOT NULL";
         let owed = conn.prepare(owes)?.exists([id])?.then_some(why);
+        for core in left {
+            match attempt(conn, || writer(conn, install, core)) {
+                Err(e) if is_failure(&e) => return Err(e),
+                _ => {}
+            }
+        }
         Ok(Deleted {
             core: core_name(conn, core)?,
             signed: entry.is_some(),
             stands_again,
             owed,
+            left: left_in(conn, id)?,
         })
     })
+}
+
+/// Erases the words of note `id` in the entries it left behind, each of which
+/// then owes a deletion. Returns the cores they are in.
+fn erase_left(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let left: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT l.entry, e.core FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+              WHERE l.note_id = ?1 AND (l.deletion_owed IS NOT NULL OR e.payload IS NOT NULL)
+              ORDER BY l.entry",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cores = Vec::new();
+    for (entry, core) in left {
+        let sql = "UPDATE note_left SET deletion_owed = 1 WHERE entry = ?1";
+        conn.execute(sql, [entry])?;
+        view::erase(conn, entry)?;
+        if !cores.contains(&core) {
+            cores.push(core);
+        }
+    }
+    Ok(cores)
+}
+
+/// The names of the cores in which note `id` left an entry that owes a deletion.
+fn left_in(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let sql = "SELECT DISTINCT c.name FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+                 JOIN cores c ON c.n = e.core
+                WHERE l.note_id = ?1 AND l.deletion_owed IS NOT NULL ORDER BY c.name";
+    let mut stmt = conn.prepare(sql)?;
+    let names = stmt.query_map([id], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }

@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::cores;
 use crag_core::record::{self, server, Install, Scope, Sealer, Taken};
 use crag_core::store::stamp;
+use crag_core::words::printable;
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{base64url, hex, unbase64url, unhex};
 use crag_record::seal::{open_epoch, wrap_epoch, Form};
@@ -271,13 +272,6 @@ fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Res
         }
         Err(e) => bail!("the server did not answer: {e}"),
     }
-}
-
-/// What a server says, as it can be shown in a terminal: on one line, not too
-/// long, and without anything a terminal would act on.
-fn printable(text: &str) -> String {
-    let shown = |c: &char| !c.is_control() || c.is_whitespace();
-    crag_core::words::clip(&text.chars().filter(shown).collect::<String>(), 300)
 }
 
 /// The most bytes in a reply that is JSON.
@@ -2472,8 +2466,6 @@ mod tests {
 
     #[test]
     fn what_a_server_says_cannot_reach_the_terminal() {
-        assert_eq!(printable("a\u{1b}[2Jb\r\nc\u{7}"), "a[2Jb c");
-        assert_eq!(printable(&"x".repeat(1000)).len(), 300);
         let refused = |status| {
             let why = String::new();
             anyhow!(Refused { status, why })

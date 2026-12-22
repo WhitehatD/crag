@@ -4,7 +4,7 @@ use crate::cores::Named;
 use std::io::Cursor;
 
 /// What an empty ledger has after taking this file in, and what came of that.
-fn imported(export: &str, meant: Meant) -> (Machine, Result<Imported>) {
+fn imported(export: &(impl AsRef<[u8]> + ?Sized), meant: Meant) -> (Machine, Result<Imported>) {
     let m = Machine::over(ledger(), install("reader", Some(seed(9)), None));
     m.conn
         .execute("DELETE FROM cores WHERE name = 'acme/backend'", [])
@@ -174,6 +174,40 @@ fn a_file_with_one_bad_line_changes_nothing() {
     let all = import(&reader.conn, Cursor::new(&export), Meant::default()).unwrap();
     assert_eq!((all.notes, all.known, all.waiting), (1, 2, 0));
     assert_eq!(reader.export(), export);
+}
+
+/// The files that another program refuses are refused here at the same line, by
+/// an import and by a check alike.
+#[test]
+fn every_file_of_refused_json_is_refused() {
+    let refused = include_str!("../../../../crag-record/tests/vectors/refused.json");
+    let refused: serde_json::Value = serde_json::from_str(refused).unwrap();
+    let cases = refused["cases"].as_array().unwrap();
+    assert!(cases.len() >= 44);
+    let folder = Folder::new();
+    let path = folder.0.join("core.jsonl");
+    for case in cases {
+        let mut file = case["file"].as_str().unwrap().as_bytes().to_vec();
+        if let Some(at) = case["at"].as_array() {
+            let byte = crag_crypto::encoding::unhex(at[0].as_str().unwrap()).unwrap();
+            let place = file.iter().position(|b| *b == b'@').unwrap();
+            let stands_for = byte.repeat(at[1].as_u64().unwrap() as usize);
+            file.splice(place..=place, stands_for);
+        }
+        let expected = match case["why"].as_str().unwrap() {
+            "the first entry of the core is missing" => {
+                "does not start with its first entry".into()
+            }
+            _ => format!("line {}: ", case["line"]),
+        };
+        std::fs::write(&path, &file).unwrap();
+        let (_, done) = imported(&file, Meant::default());
+        let checked = verify_file(&path, None, Meant::default());
+        let checked = format!("{:#}", checked.expect_err("it was checked"));
+        for why in [why(done), checked] {
+            assert!(why.contains(&expected), "{}: {why}", case["case"]);
+        }
+    }
 }
 
 /// A name proves nothing: anyone can make a core called like another.

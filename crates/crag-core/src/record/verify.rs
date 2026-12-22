@@ -2,8 +2,8 @@
 //! ledger keeps because it follows from them. Nothing else checks what is
 //! stored twice, so this is what finds a ledger that was damaged or changed.
 //!
-//! It holds one entry at a time, the writers and the seats, whatever the length
-//! of the record.
+//! It holds one entry at a time, the writers, the seats and which seat each
+//! removal ends, whatever the length of the record.
 
 use super::accept::{self, End};
 use super::file::{take_in, Imported, Meant};
@@ -111,7 +111,9 @@ pub fn verify(conn: &Connection, core: i64) -> Result<Verified> {
             AND NOT EXISTS (SELECT 1 FROM record_entries d
                              WHERE d.about = e.n AND d.kind = 5 AND d.state = 0)
             AND NOT EXISTS (SELECT 1 FROM note_origin o
-                             WHERE o.entry = e.n AND o.deletion_owed IS NOT NULL)",
+                             WHERE o.entry = e.n AND o.deletion_owed IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM note_left l
+                             WHERE l.entry = e.n AND l.deletion_owed IS NOT NULL)",
         [core],
         |r| r.get(0),
     )?;
@@ -269,9 +271,10 @@ fn removes(conn: &Connection, n: i64, header: &Header) -> Result<Option<String>>
     };
     Ok(conn
         .prepare_cached(
-            "SELECT s.label FROM record_seats s JOIN record_entries e ON e.n = s.n WHERE e.id = ?1",
+            "SELECT s.label FROM record_seats s JOIN record_entries e ON e.n = s.n
+              WHERE e.id = ?1 AND e.core = (SELECT core FROM record_entries WHERE n = ?2)",
         )?
-        .query_row([removed.seat.0], |r| r.get(0))
+        .query_row(rusqlite::params![removed.seat.0, n], |r| r.get(0))
         .optional()?)
 }
 
@@ -287,7 +290,7 @@ fn whole(conn: &Connection, core: i64, done: &mut Verified, derived: &Derived) -
                 "the seat made by entry {id} is kept as another one"
             ));
         }
-        wrong.extend(accept::wrong(conn, core, end)?);
+        wrong.extend(accept::wrong(conn, end)?);
     }
     let cut: Vec<i64> = ends.iter().map(|end: &End| end.n).collect();
     let mut others = conn.prepare(

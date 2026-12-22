@@ -4291,6 +4291,40 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
     (turns, read)
 }
 
+/// Gives a ledger's old notes the sessions the Claude Code and Codex transcripts
+/// under `home` show, unless it does not wait for that
+/// ([`crag_core::origin::awaits_sessions`]). Everything that signs comes after
+/// this. `conn` gives the ledger, which is not held while the transcripts are
+/// read: that can take a minute. Returns how many notes got one.
+pub(crate) fn settle_sessions<C>(conn: impl Fn() -> C, home: &Path) -> anyhow::Result<usize>
+where
+    C: std::ops::Deref<Target = rusqlite::Connection>,
+{
+    use crag_core::origin;
+    if !origin::awaits_sessions(&conn())? {
+        return origin::settle_sessions(&conn(), &[]);
+    }
+    let mut found = Vec::new();
+    for (dir, read) in [
+        (
+            home.join(".claude").join("projects"),
+            origin::saves_in_claude_code as fn(&str) -> Vec<_>,
+        ),
+        (home.join(".codex").join("sessions"), origin::saves_in_codex),
+    ] {
+        let mut files = Vec::new();
+        jsonl_below(&dir, &mut files);
+        for file in files {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                if text.contains("Saved #") {
+                    found.extend(read(&text));
+                }
+            }
+        }
+    }
+    origin::settle_sessions(&conn(), &found)
+}
+
 /// Every `*.jsonl` file at or below `dir`.
 pub(crate) fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

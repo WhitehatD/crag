@@ -438,13 +438,16 @@ fn saved_at(conn: &Connection, n: i64) -> Result<u64> {
 // --- One note
 
 /// Whether a deletion of entry `n` has effect, or is owed: this ledger erased
-/// its words and could not sign that yet.
+/// its words and could not sign that yet. A note that was moved can owe one for
+/// the entry it left behind as well.
 pub(super) fn is_deleted(conn: &Connection, n: i64) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT 1 FROM record_entries WHERE about = ?1 AND kind = 5 AND state = 0
              UNION ALL
-             SELECT 1 FROM note_origin WHERE entry = ?1 AND deletion_owed IS NOT NULL",
+             SELECT 1 FROM note_origin WHERE entry = ?1 AND deletion_owed IS NOT NULL
+             UNION ALL
+             SELECT 1 FROM note_left WHERE entry = ?1 AND deletion_owed IS NOT NULL",
         )?
         .exists([n])?)
 }
@@ -621,22 +624,55 @@ pub(super) fn replaced_below(conn: &Connection, id: i64) -> Result<Vec<i64>> {
 ///
 /// The words are overwritten in the file and not only unlinked, which
 /// [`super::begin`] sees to, and [`super::Change::commit`] for the full-text
-/// index.
+/// index and the write-ahead log.
 pub(super) fn erase(conn: &Connection, n: i64) -> Result<()> {
-    let has_words = conn
-        .prepare_cached("SELECT 1 FROM record_entries WHERE n = ?1 AND payload IS NOT NULL")?
-        .exists([n])?;
-    if !has_words {
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT payload FROM record_entries WHERE n = ?1")?
+        .query_row([n], |r| r.get(0))?;
+    let Some(stored) = stored else {
         return Ok(());
-    }
+    };
     conn.execute(
         "UPDATE record_entries SET payload = NULL, blinder = NULL WHERE n = ?1",
         [n],
     )?;
+    is_in_log(conn)?;
     if let Some(id) = note_of(conn, n)? {
         erase_row(conn, id)?;
+        return accept::judge_again(conn, n);
     }
-    accept::judge_again(conn, n)
+    let header = header_of(conn, n)?;
+    let was_understood = Parts::of(&header, &stored)?.is_some();
+    if header.known() != Some(Kind::Note) || was_understood {
+        // Nothing shows it, or the note is in another core now.
+        return accept::judge_again(conn, n);
+    }
+    // A note whose words were not understood is one like any other without them,
+    // as it is in a copy it reaches without words.
+    keep_no_words(conn, n)?;
+    accept::judge_again(conn, n)?;
+    said_of(conn, n)
+}
+
+/// Sets what other entries say about the note of entry `n`, whose row came after
+/// them: until then there was nothing to show it in. Every one of them links to
+/// it. No index finds those, and hardly any note needs this.
+fn said_of(conn: &Connection, n: i64) -> Result<()> {
+    let later: Vec<i64> = conn
+        .prepare(
+            "SELECT later.n FROM record_entries e
+               JOIN record_entries later ON later.core = e.core AND later.height > e.height
+              WHERE e.n = ?1 AND later.kind IN (3, 4) AND instr(later.header, e.id) > 0",
+        )?
+        .query_map([n], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for later in later {
+        match header_of(conn, later)?.known() {
+            Some(Kind::Relation) => relation_entry(conn, later)?,
+            _ => note_entry(conn, later)?,
+        }
+    }
+    Ok(())
 }
 
 /// Erases the words of a note that has no entry. Nothing is left of it but its
@@ -664,7 +700,7 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
         conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])?;
     }
     conn.execute("DELETE FROM jobs_done WHERE name = ?1", [MERGED])?;
-    Ok(())
+    is_in_log(conn)
 }
 
 /// What `jobs_done` says while the full-text index has no trace of an erased
@@ -687,5 +723,48 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
         "INSERT INTO jobs_done (name, done_at) VALUES (?1, ?2)",
         [MERGED, &stamp::utcnow_iso()],
     )?;
+    is_in_log(conn)
+}
+
+/// What `jobs_done` says while the files of the ledger can hold words that were
+/// erased. Pages without them are written to the log first. Until the log is
+/// written into the file and emptied, the pages as they were are in one or the
+/// other, and a daemon that keeps the ledger open can leave them there for weeks.
+const IN_LOG: &str = "erased words in the write-ahead log";
+
+fn is_in_log(conn: &Connection) -> Result<()> {
+    let now = stamp::iso_of_micros(stamp::now_micros());
+    conn.prepare_cached("INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)")?
+        .execute([IN_LOG, &now])?;
     Ok(())
+}
+
+/// Empties the write-ahead log when words were erased, once the change that did
+/// it is kept. Says whether they can still be in it or in the file: a long read,
+/// or another process that writes, stands in the way of that. Then the next
+/// change to the ledger tries again.
+pub(super) fn empty_log(conn: &Connection) -> Result<bool> {
+    let Some(since) = in_log(conn)? else {
+        return Ok(false);
+    };
+    if !crate::store::empty_log(conn, LOG_WAIT)? {
+        return Ok(true);
+    }
+    // Another process can have erased something since, which this did not reach.
+    conn.execute(
+        "DELETE FROM jobs_done WHERE name = ?1 AND done_at = ?2",
+        [IN_LOG, &since],
+    )?;
+    Ok(false)
+}
+
+/// How long a change waits for others to let go of the log.
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Since when the log can keep erased words in the files of the ledger.
+pub(super) fn in_log(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT done_at FROM jobs_done WHERE name = ?1")?
+        .query_row([IN_LOG], |r| r.get(0))
+        .optional()?)
 }

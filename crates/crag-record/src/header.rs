@@ -161,6 +161,15 @@ impl Header {
         Ok(())
     }
 
+    /// Refuses a first entry that does not stand at height 0, and any other
+    /// that does. Whether a height above 0 is right depends on the links.
+    pub(crate) fn height_in_form(&self) -> Result<(), Error> {
+        if (self.known() == Some(Kind::Genesis)) != (self.height == 0) {
+            return Err(Error::Form("its height is not one its kind has"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn time_in_range(&self) -> Result<(), Error> {
         if self.created_at > TIME_MAX {
             return Err(Error::Form("its time is out of range"));

@@ -126,8 +126,9 @@ fn fits(kind: u8, payload: &[u8]) -> Result<(), Error> {
 impl Entry {
     /// Everything that can be asked of an entry alone: that its header has the
     /// right form and a sound key, that the writer signed it, that it is of
-    /// this core, and that its words are canonical, within their limit and the
-    /// ones signed. Words may be missing only where they can be erased.
+    /// this core and stands above its first entry, and that its words are
+    /// canonical, within their limit and the ones signed. Words may be missing
+    /// only where they can be erased.
     ///
     /// An entry that fails is never kept: nobody can say who wrote it, or what
     /// it says. One that passes may still count for nothing, which only the
@@ -137,6 +138,7 @@ impl Entry {
         let id = id_of(&self.header);
         verify(&header.writer, SIGNATURE.over(&[&id.0]), &self.signature)?;
         header.is_of(&id, core)?;
+        header.height_in_form()?;
         self.words_in_form(header.kind)?;
         if let Some(body) = &self.body {
             json::decode(&body.payload)?;
@@ -211,7 +213,7 @@ mod tests {
             core,
             writer: *key(1).verifying_key().as_bytes(),
             seq: 0,
-            height: 0,
+            height: u32::from(kind != 0),
             created_at: 0,
             prev: Id::NONE,
             commitment: commitment(&body.blinder, &body.payload),
@@ -270,6 +272,22 @@ mod tests {
         let (id, entry) = forced(0, named, b"{}");
         assert_eq!(entry.check(&id), Err(Error::Core));
         assert_eq!(entry.check(&named), Err(Error::Core));
+    }
+
+    /// The first entry of a core is the first line of every file of it.
+    #[test]
+    fn only_a_genesis_entry_stands_at_height_0() {
+        for kind in 0..=7 {
+            let genesis = kind == 0;
+            let (id, entry) = forced(kind, if genesis { Id::NONE } else { core() }, b"{}");
+            let mut header = Header::from_bytes(&entry.header).unwrap();
+            header.height = u32::from(genesis);
+            let core = if genesis { None } else { Some(core()) };
+            assert!(entry.check(&core.unwrap_or(id)).is_ok(), "{kind}");
+            let (id, entry) = sign_header(&header, entry.body.unwrap(), &key(1));
+            let err = Error::Form("its height is not one its kind has");
+            assert_eq!(entry.check(&core.unwrap_or(id)), Err(err), "{kind}");
+        }
     }
 
     #[test]
