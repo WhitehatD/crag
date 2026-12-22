@@ -1676,7 +1676,8 @@ pub(crate) fn trouble(done: &Synced) -> String {
             n => format!("{} deleted notes stay", crag_core::words::grouped(n)),
         };
         say(format!(
-            "{notes} on the server until a legal hold there ends. What this computer had of it is              gone."
+            "{notes} on the server until a legal hold there ends. What this computer had of it is \
+             gone."
         ));
     }
     out

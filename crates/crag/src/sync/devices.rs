@@ -128,7 +128,8 @@ fn open(
     // Unless `crag core invite` began with this one and gave it a writer's.
     ensure!(
         identity::is_owners(conn, r.core, &theirs)?,
-        "an invite for {label} was cut short: give another name, or run `crag core invite {}          --label {label}` again",
+        "an invite for {label} was cut short: give another name, or run `crag core invite {} \
+         --label {label}` again",
         r.name
     );
     let invited = super::invite(conn, install, r.core, label)?;
@@ -198,7 +199,8 @@ pub fn not_begun(conn: &Connection, core: i64, label: &str) -> Result<()> {
     let key = SigningKey::from_seed(&Invite::read(&line)?.seed)?;
     ensure!(
         !identity::is_owners(conn, core, key.verifying_key().as_bytes())?,
-        "`crag device add {label}` was cut short, and {label} would own the core: run it again,          or give another label"
+        "`crag device add {label}` was cut short, and {label} would own the core: run it again, \
+         or give another label"
     );
     Ok(())
 }
