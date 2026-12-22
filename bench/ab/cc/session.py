@@ -35,6 +35,11 @@ class LimitReached(Exception):
     """The usage limit of the sign-in. The run stops and says so; it never switches model or buys more."""
 
 
+def records_of(cfg):
+    """Where the stand-in home keeps Claude Code's records of earlier sessions."""
+    return cfg["world"]["root"].rstrip("/") + "/home/.claude/projects"
+
+
 def prefixes(mem):
     return [f"mcp__{s}__" for s in mem.m["servers"]] if mem else []
 
@@ -62,7 +67,7 @@ def set_up(cfg, case, arm, home, cwd, marks, mem=None):
     write(config + "/.claude.json", json.dumps(state))
     write(config + "/CLAUDE.md", "\n\n".join(x for x in (said, PROJECT + "\n\n" + project if project else "") if x) + "\n")
     own_folder = mem.folder(cwd) if mem and mem.m.get("save_file") else ""
-    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cfg["world"]["root"].rstrip("/") if whole else cwd}" {cfg["run"]["calls"]} ' + " ".join([*prefixes(mem), *([f'"--read={own_folder}"'] if own_folder else [])])
+    hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cfg["world"]["root"].rstrip("/") if whole else cwd}" {cfg["run"]["calls"]} ' + " ".join([*prefixes(mem), *([f'"--read={own_folder}"'] if own_folder else []), *([f'"--not={records_of(cfg)}"'] if arm.get("records") is False else [])])
     ours = {"hooks": {**{e: [{"hooks": [{"type": "command", "command": hook("mark"), "timeout": 20}]}] for e in EVENTS},
                       "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook("guard"), "timeout": 20}]}]},
             "statusLine": {"type": "command", "command": hook("mark")}, "env": own_env, "syncClaudeAiSkills": False, "syncClaudeAiPlugins": False,
@@ -258,9 +263,11 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
             first = home + "/first.jsonl"
             r = seen(first if os.path.exists(first) else path)
             private = r.pop("private")
+            r["records_opened"] = opened_in(first if os.path.exists(first) else path, records_of(cfg))
             if os.path.exists(first):  # the numbers of the first message stay what they were in the first test; those of both stand beside them
-                both = seen(path)
+                both = {**seen(path), "records_opened": opened_in(path, records_of(cfg))}
                 row["both"] = {k: both[k] for k in ("once", "processed", "usd", "calls", "memory_calls", "requests", "handed_chars", "looked_chars")}
+                row["both"]["records_opened"] = both["records_opened"]
                 private["answers"] = both["private"]["reply"] if row.get("second_seconds") else ""
                 private.update({k: both["private"][k] for k in ("handed", "looked", "names")})
                 r["unread_hooks"], r["own_hooks_failed"] = both["unread_hooks"], both["own_hooks_failed"]
@@ -296,6 +303,16 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 raise RuntimeError(f"processes {left} of {name} could not be ended")
             clear(home)
     return row
+
+
+def opened_in(transcript, folder):
+    """How many tool calls of a session named this folder."""
+    plain = lambda s: re.sub(r"[\\/]+", "/", s).lower()
+    n = 0
+    for l in open(transcript, encoding="utf-8", errors="replace"):
+        if '"tool_use"' in l and plain(folder) in plain(l):
+            n += 1
+    return n
 
 
 def untold(path, given):

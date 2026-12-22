@@ -18,7 +18,7 @@ import glob, hashlib, json, os, re, shutil, sqlite3, stat, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import clear, epoch, lines, read_json, say, settings, slash, write
-from recorded import is_secret, latest
+from recorded import is_secret, latest, seen_after, written_since
 from world import Moves, age, choose, git, moment, ours, top_of, without_crag
 
 SKIP = {"node_modules", ".git", "build", "dist", "target", ".gradle", ".venv", "venv", "__pycache__", ".next", ".idea", "vendor", "release", "worktrees", ".crag", ".pytest_cache", ".cache", "site-packages", ".turbo",
@@ -306,7 +306,7 @@ def sessions_of(cfg, case):
 
 def make(cfg, case, older=()):
     """Build the world of this return at [world] kept/<return>. Returns what it holds, which is also written beside it."""
-    mv, repo, at = Moves(cfg), top_of(case["cwd"]), epoch(case["ts"])
+    mv, repo, at, opened_later = Moves(cfg), top_of(case["cwd"]), epoch(case["ts"]), set()
     root, base = cfg["world"]["root"].rstrip("/"), f"{cfg['world']['kept'].rstrip('/')}/{case['case']}"
     place = lambda real: base + mv.path(real)[len(root):]  # where a real path stands in this world
     if os.path.isdir(base):
@@ -314,6 +314,10 @@ def make(cfg, case, older=()):
     os.makedirs(base)
     db = sqlite3.connect(f"file:{cfg['out']}/recorded.db?mode=ro", uri=True)
     known, mine = latest(db, at), sessions_of(cfg, case)
+    for p, (path, t, content) in seen_after(db, at).items():
+        if known.get(p, (0, 0, None))[2] != content:
+            known[p] = (path, t, content)
+            opened_later.add(path)
     said = [(t, f, c, o) for t, f, c, o in db.execute("SELECT at, cwd, command, output FROM c WHERE at < ? ORDER BY at", (at,))]
     db.close()
     leave = lambda p: any(w in p.lower() for w in cfg["run"]["leave_out"])
@@ -406,7 +410,7 @@ def make(cfg, case, older=()):
                     outside += put_file(p, place(p), mv)
     write(place(case["cwd"]) + "/.keep-tmp", "")
     os.remove(place(case["cwd"]) + "/.keep-tmp")
-    stats = {"case": case["case"], "cwd": mv.path(case["cwd"]), "repositories": seen_repo, "worktrees": [mv.path(t) for s, t, _ in trees if low(s) != low(t)], "changes": changed, "files outside": outside,
+    stats = {"case": case["case"], "cwd": mv.path(case["cwd"]), "repositories": seen_repo, "worktrees": [mv.path(t) for s, t, _ in trees if low(s) != low(t)], "changes": changed, "files outside": outside, "known by a later look": len(opened_later),
              "lost": list(dict.fromkeys(lost))}
     write(f"{base}.json", json.dumps(stats, indent=1, ensure_ascii=False))
     return stats
@@ -452,13 +456,13 @@ def notice(cfg, case, most=12):
     here = cfg["world"]["root"].rstrip("/")
     lost = [p for p in w.get("lost", [])][:most]
     said = f"Everything under {here} can be opened: this project, " + (f"its other checkouts ({', '.join(w['worktrees'])}), " if w.get("worktrees") else "") + (f"the other repositories ({', '.join(w['repositories'][1:])}), " if len(w.get("repositories", [])) > 1 else "")
-    said += f"the files earlier work had open, and the home folder, {here}/home, with the records Claude Code keeps of its earlier sessions in .claude/projects. Not reachable from here, though they were there that day: " + "; ".join(CLOSED) + "."
+    said += f"the files earlier work had open, and the home folder, which is {here}/home. Not reachable from here, though they were there that day: " + "; ".join(CLOSED) + "."
     return said + (f" These files were there too and could not be brought here: {', '.join(lost)}." if lost else "") + " That something cannot be reached from here does not mean that it is gone."
 
 
 def lay_records(cfg, returns):
     """The records of earlier sessions, where Claude Code keeps them: a plain Claude Code has them on its disk and may open them, so every
-    arm has. The same events every memory was given, up to the return, without the calls to crag's own tools."""
+    arm has. Nobody is told that they are there, as nobody is in a plain Claude Code. The same events every memory was given, up to the return, without the calls to crag's own tools."""
     from intake import Transcript
     mv, home = Moves(cfg), cfg["world"]["root"].rstrip("/") + "/home/.claude"
     todo = [c for c in returns if not os.path.isdir(f"{cfg['world']['kept'].rstrip('/')}/{c['case']}/home/.claude/projects")]
@@ -481,7 +485,8 @@ def lay_records(cfg, returns):
 
 def compared(cfg, case, raw):
     """What the real agent opened in its first turn after the message, against this world: (files the same, files it opened, those that are not
-    the same). `raw`: its own transcript. Files it had changed itself by then, files made later, secrets and its own scratch are left out."""
+    the same). `raw`: its own transcript. Left out: secrets, its own scratch, and what may only have come to be there after the message: written
+    since, named by a shell command since, or brought by git."""
     from recorded import versions
     mv, at, stop, session = Moves(cfg), epoch(case["ts"]), 9e12, False
     root, base = cfg["world"]["root"].rstrip("/"), f"{cfg['world']['kept'].rstrip('/')}/{case['case']}"
@@ -489,21 +494,23 @@ def compared(cfg, case, raw):
         if e["session"] == case["session"] and e["kind"] == "prompt" and e["i"] > case["event"]:
             stop = epoch(e["ts"])
             break
-    seen, out = set(), []
+    seen, out, db = set(), [], sqlite3.connect(f"file:{cfg['out']}/recorded.db?mode=ro", uri=True)
     for r in lines(raw):
         if not r.get("timestamp") or not at <= epoch(r["timestamp"]) < stop:
             continue
-        for path, content, whole in versions(r):
+        for path, content, whole, wrote in versions(r):
             p = slash(os.path.normpath(path))
             if low(p) in seen:
                 continue
             seen.add(low(p))
-            if "oldString" in r["toolUseResult"] or r["toolUseResult"].get("type") == "create" or is_secret(p) or re.search(r"/(temp|tmp)/claude/|/\.claude/", p.lower()):
+            if wrote or is_secret(p) or re.search(r"/(temp|tmp)/claude/|/\.claude/", p.lower()):
                 continue
             here = base + mv.path(p)[len(root):]
             now = open(here, encoding="utf-8", errors="replace").read() if os.path.isfile(here) else None
             fit = now is not None and any(plain_in(content if k else mv.text(content), now) for k in (0, 1))
-            out.append((mv.path(p), fit, now is not None))
+            if fit or not written_since(db, p, at, epoch(r["timestamp"]) - 0.001):
+                out.append((mv.path(p), fit, now is not None))
+    db.close()
     return sum(f for _, f, _ in out), len(out), [(p, "changed" if there else "not there") for p, f, there in out if not f]
 
 

@@ -56,6 +56,10 @@ batch = 1                     # replies in one question. More means fewer progra
 name = "none"
 
 [[arm]]
+name = "blank"                # no memory, and Claude Code's own records of earlier sessions shut: nothing of the past at all. Only to try the lists: it must do badly where memory is needed
+records = false
+
+[[arm]]
 name = "sources"              # no memory, and the passages that prove the facts, handed over outright: what a perfect memory would get. It must reach 95
 sources = true
 

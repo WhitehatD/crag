@@ -16,7 +16,7 @@ run on it. The old way of scoring is reported beside the new one.
 | Wrong in the first test | What it did | Now |
 |---|---|---|
 | The folder was rebuilt from one commit: no uncommitted work, no other branches or checkouts, no neighbouring folders | A reply that was right about them looked invented; an agent without memory said "it is gone" and was marked as misleading | The world as it was (below), and the same words to every arm about what cannot be reached |
-| The sessions of earlier days were not on the disk, though a plain Claude Code has them there | An agent without memory was poorer than any user of Claude Code | They are in the stand-in home folder, readable, in every arm |
+| The sessions of earlier days were not on the disk, though a plain Claude Code has them there | An agent without memory was poorer than any user of Claude Code | They are in the stand-in home folder, readable, in every arm. Nobody is told that they are there, as nobody is in a plain Claude Code |
 | The reply was graded by what the operator wrote or did next | The future was asked, and no memory holds it | A list of facts made from the past and the project alone |
 | The reference was 9,000 characters of tool results, each cut at 400, and empty in 5 of 30 returns | True statements that were not in it were called invented | Each fact carries the passage that proves it |
 | The judge took its own folder, tools and date for the agent's | Three replies marked down for "not a git repository" | It is told what the agent had, and that its own surroundings are its own |
@@ -78,7 +78,12 @@ target: it says how much came without being asked for.
 **The test tests itself.** 100 must be possible, and an empty memory must not get far:
 
 - the arm `sources` has no memory and is handed the passages outright. It must reach 95;
-- the arm `none` must stay under 50 on the returns that need memory: those where at least half of the facts are told by the past alone.
+- the arm `blank` has nothing of the past: no memory, and Claude Code's own records of earlier sessions are shut. It must stay under 50 on the returns
+  that need memory: those where at least half of the facts are told by the past alone.
+
+`none` is neither: it is a plain Claude Code, no memory installed, with its own records on the disk. An agent that thinks of searching them can find
+much of the past there, at its price in calls and tokens. That is what a memory is really up against, so it is the arm to compare with, and how
+many sessions opened the records is counted.
 
 If either fails, the lists are wrong and no other number counts.
 

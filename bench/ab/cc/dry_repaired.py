@@ -83,7 +83,7 @@ def a_rebuilt_world(out):
     kept = [os.path.join(d, f) for d, _, fs in os.walk(root + "/k/4/home/.claude/projects") for f in fs]
     yield "rebuilt, the records of earlier sessions, up to the moment and without one memory's own calls", len(kept) == 1 and "go on" in text(kept[0]) and "and now?" not in text(kept[0]) and "SECRET OF" not in text(kept[0]), kept, ""
     said = rebuilt.notice(cfg, case)
-    yield "rebuilt, what is told to every arm", all(x in said for x in ("shop-door", "papers/long.md", ".claude/projects", "does not mean that it is gone")), said, ""
+    yield "rebuilt, what is told to every arm", all(x in said for x in ("shop-door", "papers/long.md", "/w/home", "does not mean that it is gone")) and "records" not in said, said, ""
     fp = rebuilt.fingerprint(root + "/k/4")
     cwd = rebuilt.put_in(cfg, case)
     inside = text(cwd + "/plan.md") == "Ask Ana." and world.git(root + "/w/shop-door", "status", "--short") == "" and not os.path.exists(at)
@@ -177,6 +177,8 @@ def the_guard_again(out):
     os.makedirs(root + "/m/calls"), os.makedirs(root + "/w/shop"), os.makedirs(root + "/other")
     ask = lambda p, notes=(): verdict({"tool_name": "Read", "tool_input": {"file_path": p}, "cwd": root + "/w/shop"}, root + "/w", 2, [], root + "/m", list(notes))
     yield "guard, the whole stand-in root, and folders that are named", ask(root + "/w/papers/a.md") is None and ask(root + "/other/a.md") and ask(root + "/other/a.md", [root + "/x", root + "/other"]) is None, "", ""
+    shut = lambda tool, **given: verdict({"tool_name": tool, "tool_input": given, "cwd": root + "/w/shop"}, root + "/w", 2, [], root + "/m", [], [root + "/w/home/.claude/projects"])
+    yield "guard, a folder that is shut, and a search from above it", all(shut("Read", file_path=root + "/w/home/.claude/projects/a.jsonl") and shut("Grep", pattern="x", path=p) for p in (root + "/w", root + "/w/home")) and shut("Grep", pattern="x") is None and shut("Read", file_path=root + "/w/home/a.md") is None, "", ""
     write(root + "/m/UserPromptSubmit", "{}")
     for k in range(3):
         write(f"{root}/m/calls/start-{k}.json", "{}")
@@ -213,14 +215,14 @@ def the_scores(out):
     """The table from invented sessions: which returns count, what needs memory, and whether the lists hold."""
     import scores
     root = fresh(out + "/scores")
-    arms = [{"name": "none"}, {"name": "sources", "sources": True}, {"name": "m", "memory": "m", "tools": True}]
+    arms = [{"name": "none"}, {"name": "blank", "records": False}, {"name": "sources", "sources": True}, {"name": "m", "memory": "m", "tools": True}]
     cfg = {"out": root, "arm": arms, "judge": {"times": 3}}
     fact = lambda where: {"n": 1, "kind": "open", "question": "q", "answer": "a", "where": where, "passages": []}
     write(root + "/returns.json", json.dumps([{"case": k, "cwd": f"Q:/{k % 2}", "new_session": k < 2} for k in range(4)]))
     write(root + "/facts.json", json.dumps({"facts": {str(k): [fact("past" if k else "project")] * 4 for k in range(4)}}))
     row = lambda k, a: {"case": k, "arm": a, "attempt": 1, "pass": 1, "void": None, "requests": 1, "once": 10, "processed": 10, "usd": 1, "calls": 1, "seconds": 1, "both": {"once": 10 + 5 * (a == "m"), "processed": 10, "usd": 1, "calls": 2, "memory_calls": 0, "requests": 2}}
     write(root + "/rows.jsonl", "".join(json.dumps(row(k, a["name"])) + "\n" for k in range(4) for a in arms))
-    gives = {"none": ["none"] * 3 + ["wrong"], "sources": ["right"] * 4, "m": ["right"] * 3 + ["part"]}
+    gives = {"none": ["none"] * 3 + ["wrong"], "blank": ["none"] * 4, "sources": ["right"] * 4, "m": ["right"] * 3 + ["part"]}
     write(root + "/marks.jsonl", "".join(json.dumps({"case": k, "arm": a, "attempt": 1, "time": t, "asked": m if t else ["wrong"] * 4, "first": ["said"] + ["none"] * 3}) + "\n" for k in range(4) for a, m in gives.items() for t in range(3) if (k, a, t) != (3, "m", 2)))
     write(root + "/grade.jsonl", "".join(json.dumps({"case": k, "arm": a, "attempt": 1, "ref": "acts", "score": 5 if a == "m" else 1}) + "\n" for k in range(4) for a in gives))
     r = scores.results(cfg)

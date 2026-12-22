@@ -23,20 +23,22 @@ def is_secret(path):
 
 
 def versions(record):
-    """[(path, content after this call, is it the whole file)] of one line of a transcript."""
+    """[(path, content, is it the whole file, did this call write it)] of one line of a transcript: what was there before an edit, then
+    what it left."""
     t = record.get("toolUseResult")
     if not isinstance(t, dict):
         return []
     f = t.get("file")
     if isinstance(f, dict) and isinstance(f.get("content"), str) and f.get("filePath"):
-        return [(f["filePath"], f["content"], (f.get("startLine") or 1) == 1 and f.get("numLines") == f.get("totalLines"))]
-    p = t.get("filePath")
+        return [(f["filePath"], f["content"], (f.get("startLine") or 1) == 1 and f.get("numLines") == f.get("totalLines"), False)]
+    p, was = t.get("filePath"), t.get("originalFile")
+    before = [(p, was, True, False)] if p and isinstance(was, str) and was else []
     if p and "oldString" in t:
-        was, old, new = t.get("originalFile"), t["oldString"], t.get("newString") or ""
+        old, new = t["oldString"], t.get("newString") or ""
         if isinstance(was, str) and (old in was if old else True):
-            return [(p, was.replace(old, new) if t.get("replaceAll") else was.replace(old, new, 1) if old else new, True)]
-        return [(p, "", False)]
-    return [(p, t["content"], True)] if p and isinstance(t.get("content"), str) else []
+            return before + [(p, was.replace(old, new) if t.get("replaceAll") else was.replace(old, new, 1) if old else new, True, True)]
+        return before + [(p, "", False, True)]
+    return before + [(p, t["content"], True, True)] if p and isinstance(t.get("content"), str) else []
 
 
 def commands(record):
@@ -46,7 +48,7 @@ def commands(record):
 
 
 def read_all(files, until, db, backups=""):
-    db.executescript("CREATE TABLE IF NOT EXISTS v (path TEXT, low TEXT, at REAL, whole INTEGER, content TEXT); CREATE TABLE IF NOT EXISTS c (at REAL, session TEXT, cwd TEXT, command TEXT, output TEXT);"
+    db.executescript("CREATE TABLE IF NOT EXISTS v (path TEXT, low TEXT, at REAL, whole INTEGER, content TEXT, wrote INTEGER); CREATE TABLE IF NOT EXISTS c (at REAL, session TEXT, cwd TEXT, command TEXT, output TEXT);"
                      "CREATE INDEX IF NOT EXISTS vi ON v(low, at)")
     done = set()
     for path in files:
@@ -70,9 +72,9 @@ def read_all(files, until, db, backups=""):
             if not r.get("timestamp") or epoch(r["timestamp"]) >= until:
                 continue
             at = epoch(r["timestamp"])
-            for p, content, whole in versions(r):
+            for p, content, whole, wrote in versions(r):
                 if os.path.isabs(p):
-                    put(db, p, at, whole, content)
+                    put(db, p, at - (0 if wrote else 0.001), whole, content, wrote)
             m = r.get("message") or {}
             for b in m.get("content") if isinstance(m.get("content"), list) else []:
                 if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("Bash", "PowerShell"):
@@ -84,10 +86,10 @@ def read_all(files, until, db, backups=""):
     db.commit()
 
 
-def put(db, path, at, whole, content):
+def put(db, path, at, whole, content, wrote=False):
     p = slash(os.path.normpath(path))
     if not is_secret(p) and len(content) < 3_000_000 and "\x00" not in content:
-        db.execute("INSERT INTO v VALUES (?,?,?,?,?)", (p, p.lower(), at, int(whole), content))
+        db.execute("INSERT INTO v VALUES (?,?,?,?,?,?)", (p, p.lower(), at, int(whole), content, int(wrote)))
 
 
 def latest(db, at):
@@ -101,6 +103,31 @@ def latest(db, at):
             out[low] = (path, t, None)
         elif out[low][2] is not None and content.replace("\r\n", "\n") not in out[low][2].replace("\r\n", "\n"):
             out[low] = (path, t, None)  # it had changed since, in a way that was not recorded
+    return out
+
+
+MOVES = re.compile(r"\bgit\b.*\b(checkout|switch|pull|merge|rebase|reset|restore|worktree add|stash|clean|rm|mv)\b")
+
+
+def written_since(db, path, at, t):
+    """Could this file have come to be, or to be so, between `at` and `t`? True when a session wrote it, a shell command named it, or git was
+    told to change what is checked out."""
+    if db.execute("SELECT 1 FROM v WHERE low=? AND at>? AND at<? AND wrote=1", (slash(path).lower(), at, t)).fetchone():
+        return True
+    ran = [c for c, in db.execute("SELECT command FROM c WHERE at>? AND at<=?", (at, t))]
+    return any(os.path.basename(path) in c or MOVES.search(c) for c in ran)
+
+
+def seen_after(db, at, hours=6):
+    """{lowered path: (path, time, content)} of files a session saw soon after `at`, with nothing in between that could have changed them:
+    so they stood at that moment. What they hold is of then, only the look is later."""
+    out, done = {}, set()
+    for path, low, t, whole, content, wrote in db.execute("SELECT path, low, at, whole, content, wrote FROM v WHERE at>=? AND at<? ORDER BY at", (at, at + 3600 * hours)):
+        if low not in done:
+            if whole or wrote:
+                done.add(low)
+            if whole and not wrote and not written_since(db, path, at, t):
+                out[low] = (path, at - 1, content)
     return out
 
 

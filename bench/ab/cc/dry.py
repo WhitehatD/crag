@@ -19,8 +19,11 @@ def stand_in(way, marks):
         import msvcrt
         key = msvcrt.getwch
     else:
-        import tty
+        import termios, tty
         tty.setcbreak(0)
+        how = termios.tcgetattr(0)
+        how[0] &= ~termios.ICRNL  # Python 3.12 and later leave this on: the key that sends would arrive as a new line
+        termios.tcsetattr(0, termios.TCSANOW, how)
         key = lambda: sys.stdin.read(1)
 
     def typed():
