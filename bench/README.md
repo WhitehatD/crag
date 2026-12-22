@@ -38,9 +38,9 @@ the replay understates any system that delivers unasked, crag first.
 ## load: a daemon under twenty agents
 
 `load/daemon.py` starts a daemon of its own on a copy of a ledger and calls it as twenty agents'
-hooks do, each call gone at its own timeout, while the ledger is backed up and then held by
-another process. It prints, per phase and call, how many were answered, refused as busy or left
-to time out.
+hooks do, the end of each turn included, each call gone at its own timeout, while the ledger is
+backed up (copied in one step, then the copy checked) and then held by another process. It
+prints, per phase and call, how many were answered, refused as busy or left to time out.
 
 ```sh
 python load/daemon.py --crag target/release/crag --ledger copy.db --models ~/.crag/models

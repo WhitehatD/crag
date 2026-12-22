@@ -2,14 +2,15 @@
 //!
 //! One policy for every invocation: git is found on `PATH`, run in the
 //! directory it is asked about, with stdin closed so it can never wait on a
-//! prompt, and ended after [`GIT_WAIT`]: a repository on a drive that has
-//! gone, or a lock another program holds, must not keep the daemon's thread
-//! that asked for good. Output is bytes; [`stdout`] decodes it as UTF-8, lossily, so a
-//! path git prints in another encoding still comes back as text.
+//! prompt, and ended with every process it started after [`GIT_WAIT`]: a
+//! repository on a drive that has gone, or a lock another program holds, must
+//! not keep the daemon's thread that asked for good. Output is bytes;
+//! [`stdout`] decodes it as UTF-8, lossily, so a path git prints in another
+//! encoding still comes back as text.
 
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// The longest one invocation runs. What crag asks of git takes tens of
@@ -25,53 +26,100 @@ pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<Output> {
     output_within(git, GIT_WAIT)
 }
 
-/// `command`'s output, or `ErrorKind::TimedOut` with the process ended when
-/// it runs longer than `wait`.
+/// `command`'s output, or `ErrorKind::TimedOut` when it runs longer than
+/// `wait`, with it and every process it started ended.
+///
+/// The output is read on a thread of its own, left behind at the deadline: a
+/// pipe ends when the last process holding it does, which may be one the
+/// command started and not the command, so waiting for that end has no bound.
 fn output_within(mut command: Command, wait: Duration) -> std::io::Result<Output> {
-    use std::io::Read;
-    let mut child = command
+    tree::own(&mut command);
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
-    let child = Arc::new(Mutex::new(child));
-    let (done, ended) = mpsc::channel::<()>();
-    let watched = child.clone();
-    let watch = std::thread::spawn(move || {
-        let late = ended.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout);
-        if late {
-            let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
-        }
-        late
+    let tree = tree::Tree::of(&child);
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
     });
-    // Both pipes are read to their end, which is the process's: read one
-    // after the other, a full second pipe would stop it.
-    let stderr = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(e) = err.as_mut() {
-            let _ = e.read_to_end(&mut bytes);
-        }
-        bytes
-    });
-    let mut stdout = Vec::new();
-    let read = match out.as_mut() {
-        Some(o) => o.read_to_end(&mut stdout).map(|_| ()),
-        None => Ok(()),
-    };
-    let stderr = stderr.join().unwrap_or_default();
-    let _ = done.send(());
-    let late = watch.join().unwrap_or(false);
-    let status = child.lock().unwrap_or_else(|e| e.into_inner()).wait()?;
-    if late {
-        return Err(std::io::ErrorKind::TimedOut.into());
-    }
-    read?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
+    ended.recv_timeout(wait).unwrap_or_else(|_| {
+        tree.end();
+        Err(std::io::ErrorKind::TimedOut.into())
     })
+}
+
+/// A process and every process it starts, ended together. Git for Windows'
+/// `git` on `PATH` is a small program that starts the real one: ending it
+/// alone leaves the real one running.
+#[cfg(windows)]
+mod tree {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::{Child, Command};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    pub fn own(_: &mut Command) {}
+
+    /// The job the process runs in, which every process it starts joins. Its
+    /// processes outlive the handle: git leaves a file watcher running on
+    /// purpose, and only a deadline ends that too.
+    pub struct Tree(Option<OwnedHandle>);
+
+    impl Tree {
+        pub fn of(child: &Child) -> Tree {
+            // SAFETY: no attributes and no name; the handle is ours alone,
+            // and closed by `OwnedHandle`.
+            let job = unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                (!job.is_null()).then(|| OwnedHandle::from_raw_handle(job))
+            };
+            // SAFETY: both handles are open for as long as the call.
+            Tree(job.filter(|job| unsafe {
+                AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
+            }))
+        }
+
+        pub fn end(&self) {
+            if let Some(job) = &self.0 {
+                // SAFETY: the job's handle is open.
+                unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+            }
+        }
+    }
+}
+
+/// A process and every process it starts, ended together.
+#[cfg(unix)]
+mod tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    /// Run `command` in a process group of its own, which what it starts joins.
+    pub fn own(command: &mut Command) {
+        command.process_group(0);
+    }
+
+    pub struct Tree(libc::pid_t);
+
+    impl Tree {
+        pub fn of(child: &Child) -> Tree {
+            Tree(child.id() as libc::pid_t)
+        }
+
+        pub fn end(&self) {
+            // SAFETY: a signal to the group `own` made, which holds nothing
+            // but the command and what it started.
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
 }
 
 /// `git <args>`'s stdout when it ran and succeeded; `None` for every reason
@@ -124,6 +172,66 @@ mod tests {
             .unwrap()
             .status
             .success());
+    }
+
+    /// A command that starts another holding the same output, as Git for
+    /// Windows' `git` does, and waits for it. The other says it is still
+    /// alive, in `late` in `dir`, after about two seconds.
+    fn starts_another(dir: &Path) -> Command {
+        let mut c = if cfg!(windows) {
+            std::fs::write(
+                dir.join("other.cmd"),
+                "@ping -n 3 127.0.0.1\r\n@echo alive> late\r\n@ping -n 20 127.0.0.1\r\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("first.cmd"), "@cmd /c other.cmd\r\n").unwrap();
+            let mut c = Command::new("cmd");
+            c.args(["/c", "first.cmd"]);
+            c
+        } else {
+            std::fs::write(
+                dir.join("other.sh"),
+                "sleep 2; echo alive > late; sleep 20\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("first.sh"), "sh other.sh; true\n").unwrap();
+            let mut c = Command::new("sh");
+            c.arg("first.sh");
+            c
+        };
+        c.current_dir(dir);
+        c
+    }
+
+    #[test]
+    fn a_process_the_command_started_is_ended_with_it_and_never_waited_for() {
+        let dir = std::env::temp_dir().join(format!("crag-git-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = std::time::Instant::now();
+        let e = output_within(starts_another(&dir), Duration::from_millis(1000)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?} for the other process",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!dir.join("late").exists(), "the other process lived on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `git` on `PATH`, whatever it is made of, running something that
+    /// does not end.
+    #[test]
+    fn git_itself_is_never_waited_for_past_its_time() {
+        let mut git = Command::new("git");
+        git.args(["-c", "alias.wait=!sleep 20", "wait"])
+            .current_dir(std::env::temp_dir());
+        let started = std::time::Instant::now();
+        let e = output_within(git, Duration::from_millis(1000)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

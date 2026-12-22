@@ -15,6 +15,11 @@
 //! * a **record** ([`Engine::record`]) is what a hook tells the daemon and
 //!   does not wait for. Once taken it is written even when the hook has gone.
 //!
+//! A write and a record are each one transaction, opened here: whatever fails
+//! in it, nothing of it is kept, so it can always be sent or tried again.
+//! What must follow only a write that was kept (a vector held in memory, a
+//! count taken off a tally) is given beside it and runs after the commit.
+//!
 //! Each queue is bounded. Past its bound a caller is told `busy` at once
 //! ([`Load::refuse`]), which it can act on; silence it can only time out on.
 
@@ -26,7 +31,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use crag_core::store::Store;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,7 +61,7 @@ pub(crate) const WRITER_BUSY: Duration = Duration::from_secs(10);
 /// two minutes at [`WRITER_BUSY`] each.
 const RECORD_TRIES: usize = 12;
 
-/// A write that holds the ledger longer than this is named in the log.
+/// A write that has the writer longer than this is named in the log.
 const SLOW_WRITE: Duration = Duration::from_secs(2);
 
 /// How many SQLite steps a read takes between two looks at whether its
@@ -324,6 +329,23 @@ fn joined<T>(r: std::result::Result<T, tokio::task::JoinError>) -> T {
     }
 }
 
+/// Run `f` as one transaction on the writer `conn`: kept when it is `Ok`,
+/// undone when it is not. Another process may hold the ledger for up to
+/// `wait` before it begins; once begun, nothing but `f` can stop it.
+fn in_transaction<T>(
+    conn: &Connection,
+    wait: Duration,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    conn.busy_timeout(wait)?;
+    let begun = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    conn.busy_timeout(WRITER_BUSY)?;
+    let tx = begun?;
+    let done = f(&tx)?;
+    tx.commit()?;
+    Ok(done)
+}
+
 /// Whether `e` is another connection holding the ledger.
 fn ledger_is_held(e: &anyhow::Error) -> bool {
     e.chain()
@@ -375,26 +397,38 @@ impl Engine {
         }
     }
 
-    /// Run `f` on the ledger's one writer, off the async workers, beginning
-    /// by `until` or not at all. `Err` is the answer to send instead.
-    pub(crate) async fn write<T: Send + 'static>(
+    /// Run `f` as one transaction on the ledger's one writer, off the async
+    /// workers, beginning by `until` or not at all: neither the queue for the
+    /// writer nor another process that holds the ledger is waited for longer.
+    /// `kept` runs once the transaction is committed, whether or not the
+    /// caller is still there. `Err` is the answer to send instead, and says
+    /// that nothing was written when nothing was.
+    pub(crate) async fn write<T: Send + 'static, K: Send + 'static>(
         self: &Arc<Self>,
         what: &'static str,
         until: Instant,
-        f: impl FnOnce(&App, &Connection) -> T + Send + 'static,
+        f: impl FnOnce(&App, &Connection) -> Result<K> + Send + 'static,
+        kept: impl FnOnce(&App, K) -> T + Send + 'static,
     ) -> std::result::Result<T, Instead> {
-        let turn = self
-            .writer
-            .enter(until)
-            .await
-            .map_err(|why| self.load.refuse(why, "nothing was written, send it again"))?;
+        let unwritten = |why| self.load.refuse(why, "nothing was written, send it again");
+        let turn = self.writer.enter(until).await.map_err(unwritten)?;
         let app = self.clone();
         let write = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            app.with_writer(what, |conn| f(&app, conn))
+            let done = app.with_writer(what, |conn| {
+                let wait = until.saturating_duration_since(Instant::now());
+                in_transaction(conn, wait, |tx| f(&app, tx))
+            });
+            done.map(|k| kept(&app, k))
         });
         match tokio::time::timeout_at(until + WRITE_GRACE, write).await {
-            Ok(done) => Ok(joined(done)),
+            Ok(done) => joined(done).map_err(|e| {
+                if ledger_is_held(&e) {
+                    unwritten(Refused::Late)
+                } else {
+                    Instead(Box::new(crate::daemon::fail(e).into_response()))
+                }
+            }),
             Err(_) => Err(self.load.refuse(
                 Refused::Late,
                 "it is still being written: look for it before sending it again",
@@ -406,10 +440,24 @@ impl Engine {
     /// it is written even when the hook has gone, because a hook leaves long
     /// before a busy ledger is free and what it saw is said only once. The
     /// answer is `f`'s, or `queued` when the writer is not that quick.
+    ///
+    /// `f` is one transaction and is run again when that met a held ledger:
+    /// what it wrote was undone, so nothing is written twice or skipped.
     pub(crate) async fn record(
         self: &Arc<Self>,
         what: &'static str,
         f: impl Fn(&App, &Connection) -> Result<serde_json::Value> + Send + 'static,
+    ) -> Response {
+        self.record_then(what, f, |_, answer| answer).await
+    }
+
+    /// [`Engine::record`], with `kept` run once, after the transaction is
+    /// committed: its answer is the record's.
+    pub(crate) async fn record_then<K: 'static>(
+        self: &Arc<Self>,
+        what: &'static str,
+        f: impl Fn(&App, &Connection) -> Result<K> + Send + 'static,
+        kept: impl FnOnce(&App, K) -> serde_json::Value + Send + 'static,
     ) -> Response {
         let place = match self.writer.place() {
             Ok(p) => p,
@@ -421,13 +469,17 @@ impl Engine {
             drop(place);
             let done = tokio::task::spawn_blocking(move || {
                 let _turn = turn;
-                for _ in 1..RECORD_TRIES {
-                    match app.with_writer(what, |conn| f(&app, conn)) {
-                        Err(e) if ledger_is_held(&e) => {}
-                        done => return done,
+                let mut tries = 1;
+                let done = loop {
+                    let done = app.with_writer(what, |conn| {
+                        in_transaction(conn, WRITER_BUSY, |tx| f(&app, tx))
+                    });
+                    match done {
+                        Err(e) if ledger_is_held(&e) && tries < RECORD_TRIES => tries += 1,
+                        done => break done,
                     }
-                }
-                app.with_writer(what, |conn| f(&app, conn))
+                };
+                done.map(|k| kept(&app, k))
             });
             let done = joined(done.await);
             if let Err(e) = &done {
@@ -468,7 +520,7 @@ impl Engine {
                 let held = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some((what, since)) = held.filter(|(_, s)| s.elapsed() > SLOW_WRITE) {
                     eprintln!(
-                        "crag: {what} held the ledger for {:.1} s",
+                        "crag: {what} had the writer for {:.1} s, any wait for another program included",
                         since.elapsed().as_secs_f64()
                     );
                 }
@@ -680,10 +732,14 @@ mod tests {
         let turn = app.writer.turn().await;
         let ran = Arc::new(AtomicBool::new(false));
         let until = Instant::now() + Duration::from_millis(100);
-        let late = app.write("a test", until, {
+        let write = {
             let ran = ran.clone();
-            move |_, _| ran.store(true, Ordering::SeqCst)
-        });
+            move |_: &App, _: &Connection| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let late = app.write("a test", until, write, |_, done| done);
         let busy = late
             .await
             .unwrap_err()
@@ -696,8 +752,185 @@ mod tests {
         assert!(said.contains("nothing was written"), "{said}");
         drop(turn);
         let until = Instant::now() + Duration::from_secs(10);
-        app.write("a test", until, |_, _| ()).await.unwrap();
+        let next = app.write("a test", until, |_, _| Ok(()), |_, done| done);
+        next.await.unwrap();
         assert!(!ran.load(Ordering::SeqCst), "the late write never ran");
+    }
+
+    fn a_note(story: &str) -> serde_json::Value {
+        serde_json::json!({ "story": story, "headline": "where the kettle is" })
+    }
+
+    fn count(db: &std::path::Path, sql: &str) -> i64 {
+        let conn = Connection::open(db).unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_save_waits_for_a_ledger_held_longer_than_the_writers_own_wait() {
+        let db = ledger("held-save");
+        let app = build(db.clone(), None).unwrap();
+        let held = hold(&db);
+        let saving = tokio::spawn({
+            let app = app.clone();
+            async move { ask(&app, "/save", Some(a_note("The kettle is in the van."))).await }
+        });
+        tokio::time::sleep(WRITER_BUSY + Duration::from_millis(1500)).await;
+        held.execute_batch("ROLLBACK").unwrap();
+        let saved = saving.await.unwrap();
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM insights"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_gets_the_ledger_says_busy_is_counted_and_keeps_nothing() {
+        let app = engine_of("held-write", Limits::default());
+        let held = hold(&app.db);
+        let until = Instant::now() + Duration::from_millis(300);
+        let write = |_: &App, conn: &Connection| {
+            conn.execute("INSERT INTO usage_counts VALUES ('d', 'k', 1)", [])?;
+            Ok(())
+        };
+        let started = Instant::now();
+        let late = app.write("a test", until, write, |_, done| done).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let busy = late.unwrap_err().into_response();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let said = busy.into_body().collect().await.unwrap().to_bytes();
+        let said = String::from_utf8(said.to_vec()).unwrap();
+        assert!(
+            said.contains("nothing was written, send it again"),
+            "{said}"
+        );
+        assert_eq!(app.load.stats(&app)["timed_out"], 1);
+        drop(held);
+        assert_eq!(count(&app.db, "SELECT COUNT(*) FROM usage_counts"), 0);
+    }
+
+    /// What a statement that meets a held ledger fails with.
+    fn held() -> anyhow::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+            .into()
+    }
+
+    #[tokio::test]
+    async fn a_record_that_is_tried_again_is_written_once_and_whole() {
+        let app = engine_of("again", Limits::default());
+        let (tries, after) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (t, a) = (tries.clone(), after.clone());
+        let answer = app
+            .record_then(
+                "a test",
+                move |_, conn| {
+                    conn.execute(
+                        "INSERT INTO usage_counts VALUES ('d', 'k', 1)
+                         ON CONFLICT DO UPDATE SET n = n + 1",
+                        [],
+                    )?;
+                    // The ledger is held between its two statements, once.
+                    if t.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(held());
+                    }
+                    Ok(())
+                },
+                move |_, ()| {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({ "ok": true })
+                },
+            )
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+        assert_eq!(count(&app.db, "SELECT n FROM usage_counts"), 1);
+    }
+
+    /// Make every statement that does `what` fail, as a full disk would.
+    fn fails(db: &std::path::Path, what: &str) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fails BEFORE {what} BEGIN SELECT RAISE(ABORT, 'the disk is full'); END"
+        ))
+        .unwrap();
+    }
+
+    fn works_again(db: &std::path::Path) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch("DROP TRIGGER fails").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_half_way_keeps_nothing_and_can_be_sent_again() {
+        let db = ledger("half-save");
+        let app = build(db.clone(), None).unwrap();
+        let old = ask(&app, "/save", Some(a_note("The kettle is in the van."))).await;
+        let mut new = a_note("The kettle is in the kitchen.");
+        new["refs"] = serde_json::json!([{ "note": old["source_id"], "rel": "replaces" }]);
+        // Each is a statement of the save after the note's own row.
+        for what in [
+            "UPDATE OF superseded_by ON insights",
+            "INSERT ON note_refs",
+            "UPDATE OF headline ON insights",
+        ] {
+            fails(&db, what);
+            let failed = ask(&app, "/save", Some(new.clone())).await;
+            assert_eq!(failed["ok"], false, "{what}: {failed}");
+            let why = failed["error"].as_str().unwrap();
+            assert!(why.contains("the disk is full"), "{what}: {why}");
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM insights"), 1, "{what}");
+            works_again(&db);
+        }
+        let saved = ask(&app, "/save", Some(new)).await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM insights"), 2);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM note_refs"), 1);
+    }
+
+    #[tokio::test]
+    async fn relations_that_fail_half_way_keep_nothing_and_can_be_declared_again() {
+        let db = ledger("half-refs");
+        let app = build(db.clone(), None).unwrap();
+        let old = ask(&app, "/save", Some(a_note("The kettle is in the van."))).await;
+        let new = ask(&app, "/save", Some(a_note("The kettle is in the kitchen."))).await;
+        let declare = serde_json::json!({
+            "note": new["source_id"],
+            "headline": "the kettle moved",
+            "refs": [{ "note": old["source_id"], "rel": "replaces" }],
+        });
+        fails(&db, "INSERT ON note_refs");
+        let failed = ask(&app, "/save", Some(declare.clone())).await;
+        assert_eq!(failed["ok"], false, "{failed}");
+        let replaced = "SELECT COUNT(*) FROM insights WHERE superseded_by IS NOT NULL";
+        assert_eq!(count(&db, replaced), 0, "the old note stands");
+        let renamed = "SELECT COUNT(*) FROM insights WHERE headline = 'the kettle moved'";
+        assert_eq!(count(&db, renamed), 0);
+        works_again(&db);
+        let declared = ask(&app, "/save", Some(declare)).await;
+        assert_eq!(declared["ok"], true, "{declared}");
+        assert_eq!(count(&db, replaced), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM note_refs"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_recall_counted_is_in_the_ledger_once_whatever_the_first_tally_met() {
+        let db = ledger("tally");
+        let app = build(db.clone(), None).unwrap();
+        let query = serde_json::json!({ "query": "kettle" });
+        assert_eq!(ask(&app, "/recall", Some(query)).await["ok"], true);
+        let run = serde_json::json!({
+            "harness": "claude-code", "event": "post-tool", "reading": "understood",
+        });
+        let runs = "SELECT COALESCE(SUM(n), 0) FROM usage_counts WHERE key LIKE 'hook%runs'";
+        let recalls = "SELECT COALESCE(SUM(n), 0) FROM usage_counts WHERE key = 'recall\tagent'";
+        fails(&db, "INSERT ON usage_counts WHEN NEW.key LIKE 'recall%'");
+        let failed = ask(&app, "/sighting", Some(run.clone())).await;
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!((count(&db, runs), count(&db, recalls)), (0, 0));
+        works_again(&db);
+        for _ in 0..2 {
+            assert_eq!(ask(&app, "/sighting", Some(run.clone())).await["ok"], true);
+        }
+        assert_eq!((count(&db, runs), count(&db, recalls)), (2, 1));
     }
 
     /// One connection as the daemon serves it, over a pipe instead of a

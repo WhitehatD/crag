@@ -8,8 +8,24 @@ pub mod schema;
 pub mod stamp;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
+
+/// Run `f` as one transaction, kept when it is `Ok` and undone when it is
+/// not. Inside a transaction the caller already has open, `f` is part of
+/// that one, and the caller keeps or undoes the whole.
+///
+/// The write lock is taken first: a transaction that began by reading fails,
+/// not waits, when another program has written since.
+pub fn atomically<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let done = f(&tx)?;
+    tx.commit()?;
+    Ok(done)
+}
 
 pub struct Store {
     conn: Connection,

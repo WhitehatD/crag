@@ -318,6 +318,7 @@ dependencies = [
  "anyhow",
  "caseless",
  "fastembed",
+ "libc",
  "ort",
  "regex",
  "rusqlite",

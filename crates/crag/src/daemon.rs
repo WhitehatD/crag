@@ -119,9 +119,13 @@ impl Engine {
         })
     }
 
-    /// Count the passages without a vector, for `/health`.
-    fn count_pending(&self, conn: &rusqlite::Connection) {
-        if let Ok(n) = crag_core::observe::passages::pending_count(conn) {
+    /// Count the passages without a vector, for `/health`: after a write that
+    /// can change it, once that is committed.
+    fn count_pending(&self) {
+        let counted = self
+            .reader()
+            .and_then(|r| crag_core::observe::passages::pending_count(r.conn()));
+        if let Ok(n) = counted {
             self.passages_pending.store(n, Ordering::Relaxed);
         }
     }
@@ -569,15 +573,12 @@ pub fn serve(
     crate::telemetry::spawn(engine.db.clone());
     // A machine linked with `crag login` tells its account it is alive.
     crate::account::spawn(engine.db.clone());
-    // Messages recorded before crag kept who wrote them are given the
-    // author their harness's own records say, once, when the daemon starts:
-    // an update fills them in with no step anyone has to take.
-    {
-        let engine = engine.clone();
-        std::thread::spawn(move || settle_authors(&engine, &crate::home_dir()));
-    }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        // Messages recorded before crag kept who wrote them are given the
+        // author their harness's own records say, once, when the daemon
+        // starts: an update fills them in with no step anyone has to take.
+        tokio::spawn(settle_authors(engine.clone(), crate::home_dir()));
         tokio::spawn(maintain(engine));
         // Loopback only, and every call checked by [`crate::auth::guard`].
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -741,9 +742,7 @@ async fn mark_shown(app: &App, headers: &HeaderMap, notes: Vec<i64>) {
         return;
     }
     let marked = app.record("notes shown", move |_, conn| {
-        let tx = conn.unchecked_transaction()?;
-        crag_core::refs::mark_shown(&tx, &folder, &notes)?;
-        tx.commit()?;
+        crag_core::refs::mark_shown(conn, &folder, &notes)?;
         Ok(serde_json::json!({ "ok": true }))
     });
     let _ = tokio::time::timeout(SHOWN_WAIT, marked).await;
@@ -864,7 +863,7 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
         let sem = sem.clone();
         app.maintain_write("passage vectors", move |a, conn| {
             let stored = crag_core::observe::passages::store(conn, &sem, &rows);
-            a.count_pending(conn);
+            a.count_pending();
             stored
         })
         .await?;
@@ -1077,94 +1076,77 @@ fn default_type() -> String {
 
 /// `save(note, refs)`: declare relations on a note that already exists. The
 /// note's story is never touched; each ref is an edge dated now, and a
-/// `replaces` replaces the named note exactly as at save.
+/// `replaces` replaces the named note exactly as at save. The caller's
+/// transaction is undone on `Err`, so a refusal keeps nothing.
 fn declare_on_note(
     conn: &rusqlite::Connection,
     id: i64,
     body: &SaveIn,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Result<serde_json::Value> {
+    use anyhow::bail;
     use crag_core::refs::Relation;
+    let is_note = || -> Result<()> {
+        match crag_core::source::head(conn, id)? {
+            Some(s) if s.origin == crag_core::Origin::Ledger => Ok(()),
+            _ => bail!("there is no note #{id}"),
+        }
+    };
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
-        return fail(
-            "note takes refs, headline and subject only: it declares them on a note that exists",
-        );
+        bail!("note takes refs, headline and subject only: it declares them on a note that exists");
     }
     // A headline and subject declared on an existing note: what its saving
     // agent would have named, written by an agent that read it.
     if body.headline.is_some() || body.subject.is_some() {
         if body.headline.is_some() {
             if let Some(reason) = headline_refusal(body.headline.as_deref()) {
-                return fail(reason);
+                bail!(reason);
             }
         }
         let subject = match body.subject.as_deref().map(crag_core::subject::normalise) {
             Some(Ok(s)) => Some(s),
-            Some(Err(reason)) => return fail(reason),
+            Some(Err(reason)) => bail!(reason),
             None => None,
         };
-        {
-            if !matches!(crag_core::source::head(conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
-            {
-                return fail(format!("there is no note #{id}"));
-            }
-            let set = conn.execute(
-                "UPDATE insights SET headline = COALESCE(?1, headline), subject = COALESCE(?2, subject)
-                  WHERE id = ?3",
-                rusqlite::params![body.headline.as_deref().map(str::trim), subject, id],
-            );
-            if let Err(e) = set {
-                return fail(e);
-            }
-            // Its sentences are embedded with the headline: the background
-            // indexer embeds them again.
-            if body.headline.is_some() {
-                let _ = conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id]);
-            }
+        is_note()?;
+        conn.execute(
+            "UPDATE insights SET headline = COALESCE(?1, headline), subject = COALESCE(?2, subject)
+              WHERE id = ?3",
+            rusqlite::params![body.headline.as_deref().map(str::trim), subject, id],
+        )?;
+        // Its sentences are embedded with the headline: the background
+        // indexer embeds them again.
+        if body.headline.is_some() {
+            conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id])?;
         }
         if body.refs.is_none() {
-            return (
-                StatusCode::OK,
-                Json(
-                    serde_json::json!({ "ok": true, "source_id": id, "created": false,
-                    "headline": body.headline, "subject": subject }),
-                ),
+            return Ok(
+                serde_json::json!({ "ok": true, "source_id": id, "created": false,
+                "headline": body.headline, "subject": subject }),
             );
         }
     }
     let Some(v) = body.refs.as_ref() else {
-        return fail(
-            "note needs refs, headline or subject: [{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}]",
+        bail!(
+            "note needs refs, headline or subject: [{{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}}]"
         );
     };
     let refs = match crag_core::refs::structured(v) {
         Ok(r) if !r.is_empty() => r,
-        Ok(_) => return fail("refs is empty: name the notes it relates to"),
-        Err(reason) => return fail(reason),
+        Ok(_) => bail!("refs is empty: name the notes it relates to"),
+        Err(reason) => bail!(reason),
     };
-    if !matches!(crag_core::source::head(conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
-    {
-        return fail(format!("there is no note #{id}"));
-    }
+    is_note()?;
     if let Some(r) = refs.iter().find(|r| r.id == id) {
-        return fail(format!("#{} cannot relate to itself", r.id));
+        bail!("#{} cannot relate to itself", r.id);
     }
-    match crag_core::refs::refusal(conn, &refs) {
-        Ok(None) => {}
-        Ok(Some(reason)) => return fail(reason),
-        Err(e) => return fail(e),
+    if let Some(reason) = crag_core::refs::refusal(conn, &refs)? {
+        bail!(reason);
     }
     for r in refs.iter().filter(|r| r.relation == Relation::Supersedes) {
-        if let Err(e) = crag_core::source::supersede(conn, id, r.id) {
-            return fail(e);
-        }
+        crag_core::source::supersede(conn, id, r.id)?;
     }
-    if let Err(e) = crag_core::refs::declare_on(conn, id, &refs) {
-        return fail(e);
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "source_id": id, "created": false, "refs": refs })),
-    )
+    crag_core::refs::declare_on(conn, id, &refs)?;
+    Ok(serde_json::json!({ "ok": true, "source_id": id, "created": false, "refs": refs }))
 }
 
 /// Write a note, or add checks to one that exists.
@@ -1181,10 +1163,14 @@ async fn save(
     on_arrival(&app, &headers);
     let until = Instant::now() + ASK_WAIT;
     if let Some(id) = body.note {
-        let write = app.write("relations on a note", until, move |_, conn| {
-            declare_on_note(conn, id, &body).into_response()
+        let declare = move |_: &App, conn: &rusqlite::Connection| declare_on_note(conn, id, &body);
+        let write = app.write("relations on a note", until, declare, |_, reply| {
+            Json(reply)
         });
-        return write.await.unwrap_or_else(IntoResponse::into_response);
+        return match write.await {
+            Ok(reply) => reply.into_response(),
+            Err(instead) => instead.into_response(),
+        };
     }
     // A new note's vector is computed before the write lock is taken, so a
     // slow model never holds up another writer; it is stored under the lock
@@ -1229,34 +1215,36 @@ async fn save(
         Err(busy) => return busy.into_response(),
     };
     // One transaction: a note is a few dozen statements, and each alone
-    // would wait for the disk with the writer held. A refused save commits
-    // too: the refusal is recorded. The write lock is taken first: one that
-    // began by reading would fail, not wait, had another program written.
-    let write = app.write("a note", until, move |app, conn| {
-        let begun =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate);
-        let tx = match begun {
-            Ok(tx) => tx,
-            Err(e) => return Err(fail(e)),
-        };
-        let answer = write_note(
-            app,
-            &tx,
-            &headers,
-            &body,
-            standing,
-            vector,
-            sentence_vectors,
-        );
-        match tx.commit() {
-            Ok(()) => answer,
-            Err(e) => Err(fail(format!("nothing was saved: {e}"))),
-        }
-    });
+    // would wait for the disk with the writer held. The vector is recalled by
+    // only once the note it belongs to is in the ledger.
+    let write = app.write(
+        "a note",
+        until,
+        move |app, conn| {
+            let noted = write_note(
+                app,
+                conn,
+                &headers,
+                &body,
+                standing,
+                vector.as_deref(),
+                sentence_vectors,
+            )?;
+            Ok((noted, vector))
+        },
+        |app, (noted, vector)| {
+            if let (Noted::Saved { id, .. }, Some(v), Some(sem)) =
+                (&noted, vector, app.semantic.get())
+            {
+                sem.put(*id, v);
+            }
+            noted
+        },
+    );
     let mut reply = match write.await {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(refused)) => return refused.into_response(),
-        Err(busy) => return busy.into_response(),
+        Ok(Noted::Saved { reply, .. }) => reply,
+        Ok(Noted::Refused(reason)) => return fail(reason).into_response(),
+        Err(instead) => return instead.into_response(),
     };
     // The keys already in use are a courtesy read off every note, so not
     // with the writer held; the note is saved whether they are had or not.
@@ -1320,16 +1308,27 @@ impl Standing {
     }
 }
 
-/// The write of [`save`], on the ledger's writer: its reply, or the refusal.
+/// What became of a note to be saved.
+enum Noted {
+    /// It is note `id`; `reply` is what its save answers.
+    Saved { id: i64, reply: serde_json::Value },
+    /// It was refused, for this reason. The transaction is kept all the same:
+    /// it holds the record that a save was refused, and nothing of the note.
+    Refused(String),
+}
+
+/// The write of [`save`], in the caller's transaction. `Err` when a statement
+/// failed: the caller undoes the whole, so no note is kept without its
+/// relations, or beside an old one it should have replaced.
 fn write_note(
     app: &App,
     conn: &rusqlite::Connection,
     headers: &HeaderMap,
     body: &SaveIn,
     standing: Standing,
-    vector: Option<Vec<f32>>,
+    vector: Option<&[f32]>,
     sentence_vectors: Option<Sentences>,
-) -> std::result::Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Noted> {
     let headline = body
         .headline
         .as_deref()
@@ -1342,26 +1341,25 @@ fn write_note(
     let mut superseded: Vec<i64> = Vec::new();
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
-            return Err(fail(
-                "give a story for a new note or a source_id to add checks to one, not both",
+            return Ok(Noted::Refused(
+                "give a story for a new note or a source_id to add checks to one, not both".into(),
             ))
         }
-        (None, None) => return Err(fail("a new note needs a story")),
-        (Some(id), None) => match crag_core::source::head(conn, id) {
-            Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
-                return Err(fail(format!(
+        (None, None) => return Ok(Noted::Refused("a new note needs a story".into())),
+        (Some(id), None) => match crag_core::source::head(conn, id)? {
+            Some(src) if src.origin == crag_core::Origin::Repo => {
+                return Ok(Noted::Refused(format!(
                     "source {id} is an instruction file ({}); its checks come from its lines: \
                      propose the section instead",
                     src.path.unwrap_or_default()
                 )));
             }
-            Ok(Some(_)) => id,
-            Ok(None) => {
-                return Err(fail(format!(
+            Some(_) => id,
+            None => {
+                return Ok(Noted::Refused(format!(
                     "source {id} does not exist: nothing to add a check to"
                 )))
             }
-            Err(e) => return Err(fail(e)),
         },
         (None, Some(story)) => {
             // The agent states how the note relates to the ones it was
@@ -1413,7 +1411,10 @@ fn write_note(
                         crag_core::refs::Attempt::of_parse_error(&reason),
                         Default::default(),
                     );
-                    return Err(fail(format!("{reason}.{}", shown_sentence(&shown))));
+                    return Ok(Noted::Refused(format!(
+                        "{reason}.{}",
+                        shown_sentence(&shown)
+                    )));
                 }
             };
             let replacing: Vec<i64> = declared
@@ -1436,7 +1437,7 @@ fn write_note(
                         crag_core::refs::Attempt::BadRef,
                         Default::default(),
                     );
-                    return Err(fail(format!(
+                    return Ok(Noted::Refused(format!(
                         "supersedes is {b} and the refs line supersedes {}: \
                          name #{b} in the refs line",
                         ids(&replacing)
@@ -1453,7 +1454,7 @@ fn write_note(
                         crag_core::refs::Attempt::BadFile,
                         Default::default(),
                     );
-                    return Err(fail(reason));
+                    return Ok(Noted::Refused(reason));
                 }
             };
             // Every note in the whole ledger close to this one by meaning
@@ -1463,93 +1464,54 @@ fn write_note(
                 .subject
                 .as_deref()
                 .and_then(|s| crag_core::subject::normalise(s).ok());
-            match crag_core::refs::refusal(conn, &declared) {
-                Ok(None) => {}
-                Ok(Some(reason)) => {
-                    log_attempt(
-                        conn,
-                        headers,
-                        &session,
-                        crag_core::refs::Attempt::BadRef,
-                        Default::default(),
-                    );
-                    return Err(fail(reason));
-                }
-                Err(e) => return Err(fail(e)),
+            if let Some(reason) = crag_core::refs::refusal(conn, &declared)? {
+                log_attempt(
+                    conn,
+                    headers,
+                    &session,
+                    crag_core::refs::Attempt::BadRef,
+                    Default::default(),
+                );
+                return Ok(Noted::Refused(reason));
             }
             superseded = declared
                 .iter()
                 .filter(|r| r.relation == Relation::Supersedes)
                 .map(|r| r.id)
                 .collect();
-            match crag_core::save_note(
+            let id = crag_core::save_note(
                 conn,
                 story,
                 standing.project.as_deref(),
                 &body.r#type,
                 body.tags.as_deref(),
                 superseded.first().copied(),
-            ) {
-                Ok(id) => {
-                    for old in superseded.iter().skip(1) {
-                        if let Err(e) = crag_core::source::supersede(conn, id, *old) {
-                            eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
-                        }
-                    }
-                    if let Err(e) = crag_core::refs::record(conn, id, &declared) {
-                        eprintln!("crag: recording note {id}'s refs failed: {e:#}");
-                    }
-                    refs = declared;
-                    if let Some(folder) = folder_of(headers) {
-                        if let Err(e) = crag_core::refs::mark_shown(conn, folder, &[id]) {
-                            eprintln!("crag: recording note {id} as shown failed: {e:#}");
-                        }
-                    }
-                    files = declared_files;
-                    if let Err(e) = crag_core::files::record(conn, id, &files) {
-                        eprintln!("crag: recording note {id}'s files failed: {e:#}");
-                    }
-                    if let Some(h) = headline {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET headline = ?1 WHERE id = ?2",
-                            rusqlite::params![h, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s headline failed: {e:#}");
-                        }
-                    }
-                    if let Some(key) = subject.as_deref() {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET subject = ?1 WHERE id = ?2",
-                            rusqlite::params![key, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s subject failed: {e:#}");
-                        }
-                    }
-                    if let Some((spans, vectors)) = sentence_vectors {
-                        if let Err(e) =
-                            crag_core::recall::sentences::store(conn, id, &spans, &vectors)
-                        {
-                            eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
-                        }
-                    }
-                    if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
-                        match embed::store(conn, id, sem.model(), &v) {
-                            Ok(()) => sem.put(id, v),
-                            Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
-                        }
-                    }
-                    id
-                }
-                Err(e) => return Err(fail(e)),
+            )?;
+            for old in superseded.iter().skip(1) {
+                crag_core::source::supersede(conn, id, *old)?;
             }
+            crag_core::refs::record(conn, id, &declared)?;
+            refs = declared;
+            if let Some(folder) = folder_of(headers) {
+                crag_core::refs::mark_shown(conn, folder, &[id])?;
+            }
+            files = declared_files;
+            crag_core::files::record(conn, id, &files)?;
+            conn.execute(
+                "UPDATE insights SET headline = ?1, subject = ?2 WHERE id = ?3",
+                rusqlite::params![headline, subject, id],
+            )?;
+            if let Some((spans, vectors)) = sentence_vectors {
+                crag_core::recall::sentences::store(conn, id, &spans, &vectors)?;
+            }
+            if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
+                embed::store(conn, id, sem.model(), v)?;
+            }
+            id
         }
     };
 
-    let (note_project, _story) = crag_core::source::head(conn, id)
-        .ok()
-        .flatten()
-        .map(|s| (s.project, s.text))
-        .unwrap_or_default();
+    let note_project = crag_core::source::head(conn, id)?.and_then(|s| s.project);
 
     // `refs: none` from a session that was shown notes is said back with
     // them: the agent may have missed a relation. crag does not judge which.
@@ -1587,14 +1549,15 @@ fn write_note(
     } else {
         (Vec::new(), Vec::new())
     };
-    Ok(serde_json::json!({
+    let reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
         "files": files.iter().map(|f| serde_json::json!({
             "path": f.path, "missing": f.sha256.is_none(),
         })).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(Noted::Saved { id, reply })
 }
 
 #[derive(Deserialize)]
@@ -2498,27 +2461,26 @@ async fn delivered(
     let reader = session_of(&headers).harness;
     let now = crag_core::store::stamp::utcnow_iso();
     app.record("notes delivered", move |_, conn| {
-        let tx = conn.unchecked_transaction()?;
         if let Some(folder) = folder.as_deref().filter(|_| !body.notes.is_empty()) {
-            crag_core::refs::mark_shown(&tx, folder, &body.notes)?;
+            crag_core::refs::mark_shown(conn, folder, &body.notes)?;
         }
         for note in &body.notes {
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![body.session_id, note, now],
             )?;
         }
         if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
-            crag_core::usage::prompt_with_memory(&tx)?;
+            crag_core::usage::prompt_with_memory(conn)?;
         }
         if body.first_with_memory {
-            crag_core::usage::session_with_memory(&tx)?;
+            crag_core::usage::session_with_memory(conn)?;
         }
         // Notes another agent saved, now in front of this one.
         if let Some(reader) = reader.as_deref() {
             let mut n = 0;
             for note in &body.notes {
-                let saver: Option<String> = tx
+                let saver: Option<String> = conn
                     .query_row(
                         "SELECT harness FROM save_attempts
                           WHERE note_id = ?1 AND harness IS NOT NULL
@@ -2532,10 +2494,9 @@ async fn delivered(
                 }
             }
             if n > 0 {
-                crag_core::usage::notes_crossed(&tx, n)?;
+                crag_core::usage::notes_crossed(conn, n)?;
             }
         }
-        tx.commit()?;
         Ok(serde_json::json!({ "ok": true }))
     })
     .await
@@ -2577,12 +2538,10 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         _ => None,
     };
     let now = crag_core::store::stamp::utcnow_iso();
-    app.record("a hook's tally", move |app, conn| {
-        // One transaction: each statement alone would wait for the disk.
-        let tx = conn.unchecked_transaction()?;
+    let tally = move |app: &App, conn: &rusqlite::Connection| {
         if let Some(r) = reading {
             crag_core::harness::record(
-                &tx,
+                conn,
                 &body.harness,
                 &body.event,
                 r,
@@ -2593,7 +2552,7 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         }
         if body.failed {
             crag_core::harness::record_error(
-                &tx,
+                conn,
                 &body.harness,
                 &body.event,
                 reading.is_none(),
@@ -2601,19 +2560,21 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
             )?;
         }
         if let Some(ms) = body.elapsed_ms {
-            crag_core::harness::record_elapsed(&tx, &body.harness, &body.event, ms)?;
+            crag_core::harness::record_elapsed(conn, &body.harness, &body.event, ms)?;
         }
         crag_core::usage::hook_run(
-            &tx,
+            conn,
             &body.harness,
             &body.event,
             body.failed
                 .then(|| body.reason.as_deref().unwrap_or("other")),
             body.elapsed_ms,
         )?;
-        tx.commit()?;
-        app.recalls.flush(conn)?;
-        Ok(serde_json::json!({ "ok": true }))
+        app.recalls.write(conn)
+    };
+    app.record_then("a hook's tally", tally, |app, counted| {
+        app.recalls.written(counted);
+        serde_json::json!({ "ok": true })
     })
     .await
 }
@@ -2774,42 +2735,56 @@ async fn observe(
 ) -> impl IntoResponse {
     // The moment it was seen, not the moment the writer came to it.
     let seen_at = crag_core::store::stamp::utcnow_iso();
-    app.record("an observation", move |app, conn| {
-        let id = crag_core::observe::record_at(conn, &body, &seen_at)?;
-        if body.seen != crag_core::observe::Seen::Tool {
-            app.count_pending(conn);
-        }
-        app.work.notify_one();
-        Ok(serde_json::json!({ "ok": true, "id": id }))
-    })
+    let said = body.seen != crag_core::observe::Seen::Tool;
+    app.record_then(
+        "an observation",
+        move |_, conn| crag_core::observe::record_at(conn, &body, &seen_at),
+        move |app, id| {
+            if said {
+                app.count_pending();
+            }
+            app.work.notify_one();
+            serde_json::json!({ "ok": true, "id": id })
+        },
+    )
     .await
 }
 
 /// Give every message without an author the one its harness's records
 /// under `home` say ([`crag_core::observe::backfill`]): what the daemon does
 /// as it starts. A message stays without one only where those records hold
-/// nothing that says.
-pub(crate) fn settle_authors(app: &Engine, home: &std::path::Path) {
+/// nothing that says. The writer is asked for only once they are read, and
+/// only when they say something.
+pub(crate) async fn settle_authors(app: App, home: PathBuf) {
     for h in crate::harness::Harness::ALL {
-        let (turns, _) = crate::harness::kept_turns(h, home);
-        if turns.is_empty() {
-            continue;
-        }
-        let given = app.with_writer("the authors of earlier messages", |conn| {
-            let given = crag_core::observe::backfill::authors(conn, h.name(), &turns, true);
-            app.count_pending(conn);
-            given
+        let home = home.clone();
+        let found = on_ledger(&app, move |a| {
+            let (turns, _) = crate::harness::kept_turns(h, &home);
+            if turns.is_empty() {
+                return Ok(Default::default());
+            }
+            crag_core::observe::backfill::find(a.reader()?.conn(), h.name(), None, &turns)
         });
-        match given {
-            Ok(b) if !b.given.is_empty() => {
-                let given: usize = b.given.values().sum();
+        let settled = match found.await {
+            Ok(found) if found.is_empty() => continue,
+            Ok(found) => {
+                app.maintain_write("the authors of earlier messages", move |a, conn| {
+                    found.write(conn)?;
+                    a.count_pending();
+                    Ok(found.counts.given.values().sum::<usize>())
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match settled {
+            Ok(given) => {
                 eprintln!(
                     "crag: {given} {} messages given the author its records say",
                     h.name()
                 );
                 app.work.notify_one();
             }
-            Ok(_) => {}
             Err(e) => eprintln!("crag: reading who wrote {} messages: {e:#}", h.name()),
         }
     }
@@ -2836,31 +2811,36 @@ async fn authors(Ledger(app): Ledger, Json(body): Json<AuthorsIn>) -> impl IntoR
     };
     // One transcript is read at a time for each lookup turn, and none past
     // the queue's bound: a message left without its author gets it when the
-    // daemon next starts ([`settle_authors`]).
+    // daemon next starts ([`settle_authors`]). Everything is read before the
+    // writer is asked for, and it is not when the turn settles nothing.
     tokio::spawn(async move {
         let until = Instant::now() + ASK_WAIT;
-        let read = app.read(Kind::Lookup, until, move |_, _, _| {
+        let read = app.read(Kind::Lookup, until, move |_, store, _| {
             let path = std::path::Path::new(&body.transcript_path);
-            let turns = crag_core::observe::author::recent_turns(path, &record, &body.session_id);
-            (body, turns)
+            let session = body.session_id.as_str();
+            let turns = crag_core::observe::author::recent_turns(path, &record, session);
+            if turns.is_empty() {
+                return Ok(Default::default());
+            }
+            crag_core::observe::backfill::find(store.conn(), &body.harness, Some(session), &turns)
         });
-        let Ok((body, turns)) = read.await else {
-            return;
+        let found = match read.await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => return eprintln!("crag: reading who wrote a turn: {e:#}"),
+            Err(_) => return,
         };
-        if turns.is_empty() {
+        if found.is_empty() {
             return;
         }
-        app.record("a turn's authors", move |app, conn| {
-            let AuthorsIn {
-                harness,
-                session_id,
-                ..
-            } = &body;
-            crag_core::observe::backfill::of_session(conn, harness, session_id, &turns)?;
-            app.count_pending(conn);
-            app.work.notify_one();
-            Ok(serde_json::json!({ "ok": true }))
-        })
+        app.record_then(
+            "a turn's authors",
+            move |_, conn| found.write(conn),
+            |app, ()| {
+                app.count_pending();
+                app.work.notify_one();
+                serde_json::json!({ "ok": true })
+            },
+        )
         .await;
     });
     Json(serde_json::json!({ "ok": true, "recorded": true })).into_response()
@@ -3412,7 +3392,7 @@ refs: builds on #{mine}") }),
         )
         .unwrap();
         let engine = engine(db.clone(), None, Load::new(Limits::default())).unwrap();
-        settle_authors(&engine, &home);
+        settle_authors(engine, home).await;
         let conn = rusqlite::Connection::open(&db).unwrap();
         let by: Vec<Option<String>> = conn
             .prepare("SELECT said_by FROM observations WHERE seen = 'message' ORDER BY id")

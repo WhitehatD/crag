@@ -163,13 +163,18 @@ pub fn notes_crossed(conn: &Connection, n: i64) -> Result<()> {
 /// Recalls counted in memory, so a recall never waits on the ledger's
 /// writer: by a hook (it gives a deadline) or by the agent (it chose to
 /// search), and how many were ranked by words alone because meaning was not
-/// ready. Written to the ledger by [`RecallTally::flush`].
+/// ready. Written to the ledger by [`RecallTally::write`].
 #[derive(Default, Debug)]
 pub struct RecallTally {
     hook: AtomicI64,
     agent: AtomicI64,
     words_only: AtomicI64,
 }
+
+/// What [`RecallTally::write`] wrote, still to be taken off the tally.
+#[must_use = "counts written and not taken off the tally are written again"]
+#[derive(Debug)]
+pub struct Counted([i64; 3]);
 
 impl RecallTally {
     pub fn add(&self, by_hook: bool, words_only: bool) {
@@ -180,23 +185,29 @@ impl RecallTally {
         }
     }
 
-    /// Add what was counted to today's counts, on a connection that writes.
-    pub fn flush(&self, conn: &Connection) -> Result<()> {
+    fn counters(&self) -> [&AtomicI64; 3] {
+        [&self.hook, &self.agent, &self.words_only]
+    }
+
+    /// Add what was counted to today's counts, in the caller's transaction.
+    /// The tally keeps it until [`RecallTally::written`] says that the
+    /// transaction was committed, so one that is undone loses no count.
+    pub fn write(&self, conn: &Connection) -> Result<Counted> {
         let day = today();
-        for (key, n) in [
-            ("recall\thook", &self.hook),
-            ("recall\tagent", &self.agent),
-            ("recall\twords_only", &self.words_only),
-        ] {
-            let v = n.swap(0, Ordering::Relaxed);
-            if v > 0 {
-                if let Err(e) = add(conn, &day, key, v) {
-                    n.fetch_add(v, Ordering::Relaxed);
-                    return Err(e);
-                }
+        let counted = self.counters().map(|n| n.load(Ordering::Relaxed));
+        for (what, n) in ["hook", "agent", "words_only"].iter().zip(counted) {
+            if n > 0 {
+                add(conn, &day, &format!("recall\t{what}"), n)?;
             }
         }
-        Ok(())
+        Ok(Counted(counted))
+    }
+
+    /// What `counted` holds is in the ledger: take it off the tally.
+    pub fn written(&self, counted: Counted) {
+        for (n, v) in self.counters().iter().zip(counted.0) {
+            n.fetch_sub(v, Ordering::Relaxed);
+        }
     }
 }
 
@@ -467,8 +478,14 @@ mod tests {
         tally.add(true, false);
         tally.add(false, true);
         tally.add(false, false);
-        tally.flush(&conn).unwrap();
-        tally.flush(&conn).unwrap();
+        // One written in a transaction that is then undone is not lost.
+        let undone = conn.unchecked_transaction().unwrap();
+        let _ = tally.write(&undone).unwrap();
+        drop(undone);
+        let counted = tally.write(&conn).unwrap();
+        tally.written(counted);
+        let counted = tally.write(&conn).unwrap();
+        tally.written(counted);
         let r = report(&conn, &today(), &WHO).unwrap();
         let p = &r["hooks"]["claude-code"]["prompt"];
         assert_eq!(p["runs"], 3);

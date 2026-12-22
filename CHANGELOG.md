@@ -17,8 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recall whose caller has gone stops reading, and every request has a
   deadline.
 - A save is written in one step instead of a few dozen, so it holds up other
-  agents far less and is never left half written.
-- A `git` that does not end within 10 seconds is ended.
+  agents far less. If it fails, nothing of it is kept, and the same is true
+  of relations declared on a note that exists: either can be sent again.
+- A save waits up to 20 seconds for a ledger another program holds, then says
+  the daemon is busy and nothing was written, instead of failing with
+  `database is locked`.
+- A hook's record that has to be tried again is written once and whole.
+- The end of a turn no longer reads every message in the ledger with the
+  ledger held: it reads its own session's, and holds the ledger only to write.
+- A `git` that does not end within 10 seconds is ended, with every process it
+  started.
 
 ### Added
 
@@ -27,8 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record cannot be written yet is told it is queued.
 - `/health` says what the daemon is doing: requests in flight and waiting,
   which write holds the ledger and for how long, and how many requests were
-  refused, timed out or given up on. A write that holds the ledger for more
-  than 2 seconds is named in the log.
+  refused, timed out or given up on. A write that takes more than 2 seconds,
+  waiting for another program included, is named in the log.
 - `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
   own and measures whether it keeps answering.
 

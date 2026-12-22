@@ -8,7 +8,8 @@ home of its own (never the real one), and runs four phases:
 
   calm    agents fire hook calls and recalls, each on a new connection with
           the hook's own timeout, gone when it passes
-  backup  the same, while the ledger is copied with SQLite's backup API
+  backup  the same, while the ledger is copied in one step with SQLite's
+          backup API and the copy is then checked whole
   held    the same, while another process holds SQLite's write lock
   after   the same, once the lock is released
 
@@ -46,6 +47,7 @@ class Load:
         self.lock = threading.Lock()
         self.calls = collections.defaultdict(list)  # (phase, path) -> [(outcome, ms)]
         self.token = ""
+        self.transcripts = Path(a.work) / "transcripts"
 
     def call(self, path, body, timeout, note=True):
         """One request on one new connection, closed at `timeout` as a hook does."""
@@ -76,6 +78,7 @@ class Load:
     def agent(self, i):
         rnd = random.Random(i)
         sid = f"load-{i}"
+        transcript = self.transcripts / f"{sid}.jsonl"
         n = 0
         words = QUERIES
         while not self.stop:
@@ -101,6 +104,14 @@ class Load:
                 self.call("/observe", {"folder": "D:/load/project", "project": "load", "harness": "claude-code",
                                        "session_id": sid, "seen": "message", "text": q}, 0.3)
                 self.call("/recall", body, 5 if hook else 30)
+                # The turn ends: the transcript holds the prompt by now, and
+                # the daemon is asked to read from it who wrote it.
+                with open(transcript, "a", encoding="utf-8") as t:
+                    t.write(json.dumps({"type": "user", "sessionId": sid, "promptId": f"{sid}-{n}",
+                                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                        "origin": {"kind": "human"}, "message": {"content": q}}) + "\n")
+                self.call("/authors", {"harness": "claude-code", "session_id": sid,
+                                       "transcript_path": str(transcript)}, 0.3)
             if n % 12 == 0:
                 self.call("/save", {"story": f"Load note {i}-{n}: " + " ".join(rnd.choice(words) for _ in range(60)),
                                     "headline": f"load note {i}-{n}", "subject": f"load.{i}", "project": "load"}, 30)
@@ -127,6 +138,30 @@ def wal(db):
     return round(f.stat().st_size / 1e6) if f.exists() else 0
 
 
+def back_up(db, to):
+    """Copy the ledger and check the copy, as a backup job does. In one step,
+    the default: copied in several, a write by the daemon between two of them
+    starts the copy over, and under this load it never ends."""
+    t = time.time()
+    src, dst = sqlite3.connect(f"file:{db}?mode=ro", uri=True), sqlite3.connect(to)
+    src.backup(dst)
+    src.close()
+    copied, grown = time.time() - t, wal(db)
+    ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    dst.close()
+    print(f"backup copied in {copied:.1f} s (wal {grown} MB then), checked in {time.time() - t - copied:.1f} s: {ok}",
+          flush=True)
+
+
+def settled(db):
+    """How many of the agents' prompts have been given their author."""
+    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    n, given = c.execute("SELECT COUNT(*), COUNT(said_by) FROM observations"
+                         " WHERE seen = 'message' AND session_id LIKE 'load-%'").fetchone()
+    c.close()
+    return f"{given} of {n}"
+
+
 def queries(db):
     """Real words from the ledger, so a recall reads what a real one reads."""
     c = sqlite3.connect(db)
@@ -145,7 +180,6 @@ def main():
     p.add_argument("--agents", type=int, default=20)
     p.add_argument("--think", type=float, default=0.6)
     p.add_argument("--calm", type=float, default=15)
-    p.add_argument("--backup", type=float, default=20)
     p.add_argument("--held", type=float, default=20)
     p.add_argument("--after", type=float, default=15)
     p.add_argument("--work", default=str(HERE / "out"))
@@ -155,6 +189,7 @@ def main():
     work = Path(a.work)
     shutil.rmtree(work, ignore_errors=True)
     (work / "home" / ".crag").mkdir(parents=True)
+    (work / "transcripts").mkdir()
     if a.models:
         shutil.copytree(a.models, work / "home" / ".crag" / "models")
     db = work / "engine.db"
@@ -184,25 +219,7 @@ def main():
         print(f"wal after calm {wal(db)} MB", flush=True)
 
         load.phase = "backup"
-        t = time.time()
-        src, dst = sqlite3.connect(f"file:{db}?mode=ro", uri=True), sqlite3.connect(work / "backup.db")
-        restarts, last = [0], [1 << 62]
-
-        def step(_status, remaining, _total):
-            restarts[0] += remaining > last[0]
-            last[0] = remaining
-            if time.time() - t > a.backup:
-                raise TimeoutError
-
-        # In steps of 100 pages, as `sqlite3 .backup` copies: a write by the
-        # daemon between two steps starts the copy over.
-        try:
-            src.backup(dst, pages=100, progress=step, sleep=0)
-            said = f"finished in {time.time() - t:.1f} s"
-        except TimeoutError:
-            said = f"not finished after {a.backup:.0f} s"
-        dst.close(), src.close()
-        print(f"backup {said}, started over {restarts[0]} times, wal {wal(db)} MB", flush=True)
+        back_up(db, work / "backup.db")
 
         load.phase = "held"
         holder = sqlite3.connect(db, isolation_level=None, timeout=60)
@@ -223,11 +240,15 @@ def main():
             th.join(35)
         print(f"wal at the end {wal(db)} MB")
         print("sockets at the end:", close_wait(a.port))
+        print("prompts given their author:", settled(db))
         out, data = load.call("/health", None, 5, note=False)
         print("health:", data.decode()[:900] if out == "ok" else out)
     finally:
         d.terminate()
         d.wait()
+        log.close()
+        slow = [line for line in open(log.name, encoding="utf-8", errors="replace") if "had the writer" in line]
+        print("".join(slow), end="")
     print(f"\n{'phase':<8}{'call':<12}{'n':>6}{'ok':>7}{'busy':>6}{'timeout':>8}{'other':>6}{'p50 ms':>9}{'p99 ms':>9}{'max ms':>9}")
     for phase in ("calm", "backup", "held", "after"):
         for (ph, path), rows in sorted(load.calls.items()):
