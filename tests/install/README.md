@@ -2,7 +2,8 @@
 
     sh tests/install/run.sh <crag program> <agent> [options]
 
-Give it a crag built for Linux and one of the names `crag agents` lists, or
+Give it a crag built for Linux and one of the names `crag agents` lists,
+`cursor-cli` or `grok-cli` for the older programs their maker calls legacy, or
 `all`. In a new home folder for each scene it installs crag as a new person
 would, checks every file, runs every hook and the MCP server the way that agent
 runs them, installs again, uninstalls, and compares the person's files with
@@ -22,7 +23,9 @@ embedding model is fetched once and shared by the homes (`CRAG_MODELS`).
 | `terminal` | Somebody types the installer into a terminal, answers what it asks, and closes it |
 | `own` | The person already has hooks, servers and instructions of their own, in files they wrote by hand, private, one of them a link into a dotfiles folder |
 | `commented` | Their settings file has comments. Only for agents that document they read them |
+| `family` | The two programs of Grok Build beside each other: the desktop app, once Cursor, and the CLI. The CLI alone where an older crag saw a Cursor, and the old Cursor CLI after it has become the new one. Only for the CLI and the one before it |
 | `real` | The agent's own program, with `--real` |
+| `beside` | The same with what the desktop app leaves in the home. Only for Grok Build CLI and the one before it |
 | `codespace` | `systemctl` does nothing and ends with 0, as in GitHub Codespaces and Microsoft's dev container images. Only when asked for |
 
 `--scene NAME` runs one, and may be repeated. `--json FILE` writes every check
@@ -60,11 +63,13 @@ is a script on the same machine (`fake_model.py`). No account is used: the key
 it is given is not one.
 
 `REAL` in `tools.py` says how to run each program, and where it comes from.
-Cursor and Devin run no prompt before a login, so of those two only what they
-make of crag's entries is asked. Kiro does not say even that. To add one, say
+The Grok Build desktop app, the old Cursor CLI and Devin run no prompt before a
+login, so of those only what they make of crag's entries is asked: the app is
+started on a screen of its own (`xvfb` and `dbus` are needed) and its logs are
+read. Kiro does not say even that. To add one, say
 how it runs a single prompt with no terminal, how it is pointed at another API
 address, and what its own tools to read, edit and save are called.
 
 Some programs run more than one way, chosen with a variable: `CODEX_MODEL`
-(whose settings to run with), `DROID_MODEL` (`scripted`, `script` or `gpt`: how
-it hands its tools to a model) and `GROK_MAJOR=1` for the 1.x line.
+(whose settings to run with) and `DROID_MODEL` (`scripted`, `script` or `gpt`:
+how it hands its tools to a model).

@@ -1,4 +1,4 @@
-"""The eleven agents crag connects: what `crag init` should write for each, and
+"""The agents crag connects: what `crag init` should write for each, and
 how each one runs it.
 
 This is written from the agents' own documentation and source, not from crag's,
@@ -15,6 +15,7 @@ import json
 import os
 import re
 import uuid
+from pathlib import Path
 
 PROMPT, POST, PRE, REPLY = "prompt", "post-tool", "pre-tool", "reply"
 
@@ -52,9 +53,16 @@ class Tool:
     """What every agent has in common. Each agent below says what differs."""
 
     key = name = ""
+    # The key of the agent whose files it reads, which it then is to crag.
+    same_as = None
     # What the agent leaves in a home folder it was just installed in, and what
     # crag knows it by: `None` is a folder.
     fresh = {}
+    # Its programs, as its installer puts them there: a link and where it
+    # leads, or None for the program itself.
+    programs = {}
+    # Whether its maker calls it legacy, which crag then says.
+    legacy = False
     # Every file crag writes or edits, and its format.
     files = {}
     # Where the hooks are, how they are laid out (groups, flat, kiro, plugin)
@@ -93,6 +101,11 @@ class Tool:
     unknown_events = ()
     # Plugin interfaces to play in turn, for an agent whose hook is a plugin.
     apis = (None,)
+
+    @property
+    def id(self):
+        """crag's name for it."""
+        return self.same_as or self.key
 
     def own(self, home):
         """A person's own configuration, in the agent's format."""
@@ -160,10 +173,21 @@ class Real:
     sessions = True
     # What makes its first settings, where no prompt can.
     first = ()
+    # Commands whose answer must not hold a pattern: (arguments, pattern).
+    refuses = ()
+    # What a session must not say, on the screen or to a log.
+    never = None
+    # What another program of its maker leaves in a home, for a second round
+    # with both there.
+    beside = None
 
     def set_up(self, m):
         """What a person's answers leave behind the first time they start it:
         how they sign in, and that they trust the project's folder."""
+
+    def show(self, m, program, argv):
+        """What it says when it is asked with `argv`."""
+        return m.run([program, *argv], cwd=m.project, timeout=120)
 
     def env(self, url):
         return {}
@@ -543,17 +567,22 @@ trust_level = "trusted\"""",
         return {**self.common(s, "Stop"), "stop_hook_active": False, "last_assistant_message": text}
 
 
-# ── Cursor ─────────────────────────────────────────────────────────────────
-class Cursor(Tool):
-    """cursor.com/docs/agent/hooks (read 2026-12-22, served from
-    docs.grok.com/build/agents-window/hooks): fields, answers, user hooks run in
-    ~/.cursor. A prompt hook answers `continue` and `user_message` only; after
-    a tool `additional_context` is given to the model. The names and folders it
-    uses over MCP are captured from the desktop app 3.35.11, which starts a
-    server in the home folder and names the open ones in a variable."""
+# ── Grok Build: the desktop app, once Cursor, and the old Cursor CLI ───────
+class GrokBuildApp(Tool):
+    """docs.grok.com/build/agents-window/hooks (read 2026-12-22): fields,
+    answers, user hooks run in ~/.cursor. A prompt hook answers `continue` and
+    `user_message` only; after a tool `additional_context` is given to the
+    model. The names of the tools and of what they are given are captured from
+    Grok Build CLI 2.0.25, which sends entries of ~/.cursor/hooks.json "the
+    input Cursor sends" when it is told to run them, and are the same in the
+    code of the app 3.35.11. The names and folders over MCP are captured from
+    the app, which starts a server in the home folder and names the open ones
+    in a variable."""
 
-    key, name = "cursor", "Cursor"
-    fresh = {".cursor": None}
+    key, name = "cursor", "Grok Build desktop app"
+    # Made when it is first started.
+    fresh = {".cursor/argv.json": '// Restart after a change.\n{\n\t"enable-crash-reporter": true\n}\n'}
+    version = "3.35.11"
     files = {".cursor/hooks.json": "json", ".cursor/mcp.json": "json"}
     hooks_file = ".cursor/hooks.json"
     layout = "flat"
@@ -571,8 +600,7 @@ class Cursor(Tool):
     client = "cursor-vscode"
     if_there = (".cursor/cli-config.json",)
     unconfirmed = (
-        "every hook payload: Cursor runs none before a login",
-        "the arguments of Read and Write in postToolUse (sent here with `path`)",
+        "that it runs a hook at all: it runs none before a login",
         "that `additional_context` reaches the model (its page says so)",
     )
 
@@ -603,12 +631,19 @@ class Cursor(Tool):
             allow = json.loads(path.read_text(encoding="utf-8"))["permissions"]["allow"]
             yield (
                 "allowed",
-                "Cursor's CLI allows crag's tools once (Mcp(crag:*))",
+                "the old Cursor CLI allows crag's tools once (Mcp(crag:*))",
                 allow.count("Mcp(crag:*)") == 1,
             )
+        hooks = [h for hs in (has(docs, ".cursor/hooks.json", "hooks") or {}).values() for h in hs]
+        crags = [h for h in hooks if " hook " in h.get("command", "")]
+        yield (
+            "hooks",
+            "Grok Build CLI, which reads that file too, passes over each of them",
+            crags and all(h.get("hooks") == [] for h in crags),
+        )
 
     def env(self, s):
-        return {"CURSOR_PROJECT_DIR": s.cwd, "CURSOR_VERSION": "3.35.11", "CLAUDE_PROJECT_DIR": s.cwd}
+        return {"CURSOR_PROJECT_DIR": s.cwd, "CURSOR_VERSION": self.version, "CLAUDE_PROJECT_DIR": s.cwd}
 
     def mcp_from(self, machine):
         return machine.home, {"WORKSPACE_FOLDER_PATHS": str(machine.project)}
@@ -625,7 +660,7 @@ class Cursor(Tool):
             "model_id": "composer-2",
             "model_params": [],
             "hook_event_name": event,
-            "cursor_version": "3.35.11",
+            "cursor_version": self.version,
             "workspace_roots": [s.cwd],
             "user_email": None,
             "transcript_path": None,
@@ -637,41 +672,80 @@ class Cursor(Tool):
 
     def tool(self, s, tool, given, event="postToolUse", **more):
         call = {"tool_name": tool, "tool_input": given, "tool_use_id": uuid.uuid4().hex[:8]}
-        return {**self.common(s, event), **call, "cwd": s.cwd, "duration": 12, **more}
+        return {**self.common(s, event), **call, "duration": 12, **more}
 
     def opened(self, s):
-        return self.tool(s, "Read", {"path": s.file}, tool_output=json.dumps({"contents": s.text}))
+        done = {"file_path": s.file, "content_length": len(s.text)}
+        return self.tool(s, "Read", {"file_path": s.file}, tool_output=json.dumps(done))
+
+    def not_opened(self, s):
+        why = {"error_message": "File not found", "failure_type": "error", "is_interrupt": False}
+        return self.tool(s, "Read", {"file_path": s.file}, "postToolUseFailure", **why)
 
     def edited(self, s):
         # Both events fire for one edit; the first one's answer is read.
         done = json.dumps({"success": True})
         edits = [{"old_string": s.old, "new_string": s.new}]
         return [
-            self.tool(s, "Write", {"path": s.file, "contents": s.text}, tool_output=done),
+            self.tool(s, "Write", {"file_path": s.file, "content": s.text}, tool_output=done),
             {**self.common(s, "afterFileEdit"), "file_path": s.file, "edits": edits},
         ]
 
     def saved(self, s, args, reply):
         done = json.dumps({"content": [{"type": "text", "text": reply}]})
-        return self.tool(s, "MCP:save", args, tool_output=done)
+        return self.tool(s, "MCP:save", args, tool_output=done, mcp_server_name="crag")
 
     def failed(self, s):
-        why = {"error_message": "exit 1", "failure_type": "error", "is_interrupt": False}
-        return self.tool(s, "Shell", {"command": "npm test"}, "postToolUseFailure", **why)
+        # `cwd` is the folder the call names, and it names none.
+        why = {"error_message": "exit 1", "failure_type": "error", "is_interrupt": False, "cwd": ""}
+        return self.tool(s, "Shell", {"command": "npm test", "cwd": ""}, "postToolUseFailure", **why)
 
     def ended(self, s, text):
         return {**self.common(s, "afterAgentResponse"), "text": text}
 
 
-# ── Grok Build ─────────────────────────────────────────────────────────────
-class GrokBuild(Tool):
+class CursorCli(GrokBuildApp):
+    """What cursor.com/install still installs, and docs.grok.com/build/
+    agents-window/customize-cursor calls "the legacy CLI (`cursor-agent`)"
+    (read 2026-12-22): it reads the desktop app's files. Its payloads are read
+    from its code, 2026.12.15; the name it gives itself is captured."""
+
+    key, name, same_as, legacy = "cursor-cli", "Cursor CLI", "cursor", True
+    version = "2026.12.15-99da7c2"
+    fresh = {".cursor/cli-config.json": pretty({"version": 1, "permissions": {"allow": ["Shell(ls)"], "deny": []}})}
+    programs = {
+        f".local/share/cursor-agent/versions/{version}/cursor-agent": None,
+        ".local/bin/cursor-agent": f"@HOME@/.local/share/cursor-agent/versions/{version}/cursor-agent",
+        ".local/bin/agent": f"@HOME@/.local/share/cursor-agent/versions/{version}/cursor-agent",
+    }
+    client = "Cursor"
+
+    def mcp_from(self, machine):
+        return machine.project, {}
+
+
+# ── Grok Build CLI, and the one before it ──────────────────────────────────
+class GrokBuildCli(Tool):
     """xai-org/grok-build at 2bdd1d6: xai-grok-hooks (event.rs, runner/command.rs,
     matcher.rs). A prompt hook's context is discarded. Payloads captured from
-    2.0.25, whose MCP result this has; 1.0.116 differs in that alone. The 2.x
-    line calls itself Cursor over MCP."""
+    2.0.25, which calls itself Cursor over MCP. Its installer
+    (x.ai/cli/unified/install.sh) names it `cursor-agent` as well, and its first
+    session makes a folder in ~/.cursor: neither is Cursor."""
 
-    key, name = "grok-build", "Grok Build"
-    fresh = {".grok": None}
+    key, name = "grok-build", "Grok Build CLI"
+    fresh = {
+        ".grok/config.toml": '[cli]\nchannel = "unified"\ninstaller = "internal"\n',
+        ".cursor/sandbox-policies": None,
+    }
+    programs = {
+        ".grok/downloads/agent-host-2.0.25-linux-x86_64": None,
+        ".grok/bin/agent-host": "../downloads/agent-host-2.0.25-linux-x86_64",
+        ".grok/bin/grok": "agent-host",
+        ".grok/bin/agent": "agent-host",
+        ".local/bin/agent-host": "@HOME@/.grok/bin/agent-host",
+        ".local/bin/grok": "@HOME@/.grok/bin/grok",
+        ".local/bin/cursor-agent": "agent-host",
+    }
     files = {".grok/hooks/crag.json": "json", ".grok/config.toml": "toml", ".grok/AGENTS.md": "text"}
     hooks_file = ".grok/hooks/crag.json"
     hooks = tuple(h for h in claude_hooks() if h.moment != PRE)
@@ -699,7 +773,7 @@ url = "https://mcp.linear.app/mcp\"""",
         allow = has(docs, ".grok/config.toml", "permission", "allow") or []
         yield "allowed", "crag's tools are allowed once (MCPTool(crag__*))", allow.count("MCPTool(crag__*)") == 1
         named = (has(docs, ".grok/config.toml", "mcp_servers", "crag") or {}).get("args", [])
-        yield "mcp.entry", "it says whose it is, as Grok calls itself Cursor", named[-2:] == ["--harness", self.key]
+        yield "mcp.entry", "it says whose it is, as Grok calls itself Cursor", named[-2:] == ["--harness", self.id]
 
     def env(self, s):
         return {
@@ -760,7 +834,16 @@ url = "https://mcp.linear.app/mcp\"""",
 
     def saved(self, s, args, reply):
         given = {"tool_name": "crag__save", "tool_input": args}
-        return self.tool(s, "crag__save", given, {"success": {"content": [{"text": {"text": reply}}]}})
+        return self.tool(s, "crag__save", given, self.mcp_result(reply))
+
+    def mcp_result(self, reply):
+        return {"success": {"content": [{"text": {"text": reply}}]}}
+
+    # A file that is not there is no failed call.
+    missing = "File not found"
+
+    def not_opened(self, s):
+        return self.tool(s, "read_file", {"target_file": s.file}, self.missing)
 
     def failed(self, s):
         given = {"command": "npm test", "description": "Run the tests"}
@@ -768,6 +851,25 @@ url = "https://mcp.linear.app/mcp\"""",
 
     def ended(self, s, text):
         return {**self.common(s, "Stop"), "reason": "end_turn", "last_assistant_message": text}
+
+
+class GrokCli(GrokBuildCli):
+    """What x.ai/cli/install.sh and npm still install, and docs.grok.com/build/
+    whats-new calls "the legacy Grok CLI" (read 2026-12-22). Payloads captured
+    from 1.0.116."""
+
+    key, name, same_as, legacy = "grok-cli", "Grok CLI 1.x", "grok-build", True
+    fresh = {".grok/config.toml": '[cli]\ninstaller = "internal"\n'}
+    programs = {
+        ".grok/downloads/grok-linux-x86_64": None,
+        ".grok/bin/grok": "../downloads/grok-linux-x86_64",
+        ".grok/bin/agent": "../downloads/grok-linux-x86_64",
+    }
+    client = "grok-shell-crag"
+    missing = {"type": "ReadFile", "FileNotFound": "Error: it does not exist."}
+
+    def mcp_result(self, reply):
+        return {"type": "MCP", "tool_name": "save", "server_name": "crag", "output": {"OkayOutput": reply}}
 
 
 # ── GitHub Copilot ─────────────────────────────────────────────────────────
@@ -1527,15 +1629,22 @@ class RealCopilot(Real):
 
 
 class RealGrok(Real):
-    """x.ai/cli/unified/install.sh for 2.x, x.ai/cli/install.sh for 1.x;
-    bin/grok, with a model of one's own."""
+    """x.ai/cli/unified/install.sh for 2.x, x.ai/cli/install.sh for 1.x (`one`);
+    ~/.grok/bin/grok, with a model of one's own."""
+
+    def __init__(self, one=False):
+        self.one = one
 
     accepts = (
         (("mcp", "list"), r"crag: \S+/crag mcp"),
         (("mcp", "doctor"), r"2 tools discovered[\s\S]*1 healthy, 0 failing"),
         (("inspect", "--json"), r"crag hook post-tool"),
     )
-    one = os.environ.get("GROK_MAJOR", "2") == "1"
+    # It says at every start how many hooks it refused, crag's for the desktop
+    # app among them, and starts one server of a name.
+    refuses = ((("inspect",), r"error\(s\)"), (("mcp", "list"), r"crag: [\s\S]*crag: "))
+    never = r"Hooks loaded with"
+    beside = {".cursor/argv.json": "{}\n"}
     conf = """[models]
 default = "scripted"
 
@@ -1637,7 +1746,30 @@ class RealFactoryDroid(Real):
         return self.call("mcp.crag.save", note)
 
 
-class RealCursor(Real):
+class RealGrokBuildApp(Real):
+    """The .deb of grok.com/product/download, bin/cursor in /usr/share/cursor.
+    It shows its sign-in page and loads its hooks and MCP servers behind it,
+    and its logs say which. Needs Xvfb and dbus."""
+
+    sessions = False
+    accepts = (
+        (
+            (),
+            r"Loaded 5 user hook\(s\) for steps: beforeSubmitPrompt, postToolUse, postToolUseFailure, afterFileEdit, afterAgentResponse",
+        ),
+        ((), r"createClient completed for server: user-crag, statusType=\w+, success=true"),
+    )
+
+    def show(self, m, program, argv):
+        app = [Path(program).resolve().parents[1] / "cursor", "--no-sandbox", "--disable-gpu", m.project]
+        ran = m.run(["xvfb-run", "-a", "dbus-run-session", "--", *app], cwd=m.home, timeout=45)
+        logs = sorted((m.home / ".config/Cursor/logs").glob("*"))
+        kept = [p for p in logs[-1].rglob("*.log")] if logs else []
+        ran.out = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in kept)
+        return ran
+
+
+class RealCursorCli(Real):
     """cursor.com/install, bin/cursor-agent. It runs no prompt before a login."""
 
     sessions = False
@@ -1667,8 +1799,10 @@ REAL = {
     "opencode": RealOpenCode(),
     "copilot": RealCopilot(),
     "grok-build": RealGrok(),
+    "grok-cli": RealGrok(one=True),
     "factory-droid": RealFactoryDroid(),
-    "cursor": RealCursor(),
+    "cursor": RealGrokBuildApp(),
+    "cursor-cli": RealCursorCli(),
     "devin": RealDevin(),
 }
 
@@ -1677,8 +1811,10 @@ TOOLS = {
     for t in (
         ClaudeCode(),
         Codex(),
-        Cursor(),
-        GrokBuild(),
+        GrokBuildApp(),
+        CursorCli(),
+        GrokBuildCli(),
+        GrokCli(),
         Copilot(),
         GeminiCli(),
         Kiro(),

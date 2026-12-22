@@ -29,7 +29,7 @@ except ImportError:
 
 from fake_model import FakeModel
 from machine import HERE, PORT, RC_FILES, Machine, Mcp, port_answers
-from tools import POST, PRE, PROMPT, REAL, REPLY, TOOLS, Session, has
+from tools import POST, PRE, PROMPT, REAL, REPLY, TOOLS, Session, has, pretty
 
 REPO = HERE.parents[1]
 FILE = "src/refunds.py"
@@ -458,9 +458,14 @@ class Test:
     def machine(self, stand_in=False):
         a = self.args
         m = Machine(a.crag, a.base, a.models, a.home_name, stand_in)
-        for path, text in self.tool.fresh.items():
-            m.write(path, text)
+        self.make(m, self.tool)
         return m
+
+    def make(self, m, tool):
+        """What `tool` leaves in a home once it is installed and was used."""
+        for path, text in tool.fresh.items():
+            m.write(path, text)
+        m.stand_in(tool.programs)
 
     def install(self, m, how="nobody"):
         argv, env = m.installer(self.args.install_sh)
@@ -734,7 +739,7 @@ class Test:
             own = db.execute("SELECT count(*) FROM observations WHERE tool LIKE '%crag%'").fetchone()[0]
             whose = [w for (w,) in db.execute("SELECT DISTINCT harness FROM note_origin WHERE harness IS NOT NULL")]
         self.r.check("record.own" + at, "crag's own calls are not kept as things seen", own == 0, f"{own} are")
-        wrong = sorted(set(whose) - {self.tool.key, "claude-code"})
+        wrong = sorted(set(whose) - {self.tool.id, "claude-code"})
         self.r.check("record.whose" + at, f"its notes are {self.tool.name}'s", not wrong, f"they are {wrong}'s")
 
     def hooks_fired(self, agent, at=""):
@@ -891,7 +896,7 @@ class Test:
             r.check(
                 "install.found",
                 f"it found {tool.name}",
-                f"{tool.key} " in ran.out and not re.search(rf"^\s*{tool.key}\s+not present", ran.out, re.M),
+                f"{tool.id} " in ran.out and not re.search(rf"^\s*{tool.id}\s+not present", ran.out, re.M),
                 ran.tail(),
             )
             said = re.findall(r"SKIPPED.*|could not.*", ran.out)
@@ -900,29 +905,40 @@ class Test:
             self.claims(m)
             for api in tool.apis:
                 self.used(m, docs, found, api)
-            seen = m.run([m.exe, "status"])
-            shown = re.split(r"^  (\S+) +prompt hook ", seen.out, flags=re.M)
-            shown = dict(zip(shown[1::2], shown[2::2]))
-            blocked = re.findall(r"!! (.*)$", shown.get(tool.key, ""), re.M)
+            seen, shown = self.shown(m)
+            blocked = re.findall(r"!! (.*)$", shown.get(tool.id, ""), re.M)
             r.check(
                 "status",
                 f"crag status shows {tool.name} with nothing in its way",
-                tool.key in shown and not blocked,
+                tool.id in shown and not blocked,
                 "; ".join(blocked) or seen.tail(),
             )
-            others = sorted(shown.keys() - {tool.key})
+            others = sorted(shown.keys() - {tool.id})
             r.check("status", "it shows no agent that is not here", not others, ", ".join(others))
+            said = [name for name, text in (("init", ran.out), ("status", seen.out)) if "legacy" in text]
+            r.check(
+                "status",
+                "it is said that its maker calls it legacy" if tool.legacy else "nothing is called legacy",
+                said == (["init", "status"] if tool.legacy else []),
+                f"said by {said}",
+            )
             self.again(m, before)
             self.uninstalled(m, before)
         finally:
             m.close(self.args.keep)
+
+    def shown(self, m):
+        """What crag status says of each agent."""
+        seen = m.run([m.exe, "status"])
+        parts = re.split(r"^  (\S+) +prompt hook ", seen.out, flags=re.M)
+        return seen, dict(zip(parts[1::2], parts[2::2]))
 
     def claims(self, m):
         """What agents.json (and so the site) says, against what is described
         in tools.py."""
         ran = m.run([m.exe, "agents", "--json"])
         try:
-            mine = next(a for a in json.loads(ran.out)["agents"] if a["id"] == self.tool.key)
+            mine = next(a for a in json.loads(ran.out)["agents"] if a["id"] == self.tool.id)
         except (ValueError, StopIteration, KeyError):
             self.r.check("claims", "crag agents --json lists it", False, ran.tail())
             return
@@ -939,6 +955,101 @@ class Test:
             not wrong,
             f"it says {wrong}",
         )
+
+    def family(self):
+        """The programs of Grok Build beside each other: the desktop app, once
+        Cursor, keeps its settings in ~/.cursor, and the command line, which
+        looks there too, in ~/.grok."""
+        r, cli = self.r, self.tool
+        app, old = TOOLS["cursor"], TOOLS["cursor-cli"]
+
+        def crags(m):
+            """The files in ~/.cursor that name crag."""
+            return [p for p, raw in m.files().items() if p.startswith(".cursor/") and b"crag" in raw]
+
+        def one_each(m, when):
+            """Both connected, each through files of its own, and once."""
+            docs = {**documents(m, cli), **documents(m, app)}
+            found = installed_hooks(app, docs[app.hooks_file], m.exe)
+            r.check(
+                "family.hooks",
+                f"{when}: five hooks for the app, and the command line passes over each",
+                len(found) == 5 and all(h["entry"].get("hooks") == [] for h in found),
+                found,
+            )
+            mine = installed_hooks(cli, docs[cli.hooks_file], m.exe)
+            r.check("family.hooks", f"{when}: the command line has its own", len(mine) == len(cli.hooks), mine)
+            names = [
+                [k for k, v in (has(docs, t.mcp_file, t.mcp_at[0]) or {}).items() if "crag" in str(v)]
+                for t in (app, cli)
+            ]
+            r.check("family.mcp", f"{when}: one server, by one name, in both", names == [["crag"], ["crag"]], names)
+            told = [p for p, raw in m.files().items() if b"<!-- crag:begin" in raw]
+            r.check("family.told", f"{when}: the instructions are there once", told == [cli.block], told)
+            _, shown = self.shown(m)
+            r.check("family.status", f"{when}: crag status shows the two", set(shown) == {app.id, cli.id}, list(shown))
+            return docs, mine
+
+        # The app and the command line.
+        m = self.machine()
+        try:
+            self.make(m, app)
+            before = m.files()
+            ran = self.install(m)
+            tools = re.search(r"connected to (.*)", ran.out)
+            r.check(
+                "family.count", "they are one tool", tools and tools[1] == "1 tool: Grok Build.", tools and tools[1]
+            )
+            docs, mine = one_each(m, "with both")
+            self.used(m, docs, mine, brief=True)
+            # A person who has the command line run what is in the app's file.
+            text = m.read(".grok/config.toml").decode()
+            m.write(".grok/config.toml", text + "\n[features]\ncursor_hook_entries = true\n")
+            self.install(m)
+            entries = [h["entry"] for h in installed_hooks(app, documents(m, app)[app.hooks_file], m.exe)]
+            r.check(
+                "family.hooks",
+                "told to run the app's hooks, it finds crag's as it wants them",
+                len(entries) == 5 and not any("hooks" in e for e in entries),
+                entries,
+            )
+            m.write(".grok/config.toml", text)
+            self.install(m)
+            self.uninstalled(m, before)
+        finally:
+            m.close(self.args.keep)
+
+        # The command line alone, where an older crag saw a Cursor.
+        m = self.machine()
+        try:
+            exe = f'"{m.exe}"' if " " in str(m.exe) else m.exe
+            entry = {"command": f"{exe} hook prompt", "timeout": 8}
+            m.write(app.hooks_file, pretty({"version": 1, "hooks": {"beforeSubmitPrompt": [entry]}}))
+            m.write(app.mcp_file, pretty({"mcpServers": {"crag": {"command": str(m.exe), "args": ["mcp"]}}}))
+            self.install(m)
+            r.check("family.alone", "what an older crag wrote for a Cursor that is not here is out", not crags(m), crags(m))
+            _, shown = self.shown(m)
+            r.check("family.alone", "crag status shows the command line alone", set(shown) == {cli.id}, list(shown))
+        finally:
+            m.close(self.args.keep)
+
+        # The old Cursor CLI with crag, which then becomes this one.
+        m = Machine(self.args.crag, self.args.base, self.args.models, self.args.home_name)
+        try:
+            self.make(m, old)
+            self.install(m)
+            self.make(m, cli)
+            seen, shown = self.shown(m)
+            r.check(
+                "family.moved",
+                "crag status says that crag is not connected to the new one",
+                re.search(rf"not connected to .*\({cli.id}\)", seen.out) and set(shown) == {app.id},
+                seen.tail(),
+            )
+            self.install(m)
+            one_each(m, "after crag init")
+        finally:
+            m.close(self.args.keep)
 
     def terminal(self):
         """The same machine with a person at a terminal, who closes it after."""
@@ -1071,7 +1182,11 @@ class Test:
         finally:
             m.close(self.args.keep)
 
-    def real(self):
+    def beside(self):
+        """The same with another program of its maker's there."""
+        self.real(REAL[self.tool.key].beside)
+
+    def real(self, beside=None):
         """The agent's own program: somebody uses it once before crag, then it
         is asked what it made of crag's entries and given three sessions, with
         a model that is a script on this machine and no account."""
@@ -1097,6 +1212,8 @@ class Test:
                 "real.version", f"{program.name} runs: {short(said.out, 60)}", said.exit == 0, said.tail()
             )
             real.set_up(m)
+            for path, text in (beside or {}).items():
+                m.write(path, text)
             if real.sessions:
                 with FakeModel(["Hello."]) as model:
                     said = m.run(
@@ -1112,12 +1229,12 @@ class Test:
                     said.tail(),
                 )
             else:
-                m.run([program, *real.first], cwd=m.project, timeout=60)
+                real.show(m, program, real.first)
                 r.note(f"{tool.name} runs no prompt with nobody signed in: only what it makes of crag's entries is asked")
             made = sorted({"/".join(p.split("/")[:2]) for p in m.files().keys() - RC_FILES.keys()})
             r.note(f"used once, before crag, {tool.name} made: {', '.join(made) or 'no file'}")
             ran = self.install(m)
-            found = not re.search(rf"^\s*{tool.key}\s+not present", ran.out, re.M)
+            found = not re.search(rf"^\s*{tool.id}\s+not present", ran.out, re.M)
             r.check(
                 "real.found",
                 f"crag finds {tool.name} after it was used once",
@@ -1135,17 +1252,26 @@ class Test:
             if real.sessions:
                 self.real_sessions(m, program, real)
             for argv, want in real.accepts:
-                said = m.run([program, *argv], cwd=m.project, timeout=120)
+                said = real.show(m, program, argv)
                 if not re.search(want, said.out + said.err):
                     # OpenCode 2.x answers once before it has loaded anything.
                     time.sleep(3)
-                    said = m.run([program, *argv], cwd=m.project, timeout=120)
-                why = "it was still running after 120 s" if said.timed_out else f"exit {said.exit}"
+                    said = real.show(m, program, argv)
+                why = "it was still running at its time limit" if said.timed_out else f"exit {said.exit}"
                 r.check(
                     "real.accepts",
-                    f"`{program.name} {' '.join(argv)}` shows crag working",
+                    f"`{' '.join([program.name, *argv])}` shows crag working: {short(want, 90)}",
                     re.search(want, said.out + said.err),
                     f"{why}: {said.tail() or 'it printed nothing'}",
+                )
+            for argv, bad in real.refuses:
+                said = real.show(m, program, argv)
+                hit = re.search(bad, said.out + said.err)
+                r.check(
+                    "real.refuses",
+                    f"`{' '.join([program.name, *argv])}` does not say {bad}",
+                    said.exit == 0 and not hit,
+                    hit and short(hit.string[hit.start() :]) or f"exit {said.exit}",
                 )
             m.run([m.exe, "uninstall"], timeout=60)
             named = [p for p in tool.files if b"crag" in (m.read(p) or b"").lower()]
@@ -1178,7 +1304,7 @@ class Test:
             ("prompt", LATER, ["Half up."]),
             ("touch", "Add a line to the changelog.", [real.touch(s), "Done."]),
         ]
-        seen, aside = {}, []
+        seen, aside, said = {}, [], ""
         for name, prompt, steps in plans:
             with FakeModel(steps) as model:
                 ran = m.run(
@@ -1191,6 +1317,7 @@ class Test:
                 )
                 seen[name] = model.main()
                 aside += model.aside()
+                said += ran.out + ran.err
             r.check(
                 f"real.{name}",
                 f"a session runs to its end against a scripted model ({len(seen[name])} requests)",
@@ -1207,6 +1334,9 @@ class Test:
             short(work[-1][-400:]) if work else "no request",
         )
         r.check("real.allowed", "and it asked nobody if it may", not real.asked(aside), "it asked its classifier")
+        if real.never:
+            hit = re.search(rf".*{real.never}.*", said)
+            r.check("real.quiet", f"no session says: {real.never}", not hit, hit and hit[0])
         if tool.block:
             r.check(
                 "real.told",
@@ -1272,7 +1402,7 @@ def main():
     p.add_argument(
         "--scene",
         action="append",
-        choices=["clean", "terminal", "own", "commented", "real", "codespace"],
+        choices=["clean", "terminal", "own", "commented", "family", "real", "beside", "codespace"],
         help="only this one; may be repeated",
     )
     p.add_argument("--real", metavar="PROGRAM", help="the agent's own program: adds the scene that runs it")
@@ -1331,9 +1461,12 @@ def main():
     every = {}
     for key in TOOLS if a.agent == "all" else [a.agent]:
         tool = TOOLS[key]
-        scenes = a.scene or ["clean", "terminal", "own"] + (["commented"] if tool.commented else []) + (
-            ["real"] if a.real else []
-        )
+        scenes = ["clean", "terminal", "own"]
+        scenes += ["commented"] if tool.commented else []
+        scenes += ["family"] if tool.id == "grok-build" else []
+        if a.real:
+            scenes += ["real"] + (["beside"] if key in REAL and REAL[key].beside else [])
+        scenes = a.scene or scenes
         every[key] = Test(tool, a).run(scenes)
         print()
     if a.json:

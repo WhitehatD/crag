@@ -46,7 +46,7 @@ echo 'Use the "service" command to start services instead.'
 # Programs that say an agent is installed. The computer this runs on may have
 # some (a sandbox image does); the one under test has none of them.
 AGENTS = {
-    "claude", "codex", "cursor", "cursor-agent", "agent", "grok", "copilot", "gemini", "kiro", "kiro-cli",
+    "claude", "codex", "cursor", "cursor-agent", "agent", "agent-host", "grok", "gork", "grok-build", "copilot", "gemini", "kiro", "kiro-cli",
     "devin", "qwen", "droid", "opencode",
 }  # fmt: skip
 
@@ -134,6 +134,18 @@ class Machine:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.replace("@HOME@", str(self.home)).encode())
+
+    def stand_in(self, programs):
+        """Programs that do nothing, where an installer puts the real ones."""
+        for rel, leads in programs.items():
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
+            if leads is None:
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            else:
+                path.symlink_to(leads.replace("@HOME@", str(self.home)))
 
     def read(self, rel):
         path = self.home / rel
