@@ -98,7 +98,7 @@ pub const FAIL_REASONS: [&str; 7] = [
 pub fn fail_kind(reason: &str) -> &'static str {
     if reason.contains("did not answer within") {
         "timeout"
-    } else if reason.starts_with("daemon refused") {
+    } else if reason.starts_with("daemon refused") || reason.starts_with("the daemon is busy") {
         "refused"
     } else if reason.contains("connection broke") || reason.contains("not understood") {
         "connection"

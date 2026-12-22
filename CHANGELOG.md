@@ -5,6 +5,33 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The daemon no longer goes silent when its ledger is slow to write. A
+  request that waited for the ledger held up the threads that also serve the
+  network, so one slow write could leave every agent without memory, and even
+  `/health` without an answer, until it ended. Requests now wait without
+  holding a thread.
+- A recall whose caller has gone stops reading, and every request has a
+  deadline.
+- A save is written in one step instead of a few dozen, so it holds up other
+  agents far less and is never left half written.
+- A `git` that does not end within 10 seconds is ended.
+
+### Added
+
+- When more is asked of the daemon than it can do, it says `the daemon is
+  busy` at once instead of leaving the agent to time out, and a hook whose
+  record cannot be written yet is told it is queued.
+- `/health` says what the daemon is doing: requests in flight and waiting,
+  which write holds the ledger and for how long, and how many requests were
+  refused, timed out or given up on. A write that holds the ledger for more
+  than 2 seconds is named in the log.
+- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
+  own and measures whether it keeps answering.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

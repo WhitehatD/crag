@@ -14,7 +14,8 @@ repository = "https://github.com/WhitehatD/crag"
 [workspace.dependencies]
 anyhow = "1"
 thiserror = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# `hooks` for the progress handler a read is ended through.
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
@@ -32,7 +33,11 @@ url = "2"
 # time a session rule names a call at.
 time = { version = "0.3", features = ["local-offset"] }
 axum = "0.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+# Both already built for axum: named to accept connections with a deadline on
+# a request's head, which `axum::serve` has no setting for.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 # Local sentence embeddings for recall (crag-core's `embed` feature). ONNX
 # Runtime is linked from the prebuilt binaries `ort` downloads at build time,
 # so nothing has to be installed on the machine; the model itself is fetched

@@ -35,6 +35,17 @@ What it measures and what it does not: it counts a prompt only where the agent l
 looked a note up. A note the hook delivered and the agent simply used leaves no such trace, so
 the replay understates any system that delivers unasked, crag first.
 
+## load: a daemon under twenty agents
+
+`load/daemon.py` starts a daemon of its own on a copy of a ledger and calls it as twenty agents'
+hooks do, each call gone at its own timeout, while the ledger is backed up and then held by
+another process. It prints, per phase and call, how many were answered, refused as busy or left
+to time out.
+
+```sh
+python load/daemon.py --crag target/release/crag --ledger copy.db --models ~/.crag/models
+```
+
 ## stale: someone else's benchmark
 
 `stale/crag_arms.py` runs [STALE](https://github.com/icedreamc/STALE) (implicit conflicts,

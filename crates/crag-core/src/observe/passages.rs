@@ -324,14 +324,19 @@ pub fn pending_count(conn: &Connection) -> Result<i64> {
 }
 
 /// Store vectors for passages, each only if its text is still the text that
-/// was embedded: a passage that grew meanwhile waits for its next turn.
+/// was embedded: a passage that grew meanwhile waits for its next turn. In
+/// one transaction: each row alone would hold the writer for a disk sync.
 pub fn store(conn: &Connection, sem: &Semantic, rows: &[(i64, String, Vec<f32>)]) -> Result<usize> {
     let mut kept = 0;
+    let tx = conn.unchecked_transaction()?;
     for (id, text, v) in rows {
-        kept += conn.execute(
+        kept += tx.execute(
             "UPDATE passages SET vector = ?1 WHERE id = ?2 AND text = ?3",
             params![encode(v), id, text],
         )?;
+    }
+    tx.commit()?;
+    for (id, _, v) in rows {
         sem.put_passage(*id, v.clone());
     }
     Ok(kept)

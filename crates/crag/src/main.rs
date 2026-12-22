@@ -13,6 +13,7 @@ mod gates;
 mod harness;
 mod hook;
 mod instructions;
+mod load;
 mod mcp;
 mod service;
 mod status;

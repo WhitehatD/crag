@@ -24,6 +24,7 @@ are the daemon's only calls.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
+- `crates/crag/src/load.rs`: how a request waits. No handler blocks an async worker: a read, a write and a hook's record each go through `Engine::read`, `write` or `record`, which queue them within a bound, end them at a deadline and answer `busy` past either.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.

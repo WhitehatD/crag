@@ -22,7 +22,11 @@
 //! off the daemon's own work beside it: a checkout whose HEAD moved is
 //! reconciled, sessions gone quiet are answered, and checks that never read
 //! anything are retired ([`crate::arrival`]).
+//!
+//! No handler blocks an async worker: every wait on the ledger, a lock or git
+//! goes through [`crate::load`], which bounds it and ends it at a deadline.
 
+use crate::load::{Caller, Kind, Limits, Load, ASK_WAIT};
 use anyhow::Result;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
@@ -36,7 +40,9 @@ use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio::time::Instant;
 
 pub struct Engine {
     pub(crate) db: PathBuf,
@@ -50,7 +56,19 @@ pub struct Engine {
     /// One writer. SQLite serialises writes anyway; holding the lock here makes
     /// the sequence allocation and the insert one indivisible step, so two
     /// concurrent reports can never be handed the same `seq` in a lane.
+    ///
+    /// Taken only on a blocking thread, by [`Engine::with_writer`]: an async
+    /// worker that waited here would stop serving the sockets it polls.
     pub(crate) write: Mutex<rusqlite::Connection>,
+    /// The queue for `write`, waited in as a future.
+    pub(crate) writer: Arc<crate::load::Gate>,
+    /// Which write holds `write` now, and since when.
+    pub(crate) writing: Mutex<Option<(&'static str, Instant)>>,
+    /// What the whole process is serving, shared by every ledger.
+    pub(crate) load: Arc<Load>,
+    /// Passages still without a vector, counted after each write that can
+    /// change it, so `/health` never asks the ledger. Negative until counted.
+    passages_pending: AtomicI64,
     /// Whether a call's arrival sets off the daemon's own work
     /// ([`crate::arrival`]): on in the daemon that serves, off in a router a
     /// test builds, so a test sees only what it asked for.
@@ -100,6 +118,13 @@ impl Engine {
             store: Some(store),
         })
     }
+
+    /// Count the passages without a vector, for `/health`.
+    fn count_pending(&self, conn: &rusqlite::Connection) {
+        if let Ok(n) = crag_core::observe::passages::pending_count(conn) {
+            self.passages_pending.store(n, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A read-only connection lent by [`Engine::reader`], returned on drop.
@@ -118,6 +143,8 @@ impl std::ops::Deref for Reader<'_> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         if let Some(store) = self.store.take() {
+            // What a read set to end itself early is not the next one's.
+            store.conn().progress_handler(0, None::<fn() -> bool>);
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < READERS_KEPT {
                 pool.push(store);
@@ -208,10 +235,11 @@ impl Registry {
             .or_default()
             .clone();
         let (db, embed) = (dir.join(format!("{name}.db")), self.embed.clone());
+        let load = self.default.load.clone();
         let opened = cell
             .get_or_try_init(|| async move {
                 let app = tokio::task::spawn_blocking(move || -> Result<App> {
-                    let app = engine(db, None)?;
+                    let app = engine(db, None, load)?;
                     if let Some(embed) = embed {
                         attach(&app, embed)?;
                     }
@@ -297,7 +325,14 @@ pub const CALLS: [(&str, &str); 2] = [("/save", "save"), ("/recall", "recall")];
 /// dispatch table the daemon runs rather than a re-declaration of it.
 #[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
-    Ok(router(Registry::single(engine(db, roots)?)))
+    build_limited(db, roots, Limits::default())
+}
+
+/// [`build`], taking on no more than `limits`.
+#[cfg(test)]
+pub fn build_limited(db: PathBuf, roots: Option<PathBuf>, limits: Limits) -> Result<Router> {
+    let engine = engine(db, roots, Load::new(limits))?;
+    Ok(router(Registry::single(engine)))
 }
 
 /// A daemon serving many ledgers from `dir` on one shared engine running
@@ -308,7 +343,7 @@ pub fn build_many(
     dir: PathBuf,
     embedder: Box<dyn embed::TextEmbedder>,
 ) -> Result<Router> {
-    let engine = engine(db, None)?;
+    let engine = engine(db, None, Load::new(Limits::default()))?;
     let embed = EmbedEngine::new(vec![embedder])?;
     attach(&engine, embed.clone())?;
     std::fs::create_dir_all(&dir)?;
@@ -324,7 +359,7 @@ pub fn build_many(
 /// first request.
 #[cfg(test)]
 pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Result<Router> {
-    let engine = engine(db, roots)?;
+    let engine = engine(db, roots, Load::new(Limits::default()))?;
     {
         let store = Store::open_readonly(&engine.db)?;
         semantic.load(store.conn())?;
@@ -333,14 +368,17 @@ pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Re
     Ok(router(Registry::single(engine)))
 }
 
-fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
+pub(crate) fn engine(db: PathBuf, roots: Option<PathBuf>, load: Arc<Load>) -> Result<App> {
     let conn = rusqlite::Connection::open(&db)?;
+    // Bringing the schema up may wait for a program that has the ledger open.
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     // The daemon may be the first thing to ever open this path. Bringing the
     // schema up here means `crag daemon` alone is a complete install, and that
     // a ledger restored from a backup taken before a table existed still boots.
     crag_core::store::schema::ensure(&conn)?;
+    conn.busy_timeout(crate::load::WRITER_BUSY)?;
+    let pending = crag_core::observe::passages::pending_count(&conn).unwrap_or(-1);
     let roots = roots.or_else(|| roots_file(&db));
     let device = crag_core::identity::device_id(&db);
     let engine = Arc::new(Engine {
@@ -348,6 +386,10 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         roots,
         device,
         write: Mutex::new(conn),
+        writer: load.writer(),
+        writing: Mutex::new(None),
+        load,
+        passages_pending: AtomicI64::new(pending),
         maintains: false,
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
@@ -399,8 +441,13 @@ fn router(registry: Arc<Registry>) -> Router {
             StatusCode::OK
         }),
     );
+    let load = registry.default.load.clone();
     router
         .layer(axum::middleware::from_fn(catch_panic))
+        .layer(axum::middleware::from_fn_with_state(
+            load,
+            crate::load::admit,
+        ))
         .with_state(registry)
 }
 
@@ -470,7 +517,7 @@ pub fn serve(
 ) -> Result<()> {
     normal_priority();
     raise_open_files();
-    let mut engine = engine(db, roots)?;
+    let mut engine = engine(db, roots, Load::new(Limits::default()))?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")
         .maintains = true;
@@ -536,9 +583,55 @@ pub fn serve(
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
         eprintln!("crag listening on http://{addr}");
-        axum::serve(listener, app).await?;
-        Ok::<_, anyhow::Error>(())
+        accept(listener, app).await
     })
+}
+
+/// How long a client may take to send a request's head. One that connects
+/// and says nothing, or stops half way, is hung up on.
+const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most connections held at once; the next waits to be accepted.
+const CONNECTIONS_MAX: usize = 1024;
+
+/// Accept connections for as long as the process lives, each served in a
+/// task of its own. A client that disconnects drops its request's future,
+/// which is what tells the work behind it to stop ([`crate::load`]).
+async fn accept(listener: tokio::net::TcpListener, app: Router) -> Result<()> {
+    let room = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_MAX));
+    loop {
+        let place = room.clone().acquire_owned().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // Out of descriptors, or a client gone before it was
+                // accepted: neither ends the daemon.
+                eprintln!("crag: accepting a connection: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _place = place;
+            converse(stream, app).await;
+        });
+    }
+}
+
+/// Serve the requests of one connection until its client leaves.
+pub(crate) async fn converse<S>(stream: S, app: Router)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper_util::service::TowerToHyperService::new(app);
+    // An error here is a client that left or spoke no HTTP.
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HEAD_WAIT)
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+        .await;
 }
 
 /// The header naming which harness is speaking — `claude-code`, `codex`,
@@ -638,19 +731,26 @@ fn folder_of(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Record `notes` as put in front of the agent calling from where `headers`
-/// say. A call that names no folder records nothing.
-fn mark_shown(app: &Engine, headers: &HeaderMap, notes: &[i64]) {
-    let Some(folder) = folder_of(headers) else {
+/// say. A call that names no folder records nothing. Waited for a moment
+/// only: an answer that has been found never waits for the writer.
+async fn mark_shown(app: &App, headers: &HeaderMap, notes: Vec<i64>) {
+    let Some(folder) = folder_of(headers).map(str::to_string) else {
         return;
     };
     if notes.is_empty() {
         return;
     }
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = crag_core::refs::mark_shown(&conn, folder, notes) {
-        eprintln!("crag: recording notes shown in {folder} failed: {e:#}");
-    }
+    let marked = app.record("notes shown", move |_, conn| {
+        let tx = conn.unchecked_transaction()?;
+        crag_core::refs::mark_shown(&tx, &folder, &notes)?;
+        tx.commit()?;
+        Ok(serde_json::json!({ "ok": true }))
+    });
+    let _ = tokio::time::timeout(SHOWN_WAIT, marked).await;
 }
+
+/// How long an answer waits for what it showed to be recorded.
+const SHOWN_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The notes shown to the agent saving, at most five, most recent first:
 /// where it works when the call says, else to its session.
@@ -689,7 +789,7 @@ fn shown_sentence(shown: &[i64]) -> String {
     }
 }
 
-fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -727,8 +827,7 @@ async fn maintain(app: App) {
     }
 }
 
-/// Run `f` against the ledger off the async workers: SQLite reads and writes
-/// are short and bounded, unlike waiting for the model.
+/// Read the ledger for its maintenance, off the async workers.
 async fn on_ledger<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&App) -> Result<T> + Send + 'static,
@@ -763,9 +862,10 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
             .map(|((id, t), v)| (id, t, v))
             .collect();
         let sem = sem.clone();
-        on_ledger(app, move |a| {
-            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
-            crag_core::observe::passages::store(&conn, &sem, &rows)
+        app.maintain_write("passage vectors", move |a, conn| {
+            let stored = crag_core::observe::passages::store(conn, &sem, &rows);
+            a.count_pending(conn);
+            stored
         })
         .await?;
         return Ok(Step::Wrote);
@@ -784,9 +884,8 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
             .ok_or_else(|| anyhow::anyhow!("embedding notes failed"))?;
         let rows: Vec<(i64, Vec<f32>)> = notes.iter().map(|p| p.id).zip(vectors).collect();
         let sem = sem.clone();
-        on_ledger(app, move |a| {
-            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
-            embed::store_batch(&conn, &sem, rows)
+        app.maintain_write("note vectors", move |_, conn| {
+            embed::store_batch(conn, &sem, rows)
         })
         .await?;
         return Ok(Step::Background);
@@ -813,12 +912,12 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
         };
         rows.push((id, spans, vectors));
     }
-    on_ledger(app, move |a| {
-        let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
+    app.maintain_write("sentence vectors", move |_, conn| {
+        let tx = conn.unchecked_transaction()?;
         for (id, spans, vectors) in &rows {
-            crag_core::recall::sentences::store(&conn, *id, spans, vectors)?;
+            crag_core::recall::sentences::store(&tx, *id, spans, vectors)?;
         }
-        Ok(())
+        Ok(tx.commit()?)
     })
     .await?;
     Ok(Step::Background)
@@ -868,13 +967,12 @@ async fn embedded(
         .ok()
 }
 
+/// Where each sentence of a note is in its text, and a vector for each.
+type Sentences = (Vec<(usize, usize)>, Vec<Vec<f32>>);
+
 /// The sentences of `story` and a vector for each, or `None` when no model
 /// is loaded.
-async fn sentences_for(
-    app: &App,
-    story: &str,
-    headline: Option<&str>,
-) -> Option<(Vec<(usize, usize)>, Vec<Vec<f32>>)> {
+async fn sentences_for(app: &App, story: &str, headline: Option<&str>) -> Option<Sentences> {
     let flat = crag_core::recall::sentences::flat_body(story);
     let spans = crag_core::recall::sentences::split(&flat);
     if spans.is_empty() {
@@ -889,8 +987,8 @@ async fn health(Ledger(app): Ledger) -> impl IntoResponse {
     Json(health_body(&app))
 }
 
-/// What `/health` returns — also what an `http` check on this daemon's own
-/// address reads ([`Engine::resolver`]).
+/// What `/health` returns. Everything in it is in memory: it answers
+/// whatever the ledger, the disk or the queues are doing.
 fn health_body(app: &Engine) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
@@ -902,9 +1000,8 @@ fn health_body(app: &Engine) -> serde_json::Value {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
-        "passages_pending": app.reader()
-            .ok()
-            .and_then(|s| crag_core::observe::passages::pending_count(s.conn()).ok()),
+        "passages_pending": Some(app.passages_pending.load(Ordering::Relaxed)).filter(|n| *n >= 0),
+        "load": app.load.stats(app),
         // The shared engine's load: workers, what waits in each class, what
         // was embedded. Every ledger of this daemon reports the same engine.
         "embedding": app.semantic.get().map(|s| s.engine().stats()),
@@ -981,7 +1078,11 @@ fn default_type() -> String {
 /// `save(note, refs)`: declare relations on a note that already exists. The
 /// note's story is never touched; each ref is an edge dated now, and a
 /// `replaces` replaces the named note exactly as at save.
-fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
+fn declare_on_note(
+    conn: &rusqlite::Connection,
+    id: i64,
+    body: &SaveIn,
+) -> (StatusCode, Json<serde_json::Value>) {
     use crag_core::refs::Relation;
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
         return fail(
@@ -1002,8 +1103,7 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
             None => None,
         };
         {
-            let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(crag_core::source::head(&conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
+            if !matches!(crag_core::source::head(conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
             {
                 return fail(format!("there is no note #{id}"));
             }
@@ -1041,25 +1141,24 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
         Ok(_) => return fail("refs is empty: name the notes it relates to"),
         Err(reason) => return fail(reason),
     };
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(crag_core::source::head(&conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
+    if !matches!(crag_core::source::head(conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
     {
         return fail(format!("there is no note #{id}"));
     }
     if let Some(r) = refs.iter().find(|r| r.id == id) {
         return fail(format!("#{} cannot relate to itself", r.id));
     }
-    match crag_core::refs::refusal(&conn, &refs) {
+    match crag_core::refs::refusal(conn, &refs) {
         Ok(None) => {}
         Ok(Some(reason)) => return fail(reason),
         Err(e) => return fail(e),
     }
     for r in refs.iter().filter(|r| r.relation == Relation::Supersedes) {
-        if let Err(e) = crag_core::source::supersede(&conn, id, r.id) {
+        if let Err(e) = crag_core::source::supersede(conn, id, r.id) {
             return fail(e);
         }
     }
-    if let Err(e) = crag_core::refs::declare_on(&conn, id, &refs) {
+    if let Err(e) = crag_core::refs::declare_on(conn, id, &refs) {
         return fail(e);
     }
     (
@@ -1080,8 +1179,12 @@ async fn save(
     Json(body): Json<SaveIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
+    let until = Instant::now() + ASK_WAIT;
     if let Some(id) = body.note {
-        return declare_on_note(&app, id, &body).into_response();
+        let write = app.write("relations on a note", until, move |_, conn| {
+            declare_on_note(conn, id, &body).into_response()
+        });
+        return write.await.unwrap_or_else(IntoResponse::into_response);
     }
     // A new note's vector is computed before the write lock is taken, so a
     // slow model never holds up another writer; it is stored under the lock
@@ -1098,54 +1201,169 @@ async fn save(
                 Some(h) => format!("{h}\n{text}"),
                 None => text,
             };
-            vector_for(&app, text, false).await
+            tokio::time::timeout(SAVE_EMBED_WAIT, vector_for(&app, text, false))
+                .await
+                .ok()
+                .flatten()
         }
         _ => None,
     };
     let sentence_vectors = match (body.source_id, body.story.as_deref()) {
-        (None, Some(story)) => sentences_for(&app, story, headline).await,
+        (None, Some(story)) => {
+            tokio::time::timeout(SAVE_EMBED_WAIT, sentences_for(&app, story, headline))
+                .await
+                .ok()
+                .flatten()
+        }
         _ => None,
     };
-    let session = session_of(&headers);
-    let created = body.source_id.is_none();
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let store = match app.reader() {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
+    // Everything git and the disk say is read before the writer is asked
+    // for: a slow repository holds up its own save, never everyone's.
+    let from = headers.clone();
+    let read = app.read(Kind::Lookup, until, move |app, store, _| {
+        let standing = Standing::of(app, store, &from, &body);
+        (body, standing)
+    });
+    let (body, standing) = match read.await {
+        Ok(r) => r,
+        Err(busy) => return busy.into_response(),
     };
-    let roots = DeviceRoots::load(app.roots.as_deref());
+    // One transaction: a note is a few dozen statements, and each alone
+    // would wait for the disk with the writer held. A refused save commits
+    // too: the refusal is recorded. The write lock is taken first: one that
+    // began by reading would fail, not wait, had another program written.
+    let write = app.write("a note", until, move |app, conn| {
+        let begun =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate);
+        let tx = match begun {
+            Ok(tx) => tx,
+            Err(e) => return Err(fail(e)),
+        };
+        let answer = write_note(
+            app,
+            &tx,
+            &headers,
+            &body,
+            standing,
+            vector,
+            sentence_vectors,
+        );
+        match tx.commit() {
+            Ok(()) => answer,
+            Err(e) => Err(fail(format!("nothing was saved: {e}"))),
+        }
+    });
+    let mut reply = match write.await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(refused)) => return refused.into_response(),
+        Err(busy) => return busy.into_response(),
+    };
+    // The keys already in use are a courtesy read off every note, so not
+    // with the writer held; the note is saved whether they are had or not.
+    let project = reply["project"].as_str().map(str::to_string);
+    let used = app.read(Kind::Lookup, until, move |_, store, _| {
+        crag_core::subject::used(store.conn(), project.as_deref(), 12).unwrap_or_default()
+    });
+    reply["subjects"] = serde_json::json!(used.await.unwrap_or_default());
+    Json(reply).into_response()
+}
 
+/// How long a save waits for each of its vectors. A note saved without them
+/// is a note: its ledger's maintenance embeds it when the model is free.
+const SAVE_EMBED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a new note's save reads off git and the disk.
+struct Standing {
+    /// The project the note is saved to.
+    project: Option<String>,
+    /// The files its refs line or its `files` field names, or why one is
+    /// refused.
+    files: std::result::Result<Vec<crag_core::files::Declared>, String>,
+}
+
+impl Standing {
+    fn of(app: &App, store: &Store, headers: &HeaderMap, body: &SaveIn) -> Standing {
+        let Some(story) = body.story.as_deref() else {
+            return Standing {
+                project: None,
+                files: Ok(Vec::new()),
+            };
+        };
+        let roots = DeviceRoots::load(app.roots.as_deref());
+        let folder = folder_of(headers);
+        let structured = body.refs.is_some() || body.headline.is_some() || body.subject.is_some();
+        let files = match (&body.files, structured) {
+            // Every file is resolved now, the way git names it, or the save
+            // is refused: a path nothing can be said of is never kept.
+            (Some(paths), _) => paths.iter().try_fold(Vec::new(), |mut out, p| {
+                let d = crag_core::files::declare(p, folder)?;
+                if !out
+                    .iter()
+                    .any(|o: &crag_core::files::Declared| o.repo == d.repo && o.rel == d.rel)
+                {
+                    out.push(d);
+                }
+                Ok(out)
+            }),
+            (None, true) => Ok(Vec::new()),
+            // The files the refs line declares, as they are now: what a
+            // later delivery says changed since is computed from git.
+            (None, false) => Ok(crag_core::refs::files(story)
+                .iter()
+                .map(|f| crag_core::files::snapshot(f, folder))
+                .collect()),
+        };
+        Standing {
+            project: project_or_standing(body.project.as_deref(), headers, store, &roots),
+            files,
+        }
+    }
+}
+
+/// The write of [`save`], on the ledger's writer: its reply, or the refusal.
+fn write_note(
+    app: &App,
+    conn: &rusqlite::Connection,
+    headers: &HeaderMap,
+    body: &SaveIn,
+    standing: Standing,
+    vector: Option<Vec<f32>>,
+    sentence_vectors: Option<Sentences>,
+) -> std::result::Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)> {
+    let headline = body
+        .headline
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    let session = session_of(headers);
+    let created = body.source_id.is_none();
     let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
     let mut files: Vec<crag_core::files::Declared> = Vec::new();
     let mut superseded: Vec<i64> = Vec::new();
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
-            return fail(
+            return Err(fail(
                 "give a story for a new note or a source_id to add checks to one, not both",
-            )
-            .into_response()
+            ))
         }
-        (None, None) => return fail("a new note needs a story").into_response(),
-        (Some(id), None) => match crag_core::source::head(&conn, id) {
+        (None, None) => return Err(fail("a new note needs a story")),
+        (Some(id), None) => match crag_core::source::head(conn, id) {
             Ok(Some(src)) if src.origin == crag_core::Origin::Repo => {
-                return fail(format!(
+                return Err(fail(format!(
                     "source {id} is an instruction file ({}); its checks come from its lines: \
                      propose the section instead",
                     src.path.unwrap_or_default()
-                ))
-                .into_response();
+                )));
             }
             Ok(Some(_)) => id,
             Ok(None) => {
-                return fail(format!(
+                return Err(fail(format!(
                     "source {id} does not exist: nothing to add a check to"
-                ))
-                .into_response()
+                )))
             }
-            Err(e) => return fail(e).into_response(),
+            Err(e) => return Err(fail(e)),
         },
         (None, Some(story)) => {
-            let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
             // The agent states how the note relates to the ones it was
             // shown, in the story's refs line; crag records exactly that and
             // infers no relation from words. A story without one is refused,
@@ -1187,15 +1405,15 @@ async fn save(
             let mut declared = match parsed {
                 Ok(r) => r,
                 Err(reason) => {
-                    let shown = shown_to(&conn, &headers, &session);
+                    let shown = shown_to(conn, headers, &session);
                     log_attempt(
-                        &conn,
-                        &headers,
+                        conn,
+                        headers,
                         &session,
                         crag_core::refs::Attempt::of_parse_error(&reason),
                         Default::default(),
                     );
-                    return fail(format!("{reason}.{}", shown_sentence(&shown))).into_response();
+                    return Err(fail(format!("{reason}.{}", shown_sentence(&shown))));
                 }
             };
             let replacing: Vec<i64> = declared
@@ -1212,49 +1430,32 @@ async fn save(
                     });
                 } else if !replacing.contains(&b) {
                     log_attempt(
-                        &conn,
-                        &headers,
+                        conn,
+                        headers,
                         &session,
                         crag_core::refs::Attempt::BadRef,
                         Default::default(),
                     );
-                    return fail(format!(
+                    return Err(fail(format!(
                         "supersedes is {b} and the refs line supersedes {}: \
                          name #{b} in the refs line",
                         ids(&replacing)
-                    ))
-                    .into_response();
+                    )));
                 }
             }
-            // Every file is resolved now, the way git names it, or the save
-            // is refused: a path nothing can be said of is never kept.
-            let mut given_files: Option<Vec<crag_core::files::Declared>> = None;
-            let no_files: Vec<String> = Vec::new();
-            let paths = match (&body.files, structured) {
-                (Some(f), _) => Some(f),
-                (None, true) => Some(&no_files),
-                (None, false) => None,
+            let declared_files = match standing.files {
+                Ok(f) => f,
+                Err(reason) => {
+                    log_attempt(
+                        conn,
+                        headers,
+                        &session,
+                        crag_core::refs::Attempt::BadFile,
+                        Default::default(),
+                    );
+                    return Err(fail(reason));
+                }
             };
-            if let Some(paths) = paths {
-                let mut out: Vec<crag_core::files::Declared> = Vec::new();
-                for p in paths {
-                    match crag_core::files::declare(p, folder_of(&headers)) {
-                        Ok(d) if out.iter().any(|o| o.repo == d.repo && o.rel == d.rel) => {}
-                        Ok(d) => out.push(d),
-                        Err(reason) => {
-                            log_attempt(
-                                &conn,
-                                &headers,
-                                &session,
-                                crag_core::refs::Attempt::BadFile,
-                                Default::default(),
-                            );
-                            return fail(reason).into_response();
-                        }
-                    }
-                }
-                given_files = Some(out);
-            }
             // Every note in the whole ledger close to this one by meaning
             // must have a declared relation: crag asks, the agent declares,
             // nothing is inferred. A refused save stores nothing.
@@ -1262,19 +1463,19 @@ async fn save(
                 .subject
                 .as_deref()
                 .and_then(|s| crag_core::subject::normalise(s).ok());
-            match crag_core::refs::refusal(&conn, &declared) {
+            match crag_core::refs::refusal(conn, &declared) {
                 Ok(None) => {}
                 Ok(Some(reason)) => {
                     log_attempt(
-                        &conn,
-                        &headers,
+                        conn,
+                        headers,
                         &session,
                         crag_core::refs::Attempt::BadRef,
                         Default::default(),
                     );
-                    return fail(reason).into_response();
+                    return Err(fail(reason));
                 }
-                Err(e) => return fail(e).into_response(),
+                Err(e) => return Err(fail(e)),
             }
             superseded = declared
                 .iter()
@@ -1282,39 +1483,30 @@ async fn save(
                 .map(|r| r.id)
                 .collect();
             match crag_core::save_note(
-                &conn,
+                conn,
                 story,
-                project.as_deref(),
+                standing.project.as_deref(),
                 &body.r#type,
                 body.tags.as_deref(),
                 superseded.first().copied(),
             ) {
                 Ok(id) => {
                     for old in superseded.iter().skip(1) {
-                        if let Err(e) = crag_core::source::supersede(&conn, id, *old) {
+                        if let Err(e) = crag_core::source::supersede(conn, id, *old) {
                             eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
                         }
                     }
-                    if let Err(e) = crag_core::refs::record(&conn, id, &declared) {
+                    if let Err(e) = crag_core::refs::record(conn, id, &declared) {
                         eprintln!("crag: recording note {id}'s refs failed: {e:#}");
                     }
                     refs = declared;
-                    if let Some(folder) = folder_of(&headers) {
-                        if let Err(e) = crag_core::refs::mark_shown(&conn, folder, &[id]) {
+                    if let Some(folder) = folder_of(headers) {
+                        if let Err(e) = crag_core::refs::mark_shown(conn, folder, &[id]) {
                             eprintln!("crag: recording note {id} as shown failed: {e:#}");
                         }
                     }
-                    // The files the refs line declares, as they are now: what
-                    // a later delivery says changed since is computed from git.
-                    let folder = folder_of(&headers);
-                    files = match given_files {
-                        Some(f) => f,
-                        None => crag_core::refs::files(story)
-                            .iter()
-                            .map(|f| crag_core::files::snapshot(f, folder))
-                            .collect(),
-                    };
-                    if let Err(e) = crag_core::files::record(&conn, id, &files) {
+                    files = declared_files;
+                    if let Err(e) = crag_core::files::record(conn, id, &files) {
                         eprintln!("crag: recording note {id}'s files failed: {e:#}");
                     }
                     if let Some(h) = headline {
@@ -1335,50 +1527,48 @@ async fn save(
                     }
                     if let Some((spans, vectors)) = sentence_vectors {
                         if let Err(e) =
-                            crag_core::recall::sentences::store(&conn, id, &spans, &vectors)
+                            crag_core::recall::sentences::store(conn, id, &spans, &vectors)
                         {
                             eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
                         }
                     }
                     if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
-                        match embed::store(&conn, id, sem.model(), &v) {
+                        match embed::store(conn, id, sem.model(), &v) {
                             Ok(()) => sem.put(id, v),
                             Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
                         }
                     }
                     id
                 }
-                Err(e) => return fail(e).into_response(),
+                Err(e) => return Err(fail(e)),
             }
         }
     };
 
-    let (note_project, _story) = crag_core::source::head(&conn, id)
+    let (note_project, _story) = crag_core::source::head(conn, id)
         .ok()
         .flatten()
         .map(|s| (s.project, s.text))
         .unwrap_or_default();
-    drop(conn);
 
     // `refs: none` from a session that was shown notes is said back with
     // them: the agent may have missed a relation. crag does not judge which.
     // A ref to a note never shown where the agent works may be a number
     // misremembered: said back, never refused, since it exists.
     let (unreferenced, unshown) = if created {
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
         let found = if refs.is_empty() {
-            let mut shown = shown_to(&conn, &headers, &session);
+            let mut shown = shown_to(conn, headers, &session);
             shown.retain(|n| *n != id);
             (shown, Vec::new())
         } else {
-            let unshown = folder_of(&headers)
-                .and_then(|f| crag_core::refs::unshown(&conn, f, &refs).ok())
+            let unshown = folder_of(headers)
+                .and_then(|f| crag_core::refs::unshown(conn, f, &refs).ok())
                 .unwrap_or_default();
             (Vec::new(), unshown)
         };
         log_attempt(
-            &conn,
-            &headers,
+            conn,
+            headers,
             &session,
             if refs.is_empty() {
                 crag_core::refs::Attempt::NoneDeclared
@@ -1397,19 +1587,14 @@ async fn save(
     } else {
         (Vec::new(), Vec::new())
     };
-    let reply = serde_json::json!({
+    Ok(serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
-        "subjects": app.reader()
-            .ok()
-            .and_then(|s| crag_core::subject::used(s.conn(), note_project.as_deref(), 12).ok())
-            .unwrap_or_default(),
         "files": files.iter().map(|f| serde_json::json!({
             "path": f.path, "missing": f.sha256.is_none(),
         })).collect::<Vec<_>>(),
-    });
-    Json(reply).into_response()
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1454,8 +1639,8 @@ struct RecallIn {
     #[serde(default = "default_limit")]
     limit: usize,
     /// How many milliseconds the caller waits for the reply. The reply is
-    /// sent within it: a check not read again in time is delivered with its
-    /// last reading, dated. Absent, or more than [`RECALL_WAIT`], that.
+    /// sent within it and [`RECALL_GRACE`], or it says the daemon is busy.
+    /// Absent, [`ASK_WAIT`].
     #[serde(default)]
     wait_ms: Option<u64>,
     /// The caller shows only some hits and says which through `/delivered`
@@ -1498,10 +1683,26 @@ async fn recall(
         if body.source_id.is_some() || body.query.is_some() {
             return fail("give one of query, source_id or session, not several").into_response();
         }
-        return session_record(&app, id);
+        let (id, until) = (id.to_string(), Instant::now() + ASK_WAIT);
+        return app
+            .read(Kind::Lookup, until, move |_, store, _| {
+                session_record(store, &id)
+            })
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
     }
     let query = match (None::<i64>, body.source_id, body.query.as_deref()) {
-        (None, Some(source_id), None) => return whole_note(&app, &headers, source_id),
+        (None, Some(source_id), None) => {
+            let until = Instant::now() + ASK_WAIT;
+            let read = app.read(Kind::Lookup, until, move |_, store, _| whole_note(store, source_id));
+            return match read.await {
+                Ok((answer, shown)) => {
+                    mark_shown(&app, &headers, shown).await;
+                    answer
+                }
+                Err(busy) => busy.into_response(),
+            };
+        }
         (None, None, Some(q)) => q,
         (None, None, None) => {
             return fail("a search needs a query; or give a source_id for one note whole, or a check_id for one check")
@@ -1516,6 +1717,10 @@ async fn recall(
         .wait_ms
         .map(std::time::Duration::from_millis)
         .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
+    let until = Instant::now()
+        + body.wait_ms.map_or(ASK_WAIT, |ms| {
+            (std::time::Duration::from_millis(ms) + RECALL_GRACE).min(ASK_WAIT)
+        });
     let query = query.to_string();
     // A query the model cannot embed in half the wait is ranked by words
     // alone. A quarter was too little for a prompt searched with its reply
@@ -1530,7 +1735,12 @@ async fn recall(
             .await
             .ok()
             .flatten(),
-        None => vector_for(&app, query.clone(), true).await,
+        // Meaning is worth waiting for here, but not the whole deadline: what
+        // is left is for the search.
+        None => tokio::time::timeout(ASK_WAIT / 2, vector_for(&app, query.clone(), true))
+            .await
+            .ok()
+            .flatten(),
     };
     let degraded = (app.semantic.get().is_some() && query_vector.is_none())
         .then(|| "the query was not embedded in time; ranked by words alone".to_string());
@@ -1540,11 +1750,13 @@ async fn recall(
     let embed_ms = started.elapsed().as_millis();
     // Ranking and reading touch the disk and git: off the async workers, so
     // one slow recall never holds up a tool call's record.
-    let app2 = app.clone();
-    match tokio::task::spawn_blocking(move || {
+    let asked = headers.clone();
+    let read = app.read(Kind::Search, until, move |app, store, caller| {
         search(
-            &app2,
-            &headers,
+            app,
+            store,
+            caller,
+            &asked,
             &body,
             &query,
             query_vector,
@@ -1552,19 +1764,23 @@ async fn recall(
             embed_ms,
             degraded,
         )
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => fail(format!("recall failed: {e}")).into_response(),
+    });
+    match read.await {
+        Ok((answer, shown)) => {
+            mark_shown(&app, &headers, shown).await;
+            answer
+        }
+        Err(busy) => busy.into_response(),
     }
 }
 
-/// A recall's search, ranked and with each delivered note's checks read
-/// again until `until`.
+/// A recall's search: the answer, and the notes it puts in front of the
+/// agent. Between its steps it looks at whether the caller is still there.
 #[allow(clippy::too_many_arguments)]
 fn search(
     app: &App,
+    store: &Store,
+    caller: &Caller,
     headers: &HeaderMap,
     body: &RecallIn,
     query: &str,
@@ -1572,18 +1788,14 @@ fn search(
     started: std::time::Instant,
     embed_ms: u128,
     degraded: Option<String>,
-) -> axum::response::Response {
+) -> (axum::response::Response, Vec<i64>) {
     let session = session_of(headers);
-    let store = match app.reader() {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
-    };
     let scope = if body.projects.is_empty() {
         crag_core::Scope::project(
             project_or_standing(
                 body.project.as_deref(),
                 headers,
-                &store,
+                store,
                 &DeviceRoots::load(app.roots.as_deref()),
             )
             .as_deref(),
@@ -1613,7 +1825,7 @@ fn search(
     let near = scope.projects().to_vec();
     let recalled = match embed::ranked_for(store.conn(), meaning, query, &near, pool) {
         Ok(r) => r,
-        Err(e) => return fail(e).into_response(),
+        Err(e) => return (fail(e).into_response(), Vec::new()),
     };
     let ranking = match recalled.ranking {
         embed::Ranking::FtsEmbed => "words+meaning",
@@ -1728,7 +1940,7 @@ fn search(
     let full = body.full.unwrap_or(body.limit);
     let mut detailed = 0;
     for (_, hit) in out.iter_mut() {
-        if detailed == full {
+        if detailed == full || caller.left() {
             break;
         }
         if hit["shown"] == true
@@ -1740,10 +1952,11 @@ fn search(
         detail_hit(hit, store.conn(), query, query_vector.as_deref());
         detailed += 1;
     }
+    let mut shown: Vec<i64> = Vec::new();
     if !body.reports_shown {
         // A hit and every note its later line names were put in front of
         // the agent.
-        let ids: Vec<i64> = out
+        shown = out
             .iter()
             .flat_map(|(_, h)| {
                 h["id"].as_i64().into_iter().chain(
@@ -1755,7 +1968,6 @@ fn search(
                 )
             })
             .collect();
-        mark_shown(app, headers, &ids);
     }
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
@@ -1769,7 +1981,7 @@ fn search(
         .get(CWD_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let seen: Vec<serde_json::Value> = if body.notes_only {
+    let seen: Vec<serde_json::Value> = if body.notes_only || caller.left() {
         Vec::new()
     } else {
         crag_core::observe::search(store.conn(), query, near.as_deref(), body.limit)
@@ -1803,7 +2015,8 @@ fn search(
     // What was said, by meaning and words, ranked like the notes: what no
     // note kept is still found.
     // A caller asking for notes only gets passages when it names how many.
-    let said: Vec<serde_json::Value> = if body.notes_only && body.said.is_none() {
+    let said: Vec<serde_json::Value> = if caller.left() || (body.notes_only && body.said.is_none())
+    {
         Vec::new()
     } else {
         // The notes ranked first lead to the passages near them.
@@ -1852,7 +2065,7 @@ fn search(
         "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
         "seen": seen,
     });
-    Json(reply).into_response()
+    (Json(reply).into_response(), shown)
 }
 
 /// How much a note of a project the caller stands in outranks one of another
@@ -1873,6 +2086,11 @@ const RERANK_POOL_CAP: usize = 40;
 /// The longest a recall takes to reply, embedding, ranking and re-reading
 /// together; a caller may ask for less.
 const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How much past the wait it was given a recall is let run: the caller keeps
+/// back more than this of its own time, and an answer that late still
+/// reaches it where a refusal would leave it with nothing.
+const RECALL_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Why a note is historical, whatever its checks say: it names a tool that
 /// no longer exists, or a newer handoff of its project replaced it.
@@ -2022,11 +2240,7 @@ const STORY_CHARS: usize = 320;
 /// every statement as a hit carries it, the coverage of its lines) or, for
 /// an instruction file's source, its path and statements, never the file.
 /// One session's record ([`crag_core::observe::session`]) as JSON.
-fn session_record(app: &Engine, id: &str) -> axum::response::Response {
-    let store = match app.reader() {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
-    };
+fn session_record(store: &Store, id: &str) -> axum::response::Response {
     match crag_core::observe::session(store.conn(), id) {
         Ok(Some(r)) => Json(serde_json::json!({
             "ok": true,
@@ -2043,18 +2257,18 @@ fn session_record(app: &Engine, id: &str) -> axum::response::Response {
     }
 }
 
-fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
-    let store = match app.reader() {
-        Ok(s) => s,
-        Err(e) => return fail(e).into_response(),
-    };
+fn whole_note(store: &Store, source_id: i64) -> (axum::response::Response, Vec<i64>) {
+    let mut shown: Vec<i64> = Vec::new();
     let source = match crag_core::source::head(store.conn(), source_id) {
         Ok(Some(s)) => s,
-        Ok(None) => return fail(format!("no note or file with id {source_id}")).into_response(),
-        Err(e) => return fail(e).into_response(),
+        Ok(None) => {
+            let why = format!("no note or file with id {source_id}");
+            return (fail(why).into_response(), shown);
+        }
+        Err(e) => return (fail(e).into_response(), shown),
     };
     if source.origin == crag_core::Origin::Ledger {
-        mark_shown(app, headers, &[source_id]);
+        shown.push(source_id);
     }
     let (tags, created, updated, superseded_by): (
         Option<String>,
@@ -2112,8 +2326,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
             }
             if let Ok(later) = crag_core::later::later(store.conn(), source.id, 5) {
                 if !later.is_empty() {
-                    let named: Vec<i64> = later.iter().map(|l| l.id).collect();
-                    mark_shown(app, headers, &named);
+                    shown.extend(later.iter().map(|l| l.id));
                     out["later"] = serde_json::json!(later);
                 }
             }
@@ -2121,8 +2334,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
                 crag_core::later::earlier(store.conn(), source.id, 5, EARLIER_CHARS, None)
             {
                 if !earlier.is_empty() {
-                    let named: Vec<i64> = earlier.iter().map(|e| e.id).collect();
-                    mark_shown(app, headers, &named);
+                    shown.extend(earlier.iter().map(|e| e.id));
                     out["earlier"] = serde_json::json!(earlier);
                 }
             }
@@ -2132,7 +2344,7 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
             }
         }
     }
-    Json(out).into_response()
+    (Json(out).into_response(), shown)
 }
 
 /// How much of a query the recall log line keeps.
@@ -2194,39 +2406,44 @@ async fn first_prompt(
     Json(body): Json<crate::arrival::FirstPrompt>,
 ) -> impl IntoResponse {
     let caller = session_of(&headers);
-    match crate::arrival::first_prompt(&app, &caller, &body) {
-        Ok(()) => {
-            {
-                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crag_core::usage::session_started(&conn);
-            }
-            // Where the last session left off: the newest session record of
-            // the projects the prompt stands in, opened, never whole.
-            let handoff = app
-                .reader()
-                .ok()
-                .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
-                .flatten()
-                // A handoff older than this is history, not where the last
-                // session left off: it is found by asking, never handed over.
-                .filter(|(_, _, created, _)| {
-                    crag_core::clock::unix_seconds(created).is_some_and(|t| {
-                        crag_core::clock::unix_seconds(&crag_core::store::stamp::utcnow_iso())
-                            .is_some_and(|now| now - t <= HANDOFF_MAX_AGE_DAYS * 86_400)
-                    })
-                })
-                .map(|(id, project, created, content)| {
-                    serde_json::json!({
-                        "id": id,
-                        "project": project,
-                        "saved": crag_core::clock::date(&created),
-                        "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
-                    })
-                });
-            Json(serde_json::json!({ "ok": true, "handoff": handoff })).into_response()
-        }
-        Err(e) => fail(e).into_response(),
+    let projects = body.projects.clone();
+    let recorded = app
+        .record("a first prompt", move |_, conn| {
+            crate::arrival::first_prompt(conn, &caller, &body)?;
+            let _ = crag_core::usage::session_started(conn);
+            Ok(serde_json::json!({ "ok": true }))
+        })
+        .await;
+    if !recorded.status().is_success() {
+        return recorded;
     }
+    let until = Instant::now() + ASK_WAIT;
+    app.read(Kind::Lookup, until, move |_, store, _| {
+        // Where the last session left off: the newest session record of
+        // the projects the prompt stands in, opened, never whole.
+        let handoff = crag_core::recall::latest_handoff(store.conn(), &projects)
+            .ok()
+            .flatten()
+            // A handoff older than this is history, not where the last
+            // session left off: it is found by asking, never handed over.
+            .filter(|(_, _, created, _)| {
+                crag_core::clock::unix_seconds(created).is_some_and(|t| {
+                    crag_core::clock::unix_seconds(&crag_core::store::stamp::utcnow_iso())
+                        .is_some_and(|now| now - t <= HANDOFF_MAX_AGE_DAYS * 86_400)
+                })
+            })
+            .map(|(id, project, created, content)| {
+                serde_json::json!({
+                    "id": id,
+                    "project": project,
+                    "saved": crag_core::clock::date(&created),
+                    "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
+                })
+            });
+        Json(serde_json::json!({ "ok": true, "handoff": handoff })).into_response()
+    })
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
 }
 
 /// The oldest handoff a first prompt still hands over, in days.
@@ -2277,26 +2494,28 @@ async fn delivered(
     headers: HeaderMap,
     Json(body): Json<DeliveredIn>,
 ) -> impl IntoResponse {
-    mark_shown(&app, &headers, &body.notes);
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder_of(&headers).map(str::to_string);
+    let reader = session_of(&headers).harness;
     let now = crag_core::store::stamp::utcnow_iso();
-    let wrote = (|| -> rusqlite::Result<()> {
+    app.record("notes delivered", move |_, conn| {
         let tx = conn.unchecked_transaction()?;
+        if let Some(folder) = folder.as_deref().filter(|_| !body.notes.is_empty()) {
+            crag_core::refs::mark_shown(&tx, folder, &body.notes)?;
+        }
         for note in &body.notes {
             tx.execute(
                 "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![body.session_id, note, now],
             )?;
         }
-        let usage = |e: anyhow::Error| rusqlite::Error::ToSqlConversionFailure(e.into());
         if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
-            crag_core::usage::prompt_with_memory(&tx).map_err(usage)?;
+            crag_core::usage::prompt_with_memory(&tx)?;
         }
         if body.first_with_memory {
-            crag_core::usage::session_with_memory(&tx).map_err(usage)?;
+            crag_core::usage::session_with_memory(&tx)?;
         }
         // Notes another agent saved, now in front of this one.
-        if let Some(reader) = session_of(&headers).harness {
+        if let Some(reader) = reader.as_deref() {
             let mut n = 0;
             for note in &body.notes {
                 let saver: Option<String> = tx
@@ -2308,20 +2527,18 @@ async fn delivered(
                         |r| r.get(0),
                     )
                     .ok();
-                if saver.is_some_and(|s| crossed(&s, &reader)) {
+                if saver.is_some_and(|s| crossed(&s, reader)) {
                     n += 1;
                 }
             }
             if n > 0 {
-                crag_core::usage::notes_crossed(&tx, n).map_err(usage)?;
+                crag_core::usage::notes_crossed(&tx, n)?;
             }
         }
-        tx.commit()
-    })();
-    match wrote {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+        tx.commit()?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+    .await
 }
 
 /// `/touch`: record what one tool call left behind — the call in the
@@ -2360,11 +2577,12 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         _ => None,
     };
     let now = crag_core::store::stamp::utcnow_iso();
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let recorded = (|| -> anyhow::Result<()> {
+    app.record("a hook's tally", move |app, conn| {
+        // One transaction: each statement alone would wait for the disk.
+        let tx = conn.unchecked_transaction()?;
         if let Some(r) = reading {
             crag_core::harness::record(
-                &conn,
+                &tx,
                 &body.harness,
                 &body.event,
                 r,
@@ -2375,7 +2593,7 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
         }
         if body.failed {
             crag_core::harness::record_error(
-                &conn,
+                &tx,
                 &body.harness,
                 &body.event,
                 reading.is_none(),
@@ -2383,23 +2601,21 @@ async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl Int
             )?;
         }
         if let Some(ms) = body.elapsed_ms {
-            crag_core::harness::record_elapsed(&conn, &body.harness, &body.event, ms)?;
+            crag_core::harness::record_elapsed(&tx, &body.harness, &body.event, ms)?;
         }
         crag_core::usage::hook_run(
-            &conn,
+            &tx,
             &body.harness,
             &body.event,
             body.failed
                 .then(|| body.reason.as_deref().unwrap_or("other")),
             body.elapsed_ms,
         )?;
-        app.recalls.flush(&conn)?;
-        Ok(())
-    })();
-    match recorded {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+        tx.commit()?;
+        app.recalls.flush(conn)?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+    .await
 }
 
 async fn touch(
@@ -2408,11 +2624,11 @@ async fn touch(
     Json(body): Json<crag_core::read::tool_log::Touch>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::read::tool_log::record_touch(&conn, &body) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    app.record("a tool call", move |_, conn| {
+        crag_core::read::tool_log::record_touch(conn, &body)?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2430,46 +2646,56 @@ const BEFORE_NOTES: usize = 2;
 /// path, exactly; nothing is read from any note's words. Answers
 /// `{"say": "..."}`, empty when nothing changed.
 async fn before(Ledger(app): Ledger, Json(body): Json<BeforeIn>) -> impl IntoResponse {
-    let app2 = app.clone();
-    let said = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let store = app2.reader()?;
-        let mut lines: Vec<String> = Vec::new();
-        for path in body.paths.iter().take(8) {
-            let abs = std::path::Path::new(path);
-            for note in crag_core::files::notes_declaring(store.conn(), abs, BEFORE_NOTES)? {
-                if lines.len() == BEFORE_NOTES {
-                    break;
-                }
-                let declared = crag_core::files::of_note(store.conn(), note)?;
-                let Some(changed) = declared
-                    .iter()
-                    .filter(|f| {
-                        f.repo.as_ref().zip(f.rel.as_ref()).is_some_and(|(r, rel)| {
-                            crag_core::paths::slash(r.join(rel)).eq_ignore_ascii_case(
-                                &crag_core::paths::slash(
-                                    crag_core::observe::anchored(&crag_core::paths::slash(abs))
-                                        .map(|a| a.path())
-                                        .unwrap_or_default(),
-                                ),
-                            )
-                        })
-                    })
-                    .find_map(crag_core::files::since)
-                else {
-                    continue;
-                };
-                lines.push(format!(
+    let until = Instant::now() + ASK_WAIT;
+    let said = app
+        .read(
+            Kind::Lookup,
+            until,
+            move |_, store, caller| -> Result<String> {
+                let mut lines: Vec<String> = Vec::new();
+                for path in body.paths.iter().take(8) {
+                    if caller.left() {
+                        break;
+                    }
+                    let abs = std::path::Path::new(path);
+                    for note in crag_core::files::notes_declaring(store.conn(), abs, BEFORE_NOTES)?
+                    {
+                        if lines.len() == BEFORE_NOTES {
+                            break;
+                        }
+                        let declared = crag_core::files::of_note(store.conn(), note)?;
+                        let Some(changed) = declared
+                            .iter()
+                            .filter(|f| {
+                                f.repo.as_ref().zip(f.rel.as_ref()).is_some_and(|(r, rel)| {
+                                    crag_core::paths::slash(r.join(rel)).eq_ignore_ascii_case(
+                                        &crag_core::paths::slash(
+                                            crag_core::observe::anchored(&crag_core::paths::slash(
+                                                abs,
+                                            ))
+                                            .map(|a| a.path())
+                                            .unwrap_or_default(),
+                                        ),
+                                    )
+                                })
+                            })
+                            .find_map(crag_core::files::since)
+                        else {
+                            continue;
+                        };
+                        lines.push(format!(
                     "crag, before this runs: note #{note} is about this file, and {changed}"
                 ));
-            }
-        }
-        Ok(lines.join("\n"))
-    })
-    .await;
+                    }
+                }
+                Ok(lines.join("\n"))
+            },
+        )
+        .await;
     match said {
         Ok(Ok(say)) => Json(serde_json::json!({ "ok": true, "say": say })).into_response(),
         Ok(Err(e)) => fail(e).into_response(),
-        Err(e) => fail(e).into_response(),
+        Err(busy) => busy.into_response(),
     }
 }
 
@@ -2487,32 +2713,40 @@ struct AfterIn {
 /// newest note of its subject when it has a newer one. Matched by project and
 /// path, exactly; no search, nothing read from any note's words.
 async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoResponse {
-    let app2 = app.clone();
-    let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
-        let store = app2.reader()?;
-        for t in &body.touched {
-            let Some(project) = t.project.as_deref() else {
-                continue;
-            };
-            let Some(id) =
-                crag_core::files::note_edited(store.conn(), project, &t.path, &body.session_id)?
-            else {
-                continue;
-            };
-            let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
-            if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
-                let mut hit = hit_json(&h, &t.path, store.conn(), None, false).0;
-                detail_hit(&mut hit, store.conn(), &t.path, None);
-                return Ok(Some(hit));
-            }
-        }
-        Ok(None)
-    })
-    .await;
+    let until = Instant::now() + ASK_WAIT;
+    let hit = app
+        .read(
+            Kind::Lookup,
+            until,
+            move |_, store, _| -> Result<Option<serde_json::Value>> {
+                for t in &body.touched {
+                    let Some(project) = t.project.as_deref() else {
+                        continue;
+                    };
+                    let Some(id) = crag_core::files::note_edited(
+                        store.conn(),
+                        project,
+                        &t.path,
+                        &body.session_id,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
+                    if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
+                        let mut hit = hit_json(&h, &t.path, store.conn(), None, false).0;
+                        detail_hit(&mut hit, store.conn(), &t.path, None);
+                        return Ok(Some(hit));
+                    }
+                }
+                Ok(None)
+            },
+        )
+        .await;
     match hit {
         Ok(Ok(hit)) => Json(serde_json::json!({ "ok": true, "hit": hit })).into_response(),
         Ok(Err(e)) => fail(e).into_response(),
-        Err(e) => fail(e).into_response(),
+        Err(busy) => busy.into_response(),
     }
 }
 
@@ -2525,11 +2759,11 @@ struct EditedIn {
 /// `/edited`: `session` saved `note`. The files it edited before the save
 /// are recorded as what the note is about ([`crag_core::files::record_edits`]).
 async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
-        Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    app.record("a note's edited files", move |_, conn| {
+        let n = crag_core::files::record_edits(conn, body.note, &body.session_id)?;
+        Ok(serde_json::json!({ "ok": true, "files": n }))
+    })
+    .await
 }
 
 /// Append one observation to the stream ([`crag_core::observe`]), under the
@@ -2538,14 +2772,17 @@ async fn observe(
     Ledger(app): Ledger,
     Json(body): Json<crag_core::observe::Observation>,
 ) -> impl IntoResponse {
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::observe::record(&conn, &body) {
-        Ok(id) => {
-            app.work.notify_one();
-            Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+    // The moment it was seen, not the moment the writer came to it.
+    let seen_at = crag_core::store::stamp::utcnow_iso();
+    app.record("an observation", move |app, conn| {
+        let id = crag_core::observe::record_at(conn, &body, &seen_at)?;
+        if body.seen != crag_core::observe::Seen::Tool {
+            app.count_pending(conn);
         }
-        Err(e) => fail(e).into_response(),
-    }
+        app.work.notify_one();
+        Ok(serde_json::json!({ "ok": true, "id": id }))
+    })
+    .await
 }
 
 /// Give every message without an author the one its harness's records
@@ -2558,8 +2795,12 @@ pub(crate) fn settle_authors(app: &Engine, home: &std::path::Path) {
         if turns.is_empty() {
             continue;
         }
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        match crag_core::observe::backfill::authors(&conn, h.name(), &turns, true) {
+        let given = app.with_writer("the authors of earlier messages", |conn| {
+            let given = crag_core::observe::backfill::authors(conn, h.name(), &turns, true);
+            app.count_pending(conn);
+            given
+        });
+        match given {
             Ok(b) if !b.given.is_empty() => {
                 let given: usize = b.given.values().sum();
                 eprintln!(
@@ -2593,18 +2834,34 @@ async fn authors(Ledger(app): Ledger, Json(body): Json<AuthorsIn>) -> impl IntoR
     let crate::harness::Author::Recorded(record) = harness.dialect().author else {
         return Json(serde_json::json!({ "ok": true, "recorded": false })).into_response();
     };
-    tokio::task::spawn_blocking(move || {
-        let path = std::path::Path::new(&body.transcript_path);
-        let turns = crag_core::observe::author::recent_turns(path, &record, &body.session_id);
+    // One transcript is read at a time for each lookup turn, and none past
+    // the queue's bound: a message left without its author gets it when the
+    // daemon next starts ([`settle_authors`]).
+    tokio::spawn(async move {
+        let until = Instant::now() + ASK_WAIT;
+        let read = app.read(Kind::Lookup, until, move |_, _, _| {
+            let path = std::path::Path::new(&body.transcript_path);
+            let turns = crag_core::observe::author::recent_turns(path, &record, &body.session_id);
+            (body, turns)
+        });
+        let Ok((body, turns)) = read.await else {
+            return;
+        };
         if turns.is_empty() {
             return;
         }
-        let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        if crag_core::observe::backfill::of_session(&conn, &body.harness, &body.session_id, &turns)
-            .is_ok()
-        {
+        app.record("a turn's authors", move |app, conn| {
+            let AuthorsIn {
+                harness,
+                session_id,
+                ..
+            } = &body;
+            crag_core::observe::backfill::of_session(conn, harness, session_id, &turns)?;
+            app.count_pending(conn);
             app.work.notify_one();
-        }
+            Ok(serde_json::json!({ "ok": true }))
+        })
+        .await;
     });
     Json(serde_json::json!({ "ok": true, "recorded": true })).into_response()
 }
@@ -3154,7 +3411,7 @@ refs: builds on #{mine}") }),
             lines.map(|l| l.to_string()).join("\n"),
         )
         .unwrap();
-        let engine = engine(db.clone(), None).unwrap();
+        let engine = engine(db.clone(), None, Load::new(Limits::default())).unwrap();
         settle_authors(&engine, &home);
         let conn = rusqlite::Connection::open(&db).unwrap();
         let by: Vec<Option<String>> = conn
