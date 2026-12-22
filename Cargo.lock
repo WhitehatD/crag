@@ -482,6 +482,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crag-keys"
+version = "1.0.8"
+dependencies = [
+ "crag-aws",
+ "crag-crypto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
