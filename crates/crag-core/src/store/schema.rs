@@ -127,6 +127,8 @@ const MIGRATIONS: &[Migration] = &[
     (62, "jobs_done", jobs_done),
     (63, "record", record),
     (64, "imports", imports),
+    // 65 to 74 are taken by changes made beside this one.
+    (75, "first_readings", first_readings),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -1495,6 +1497,51 @@ fn imports(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The reading an agent does once of a tool's own old sessions, to write the
+/// first notes ([`crate::first`]). `first_lines` names the observations each
+/// part shows, by number and never by their words, so what is forgotten is gone
+/// from a part as well. A session belongs to one reading (`first_sessions`), and
+/// `first_notes` says from which session, and of when, a note was written.
+fn first_readings(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS first_readings (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             harness     TEXT    NOT NULL,
+             reader      TEXT    NOT NULL,
+             agreed_at   TEXT    NOT NULL,
+             agreed_by   TEXT    NOT NULL,
+             parts       INTEGER NOT NULL,
+             part        INTEGER NOT NULL,
+             wanted      INTEGER NOT NULL,
+             finished_at TEXT,
+             undone_at   TEXT
+         );
+         CREATE TABLE IF NOT EXISTS first_lines (
+             reading     INTEGER NOT NULL,
+             part        INTEGER NOT NULL,
+             line        INTEGER NOT NULL,
+             kind        TEXT    NOT NULL,
+             observation INTEGER NOT NULL,
+             times       INTEGER NOT NULL,
+             PRIMARY KEY (reading, part, line, kind)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_sessions (
+             harness    TEXT    NOT NULL,
+             session_id TEXT    NOT NULL,
+             reading    INTEGER NOT NULL,
+             PRIMARY KEY (harness, session_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_notes (
+             note_id     INTEGER PRIMARY KEY,
+             reading     INTEGER NOT NULL,
+             harness     TEXT    NOT NULL,
+             session_id  TEXT    NOT NULL,
+             happened_at TEXT    NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
@@ -1950,6 +1997,10 @@ mod tests {
                 "extractions",
                 "fact_cache",
                 "fact_deliveries",
+                "first_lines",
+                "first_notes",
+                "first_readings",
+                "first_sessions",
                 "git_watermarks",
                 "harness_sightings",
                 "import_keys",

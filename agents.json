@@ -9,7 +9,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "CLAUDECODE"
+      ],
+      "asks_with": "AskUserQuestion",
+      "part_bytes": 24000
     },
     {
       "id": "codex",
@@ -19,7 +24,14 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "CODEX_THREAD_ID",
+        "CODEX_SANDBOX",
+        "CODEX_CI"
+      ],
+      "asks_with": null,
+      "part_bytes": 24000
     },
     {
       "id": "cursor",
@@ -29,7 +41,12 @@
       "notes_after_tool": false,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": false,
+      "shell_env": [
+        "CURSOR_AGENT"
+      ],
+      "asks_with": null,
+      "part_bytes": 9000
     },
     {
       "id": "grok-build",
@@ -39,7 +56,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": false,
+      "shell_env": [
+        "GROK_AGENT"
+      ],
+      "asks_with": "AskQuestion",
+      "part_bytes": 24000
     },
     {
       "id": "copilot",
@@ -49,7 +71,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "COPILOT_CLI"
+      ],
+      "asks_with": null,
+      "part_bytes": 16000
     },
     {
       "id": "gemini-cli",
@@ -59,7 +86,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "GEMINI_CLI"
+      ],
+      "asks_with": "ask_user",
+      "part_bytes": 24000
     },
     {
       "id": "kiro",
@@ -69,7 +101,10 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [],
+      "asks_with": null,
+      "part_bytes": 9000
     },
     {
       "id": "devin",
@@ -79,7 +114,10 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [],
+      "asks_with": null,
+      "part_bytes": 9000
     },
     {
       "id": "qwen-code",
@@ -89,7 +127,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "QWEN_CODE"
+      ],
+      "asks_with": "ask_user_question",
+      "part_bytes": 24000
     },
     {
       "id": "factory-droid",
@@ -99,7 +142,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "FACTORY_SESSION_ID"
+      ],
+      "asks_with": "AskUser",
+      "part_bytes": 24000
     },
     {
       "id": "opencode",
@@ -109,7 +157,12 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "shell_env": [
+        "OPENCODE"
+      ],
+      "asks_with": "question",
+      "part_bytes": 24000
     }
   ]
 }

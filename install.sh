@@ -128,8 +128,9 @@ esac
 if [ -z "${CRAG_NO_INIT:-}" ]; then
     echo
     # Piped from curl, this script's stdin is the script itself: a person at
-    # a terminal is asked through it; an agent with no terminal gets the
-    # defaults init prints.
+    # a terminal is asked through it; an agent with no terminal gets what to
+    # ask the person, and the command for each answer, at the end of what init
+    # prints.
     if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
         "$BIN_DIR/crag" init </dev/tty
     else

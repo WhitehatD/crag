@@ -1219,3 +1219,47 @@ fn an_instant_is_read_in_every_unit_agents_write_it_in() {
         assert_eq!(when(&v), None, "{v} is no date");
     }
 }
+
+/// What every agent's own files hold can be read for the first notes: from its
+/// reader to the parts, with what the person typed in them.
+#[test]
+fn every_agents_sessions_make_a_reading() {
+    use crate::first::part::Ask;
+    use std::collections::HashSet;
+    let now = crate::store::stamp::now_micros();
+    for r in READERS {
+        let agent = r.agent();
+        let home = Home::of(agent, "first");
+        let typed = |e: &Entry| e.seen.said_by.as_deref() == Some(OPERATOR);
+        let entries = all(agent, &home.places()).entries;
+        let of = |e: &Entry| e.seen.session_id.clone();
+        let session = entries.iter().find(|e| typed(e)).map(of);
+        let session = session.unwrap_or_else(|| panic!("{agent}: nobody typed anything"));
+        let one: Vec<Entry> = entries.into_iter().filter(|e| of(e) == session).collect();
+        // The fixture is one session or two. Six like it, of the last days, whose
+        // first lines differ, are what a person has.
+        let sessions: Vec<_> = (0..6u64)
+            .map(|n| {
+                let mut entries = one.clone();
+                for (i, e) in entries.iter_mut().enumerate() {
+                    e.seen.session_id = Some(format!("s{n}"));
+                    let at = now - (n + 1) * 86_400_000_000 + i as u64;
+                    e.at = crate::store::stamp::iso_of_micros(at);
+                    if typed(e) {
+                        e.seen.text = format!("we decided on plan {n}, {}", e.seen.text);
+                    }
+                }
+                crate::first::rows(entries, n as i64 * 10_000, &|_| None)
+            })
+            .collect();
+        let ask = Ask {
+            crag: "crag",
+            reader: agent,
+            sessions: None,
+            folder: "/tmp/f",
+        };
+        let m = crate::first::measure(&sessions, &HashSet::new(), now, 9_000, &ask);
+        assert!(m.is_enough(), "{agent}: {:?}", m.choice);
+        assert!(m.choice.pieces.len() >= 6, "{agent}: {:?}", m.choice);
+    }
+}

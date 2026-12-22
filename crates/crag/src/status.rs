@@ -96,6 +96,17 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
         declared, replaces
     ));
 
+    let asked = crate::answer::lines(&crag_core::asked::load(&crate::crag_home()));
+    out.push_str(&under("asked", &asked));
+    let first = crag_core::first::ledger::notes(&conn).unwrap_or_default();
+    if !first.is_empty() {
+        let line = format!(
+            "{}. `crag first-notes` lists them, `crag first-notes undo` takes them back",
+            crag_core::words::plural(first.len(), "note")
+        );
+        out.push_str(&under("first", &[line]));
+    }
+
     out.push_str("\nhooks     harness      moment      runs   failed  mean   worst\n");
     let rows = crag_core::harness::all(&conn).unwrap_or_default();
     let mut any = false;

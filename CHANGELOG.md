@@ -19,6 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag import` does the same any time. It can be stopped and run again
   without recording anything twice, `--dry-run` only counts, `--list` shows
   the imports made, and `--undo` takes one back whole.
+- First notes. After an install crag asks whether each tool may read its own
+  recent sessions once and write the first notes. The question says how many
+  sessions, how many tokens and where the text goes, and nothing is read before
+  a yes. The person's own agent does it with `crag first-notes`, in any of the
+  eleven agents and in the same chat that installed crag. A note says when it was
+  written and which session it is from, is kept in the personal core, and
+  `crag first-notes undo` takes all of them back.
+- An agent that runs `crag init` gets the open questions to put to the person,
+  with one command for each answer. An answer given anywhere closes the question
+  everywhere, `crag answer` asks again, and `crag status` says who answered. A
+  question nobody answered is mentioned once in a later session.
+- `--first-notes` and `--no-first-notes` for `crag init` answer beforehand.
+- `crag agents --json` says how each agent's shell is known, what it asks a
+  person with, and how much of a command's output its model gets whole.
+- The sessions of Grok Build 2, which keeps them in another place than 1.
 - History an agent keeps in a form crag cannot read is named with the reason.
 - When more is asked of the daemon than it can do, it says `the daemon is
   busy` at once instead of leaving the agent to time out, and a hook whose
@@ -32,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Nobody at a terminal is no answer any more. An empty line was a yes to the
+  question about old sessions and is now no answer, and the question stays open
+  until somebody types yes or no.
+- Old sessions agreed to through an agent are brought in by a process of their
+  own, so an agent's limit on how long a command runs does not cut them short.
 - Where work in a folder stopped, and how new a search result is, go by when
   it was seen, not by when it was recorded.
 

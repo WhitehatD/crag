@@ -6,10 +6,12 @@
 //! still holds into the instruction file the agent reads while standing there.
 
 mod account;
+mod answer;
 mod arrival;
 mod auth;
 mod core_cmd;
 mod daemon;
+mod first;
 mod gates;
 mod harness;
 mod hook;
@@ -32,15 +34,21 @@ crag: the memory layer for AI agents
 
 USAGE:
     crag init      [--db <path>] [--no-service] [--telemetry on|off] [--agent <name>]...
-                   [--import | --no-import]
+                   [--import | --no-import] [--first-notes | --no-first-notes]
                                             Set crag up on this machine: the
                                             memory, the daemon as a background
                                             service, and every agent found, or
                                             only the agents named (`crag agents`
-                                            lists the names). It says what your
-                                            agents kept from before crag and asks
-                                            once whether to bring it in; the two
-                                            flags answer beforehand
+                                            lists the names). It ends with what
+                                            crag asks once: whether to bring in the
+                                            sessions from before crag, and whether
+                                            your tools may read their own once and
+                                            write the first notes. The four flags
+                                            answer beforehand
+    crag answer    [yes | no | history=yes first-notes=no] [--agent <name>]
+                                            Those questions again, or the answers
+    crag first-notes [save | undo]          The first notes: run by an agent, what
+                                            to read next. `crag first-notes -h`
     crag import    [--agent <name>]... [--dry-run | --list | --undo [<n>]]
                                             Bring in the sessions your agents kept
                                             before crag, at the times they happened
@@ -90,6 +98,8 @@ fn main() -> Result<()> {
         let usage = match args[0].as_str() {
             "core" => core_cmd::USAGE,
             "import" => import::USAGE,
+            "answer" => answer::USAGE,
+            "first-notes" => first::USAGE,
             _ => USAGE,
         };
         print!("{usage}");
@@ -101,7 +111,13 @@ fn main() -> Result<()> {
         Some("init") => known_flags(
             &args[1..],
             &["--db", "--telemetry", "--agent"],
-            &["--no-service", "--import", "--no-import"],
+            &[
+                "--no-service",
+                "--import",
+                "--no-import",
+                "--first-notes",
+                "--no-first-notes",
+            ],
         )?,
         Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
@@ -157,6 +173,17 @@ fn main() -> Result<()> {
             index(&db)
         }
         Some("import") => import::command(&args[1..]),
+        Some(what @ ("answer" | "first-notes")) => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            let url = flag(&args[1..], "--url").unwrap_or_else(|| DAEMON_URL.to_string());
+            let rest = strip_flag(&strip_flag(&args[1..], "--db"), "--url");
+            match what {
+                "answer" => answer::command(&rest, &db, &url),
+                _ => first::command(&rest, &db, &url),
+            }
+        }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
         Some("login") => account::login(&args[1..]),
         Some("logout") => account::logout(),
@@ -310,7 +337,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
 // ---------------------------------------------------------------------------
 
 /// `argv` without `name` and the value after it.
-fn strip_flag(argv: &[String], name: &str) -> Vec<String> {
+pub(crate) fn strip_flag(argv: &[String], name: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -524,7 +551,7 @@ fn remember_db(path: &Path, db: &Path) -> Result<()> {
 /// What gets written into every harness config. A bare `crag` assumes the
 /// binary is on the PATH of whatever process the harness spawns — which is not
 /// this shell, and on a checkout that was never installed is nothing at all.
-fn own_exe() -> Result<String> {
+pub(crate) fn own_exe() -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let s = crag_core::identity::strip_verbatim(&exe.to_string_lossy()).to_string();
@@ -603,11 +630,15 @@ fn init(argv: &[String]) -> Result<()> {
     // Checked before anything is written.
     let agents = selected_agents(argv)?;
     let given = |f: &str| argv.iter().any(|a| a == f);
-    let history = match (given("--import"), given("--no-import")) {
-        (true, true) => bail!("--import and --no-import say opposite things"),
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
+    let either = |yes: &str, no: &str| match (given(yes), given(no)) {
+        (true, true) => bail!("{yes} and {no} say opposite things"),
+        (true, _) => Ok(Some(true)),
+        (_, true) => Ok(Some(false)),
+        _ => Ok(None),
+    };
+    let told = answer::Told {
+        history: either("--import", "--no-import")?,
+        first_notes: either("--first-notes", "--no-first-notes")?,
     };
     let db = flag(argv, "--db")
         .map(PathBuf::from)
@@ -838,11 +869,11 @@ fn init(argv: &[String]) -> Result<()> {
     if account::load().is_none() {
         println!("\n{}", account::SUGGESTION);
     }
-    // Last, since it can take minutes: by now everything else is done, and
-    // what goes wrong here undoes none of it.
+    // Last: an agent that ran this acts on what stands at the end. It can take
+    // minutes too, and what goes wrong here undoes nothing before it.
     let daemon = matches!(speaks, Daemon::Ours).then_some(DAEMON_URL);
-    if let Err(e) = import::at_init(&agents, history, daemon) {
-        println!("history     {e:#}");
+    if let Err(e) = answer::at_init(&agents, told, daemon, &db) {
+        println!("questions   {e:#}");
     }
     Ok(())
 }
@@ -931,7 +962,7 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
             Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
-    let _ = import::forget(&agents);
+    let _ = answer::forget(&agents);
     // crag's allow-list and trust entries, now that its hooks and server are gone.
     gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
     // The daemon serves every agent: it stays while any of them is attached.

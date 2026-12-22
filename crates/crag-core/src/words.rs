@@ -43,6 +43,12 @@ fn noun(n: usize, singular: &str) -> String {
     }
 }
 
+/// A name with the article it takes: `a Codex`, `an OpenCode`.
+pub fn a(name: &str) -> String {
+    let vowel = name.starts_with(['A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u']);
+    format!("{} {name}", if vowel { "an" } else { "a" })
+}
+
 /// `"text"`, with any quote inside it escaped, on one line.
 pub fn quote(text: &str) -> String {
     format!("\"{}\"", one_line(text).replace('"', "\\\""))
@@ -59,13 +65,18 @@ pub fn one_line(text: &str) -> String {
 /// core gives the names in it, and the subject, the project and the headline of
 /// each note. Those of a note saved here have been held to less than this.
 pub fn printable(text: &str) -> String {
+    clip(&harmless(text), 300)
+}
+
+/// [`printable`] without the limit on its length.
+pub fn harmless(text: &str) -> String {
     let turns = |c: char| {
         matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                   | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
     let shown = |c: &char| c.is_whitespace() || !(c.is_control() || turns(*c));
     let text: String = text.chars().filter(shown).collect();
-    untagged(&clip(&text, 300))
+    untagged(&one_line(&text))
 }
 
 /// `text` without any tag that a harness, or crag, puts around what it hands an

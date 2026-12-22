@@ -82,6 +82,15 @@ pub fn date_of_unix(secs: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The local day of an instant in microseconds, as a person writes it:
+/// `3 November 2026`.
+pub fn day_in_words(micros: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp((micros / 1_000_000) as i64)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let (t, _) = local(at);
+    format!("{} {} {}", t.day(), t.month(), t.year())
+}
+
 /// The date of a stored timestamp, as stored: `2026-09-30`.
 pub fn date(iso: &str) -> &str {
     iso.get(0..10).unwrap_or(iso)

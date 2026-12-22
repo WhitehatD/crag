@@ -495,7 +495,11 @@ fn router(registry: Arc<Registry>) -> Router {
         .route("/import/add", post(import_add))
         .route("/import/finish", post(import_finish))
         .route("/import/list", post(import_list))
-        .route("/import/undo", post(import_undo));
+        .route("/import/undo", post(import_undo))
+        // What `crag first-notes` asks: see [`crate::first`].
+        .route("/first/begin", post(first_begin))
+        .route("/first/save", post(first_save))
+        .route("/first/undo", post(first_undo));
     // A replay of recorded sessions (bench/ab) moves the daemon's clock to
     // each event's own time. Mounted only for a daemon started with
     // CRAG_REPLAY=1, never for a live one.
@@ -1356,30 +1360,6 @@ struct SaveIn {
     note: Option<i64>,
 }
 
-/// Longest headline a note carries, in characters.
-const HEADLINE_CHARS: usize = 200;
-
-/// Why a headline is refused, or `None`: it is there, one line, not longer
-/// than [`HEADLINE_CHARS`].
-fn headline_refusal(headline: Option<&str>) -> Option<String> {
-    let h = headline.map(str::trim).unwrap_or_default();
-    if h.is_empty() {
-        return Some(
-            "headline is missing: say in one line what this note decides, approves or finds".into(),
-        );
-    }
-    if h.contains('\n') {
-        return Some("headline is one line: no line breaks".into());
-    }
-    if h.chars().count() > HEADLINE_CHARS {
-        return Some(format!(
-            "headline is {} characters; keep it to {HEADLINE_CHARS}: the full account is the story",
-            h.chars().count()
-        ));
-    }
-    None
-}
-
 fn default_type() -> String {
     "decision".into()
 }
@@ -1402,7 +1382,7 @@ fn declare_on_note(
     // agent would have named, written by an agent that read it.
     if body.headline.is_some() || body.subject.is_some() {
         if body.headline.is_some() {
-            if let Some(reason) = headline_refusal(body.headline.as_deref()) {
+            if let Some(reason) = crag_core::subject::headline_refusal(body.headline.as_deref()) {
                 bail!(reason);
             }
         }
@@ -1721,7 +1701,9 @@ fn write_note(
                          give relations only in refs; the story is never read for them"
                                 .to_string(),
                         )
-                    } else if let Some(why) = headline_refusal(body.headline.as_deref()) {
+                    } else if let Some(why) =
+                        crag_core::subject::headline_refusal(body.headline.as_deref())
+                    {
                         Err(why)
                     } else if let Some(Err(why)) =
                         body.subject.as_deref().map(crag_core::subject::normalise)
@@ -2480,6 +2462,9 @@ fn hit_json(
             "similarity": h.similarity, "rank": rank,
         },
     });
+    if let Some(from) = written_from(conn, h.id, &h.note_type) {
+        hit["afterwards"] = serde_json::json!(from);
+    }
     if let Some(open) = slot.and_then(|s| s.open) {
         hit["open_on_subject"] = serde_json::json!(open);
     }
@@ -2490,6 +2475,21 @@ fn hit_json(
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
     (hit, rank)
+}
+
+/// The session a note was written from afterwards, `a Codex session of
+/// 2026-11-03`. `None` for a note its own session saved.
+fn written_from(conn: &rusqlite::Connection, id: i64, note_type: &str) -> Option<String> {
+    if note_type != crag_core::first::NOTE_TYPE {
+        return None;
+    }
+    let (tool, at) = crag_core::first::ledger::written_from(conn, id).ok()??;
+    let shown = crate::harness::Harness::parse(&tool).map_or(tool, |h| h.dialect().display.into());
+    Some(format!(
+        "{} session of {}",
+        crag_core::words::a(&shown),
+        crag_core::clock::date(&at)
+    ))
 }
 
 /// The place of note `id` on its subject ([`crag_core::subject::slot`]). A ledger
@@ -2650,6 +2650,10 @@ fn whole_note(store: &Store, source_id: i64) -> (axum::response::Response, Vec<i
             if let Some(open) = slot_of(source.id, 0, &mut slots).and_then(|slot| slot.open) {
                 shown.extend(open.notes.iter().map(|note| note.id));
                 out["open_on_subject"] = serde_json::json!(open);
+            }
+            let note_type = source.note_type.as_str();
+            if let Some(from) = written_from(store.conn(), source.id, note_type) {
+                out["afterwards"] = serde_json::json!(from);
             }
             out["story"] = serde_json::json!(source.text);
             out["headline"] = serde_json::json!(store
@@ -3425,6 +3429,178 @@ async fn import_undo(Ledger(app): Ledger, Json(body): Json<ImportIn>) -> impl In
         serde_json::json!({ "ok": true, "rows": got.rows, "done": got.done })
     })
     .await
+}
+
+/// How the agent that reads the first notes calls crag, and where its folder
+/// for them goes.
+#[derive(Deserialize)]
+struct FirstAsk {
+    harness: String,
+    crag: String,
+    temp: String,
+}
+
+/// The current part of a reading and the folder for its notes, as an answer
+/// carries them.
+fn first_part(
+    conn: &rusqlite::Connection,
+    r: &crag_core::first::ledger::Reading,
+    ask: &FirstAsk,
+    whole: bool,
+) -> Result<serde_json::Value> {
+    let folder = format!("{}/{}", ask.temp.trim_end_matches('/'), r.folder_name());
+    let ask = crag_core::first::part::Ask {
+        crag: &ask.crag,
+        reader: &r.reader,
+        sessions: (r.reader != r.harness).then_some(r.harness.as_str()),
+        folder: &folder,
+    };
+    let text = crag_core::first::ledger::shown(conn, r, &ask, whole)?;
+    Ok(serde_json::json!({ "ok": true, "text": text, "folder": folder }))
+}
+
+#[derive(Deserialize)]
+struct FirstBeginIn {
+    #[serde(flatten)]
+    ask: FirstAsk,
+    reader: String,
+    agreed_at: String,
+    agreed_by: String,
+}
+
+/// `/first/begin`: the part of a reading that is to be read now. The first of
+/// one that is chosen here, or where one that was broken off stands. Without
+/// `text` when there is too little to read.
+async fn first_begin(Ledger(app): Ledger, Json(body): Json<FirstBeginIn>) -> impl IntoResponse {
+    use crag_core::first::{ledger, measure, Measured};
+    let until = Instant::now() + ASK_WAIT;
+    let look = app.read(Kind::Search, until, move |_, store, _| -> Result<_> {
+        let conn = store.conn();
+        let of = &body.ask.harness;
+        let there = ledger::reading_of(conn, of)?;
+        let m = match &there {
+            Some(_) => Measured::default(),
+            None => {
+                let reader = crate::harness::Harness::parse(&body.reader)
+                    .ok_or_else(|| anyhow::anyhow!("unknown agent {:?}", body.reader))?;
+                let ask = crag_core::first::part::Ask {
+                    crag: &body.ask.crag,
+                    reader: &body.reader,
+                    sessions: None,
+                    folder: &body.ask.temp,
+                };
+                measure(
+                    &ledger::sessions(conn, of)?,
+                    &ledger::taken(conn, of)?,
+                    crag_core::store::stamp::now_micros(),
+                    reader.dialect().part_bytes,
+                    &ask,
+                )
+            }
+        };
+        Ok((body, there, m))
+    });
+    let (body, there, m) = match look.await {
+        Ok(Ok(found)) => found,
+        Ok(Err(e)) => return fail(e).into_response(),
+        Err(busy) => return busy.into_response(),
+    };
+    if there.is_none() && !m.is_enough() {
+        return Json(serde_json::json!({ "ok": true })).into_response();
+    }
+    let begin = move |_: &App, conn: &rusqlite::Connection| {
+        let agreed = ledger::Agreed {
+            harness: &body.ask.harness,
+            reader: &body.reader,
+            at: &body.agreed_at,
+            by: &body.agreed_by,
+        };
+        let r = ledger::begin(conn, agreed, &m)?;
+        first_part(conn, &r, &body.ask, true)
+    };
+    match app.write("the first notes", until, begin, |_, v| v).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(instead) => instead.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FirstSaveIn {
+    #[serde(flatten)]
+    ask: FirstAsk,
+    part: usize,
+    notes: Vec<serde_json::Value>,
+}
+
+/// `/first/save`: the notes of a part, and with them the next part. One
+/// transaction, so a part is saved and left behind, or neither.
+async fn first_save(Ledger(app): Ledger, Json(body): Json<FirstSaveIn>) -> impl IntoResponse {
+    use crag_core::first::ledger;
+    let until = Instant::now() + ASK_WAIT;
+    let save = move |app: &App, conn: &rusqlite::Connection| {
+        let of = &body.ask.harness;
+        let there =
+            || ledger::reading_of(conn, of)?.ok_or_else(|| anyhow::anyhow!("no reading has begun"));
+        let named = |name: &str| {
+            crate::harness::Harness::parse(name)
+                .map_or(name.to_string(), |h| h.dialect().display.to_string())
+        };
+        let r = there()?;
+        let got = ledger::save(conn, &app.install, &r, body.part, &body.notes, &named)?;
+        let r = there()?;
+        let mut out = match r.is_finished() {
+            true => serde_json::json!({ "ok": true, "notes": ledger::notes(conn)?.len() }),
+            false => first_part(conn, &r, &body.ask, false)?,
+        };
+        let saved = got.notes.iter();
+        out["saved"] = saved
+            .map(|(id, headline)| serde_json::json!({ "id": id, "headline": headline }))
+            .collect();
+        let refused = got.refused.iter();
+        out["refused"] = refused
+            .map(|(nth, subject, why)| {
+                serde_json::json!({ "nth": nth, "subject": subject, "why": why })
+            })
+            .collect();
+        out["without"] = serde_json::json!(got.without);
+        out["again"] = serde_json::json!(got.again);
+        out["finished"] = serde_json::json!(r.is_finished());
+        Ok((out, crate::core_cmd::started_again(conn)))
+    };
+    let written = app.write("the first notes", until, save, |app, (out, again)| {
+        say(&again);
+        // Their vectors, and what could not be signed yet.
+        app.work.notify_one();
+        app.to_sign.notify_one();
+        out
+    });
+    match written.await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(instead) => instead.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FirstUndoIn {
+    /// All of them when none is named.
+    #[serde(default)]
+    notes: Vec<i64>,
+}
+
+/// `/first/undo`: takes first notes back.
+async fn first_undo(Ledger(app): Ledger, Json(body): Json<FirstUndoIn>) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    let undo = move |app: &App, conn: &rusqlite::Connection| {
+        crag_core::first::ledger::undo(conn, &app.install, &body.notes)
+    };
+    let undone = app.write("the first notes", until, undo, |app, gone| {
+        app.work.notify_one();
+        serde_json::json!({ "ok": true, "gone": gone })
+    });
+    match undone.await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(instead) => instead.into_response(),
+    }
 }
 
 /// `/clock` (replay daemons only): `{"at": "<ISO-8601 instant>"}` sets the

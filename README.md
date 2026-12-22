@@ -52,8 +52,8 @@ To connect or detach only some agents, name them: `crag init --agent opencode`,
 ### The sessions you already have
 
 Your agents kept their sessions before crag was there. `crag init` counts them
-(for example "Claude Code 214 sessions, Codex 37, Cursor 12, going back to
-March 2026") and asks once whether to bring them in. Every agent crag connects
+(for example "214 sessions of Claude Code, 37 of Codex and 12 of Cursor, going
+back to March 2026") and asks once whether to bring them in. Every agent crag connects
 is covered: Claude Code, Codex, Cursor, GitHub Copilot (VS Code and the command
 line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok
 Build. The answer is kept per agent: one you add later is asked about then.
@@ -73,7 +73,28 @@ Build. The answer is kept per agent: one you add later is asked about then.
 
 A script answers beforehand with `crag init --import` or `crag init
 --no-import`. Without either, and with nobody at the terminal, nothing is
-brought in.
+brought in and the question stays open. `crag answer` asks it again.
+
+### The first notes
+
+Notes help an agent most, and at the start there are none. After the install
+crag asks whether each tool may read its own recent sessions once and write the
+first ones.
+
+- Nothing is read before you say yes, and the question says first how many
+  sessions it is about, how many tokens it takes and where the text goes. crag
+  does not know what your plan or key costs.
+- Each tool reads only its own sessions and sends them to the model you have set
+  in it. Another tool may read them only after you say so at a terminal.
+- crag calls no model. In the tool you say "Run crag first-notes and do what it
+  says", or the agent that installed crag goes on by itself after your yes.
+- The agent gets short pieces of what you typed and of the answers. It does not
+  get files, web pages or results of tools, or an answer that may rest on one.
+- Every note says when it was written and which session it is from.
+  `crag first-notes` lists them, and `crag first-notes undo` takes them all back.
+- Stopped half way, the same words go on from there. No session is read twice.
+
+`crag init --first-notes` and `--no-first-notes` answer beforehand.
 
 crag sends anonymous usage counts: hook speed, errors, how many notes reached
 your agents. Never prompts, notes, code, file or project names, or anything
@@ -204,6 +225,9 @@ answering and grading calls go to the model you choose.
 crag init | uninstall          set up or remove crag on this machine
   [--agent <name>]...          only for the agents named, e.g. --agent opencode
   [--import | --no-import]     bring in earlier sessions, or don't, without asking
+  [--first-notes | --no-first-notes]
+crag answer                    what crag asked and nobody has answered yet
+crag first-notes [undo]        the first notes, from your own earlier sessions
 crag import                    bring in the sessions your agents kept before crag
   [--dry-run | --list]         say what is there; list the imports made
   [--undo [<n>]]               take one back whole

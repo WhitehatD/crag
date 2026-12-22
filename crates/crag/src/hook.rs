@@ -441,7 +441,10 @@ pub fn run(
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         raw.clear();
     }
-    let attempt = Attempt::new(harness_name);
+    let attempt = Attempt {
+        asked_in: Some(crate::crag_home()),
+        ..Attempt::new(harness_name)
+    };
     let out = guarded(event, &attempt, |attempt| {
         try_run(&raw, attempt, event, db, roots, captures, daemon_url)
     });
@@ -474,6 +477,9 @@ pub(crate) struct Attempt {
     failed: std::cell::Cell<bool>,
     /// Why it failed, as one of [`crag_core::usage::FAIL_REASONS`].
     reason: std::cell::Cell<Option<&'static str>>,
+    /// crag's own folder, where it keeps what it asked the person. `None` in a
+    /// test, which then says nothing of it.
+    asked_in: Option<PathBuf>,
 }
 
 impl Attempt {
@@ -485,6 +491,7 @@ impl Attempt {
             session: std::cell::RefCell::new(None),
             failed: std::cell::Cell::new(false),
             reason: std::cell::Cell::new(None),
+            asked_in: None,
         }
     }
 }
@@ -707,7 +714,38 @@ fn try_run(
         Event::Reply => return Ok("{}".to_string()),
     };
 
+    let line = attempt.asked_in.as_deref().and_then(|crag_home| {
+        let session = incoming.session_id.as_deref()?;
+        let is_mine = crate::answer::carried_by(harness) == Some(event)
+            && !(event == Event::Prompt
+                && incoming.prompt.as_deref().is_some_and(from_the_harness));
+        let typed = || typed_before(store.conn(), session);
+        let is_begun = || {
+            let there = crag_core::first::ledger::reading_of(store.conn(), harness.name());
+            !matches!(there, Ok(None))
+        };
+        is_mine
+            .then(|| crate::answer::reminder(crag_home, harness, &typed, &is_begun))
+            .flatten()
+    });
+    let context = match line {
+        Some(line) if context.is_empty() => line,
+        Some(line) => format!("{context}\n\n{line}"),
+        None => context,
+    };
     Ok(harness::render_context(harness, event, &context))
+}
+
+/// Whether a person has typed more than one thing in this session. The prompt
+/// this hook runs for is recorded by now.
+fn typed_before(conn: &rusqlite::Connection, session: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM observations
+          WHERE session_id = ?1 AND seen = 'message' AND COALESCE(said_by, ?2) = ?2 LIMIT 2)",
+        [session, crag_core::observe::OPERATOR],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|n| n > 1)
 }
 
 /// How one request to the daemon ended.
@@ -1485,11 +1523,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         ));
     }
     for h in notes {
-        let saved = h
-            .saved
-            .as_deref()
-            .map(|d| format!(", {d}"))
-            .unwrap_or_default();
+        let saved = crag_core::text::saved_on(h.saved.as_deref(), h.afterwards.as_deref());
         out.push_str(&format!("\n#{} {}{saved}", h.id, project(h)));
         let story = crag_core::words::one_line(&h.story);
         match h.headline.as_deref().filter(|l| !l.trim().is_empty()) {
@@ -1585,11 +1619,7 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
     if !brief.is_empty() {
         out.push_str("\nAlso found:\n");
         for h in &brief {
-            let saved = h
-                .saved
-                .as_deref()
-                .map(|d| format!(", {d}"))
-                .unwrap_or_default();
+            let saved = crag_core::text::saved_on(h.saved.as_deref(), h.afterwards.as_deref());
             out.push_str(&format!(
                 "#{} {}{saved}: {}\n",
                 h.id,
@@ -1754,6 +1784,9 @@ struct Hit {
     /// The date the note was written.
     #[serde(default)]
     saved: Option<String>,
+    /// The old session it was written from afterwards, when it was.
+    #[serde(default)]
+    afterwards: Option<String>,
     /// The one line the saving agent wrote for what the note says.
     #[serde(default)]
     headline: Option<String>,
@@ -2310,7 +2343,7 @@ fn touched_projects(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn roots_file(db: &Path) -> Option<PathBuf> {
+pub(crate) fn roots_file(db: &Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
 }

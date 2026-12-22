@@ -7,7 +7,7 @@
 //! systemd user unit on Linux. Where none of those can be used, the daemon is
 //! started detached for this login only, and init says so.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -185,13 +185,19 @@ pub fn install(home: &Path, crag_home: &Path, exe: &str, db: &Path) -> Result<St
 
 /// Start the daemon detached from this process.
 fn detach(exe: &str, db: &Path, log: &Path) -> Result<()> {
+    let args = ["daemon".into(), "--db".into(), db.to_string_lossy().into()];
+    alone(exe, &args, log).map_err(|e| anyhow::anyhow!("could not start the daemon: {e}"))
+}
+
+/// Starts `exe` as a process of its own, which goes on when this one and the
+/// terminal it is in have ended. What it says goes to `log`.
+pub fn alone(exe: &str, args: &[String], log: &Path) -> Result<()> {
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)?;
     let mut cmd = Command::new(exe);
-    cmd.args(["daemon", "--db"])
-        .arg(db)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
@@ -202,10 +208,19 @@ fn detach(exe: &str, db: &Path, log: &Path) -> Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    match cmd.spawn() {
-        Ok(_) => Ok(()),
-        Err(e) => bail!("could not start the daemon: {e}"),
+    // An agent ends the whole group of a command it ran, and some its session.
+    #[cfg(unix)]
+    // SAFETY: between fork and exec only `setsid` is called, which is
+    // async-signal-safe and touches no memory of this process.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
     }
+    cmd.spawn()?;
+    Ok(())
 }
 
 /// Remove the registration. The daemon running now is stopped with it where

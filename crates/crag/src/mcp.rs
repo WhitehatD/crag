@@ -135,17 +135,17 @@ fn tool_defs() -> Vec<Value> {
         json!({
             "name": "save",
             "_meta": { LOAD_UPFRONT: true },
-            "description": "Keep a decision, conclusion or preference in plain prose, about this note only. Required: `headline`, `subject`. The newest note on a subject is its current value; earlier ones are delivered under it. Optional: `files` (repo-root paths), `refs` (replaces, builds_on, see). `note` + `refs` alone declares how two notes relate.",
+            "description": "Keep a decision, conclusion or preference in plain prose, about this note only. Required: `headline`, `subject`. The newest note on a subject is its current value; earlier ones are delivered under it. Optional: `files` (repo-root paths), `refs` (replaces, builds_on, see). `note` + `refs` alone declares how two notes relate. Asked for first notes: run `crag first-notes`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
                     "headline": { "type": "string", "description": "One line (<=200 chars): what it decides, approves or finds; shown first." },
                     "subject": { "type": "string", "description": "Short stable key for what it is about, e.g. deploy.restart-procedure; reuse the existing key." },
-                    "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
+                    "note": { "type": "integer", "description": "An existing note to declare refs on: no story, no files." },
                     "refs": {
                         "type": "array",
-                        "description": "How this note relates to each note it is about, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
+                        "description": "How this note relates to others, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -208,8 +208,12 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
     match post(daemon_url, route, &args, harness) {
         Ok(body) => {
             let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let mut text = render(name, &args, &body, ok);
+            if let Some(line) = line(name, harness) {
+                text = format!("{text}\n\n{line}");
+            }
             Ok(json!({
-                "content": [{ "type": "text", "text": render(name, &args, &body, ok) }],
+                "content": [{ "type": "text", "text": text }],
                 "isError": !ok,
             }))
         }
@@ -217,6 +221,15 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
             "crag daemon unreachable at {daemon_url}: {e}. Is `crag daemon` running?"
         ))),
     }
+}
+
+/// The line about crag's open questions, for a tool none of whose hooks can put
+/// one in front of its model.
+fn line(tool: &str, client: Option<&str>) -> Option<String> {
+    let h = crate::harness::Harness::of_client(client?)?;
+    let is_mine = tool == "recall" && crate::answer::carried_by(h).is_none();
+    let is_begun = || crate::first::is_begun(&crate::default_db(), h);
+    is_mine.then(|| crate::answer::reminder(&crate::crag_home(), h, &|| true, &is_begun))?
 }
 
 /// What one tool call's reply reads as to the agent: plain text, rendered

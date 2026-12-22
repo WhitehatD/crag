@@ -215,6 +215,83 @@ pub(crate) fn insert(
     Ok(Some(id))
 }
 
+/// One row of a session as [`crate::first`] reads it. The text of a tool's
+/// result is left out: it is never needed there, and it can be long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: i64,
+    /// Microseconds since the epoch.
+    pub at: u64,
+    pub harness: String,
+    pub session: String,
+    pub folder: String,
+    pub project: Option<String>,
+    pub seen: Seen,
+    pub tool: Option<String>,
+    pub subject: Option<String>,
+    pub text: String,
+    pub said_by: Option<String>,
+}
+
+/// The sessions of `harness` in which a person typed something since `since`,
+/// the one last seen first, at most `n`.
+pub fn sessions_since(
+    conn: &Connection,
+    harness: &str,
+    since: &str,
+    n: usize,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id FROM observations
+          WHERE seen_at >= ?1 AND harness = ?2 AND session_id IS NOT NULL
+            AND seen = 'message' AND said_by = ?3
+          GROUP BY session_id ORDER BY MAX(seen_at) DESC LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![since, harness, OPERATOR, n as i64], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+const ROW: &str = "SELECT id, seen_at, harness, session_id, folder, project, seen, tool, subject,
+                          CASE seen WHEN 'tool' THEN '' ELSE text END, said_by
+                     FROM observations";
+
+fn as_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let at: String = r.get(1)?;
+    Ok(Row {
+        id: r.get(0)?,
+        at: crate::store::stamp::parse_iso_micros(&at).unwrap_or(0),
+        harness: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        session: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        folder: r.get(4)?,
+        project: r.get(5)?,
+        seen: match r.get::<_, String>(6)?.as_str() {
+            "message" => Seen::Message,
+            "reply" => Seen::Reply,
+            _ => Seen::Tool,
+        },
+        tool: r.get(7)?,
+        subject: r.get(8)?,
+        text: r.get(9)?,
+        said_by: r.get(10)?,
+    })
+}
+
+/// Every row of one session of `harness`, in the order it was seen.
+pub fn rows_of(conn: &Connection, harness: &str, session: &str) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{ROW} WHERE session_id = ?1 AND harness = ?2 ORDER BY seen_at, id"
+    ))?;
+    let rows = stmt.query_map([session, harness], as_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The row with this id. `None` when it is gone: its session was forgotten, or
+/// the import it came with was taken back.
+pub fn row_by_id(conn: &Connection, id: i64) -> Result<Option<Row>> {
+    let mut stmt = conn.prepare_cached(&format!("{ROW} WHERE id = ?1"))?;
+    Ok(stmt.query_row([id], as_row).optional()?)
+}
+
 /// The newest `limit` observations seen from `folder` or below it, newest
 /// first: where work in that folder stands, whichever session or harness
 /// saw it.

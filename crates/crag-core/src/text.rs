@@ -127,6 +127,19 @@ fn recall_notes(v: &Value) -> String {
     out.trim_end().to_string()
 }
 
+/// When a note was saved, as it stands behind its name. One that was written
+/// afterwards from an old session says so, with the date of that session: its
+/// own date is not when it happened.
+pub fn saved_on(saved: Option<&str>, afterwards: Option<&str>) -> String {
+    match (saved, afterwards) {
+        (Some(saved), Some(from)) => {
+            format!(", written afterwards on {saved} from {}", printable(from))
+        }
+        (Some(saved), None) => format!(", {saved}"),
+        _ => String::new(),
+    }
+}
+
 /// One recall hit: where and when it was written, how it opens, and only
 /// what reads differently now. crag says what it saw, never whether the
 /// note is right:
@@ -139,10 +152,7 @@ fn recall_notes(v: &Value) -> String {
 fn hit_block(hit: &Value) -> String {
     let id = n(hit, "id").unwrap_or_default();
     let project = name(hit, "project").unwrap_or_else(|| "no project".into());
-    let saved = hit["saved"]
-        .as_str()
-        .map(|d| format!(", {d}"))
-        .unwrap_or_default();
+    let saved = saved_on(hit["saved"].as_str(), hit["afterwards"].as_str());
     let replaced = n(hit, "superseded_by_newer")
         .map(|c| format!(" (replaced by #{c})"))
         .unwrap_or_default();
@@ -435,8 +445,9 @@ pub fn whole_note(v: &Value) -> String {
     if let Some(t) = name(v, "type") {
         header.push_str(&format!(", {t}"));
     }
-    if let Some(d) = v["saved"].as_str() {
-        header.push_str(&format!(", saved {d}"));
+    match (v["saved"].as_str(), v["afterwards"].as_str()) {
+        (Some(d), None) => header.push_str(&format!(", saved {d}")),
+        (saved, from) => header.push_str(&saved_on(saved, from)),
     }
     if let Some(d) = v["updated"]
         .as_str()
