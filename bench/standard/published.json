@@ -22,7 +22,7 @@
      "answered": "Gemini 3.1 Pro",
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
-     "run": "self-reported",
+     "run": "self-reported, on 1,536 questions",
      "source": "https://github.com/campfirein/brv-bench"
     },
     {
@@ -42,12 +42,25 @@
      "answered": "gpt-5.4",
      "graded": "gpt-5.4",
      "grader": "gpt-5.4",
-     "also": [
-      ["75.1", "as listed by Backboard, gpt-4o-mini answering"],
-      ["66.0", "in the Mem0 paper"]
-     ],
      "run": "self-reported",
-     "source": "https://www.getzep.com/research/memory-benchmarks/"
+     "source": "https://www.getzep.com/research/memory-benchmarks/",
+     "also": [
+      ["75.1", "as listed by Backboard", "https://github.com/Backboard-io/Backboard-Locomo-Benchmark"],
+      ["66.0", "in the Mem0 paper", "https://arxiv.org/abs/2504.19413"]
+     ]
+    },
+    {
+     "id": "livemem",
+     "name": "livemem",
+     "score": 94.7,
+     "answered": "Gemini Flash and Claude Haiku 4.5",
+     "graded": "not stated",
+     "grader": null,
+     "run": "self-reported",
+     "source": "https://todofor.ai/blog/agent-memory-benchmarks-livemem",
+     "also": [
+      ["95.0", "the same answers, graded by its maker with gpt-4o-mini"]
+     ]
     },
     {
      "id": "synap",
@@ -73,15 +86,15 @@
      "id": "mem0",
      "name": "Mem0",
      "score": 92.5,
-     "answered": "gpt-5",
-     "graded": "gpt-5, its own prompt",
-     "grader": "gpt-5",
+     "answered": "not stated",
+     "graded": "not stated",
+     "grader": null,
      "run": "self-reported",
+     "source": "https://mem0.ai/research",
      "also": [
-      ["88.5", "an outside re-grade of its answers"],
-      ["68.4", "in the Mem0 paper"]
-     ],
-     "source": "https://mem0.ai/research"
+      ["88.5", "1,144 of its answers, graded again by the maker of another memory", "https://dev.to/vbcherepanov/i-graded-my-memory-server-next-to-mem0s-published-answers-its-a-tie-and-here-is-how-mem0-gets-6n6"],
+      ["68.4", "in the Mem0 paper", "https://arxiv.org/abs/2504.19413"]
+     ]
     },
     {
      "id": "hindsight",
@@ -91,8 +104,9 @@
      "graded": "not stated",
      "grader": null,
      "run": "self-reported",
+     "source": "https://hindsight.ai/oss/blog/2026/03/23/agent-memory-benchmark",
      "also": [
-      ["89.6", "in its paper"]
+      ["89.6", "in its paper", "https://arxiv.org/abs/2512.12818"]
      ]
     },
     {
@@ -103,27 +117,27 @@
      "graded": "GPT-4.1",
      "grader": "GPT-4.1",
      "run": "self-reported",
-     "also": [
-      ["22.4", "in an outside rerun"]
-     ]
+     "source": "https://github.com/Backboard-io/Backboard-Locomo-Benchmark"
     },
     {
      "id": "honcho",
      "name": "Honcho",
      "score": 89.9,
-     "answered": "Claude Haiku 4.5, up to 20 searches",
+     "answered": "Claude Haiku 4.5",
      "graded": "gpt-4o-mini",
      "grader": "gpt-4o-mini",
-     "run": "self-reported"
+     "run": "self-reported",
+     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho"
     },
     {
      "id": "letta",
      "name": "Letta",
      "score": 74.0,
      "answered": "gpt-4o-mini",
-     "graded": "the Mem0 paper's judge",
+     "graded": "not stated",
      "grader": null,
-     "run": "self-reported"
+     "run": "self-reported",
+     "source": "https://www.letta.com/blog/benchmarking-ai-agent-memory/"
     },
     {
      "id": "langmem",
@@ -132,7 +146,8 @@
      "answered": "gpt-4o-mini",
      "graded": "the Mem0 paper's judge",
      "grader": null,
-     "run": "the Mem0 paper"
+     "run": "the Mem0 paper",
+     "source": "https://arxiv.org/abs/2504.19413"
     }
    ],
    "not_a_memory": [
@@ -178,6 +193,26 @@
      "source": "https://github.com/ClickHouse/loom/blob/main/docs/benchmarks/results.md"
     },
     {
+     "id": "exabase",
+     "name": "Exabase M-1",
+     "score": 96.4,
+     "answered": "Gemini 3 Flash",
+     "graded": "Gemini 3 Flash",
+     "grader": "Gemini 3 Flash",
+     "run": "self-reported",
+     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-longmemeval-benchmark"
+    },
+    {
+     "id": "graphon",
+     "name": "Graphon",
+     "score": 96.2,
+     "answered": "not stated",
+     "graded": "LongMemEval's prompts, model not stated",
+     "grader": null,
+     "run": "self-reported",
+     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027"
+    },
+    {
      "id": "aimemorybook",
      "name": "AI-Memory-Book",
      "score": 96.0,
@@ -195,10 +230,10 @@
      "graded": "gpt-4o, LongMemEval's prompts",
      "grader": "gpt-4o",
      "run": "self-reported",
+     "source": "https://www.maximem.ai/evals",
      "also": [
       ["95.0", "its published answers, graded by us with LongMemEval's judge"]
-     ],
-     "source": "https://www.maximem.ai/evals"
+     ]
     },
     {
      "id": "agentzero",
@@ -209,6 +244,16 @@
      "grader": null,
      "run": "self-reported",
      "source": "https://arxiv.org/abs/2608.29606"
+    },
+    {
+     "id": "chronos",
+     "name": "Chronos",
+     "score": 95.6,
+     "answered": "Claude Opus 4.6",
+     "graded": "LongMemEval's own judge",
+     "grader": null,
+     "run": "self-reported",
+     "source": "https://arxiv.org/abs/2603.16862"
     },
     {
      "id": "mastra",
@@ -228,22 +273,23 @@
      "graded": "Gemini 2.5 Flash-Lite, its own prompts",
      "grader": "Gemini 2.5 Flash-Lite",
      "run": "self-reported",
+     "source": "https://agentmemorybenchmark.ai/dataset/longmemeval",
      "also": [
-      ["91.4", "in its paper"]
+      ["91.4", "in its paper", "https://arxiv.org/abs/2512.12818"]
      ]
     },
     {
      "id": "mem0",
      "name": "Mem0",
      "score": 94.4,
-     "answered": "gpt-5",
-     "graded": "gpt-5, its own prompt",
-     "grader": "gpt-5",
+     "answered": "not stated",
+     "graded": "not stated",
+     "grader": null,
      "run": "self-reported",
+     "source": "https://mem0.ai/research",
      "also": [
-      ["91.0", "an outside re-grade of its answers"]
-     ],
-     "source": "https://mem0.ai/research"
+      ["91.0", "400 of its answers, graded again by the maker of another memory", "https://dev.to/vbcherepanov/i-graded-my-memory-server-next-to-mem0s-published-answers-its-a-tie-and-here-is-how-mem0-gets-6n6"]
+     ]
     },
     {
      "id": "supermemory",
@@ -259,10 +305,11 @@
      "id": "honcho",
      "name": "Honcho",
      "score": 90.4,
-     "answered": "Claude Haiku 4.5, up to 20 searches",
+     "answered": "Claude Haiku 4.5",
      "graded": "LongMemEval's own judge, gpt-4o",
      "grader": "gpt-4o",
-     "run": "self-reported"
+     "run": "self-reported",
+     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho"
     },
     {
      "id": "zep",
@@ -272,10 +319,10 @@
      "graded": "gpt-5.4",
      "grader": "gpt-5.4",
      "run": "self-reported",
+     "source": "https://www.getzep.com/research/memory-benchmarks/",
      "also": [
-      ["71.2", "in its paper, on gpt-4o"]
-     ],
-     "source": "https://www.getzep.com/research/memory-benchmarks/"
+      ["71.2", "in its paper, on gpt-4o", "https://arxiv.org/abs/2501.13956"]
+     ]
     }
    ],
    "not_a_memory": [
@@ -289,7 +336,8 @@
      "id": "whole",
      "name": "Whole history pasted in",
      "score": 60.2,
-     "what": "All 115,000 tokens handed to gpt-4o."
+     "source": "https://mastra.ai/research/observational-memory",
+     "what": "All 115,000 tokens handed to gpt-4o. Not our run, Mastra lists it"
     }
    ]
   },
@@ -325,6 +373,26 @@
      "grader": "Gemini 3 Flash",
      "run": "self-reported",
      "source": "https://mastra.ai/research/observational-memory-beam"
+    },
+    {
+     "id": "graphon",
+     "name": "Graphon",
+     "score": 83.3,
+     "answered": "not stated",
+     "graded": "Gemini 3 Flash",
+     "grader": "Gemini 3 Flash",
+     "run": "self-reported",
+     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027"
+    },
+    {
+     "id": "exabase",
+     "name": "Exabase M-1",
+     "score": 76.9,
+     "answered": "Gemini 3 Flash",
+     "graded": "Gemini 3 Flash",
+     "grader": "Gemini 3 Flash",
+     "run": "self-reported",
+     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-beam-benchmark"
     },
     {
      "id": "maasv",
@@ -380,6 +448,16 @@
      "id": "cachly",
      "name": "cachly",
      "score": 73.0,
+     "answered": "gpt-4.1-mini",
+     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "run by its maker with OmniMemEval",
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+    },
+    {
+     "id": "lcmx",
+     "name": "LCM-X",
+     "score": 71.8,
      "answered": "gpt-4.1-mini",
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",

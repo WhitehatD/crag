@@ -18,14 +18,15 @@ them all, so its result is not a fair comparison.**
 
 It also ran on a rented server, not on the developer's computer. The numbers behind each
 point are in [`README.md`](./README.md#what-is-wrong-with-the-december-result).
+
 <!-- NOW bench/claude-code -->
 The test is being run again inside the normal Claude Code, with the tokens counted. That
 method is not in this file yet.
 <!-- /NOW bench/claude-code -->
 <!-- THEN bench/claude-code
-In the last sentence above, write "That method is the second half of this file." and delete
-these markers.
--->
+The test is being run again inside the normal Claude Code, with the tokens counted. That
+method is the second half of this file.
+/THEN bench/claude-code -->
 
 ## Rules
 

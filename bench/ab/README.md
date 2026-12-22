@@ -26,6 +26,9 @@ as one.** Three things were wrong.
 There is a fourth. 762 of the 855 notes that crag got had a headline and a subject that were
 written later. No other memory was given those.
 
+The counts in these four points were made on the developer's private sessions. They are in
+no file here, so you cannot check them from this repository.
+
 Two limits stay, however well it is run. It is one developer's work, and that work was done
 with crag.
 
@@ -37,9 +40,13 @@ and Supermemory are not in it yet, because their plugins send the sessions to th
 servers. There is no result yet, and the code is not in this folder yet.
 <!-- /NOW bench/claude-code -->
 <!-- THEN bench/claude-code
-In the last sentence above, write "There is no result yet. How to run it is below, under
-Inside Claude Code." and delete these markers.
--->
+It is being run again inside the normal Claude Code. Each memory is installed as its own
+documentation says and told the right day. The agent can open the project's files and use
+the memory's tools, and every token is counted, the notes the agent wrote included. Mem0
+and Supermemory are not in it yet, because their plugins send the sessions to their own
+servers. There is no result yet. How to run it is below, under
+[Inside Claude Code](#inside-claude-code).
+/THEN bench/claude-code -->
 
 ## How it works
 

@@ -6,7 +6,7 @@ test published, or what a script here measured.
 
 | Folder | What it asks | Where it stands |
 |---|---|---|
-| [`standard`](./standard) | Can an AI answer questions about long chats from what the memory hands it? Three public tests | Runs of December 21, 2026 |
+| [`standard`](./standard) | Can an AI answer questions about long chats from what the memory hands it? Three public tests | Runs of December 1 and 21, 2026 |
 | [`ab`](./ab) | After a break, does the agent know where your work stands? Your own sessions, graded blind | December's result is not a fair comparison. It is being run again |
 | [`replay`](./replay) | Does the note the agent needed come back? Your own prompts | Runs of November 2026 |
 | [`stale`](./stale) | Does the agent notice that a fact has changed? A public test | Run of December 1, 2026 |
@@ -24,8 +24,8 @@ them for `replay`. [`panel`](./panel) is a page that shows which tests are runni
   </picture>
 </p>
 
-[`standard/README.md`](./standard/README.md) has every score we know, the higher ones
-too, and how to run each test. `python bench/chart.py` draws this picture and writes
+On a phone, read the tables in [`standard/README.md`](./standard/README.md) instead. They
+have every score we know, the higher ones too, and how to run each test. `python bench/chart.py` draws this picture and writes
 those tables from two files, [`standard/results.json`](./standard/results.json) and
 [`standard/published.json`](./standard/published.json).
 
@@ -75,13 +75,14 @@ The numbers were noted from the runs. The files behind them hold private notes a
 not in the repository. Nor is the script that read crag's first 20. The one below reads
 the first 3.
 
-To run it, take crag 1.0.8 or older. The script removes later notes from a copy of your
-memory, and a crag with signed notes refuses to remove one.
+It needs a memory file that no crag newer than 1.0.8 has opened, such as an old backup,
+and crag 1.0.8 to read it. The script removes later notes from a copy of your memory. Once
+a newer crag has signed the notes, the file itself refuses that, whichever crag runs.
 
 ```sh
 cd bench/replay
 python dataset.py                                    # your prompts, from Claude Code's own files
-sqlite3 ~/.crag/engine.db ".backup ledger.db"        # a copy, the real one is only read
+sqlite3 old-backup.db ".backup ledger.db"            # a copy, the backup is only read
 crag daemon --db ledger.db --port 8799 &
 python hook_rows.py http://127.0.0.1:8799            # the first 3, beside vector and word search
 ```

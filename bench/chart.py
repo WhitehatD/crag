@@ -25,9 +25,10 @@ ASSETS = os.path.join(HERE, "..", "assets")
 SHOWN = ["zep", "supermemory", "mem0", "hindsight"]  # beside crag, in the order of the first test
 
 # The website's grounds and inks (crag-cloud, the shared system): one ink in strengths, one accent.
+# The crab has the color it has in assets/logo.svg and assets/logo-dark.svg.
 THEMES = {
-    "light": dict(ground="#e5f1f5", ink="#032841", ink2="#2f5270", ink3="#51687a", rule="#b9cfd9", accent="#006a78", mark="#36bfcd"),
-    "dark": dict(ground="#032843", ink="#c4eafa", ink2="#92bfd8", ink3="#7ea4bc", rule="#2e526e", accent="#4bcbd9", mark="#36bfcd"),
+    "light": dict(ground="#e5f1f5", ink="#032841", ink2="#2f5270", ink3="#51687a", rule="#b9cfd9", accent="#006a78", mark="#0891b2"),
+    "dark": dict(ground="#032843", ink="#c4eafa", ink2="#92bfd8", ink3="#7ea4bc", rule="#2e526e", accent="#4bcbd9", mark="#22d3ee"),
 }
 CRAB = """
 ##..##....##..##
@@ -137,8 +138,8 @@ def tables(published):
         c = t["crag"]
         out.append(f"| {t['name']} | **{shown(t, c['score'])}** | {shown(t, c['with_haiku'])} | {c['graded']} |")
     out += ["", "BEAM counts points, not percent.", "", "## Beside the scores others publish", "",
-            f"Every published score above crag's that we found by {published['looked_at']}, and well known memories below it. "
-            "The link is where the score stands.", ""]
+            f"The published scores at or above crag's that we found by {published['looked_at']}, and well known memories below it. "
+            "There may be others. The link is where the score stands.", ""]
     for t in published["tests"]:
         out += [f"### {t['name']}", "", f"{t['about'][0].upper()}{t['about'][1:]}.", "",
                 f"| Memory | {'Correct' if t['unit'] == 'percent' else 'Points'} | Answered by | Graded by | Whose run |", "|---|---:|---|---|---|"]
@@ -148,11 +149,15 @@ def tables(published):
             out.append(f"| {b}{r['name']}{b} | {b}{shown(t, r['score'])}{b} | {r['answered'] or 'not stated'} | {r['graded'] or 'not stated'} | "
                        + (f"[{run}]({r['source']})" if r.get("source") else run) + " |")
         for r in t["not_a_memory"]:
-            out.append(f"| {r['name']}, no memory | {shown(t, r['score'])} | | | {r['what'].rstrip('.')} |")
-        also = [f"{r['name']} {shown(t, float(v))}, {what}" for r in t["rows"] for v, what in r.get("also", [])]
+            what = r["what"].rstrip(".")
+            out.append(f"| {r['name']}, no memory | {shown(t, r['score'])} | | | " + (f"[{what}]({r['source']})" if r.get("source") else what) + " |")
+        also = [f"{r['name']} {shown(t, float(v))}, " + (f"[{what}]({where[0]})" if where else what)
+                for r in t["rows"] for v, what, *where in r.get("also", [])]
         if also:
             out += ["", "The same memories in other hands or other settings. " + ". ".join(also) + "."]
-        out.append("")
+        small = t["crag"]["with_haiku"]
+        more = sum(r["score"] > small for r in t["rows"] if r["id"] != "crag")
+        out += ["", f"With Claude Haiku 5.5 answering, crag has {shown(t, small)}, and {more} of the others in this table have more.", ""]
     return "\n".join(out)
 
 
