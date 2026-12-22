@@ -1,0 +1,29 @@
+[package]
+name = "crag-tlog"
+description = "A transparency log: an append-only Merkle tree, its tiles and proofs, and signed checkpoints."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Keeps a log: the appender, its storage and the making of proofs. Only a
+# server asks for it. Without it the crate checks checkpoints and proofs,
+# which is all a device does.
+log = []
+# Hashes and signs with the AWS-LC FIPS module: the same switch as
+# crag-crypto's.
+fips = ["crag-crypto/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto" }
+thiserror.workspace = true
+
+[dev-dependencies]
+# Itself, with `log`: the tests need both sides, and `log` stays off for
+# whoever does not ask for it.
+crag-tlog = { path = ".", features = ["log"] }
+serde_json.workspace = true

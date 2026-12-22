@@ -11,11 +11,12 @@ are the daemon's only calls.
 
 ## Layout
 
-- One Cargo workspace, four crates, one binary named `crag`.
+- One Cargo workspace, five crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
 - `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules.
 - `crates/crag-aws/`: AWS request signing (SigV4) and the AWS credential chain, over a transport trait.
+- `crates/crag-tlog/`: a transparency log in the C2SP formats. A device checks checkpoints and proofs with it; keeping a log is the `log` feature, for a server's build only.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
