@@ -14,6 +14,6 @@
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
 - [ ] `cargo test --workspace --no-default-features`
-- [ ] A change in behaviour changes a test
+- [ ] A change in behavior changes a test
 - [ ] `CHANGELOG.md` and `README.md` are updated if what a person sees changed
 - [ ] `SECURITY.md` is updated if what crag keeps, signs, seals or sends changed

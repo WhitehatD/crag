@@ -54,7 +54,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs clippy and the tests on Linux, Windows and macOS, and the format on Linux. It runs clippy without default features, and not the fourth command. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and sign a ledger from before the record beside more transcripts than that.
+- CI (`.github/workflows/test.yml`) runs clippy and the tests on Linux, Windows and macOS, and the format on Linux. It runs clippy without default features, and not the fourth command. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`, which saves, exports, checks and imports 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and signs a ledger from before the record beside more transcripts than that.
 
 ## Rules
 

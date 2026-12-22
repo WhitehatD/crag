@@ -14,16 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   word was changed. The notes you already have are signed once after the
   update, while you work.
 - The format of that record is written down in `crates/crag-record`. A short
-  Python program beside it checks an exported memory without using crag.
+  Python program beside it checks an exported memory without using crag. It
+  needs the package `cryptography`.
 - Named memories, called cores. `crag core new` makes one. `crag core use`
   writes `.crag/core` into a repository, and once that file is committed every
   agent in the repository saves there. All other notes go to the core
   `personal`, as before.
+<!-- NOW rc/cloud -->
+- A core can be shared with your other computers and with other people.
+  `crag core share` puts it on a server of your own. `crag core invite` makes
+  one line that lets one person in, and `crag core join` uses that line. Each
+  note is sealed before it leaves, so the server cannot read it. What your
+  sessions saw is never sent.
+<!-- /NOW rc/cloud -->
+<!-- THEN rc/cloud
 - A core can be shared with your other computers and with other people.
   `crag core share` puts it on crag.sh, which needs `crag login`, or on a
   server of your own. `crag core invite` makes one line that lets one person
   in, and `crag core join` uses that line. Each note is sealed before it
   leaves, so the server cannot read it. What your sessions saw is never sent.
+/THEN rc/cloud -->
 - crag brings shared notes up to date when it starts, every five minutes, and
   soon after a save. `crag core sync` does it at once.
 - `crag core remove-member` ends somebody's access and gives the core a new
@@ -31,7 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   came, who went and what was done, and `crag core delete` takes a core off
   its server.
 - `crag serve` is the server for shared cores, to run on a machine of your
-  own. `deploy/serve/Dockerfile` builds an image of it.
+  own. `deploy/serve` has a guide for it, and a Dockerfile.
 - `crag core note` says who saved a note, on which computer, with which agent
   and in which session, as the one who saved it says.
 - When two people answer the same subject without having seen each other's
@@ -50,8 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing is recorded twice. `--dry-run` only counts, `--list` shows the
   imports made, and `--undo` takes one back whole.
 - Old sessions that crag cannot read are named, with the reason.
-- When the daemon is asked for more than it can do, it says
-  `the daemon is busy` at once and no longer lets the agent wait. A hook whose
+- When crag's background program, the daemon, is asked for more than it can
+  do, it says `the daemon is busy` at once and no longer lets the agent wait. A hook whose
   record cannot be written yet is told that it is queued.
 - `/health` says what the daemon is doing. It gives the requests under way and
   waiting, the write that holds the memory file and for how long, and how many
@@ -93,6 +103,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing memory the first time it runs, and answers meanwhile.
 - After each tool call the daemon no longer looks through every note for
   something left to index. It looks only when something was said or saved.
+- `install.sh` makes the settings file of your shell when you have none, so a
+  new terminal finds `crag`. Before, it said that it had added crag to your
+  path when it had changed nothing.
 
 ### Security
 

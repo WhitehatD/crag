@@ -49,7 +49,7 @@ cargo test --workspace --no-default-features
 The last one builds crag without the search model. Search then goes by words only.
 
 <!-- /NOW feat/optimise -->
-The tests say what crag does. A change in behaviour changes a test.
+The tests say what crag does. A change in behavior changes a test.
 
 On a pull request GitHub runs these, each only when something it checks has changed.
 
@@ -103,6 +103,8 @@ agent, write it again.
 cargo run -p crag -- agents --json > agents.json
 ```
 
+The table of agents in `README.md` has the same rows, so change it with them.
+
 <!-- THEN test/install-eleven
 Then run `tests/install`, which installs crag for each agent on a clean Linux machine and
 uses it as that agent does. [Its README](./tests/install/README.md) says how.
@@ -131,10 +133,15 @@ uses it as that agent does. [Its README](./tests/install/README.md) says how.
 
 ## Releases, for maintainers
 
+The installers always fetch the latest release, and the pages on `master` describe that
+one. So text about something new goes to `master` together with the release that has it,
+and never before.
+
 1. Set the new version in `Cargo.toml` under `[workspace.package]` and in
    `npm/package.json`. Build once, so that `Cargo.lock` has it too, and write
    `agents.json` again, because it holds the version and a test compares them.
-2. In `CHANGELOG.md`, turn `## [Unreleased]` into `## [X.Y.Z]` with the day after it.
+2. In `CHANGELOG.md`, turn `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`, with the
+   date of the release.
    That section becomes the text of the release.
 3. Commit, and push a tag `vX.Y.Z`.
 

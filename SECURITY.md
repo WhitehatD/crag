@@ -12,8 +12,8 @@ Tell us three things.
    call, and the `crag` command it was used with.
 3. What `crag --version` prints, and your operating system.
 
-You get an answer within 72 hours and a first judgment within a week. When the
-fix and the public notice come out is agreed with you.
+We aim to answer within 72 hours, and to tell you what we found within a week. When
+the fix and the public notice come out is agreed with you.
 
 ## Supported versions
 
@@ -102,7 +102,12 @@ never sent anywhere.
 word was changed. You can also check a memory without crag. `crag core export`
 writes it to a file, and
 [`verify_core.py`](./crates/crag-record/tests/verify_core.py) is a short program
-that shares no code with crag.
+that shares no code with crag. It needs Python 3.11 or newer and one package.
+
+```sh
+pip install cryptography
+python verify_core.py memory.crag
+```
 
 A good check shows that nobody changed the words. It does not show
 
@@ -119,9 +124,17 @@ brought in.
 ## What is encrypted when you share
 
 Nothing is shared until you run `crag core share`. That puts one named memory,
-called a core, on a server, for your other computers or for other people. The
-server is crag.sh, or `crag serve` on a machine of your own. Both run the same
+called a core, on a server, for your other computers or for other people.
+
+<!-- NOW rc/cloud -->
+The server is `crag serve` on a machine of your own, and
+[its guide](./deploy/serve/README.md) says how to set it up. Sharing through crag.sh
+is not open yet.
+<!-- /NOW rc/cloud -->
+<!-- THEN rc/cloud
+The server is crag.sh, or `crag serve` on a machine of your own. Both run the same
 program.
+/THEN rc/cloud -->
 
 Only the notes of that core go there. What your sessions saw stays on your
 computer. Each note is sealed with AES-256-GCM before it leaves. The key is made on
@@ -130,19 +143,24 @@ the computer that shared the core, and the server never gets it.
 The server cannot read
 
 - the words of a note, its subject, its project or its files
-- how notes relate to each other
+- which notes a note is linked to, and what it says about them
 - when a note was written
 
 The server can read
 
-- the name of the core, and the name you gave each person in it
+- the name of the core, when it was made, and the name you gave each person in it
 - each person's public key, and the account the core belongs to
 - about how many notes there are, how long each is, when it arrived and who sent it
+- how many earlier entries each note is linked to
+- that two of the cores it keeps are written by the same computer
 - which notes had their words deleted, and who asked for that
 - who asks for new notes, and when
 
-It cannot change a note or add one of its own, because every computer checks the
-signatures. It could keep a note back.
+[Section 5.3 of the format](./crates/crag-record/README.md#53-what-the-server-still-learns)
+has the same list in the words of the format.
+
+The server cannot change a note or add one of its own, because every computer checks
+the signatures. It could keep a note back.
 
 **An invite is a secret.** It is one line that lets one person in, once, within
 seven days. Whoever uses it first is in. Send it where only that person reads it.
@@ -169,9 +187,9 @@ crag-mls, crag-keys and crag-audit, and from the code that uses them.
 ## What leaves your computer
 
 <!-- NOW feat/optimise -->
-- **The search model comes in.** The first start downloads it from Hugging Face
-  (`BAAI/bge-small-en-v1.5`) to `~/.crag/models`. Without it crag searches by
-  words only.
+- **The search model comes in.** The first start downloads it from Hugging Face to
+  `~/.crag/models`. It is `Xenova/bge-small-en-v1.5`, another account's copy of
+  BAAI's model. Without it crag searches by words only.
 <!-- /NOW feat/optimise -->
 <!-- NOW feat/privacy -->
 - **Usage counts go out every hour, unless you turn them off.** They go to
@@ -179,14 +197,15 @@ crag-mls, crag-keys and crag-audit, and from the code that uses them.
   how many prompts, sessions and notes there were, which agents you use, and
   roughly how many notes and projects you have. They never hold a prompt, a note,
   code, or the name of a file or a project. `crag telemetry show` prints the
-  report. `crag telemetry off` ends them, and `crag init --telemetry off` never
-  starts them. They also stay off when `DO_NOT_TRACK` is set while you first run
-  `crag init`, and on build machines.
+  report. `crag telemetry off` ends them for good, and `crag init --telemetry off`
+  never starts them. None go out while `DO_NOT_TRACK` is set, or on build machines.
+  That is not kept as your answer, so a later `crag init` without `DO_NOT_TRACK`
+  turns them on.
 - **After `crag login`, a message goes to your account every hour.** It holds the
   name of the computer, its system, the version of crag, the agents crag is
   connected to, how many notes you have as a range, and the number of projects.
   The usage counts of each day go to your account as well, also after
-  `crag telemetry off`. `crag logout` ends both.
+  `crag telemetry off` and while `DO_NOT_TRACK` is set. `crag logout` ends both.
 <!-- /NOW feat/privacy -->
 <!-- THEN feat/privacy
 - **Usage counts go out once a day at most, and only after your yes.**
@@ -247,10 +266,11 @@ attestation. They prove that `.github/workflows/release.yml` of this repository
 built it.
 
 ```sh
-gh attestation verify <file> --repo WhitehatD/crag
+gh attestation verify <file> --repo WhitehatD/crag \
+  --signer-workflow WhitehatD/crag/.github/workflows/release.yml
 
 cosign verify-blob --bundle <file>.sigstore.json \
-  --certificate-identity-regexp 'https://github.com/WhitehatD/crag/' \
+  --certificate-identity-regexp '^https://github.com/WhitehatD/crag/.github/workflows/release.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   <file>
 ```
