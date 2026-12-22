@@ -20,6 +20,8 @@ mod enter;
 mod files;
 /// Saving a note, and the notes that do not count.
 mod save;
+/// Letting machines in and ending their seats, and what a server has.
+mod share;
 
 // --- A ledger, and what is done in it
 

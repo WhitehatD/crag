@@ -1,0 +1,397 @@
+//! What a copy of a core and its server say to each other, in one place for
+//! both ends. Entries go as bytes, sealed ([`crag_record::seal`]), and everything
+//! else as JSON, in which bytes are lower-case hex.
+//!
+//! Tokens are made by whoever will use them and only their SHA-256 is sent, once.
+//! A call whose reply was lost can therefore be made again and means the same.
+
+use anyhow::{bail, ensure, Context, Result};
+use crag_crypto::Message;
+use crag_record::seal::Envelope;
+use crag_record::ENVELOPE_MAX;
+use serde::{Deserialize, Serialize};
+
+/// The most entries in one reply to a pull, or in one push.
+pub const ENTRIES_MAX: usize = 1000;
+/// A body of entries ends with the first one that takes it over this.
+pub const ENTRIES_BYTES: usize = 4 << 20;
+/// The most bytes in a push.
+pub const PUSH_MAX: usize = ENTRIES_BYTES + ENVELOPE_MAX;
+/// What a body of entries is, and not JSON.
+pub const ENTRIES_TYPE: &str = "application/octet-stream";
+/// The most bytes in a body of JSON.
+pub const JSON_MAX: usize = 1 << 20;
+/// The most ids in one request or reply.
+pub const IDS_MAX: usize = 1000;
+
+/// What stands for a token everywhere but with the one who made it.
+pub fn token_hash(token: &str) -> [u8; 32] {
+    crag_crypto::sha256(Message::external(token.as_bytes()))
+}
+
+/// The address of a server in the one spelling a proof is made for: no slash at
+/// the end, and the scheme and the host in lower case.
+pub fn address(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let path = url[host..].find('/').map_or(url.len(), |at| host + at);
+    let (start, path) = url.split_at(path);
+    start.to_ascii_lowercase() + path
+}
+
+/// Bytes as lower-case hex.
+pub mod as_hex {
+    use crag_crypto::encoding::{hex, unhex};
+    use serde::de::{Deserialize, Deserializer, Error};
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(bytes: impl AsRef<[u8]>, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&hex(bytes.as_ref()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: TryFrom<Vec<u8>>>(
+        from: D,
+    ) -> Result<T, D::Error> {
+        let text = std::borrow::Cow::<str>::deserialize(from)?;
+        let bytes = unhex(&text).map_err(D::Error::custom)?;
+        let size = bytes.len();
+        T::try_from(bytes)
+            .map_err(|_| D::Error::custom(format!("{size} bytes are not what it holds")))
+    }
+}
+
+/// `POST /v2/cores`: puts a core on the server.
+#[derive(Serialize, Deserialize)]
+pub struct Share {
+    pub name: String,
+    /// The server's address as its client knows it, which is in the proof.
+    pub address: String,
+    /// The header of the core's first entry.
+    #[serde(with = "as_hex")]
+    pub header: Vec<u8>,
+    pub label: String,
+    #[serde(with = "as_hex")]
+    pub token_hash: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub proof: [u8; 64],
+}
+
+/// An epoch key wrapped for one member.
+#[derive(Serialize, Deserialize)]
+pub struct Wrapped {
+    pub epoch: u32,
+    #[serde(with = "as_hex")]
+    pub key: Vec<u8>,
+}
+
+/// `POST /v2/members`: opens an invite.
+#[derive(Serialize, Deserialize)]
+pub struct Invite {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+    pub label: String,
+    #[serde(with = "as_hex")]
+    pub token_hash: [u8; 32],
+    /// Every key of the core so far.
+    pub envelopes: Vec<Wrapped>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Invited {
+    pub expires_at: String,
+}
+
+/// `POST /v2/join`: exchanges the token of an invite for one of the member's own.
+#[derive(Serialize, Deserialize)]
+pub struct Join {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub token_hash: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub key: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub proof: [u8; 64],
+}
+
+/// `POST /v2/writers`: registers a key the member seals with.
+#[derive(Serialize, Deserialize)]
+pub struct Register {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub key: [u8; 32],
+    #[serde(with = "as_hex")]
+    pub proof: [u8; 64],
+}
+
+/// The core's next key for the member with this label.
+#[derive(Serialize, Deserialize)]
+pub struct ForMember {
+    pub label: String,
+    #[serde(with = "as_hex")]
+    pub key: Vec<u8>,
+}
+
+/// `POST /v2/rotate`: the core's next key. Whoever is not in `envelopes` is out.
+#[derive(Serialize, Deserialize)]
+pub struct Rotate {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+    pub epoch: u32,
+    pub envelopes: Vec<ForMember>,
+}
+
+/// What `GET /v2/keys` gives a member.
+#[derive(Serialize, Deserialize)]
+pub struct Keys {
+    pub label: String,
+    /// The number of the key entries are sealed with now.
+    pub epoch: u32,
+    pub envelopes: Vec<Wrapped>,
+}
+
+/// What came of it: the labels of everyone who is out.
+#[derive(Serialize, Deserialize)]
+pub struct Rotated {
+    pub epoch: u32,
+    pub removed: Vec<String>,
+}
+
+/// What came of `POST /v2/push`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Pushed {
+    /// How many entries were not there yet.
+    pub added: usize,
+    /// The position of the core's last entry.
+    pub last: i64,
+    /// The ids of those that were kept without their words, because the server
+    /// had been asked to drop them.
+    pub forgotten: Vec<String>,
+}
+
+/// `POST /v2/forget`: drops the words of these entries.
+#[derive(Serialize, Deserialize)]
+pub struct Forget {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+    pub ids: Vec<String>,
+}
+
+/// How many of them had any.
+#[derive(Serialize, Deserialize)]
+pub struct Dropped {
+    pub dropped: usize,
+}
+
+/// What `GET /v2/forgotten` gives: entries whose words were dropped.
+#[derive(Serialize, Deserialize)]
+pub struct Forgotten {
+    pub ids: Vec<String>,
+}
+
+/// `POST /v2/cores/delete`.
+#[derive(Serialize, Deserialize)]
+pub struct Delete {
+    #[serde(with = "as_hex")]
+    pub core: [u8; 32],
+}
+
+/// What `GET /v2/events` gives: the core's audit log, the oldest line first.
+#[derive(Serialize, Deserialize)]
+pub struct Events {
+    pub events: Vec<Event>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: i64,
+    pub at: String,
+    pub actor: String,
+    pub action: String,
+    pub detail: Option<String>,
+}
+
+/// What `GET /v2/pull` gives:
+///
+/// ```text
+/// last (8) ‖ more (1) ‖ count (2) ‖ count × sealer's public key (32)
+/// ‖ for each entry: sealer's index (2) ‖ envelope
+/// ```
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    /// The server's position after these entries.
+    pub last: i64,
+    /// Whether it has more after that.
+    pub more: bool,
+    /// Each with the public key of who sealed it.
+    pub entries: Vec<([u8; 32], Envelope)>,
+}
+
+/// The most bytes in a page.
+pub const PAGE_MAX: usize = 8 + 1 + 2 + ENTRIES_MAX * (32 + 2) + ENTRIES_BYTES + ENVELOPE_MAX;
+
+impl Page {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut sealers: Vec<[u8; 32]> = Vec::new();
+        let mut body = Vec::new();
+        for (sealer, envelope) in &self.entries {
+            let at = sealers.iter().position(|key| key == sealer);
+            let at = at.unwrap_or_else(|| {
+                sealers.push(*sealer);
+                sealers.len() - 1
+            });
+            body.extend(u16::try_from(at).expect("a page is short").to_be_bytes());
+            body.extend(envelope.to_bytes());
+        }
+        let mut out = Vec::with_capacity(11 + sealers.len() * 32 + body.len());
+        out.extend(self.last.to_be_bytes());
+        out.push(u8::from(self.more));
+        let count = u16::try_from(sealers.len()).expect("a page is short");
+        out.extend(count.to_be_bytes());
+        out.extend(sealers.as_flattened());
+        out.append(&mut body);
+        out
+    }
+
+    pub fn read(bytes: &[u8]) -> Result<Page> {
+        let short = "the page is cut short";
+        let (last, rest) = bytes.split_first_chunk().context(short)?;
+        let (&[more], rest) = rest.split_first_chunk().context(short)?;
+        let (count, rest) = rest.split_first_chunk().context(short)?;
+        let count = usize::from(u16::from_be_bytes(*count));
+        let (sealers, mut rest) = rest.split_at_checked(count * 32).context(short)?;
+        let (sealers, _) = sealers.as_chunks::<32>();
+        let mut page = Page {
+            last: i64::from_be_bytes(*last),
+            more: match more {
+                0 => false,
+                1 => true,
+                _ => bail!("the page is malformed"),
+            },
+            entries: Vec::new(),
+        };
+        while !rest.is_empty() {
+            let (at, envelope) = rest.split_first_chunk().context(short)?;
+            let sealer = sealers.get(usize::from(u16::from_be_bytes(*at)));
+            let sealer = *sealer.context("the page names a sealer it does not have")?;
+            let (envelope, after) = Envelope::read(envelope)?;
+            page.entries.push((sealer, envelope));
+            rest = after;
+        }
+        Ok(page)
+    }
+}
+
+/// The envelopes in a push, one after another.
+pub fn read_envelopes(mut bytes: &[u8]) -> Result<Vec<Envelope>> {
+    let mut found = Vec::new();
+    while !bytes.is_empty() {
+        ensure!(
+            found.len() < ENTRIES_MAX,
+            "at most {ENTRIES_MAX} entries a push"
+        );
+        let (envelope, rest) = Envelope::read(bytes)?;
+        found.push(envelope);
+        bytes = rest;
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crag_record::seal::Form;
+    use crag_record::Id;
+
+    fn envelope(of: u8, payload: usize) -> Envelope {
+        Envelope {
+            form: Form::Whole,
+            epoch: 3,
+            id: Id([of; 32]),
+            signature: [of; 64],
+            sealer_signature: [7; 64],
+            header: vec![of; 177],
+            payload_len: payload as u32,
+            payload: vec![of; payload],
+        }
+    }
+
+    #[test]
+    fn a_page_comes_back_as_it_was_and_names_each_sealer_once() {
+        let mut dropped = envelope(3, 50);
+        dropped.drop_payload();
+        let page = Page {
+            last: 41,
+            more: true,
+            entries: vec![
+                ([1; 32], envelope(1, 100)),
+                ([2; 32], envelope(2, 0)),
+                ([1; 32], dropped),
+            ],
+        };
+        let bytes = page.to_bytes();
+        let sealed: usize = page.entries.iter().map(|(_, e)| e.to_bytes().len()).sum();
+        assert_eq!(bytes.len(), 11 + 2 * 32 + 3 * 2 + sealed);
+        assert_eq!(Page::read(&bytes).unwrap(), page);
+        let empty = Page::default().to_bytes();
+        assert_eq!(
+            (empty.len(), Page::read(&empty).unwrap()),
+            (11, Page::default())
+        );
+
+        // Cut anywhere but between two entries it is no page.
+        let whole: Vec<usize> = (0..bytes.len())
+            .filter(|&at| Page::read(&bytes[..at]).is_ok())
+            .collect();
+        let first = 11 + 64;
+        let second = first + 2 + page.entries[0].1.to_bytes().len();
+        let third = second + 2 + page.entries[1].1.to_bytes().len();
+        assert_eq!(whole, [first, second, third]);
+        let mut other = bytes.clone();
+        other[8] = 2;
+        assert!(Page::read(&other).is_err());
+        other[8] = 1;
+        other[first + 1] = 2;
+        assert!(Page::read(&other).is_err(), "there is no third sealer");
+    }
+
+    #[test]
+    fn a_push_holds_so_many_entries_and_no_more() {
+        let one = envelope(1, 0).to_bytes();
+        let read = |n: usize| read_envelopes(&one.repeat(n)).map(|found| found.len());
+        assert_eq!(read(0).unwrap(), 0);
+        assert_eq!(read(ENTRIES_MAX).unwrap(), ENTRIES_MAX);
+        assert!(read(ENTRIES_MAX + 1).is_err());
+        assert!(read_envelopes(&one[1..]).is_err());
+    }
+
+    #[test]
+    fn an_address_has_one_spelling() {
+        for (url, is) in [
+            ("https://Cores.Example/", "https://cores.example"),
+            (" HTTP://127.0.0.1:8790 ", "http://127.0.0.1:8790"),
+            ("https://a.example/Crag/x/", "https://a.example/Crag/x"),
+            ("a.example/Crag", "a.example/Crag"),
+        ] {
+            assert_eq!(address(url), is);
+            assert_eq!(address(is), is);
+        }
+    }
+
+    #[test]
+    fn bytes_are_hex_of_the_length_they_have() {
+        let register = Register {
+            core: [0xab; 32],
+            key: [1; 32],
+            proof: [2; 64],
+        };
+        let text = serde_json::to_string(&register).unwrap();
+        assert!(text.starts_with(&format!("{{\"core\":\"{}\"", "ab".repeat(32))));
+        let back: Register = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.core, back.proof), (register.core, register.proof));
+        for bad in [text.replace("abab", "ab"), text.replace("abab", "ABab")] {
+            assert!(serde_json::from_str::<Register>(&bad).is_err(), "{bad}");
+        }
+    }
+}

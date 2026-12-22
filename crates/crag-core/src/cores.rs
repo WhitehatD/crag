@@ -58,6 +58,17 @@ pub fn normalise(raw: &str) -> Result<String> {
     Ok(name)
 }
 
+/// What a member of a core is called: 1 to 64 characters on one line. It stays in
+/// the record for good.
+pub fn label(raw: &str) -> Result<String> {
+    let label = raw.trim();
+    let count = label.chars().count();
+    if !(1..=64).contains(&count) || label.chars().any(char::is_control) {
+        bail!("a member is called by 1 to 64 characters on one line, not {raw:?}");
+    }
+    Ok(label.into())
+}
+
 /// The core a repository names, as its `.crag/core` says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
@@ -342,14 +353,44 @@ pub fn id_of(conn: &Connection, name: &str) -> Result<Option<Id>> {
     Ok(id.flatten().map(Id))
 }
 
-/// Record which core the repository names that note `id` was saved in, for a
-/// note that stays in `personal` because it could not go there.
+/// Record which core the repository names that note `id` was saved in, and what
+/// it is called there, for a note that stays in `personal` because it could not
+/// go there.
 pub fn want(conn: &Connection, id: i64, named: &Named) -> Result<()> {
     conn.execute(
-        "UPDATE note_origin SET wanted = ?2, wanted_id = ?3 WHERE note_id = ?1",
-        params![id, named.name, named.id.map(|id| id.0)],
+        "UPDATE note_origin SET wanted = ?2, wanted_id = ?3, wanted_project = ?4
+          WHERE note_id = ?1",
+        params![
+            id,
+            named.name,
+            named.id.map(|id| id.0),
+            named.project.as_deref().filter(|name| !name.is_empty()),
+        ],
     )?;
     Ok(())
+}
+
+/// The notes of `personal` that have their words, for a query about the cores they
+/// are wanted in.
+const WANTED: &str = "SELECT o.note_id FROM note_origin o JOIN insights i ON i.id = o.note_id
+      WHERE o.core = 1 AND i.status IS NOT 'deleted'";
+
+/// The notes of `personal` that belong in the core with this id, because their
+/// repository names it.
+pub(crate) fn wanted(conn: &Connection, id: &Id) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(&format!("{WANTED} AND o.wanted_id = ?1 ORDER BY 1"))?;
+    let notes = stmt.query_map([id.0], |r| r.get(0))?;
+    Ok(notes.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The notes whose repository names a core only as `name`, or with an id nobody
+/// can read. Two cores can have one name, so a person has to say which it is.
+pub fn wanted_by_name(conn: &Connection, name: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(&format!(
+        "{WANTED} AND o.wanted = ?1 AND (o.wanted_id IS NULL OR o.wanted_id = ?2) ORDER BY 1"
+    ))?;
+    let notes = stmt.query_map(params![name, Id::NONE.0], |r| r.get(0))?;
+    Ok(notes.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The core note `id` belongs to.
@@ -451,6 +492,15 @@ mod tests {
     }
 
     #[test]
+    fn a_member_is_called_by_one_short_line() {
+        assert_eq!(label(" Ana's laptop ").unwrap(), "Ana's laptop");
+        assert_eq!(label(&"é".repeat(64)).unwrap().chars().count(), 64);
+        for bad in ["", "  ", "a\nb", "a\u{1b}[2J", &"x".repeat(65)] {
+            assert!(label(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_note_is_personal_and_keeps_the_name_of_the_core_it_is_wanted_in() {
         let conn = ledger();
         let note = |story: &str| {
@@ -468,6 +518,9 @@ mod tests {
         let (here, there) = (note("one"), note("two"));
         let named = named("acme/backend\nid ", &ID.to_string());
         want(&conn, there, &named).unwrap();
+        assert_eq!(super::wanted(&conn, &ID).unwrap(), [there]);
+        let by_name = || wanted_by_name(&conn, "acme/backend").unwrap();
+        assert_eq!(by_name(), [] as [i64; 0]);
         let wanted = |id: i64| -> (Option<String>, Option<[u8; 32]>) {
             conn.query_row(
                 "SELECT wanted, wanted_id FROM note_origin WHERE note_id = ?1",
@@ -482,6 +535,14 @@ mod tests {
             assert_eq!(of(&conn, id).unwrap().as_deref(), Some(PERSONAL));
         }
         assert_eq!(of(&conn, 99).unwrap(), None);
+
+        // Without an id, or with one nobody can read, a name is all there is.
+        want(&conn, here, &self::named("acme/backend", "\nproject ")).unwrap();
+        want(&conn, there, &self::named("acme/backend\nid ", "x")).unwrap();
+        assert_eq!(by_name(), [here, there]);
+        let project = "SELECT COUNT(wanted_project) FROM note_origin";
+        let named: i64 = conn.query_row(project, [], |r| r.get(0)).unwrap();
+        assert_eq!(named, 0, "a project without a name is none");
     }
 
     #[test]

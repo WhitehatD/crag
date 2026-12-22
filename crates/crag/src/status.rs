@@ -72,6 +72,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
     if version >= latest {
         out.push_str(&key_line(&conn, install));
         out.push_str(&record_lines(&conn, install));
+        out.push_str(&shared_lines(&conn));
     }
 
     let notes = n("SELECT COUNT(*) FROM insights
@@ -216,8 +217,37 @@ fn record_lines(conn: &rusqlite::Connection, install: &Install) -> String {
         let what = crate::core_cmd::twice_text(&twice);
         lines.push(format!("{core}: {what}"));
     }
+    under("record", &lines)
+}
+
+/// Each core that is shared, with its server and when it last synced. Nothing
+/// when there is none.
+fn shared_lines(conn: &rusqlite::Connection) -> String {
+    let line = |r: crate::sync::Remote| {
+        let how = match r.synced_at.as_deref() {
+            _ if !r.is_ready() && r.is_owner => {
+                "it was not shared to the end: run `crag core share` again".into()
+            }
+            _ if !r.is_ready() => {
+                "it was not joined to the end: run `crag core join` with the same invite again"
+                    .into()
+            }
+            Some(at) => format!("last synced {}", crag_core::clock::local_minute(at)),
+            None => "never synced to the end".into(),
+        };
+        format!("{} through {} as {}, {how}", r.name, r.url, r.label)
+    };
+    let lines = match crate::sync::remotes(conn) {
+        Ok(remotes) => remotes.into_iter().map(line).collect(),
+        Err(why) => vec![format!("cannot be read: {why:#}")],
+    };
+    under("shared", &lines)
+}
+
+/// These lines, the first behind its name and the others under it.
+fn under(name: &str, lines: &[String]) -> String {
     let start = |(at, line)| {
-        let name = if at == 0 { "record" } else { "" };
+        let name = if at == 0 { name } else { "" };
         format!("{name:<10}{line}\n")
     };
     lines.iter().enumerate().map(start).collect()
@@ -353,6 +383,35 @@ mod tests {
         assert!(
             last.starts_with("          personal: entries from number 41 on were signed with"),
             "{last}"
+        );
+    }
+
+    #[test]
+    fn a_shared_core_is_shown_with_its_server_and_when_it_synced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        assert_eq!(shared_lines(&conn), "");
+        conn.execute_batch(
+            "INSERT INTO cores (n, id, name, created_at) VALUES
+                 (2, zeroblob(32), 'acme/a', 't'), (3, randomblob(32), 'acme/b', 't'),
+                 (4, randomblob(32), 'acme/c', 't');
+             INSERT INTO core_remotes (core, url, token, label, member, owner, key, synced_at)
+             VALUES (2, 'https://x', 't', 'laptop', lower(hex(zeroblob(32))), 0, zeroblob(32),
+                     '2026-12-22T14:02:00.000000+00:00'),
+                    (3, 'https://x', 't', 'laptop', lower(hex(zeroblob(32))), 1, NULL, NULL),
+                    (4, 'https://y', 't', 'ben', lower(hex(zeroblob(32))), 0, NULL, NULL);",
+        )
+        .unwrap();
+        let at = crag_core::clock::local_minute("2026-12-22T14:02:00.000000+00:00");
+        assert_eq!(
+            shared_lines(&conn),
+            format!(
+                "shared    acme/a through https://x as laptop, last synced {at}\n\
+                 \x20         acme/b through https://x as laptop, it was not shared to the end: \
+                 run `crag core share` again\n\
+                 \x20         acme/c through https://y as ben, it was not joined to the end: run \
+                 `crag core join` with the same invite again\n"
+            )
         );
     }
 

@@ -70,8 +70,11 @@ pub struct Engine {
     /// Wakes this ledger's signing ([`sign_notes`]): a note was saved, and may
     /// wait for its session.
     to_sign: tokio::sync::Notify,
-    /// The ledger was closed ([`Registry::close`]): its maintenance and its
-    /// signing stop.
+    /// Wakes the sync of this ledger's shared cores ([`sync_cores`]): something
+    /// was written that may belong in one.
+    to_sync: tokio::sync::Notify,
+    /// The ledger was closed ([`Registry::close`]): its maintenance, its signing
+    /// and its sync stop.
     closed: std::sync::atomic::AtomicBool,
     /// Read-only connections kept open for reuse ([`Engine::reader`]).
     readers: Mutex<Vec<Store>>,
@@ -238,14 +241,15 @@ impl Registry {
                 tokio::spawn(maintain(app.clone()));
                 // Its old notes have no transcripts here to wait for.
                 tokio::spawn(sign_notes(app.clone(), std::future::ready(())));
+                tokio::spawn(sync_cores(app.clone()));
                 Ok::<App, String>(app)
             })
             .await?;
         Ok(opened.clone())
     }
 
-    /// Stop serving ledger `name`: its maintenance and its signing stop, and its
-    /// file is released once the calls in flight finish.
+    /// Stop serving ledger `name`: its maintenance, its signing and its sync stop,
+    /// and its file is released once the calls in flight finish.
     async fn close(&self, name: &str) -> bool {
         let cell = self
             .open
@@ -257,6 +261,7 @@ impl Registry {
                 app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
                 app.work.notify_one();
                 app.to_sign.notify_one();
+                app.to_sync.notify_one();
                 true
             }
             None => false,
@@ -392,6 +397,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>, install: Install) -> Result<App> 
         semantic: OnceLock::new(),
         work: tokio::sync::Notify::new(),
         to_sign: tokio::sync::Notify::new(),
+        to_sync: tokio::sync::Notify::new(),
         closed: std::sync::atomic::AtomicBool::new(false),
         readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
@@ -578,6 +584,7 @@ pub fn serve(
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         tokio::spawn(maintain(engine.clone()));
+        tokio::spawn(sync_cores(engine.clone()));
         // Old notes are given the sessions the transcripts show before they are
         // signed. Nothing can be added to a note that is.
         tokio::spawn(sign_notes(engine, async {
@@ -838,6 +845,9 @@ async fn sign_batches(app: &App, scope: Scope<'static>) -> Result<bool> {
         })
         .await?;
         signed += entered.signed;
+        if entered.signed > 0 {
+            app.to_sync.notify_one();
+        }
         let is_stuck = entered.signed == 0 && entered.left >= left;
         let closed = app.closed.load(std::sync::atomic::Ordering::SeqCst);
         if entered.left == 0 || is_stuck || closed {
@@ -855,6 +865,77 @@ async fn sign_batches(app: &App, scope: Scope<'static>) -> Result<bool> {
         left = entered.left;
         // At most half of the time, like the other work nobody waits for.
         tokio::time::sleep(started.elapsed()).await;
+    }
+}
+
+/// How often shared cores sync when nothing is written to them here.
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// Writes come in bursts, and one sync after the burst carries them all.
+const SYNC_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Keeps a ledger's shared cores in step with their servers for as long as it is
+/// served: when it starts, every [`SYNC_EVERY`], and soon after something was
+/// written that a server does not have yet.
+///
+/// The network is reached on a connection of its own, outside the daemon's
+/// writer, so a slow or absent server never holds up a save or a recall. A
+/// ledger that shares no core reads one row.
+async fn sync_cores(app: App) {
+    // What was said last of each core that does not sync. A machine that is
+    // offline, or was removed, says it once.
+    let mut said: std::collections::HashMap<String, String> = Default::default();
+    let mut woken = false;
+    loop {
+        if woken {
+            tokio::time::sleep(SYNC_AFTER).await;
+        }
+        if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let done = on_ledger(&app, move |app| {
+            let reader = app.reader()?;
+            let remotes = crate::sync::remotes(reader.conn())?;
+            if remotes.is_empty() || (woken && !crate::sync::has_news(reader.conn())?) {
+                return Ok(Vec::new());
+            }
+            let conn = rusqlite::Connection::open(&app.db)?;
+            conn.busy_timeout(std::time::Duration::from_secs(30))?;
+            crate::sync::sync_all(&conn, &app.install)
+        });
+        match done.await {
+            Ok(done) => {
+                for (core, done) in done {
+                    say_synced(&app, core, done, &mut said);
+                }
+            }
+            Err(e) => eprintln!("crag: syncing the cores of {}: {e:#}", app.db.display()),
+        }
+        woken = tokio::time::timeout(SYNC_EVERY, app.to_sync.notified())
+            .await
+            .is_ok();
+    }
+}
+
+/// Says in the log what a person should know of a sync, and has what came
+/// embedded.
+fn say_synced(
+    app: &App,
+    core: String,
+    done: Result<crate::sync::Synced>,
+    said: &mut std::collections::HashMap<String, String>,
+) {
+    let now = match &done {
+        Ok(done) => crate::core_cmd::trouble(done),
+        Err(e) => format!("  {e:#}\n"),
+    };
+    if now.is_empty() {
+        said.remove(&core);
+    } else if said.get(&core) != Some(&now) {
+        eprint!("crag: syncing {core}:\n{now}");
+        said.insert(core, now);
+    }
+    if done.is_ok_and(|done| done.notes > 0) {
+        app.work.notify_one();
     }
 }
 
@@ -1190,6 +1271,7 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
     if let Err(e) = declared {
         return fail(e);
     }
+    app.to_sync.notify_one();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "source_id": id, "created": false, "refs": refs })),
@@ -1458,6 +1540,7 @@ async fn save(
                 eprintln!("crag: note {id} is not signed yet: {why}");
             }
             app.to_sign.notify_one();
+            app.to_sync.notify_one();
             told = serde_json::json!({
                 "subject": subject,
                 "wanted": saved.wanted.map(|(core, why)| {
@@ -2709,6 +2792,7 @@ async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoRes
         Err(e) => eprintln!("crag: signing note {} failed: {e:#}", body.note),
     }
     say_started_again(&conn);
+    app.to_sync.notify_one();
     match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
         Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -4319,6 +4403,76 @@ refs: builds on #{mine}") }),
         drop(conn);
         let closed = post_to(&app, "alice", "/close", serde_json::json!({})).await;
         assert_eq!(closed["closed"], true, "{closed}");
+    }
+
+    /// What an agent saves for a shared core goes to the others soon after it is
+    /// signed, and not before the hook that knows its session had its time.
+    #[tokio::test]
+    async fn what_is_saved_for_a_shared_core_is_sent_once_it_is_signed() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("backend");
+        std::fs::create_dir_all(&folder).unwrap();
+        git_in(&folder, &["init", "-q"]);
+        let db = dir.join("engine.db");
+        let app = engine(db.clone(), None, own_key(&db)).unwrap();
+        let router = router(Registry::single(app.clone()));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let (core, id) = crag_core::cores::make(&conn, &own_key(&db), "acme/backend").unwrap();
+        crag_core::cores::use_in(&folder, "acme/backend", &id, Some("backend")).unwrap();
+        let served = dir.join("cores.db");
+        let url = crate::serve::for_test(&served);
+        {
+            let (db, url) = (db.clone(), url.clone());
+            let shared = move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                let grant = crate::sync::Grant::Admin(crate::serve::ADMIN.into());
+                crate::sync::share(&conn, &own_key(&db), core, &url, &grant).unwrap()
+            };
+            let shared = tokio::task::spawn_blocking(shared).await.unwrap();
+            assert_eq!(shared.pushed, 2);
+        }
+        let server = rusqlite::Connection::open(&served).unwrap();
+        let sent = || -> i64 {
+            server
+                .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+                .unwrap()
+        };
+        tokio::spawn(sync_cores(app.clone()));
+        let body = serde_json::json!({ "story": "a note", "headline": "h", "subject": "s" });
+        let cwd = folder.to_string_lossy();
+        let headers = [CODEX, (CWD_HEADER, &*cwd)];
+        let saved = post_as(&router, "/save", &headers, body).await;
+        assert_eq!(saved["core"], "acme/backend", "{saved}");
+        let note = saved["source_id"].as_i64().unwrap();
+
+        // A sync in between leaves the note its session.
+        let by_hand = {
+            let db = db.clone();
+            move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                crate::sync::sync(&conn, &own_key(&db), core).unwrap()
+            }
+        };
+        tokio::task::spawn_blocking(by_hand).await.unwrap();
+        assert_eq!((signed_by(&db, note), sent()), (None, 2));
+        let body = serde_json::json!({ "session_id": "s1", "note": note });
+        assert_eq!(post_as(&router, "/edited", &[], body).await["ok"], true);
+        let codex = ["agent codex-mcp-client", "session s1"];
+        assert_eq!(signed_by(&db, note).unwrap(), codex);
+        for _ in 0..400 {
+            if sent() == 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(sent(), 3);
+        app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.to_sync.notify_one();
+        drop((conn, server));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

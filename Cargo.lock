@@ -363,9 +363,9 @@ version = "1.0.8"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
  "crag-core",
  "crag-crypto",
+ "crag-record",
  "futures-util",
  "http-body-util",
  "libc",

@@ -1,62 +1,109 @@
 //! `crag serve`: the server copies of a core sync through.
 //!
-//! It stores, per core, sealed entries it cannot read, each under the name
-//! the machines gave it, and hands back the ones a copy has not seen, in the
-//! order they arrived. It runs no model and searches nothing. crag.sh runs
-//! this program; a company runs the same program on its own machine.
+//! It stores, per core, sealed entries it cannot read ([`crag_record::seal`]),
+//! and hands back the ones a copy has not seen, in the order they arrived. It
+//! runs no model and searches nothing. crag.sh runs this program; a company runs
+//! the same program on its own machine. What it is asked and what it answers is
+//! in [`crate::wire`].
 //!
-//! Who may do what is a token per member, stored only as its SHA-256. Making a
-//! core needs either the server's admin token (`CRAG_SERVE_ADMIN_TOKEN`, else
-//! written beside its data on first start), or a grant signed by the account
-//! service (`CRAG_SERVE_GRANT_KEY`, its Ed25519 public key): crag.sh signs one
-//! for an account allowed to make that core, with the core's storage quota.
-//! `--open` (anyone may make a core) is refused on any address but loopback.
-//! The member that made a core is its owner: it invites members, removes
-//! them, changes the core's key, reads its audit log and deletes it.
+//! Who may do what is a token per member, made by the member and known here only
+//! by its SHA-256. Every request looks its token up before anything else of it is
+//! read. Making a core needs either the server's admin token
+//! (`CRAG_SERVE_ADMIN_TOKEN`, else written beside its data on first start), or a
+//! grant signed by the account service (`CRAG_SERVE_GRANT_KEY`, its Ed25519
+//! public key): crag.sh signs one for an account allowed to make that core, with
+//! the core's storage quota. `--open` (anyone may make a core) is refused on any
+//! address but loopback. The member that made a core is its owner: it invites
+//! members, changes the core's key, which ends every member who does not get the
+//! new one, reads its audit log and deletes it.
+//!
+//! Nobody registers what they do not hold. Core ids and public keys are no
+//! secret, so a core comes with a proof by the key that made it, and a key with
+//! a proof of its own. The first names this server's address, so that it is no
+//! use on another server: `CRAG_SERVE_URL` has that checked.
+//!
+//! The server sees that a member sealed these exact bytes, and not whether what
+//! is in them counts. That needs the record, which only members can read.
 //!
 //! Every action that changes who may reach a core, or the core itself, is
 //! written to the core's audit log with the member that did it. Each token is
 //! rate limited; each core holds at most its quota of sealed bytes.
 
 use crate::auth::new_token;
-use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use crate::wire::{self, Event, ForMember, Page, Pushed, Wrapped};
+use anyhow::{bail, Context, Result};
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use base64::Engine as _;
+use axum::{Extension, Json, Router};
+use crag_core::cores;
 use crag_core::private_file;
+use crag_core::store::stamp;
 use crag_crypto::ed25519::VerifyingKey;
+use crag_crypto::encoding::{hex, unbase64, unbase64url};
 use crag_crypto::Message;
-use rusqlite::{params, Connection, OptionalExtension};
+use crag_record::seal::{check_key, check_share, Envelope, Form};
+use crag_record::Id;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Transaction, TransactionBehavior};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
-/// The most entries one pull returns.
-const PULL_MAX: i64 = 1000;
-/// The largest sealed entry accepted, in bytes.
-const ENTRY_MAX: usize = 1 << 20;
-/// The most entries one push carries.
-const PUSH_MAX: usize = 1000;
-/// Requests a member token may make in a minute, and requests a minute from
-/// callers without one (making a core, a wrong token).
+/// Requests a token may make in a minute, and all callers together that name
+/// none this server knows.
 const PER_TOKEN_MINUTE: u32 = 1200;
 const ANONYMOUS_MINUTE: u32 = 120;
 /// How long a grant from the account service may live, at most.
 const GRANT_MAX_SECS: i64 = 600;
+/// How long an invite is good for.
+const INVITE: Duration = Duration::from_secs(7 * 86_400);
+/// The most keys one member registers.
+const KEYS_MAX: i64 = 16;
+/// The longest form of a wrapped epoch key.
+const WRAPPED_MAX: usize = 1024;
+/// How many pushes are held in memory at once. Another one waits.
+const BODIES: usize = 4;
+/// How long a body may take to arrive.
+const BODY_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 struct Server {
     db: Arc<Mutex<Connection>>,
+    /// `None` when anyone may make a core.
     admin: Option<String>,
     /// The account service's Ed25519 public key, for grants.
     grant_key: Option<VerifyingKey>,
-    /// Requests counted per caller in the current minute.
-    window: Arc<Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>>,
+    /// Where this server is reached, as [`wire::address`] writes it.
+    url: Option<String>,
+    bodies: Arc<Semaphore>,
+    window: Arc<Mutex<Window>>,
+}
+
+/// The requests of one minute.
+struct Window {
+    since: Instant,
+    /// By the hash of each token this server knows.
+    tokens: HashMap<[u8; 32], u32>,
+    anonymous: u32,
+}
+
+impl Default for Window {
+    fn default() -> Window {
+        Window {
+            since: Instant::now(),
+            tokens: HashMap::new(),
+            anonymous: 0,
+        }
+    }
 }
 
 pub fn run(data: PathBuf, port: u16, bind: &str, open: bool) -> Result<()> {
@@ -77,39 +124,37 @@ pub fn run(data: PathBuf, port: u16, bind: &str, open: bool) -> Result<()> {
     } else {
         Some(admin_token(&data)?)
     };
-    let grant_key = match std::env::var("CRAG_SERVE_GRANT_KEY") {
-        Ok(k) if !k.trim().is_empty() => {
-            let key = base64::engine::general_purpose::STANDARD
-                .decode(k.trim())
-                .context("CRAG_SERVE_GRANT_KEY is not base64")?;
-            let key = <[u8; 32]>::try_from(key).map_err(|_| {
-                anyhow!("CRAG_SERVE_GRANT_KEY is not an Ed25519 public key (32 bytes)")
-            })?;
+    let setting = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let grant_key = match setting("CRAG_SERVE_GRANT_KEY") {
+        Some(key) => {
+            let key = unbase64(key.trim()).context("CRAG_SERVE_GRANT_KEY")?;
+            let key = <[u8; 32]>::try_from(key).ok();
+            let key = key.context("CRAG_SERVE_GRANT_KEY is not 32 bytes, as an Ed25519 key is")?;
             Some(VerifyingKey::from_bytes(&key).context("CRAG_SERVE_GRANT_KEY")?)
         }
-        _ => None,
+        None => None,
     };
-    let server = Server {
-        db: Arc::new(Mutex::new(conn)),
-        admin,
-        grant_key,
-        window: Default::default(),
-    };
+    let url = setting("CRAG_SERVE_URL").map(|url| wire::address(&url));
+    if url.is_none() {
+        log(json!({
+            "event": "warning",
+            "why": "CRAG_SERVE_URL is not set: this server cannot tell whether a core was meant \
+                    to be shared here or on another server",
+        }));
+    }
+    let server = Server::new(conn, admin, grant_key, url);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        eprintln!(
-            "{}",
-            json!({
-                "at": now(), "event": "listening", "addr": addr.to_string(),
-                "data": data.display().to_string(), "open": open,
-                "grants": grant_key.is_some(),
-            })
-        );
+        log(json!({
+            "event": "listening", "addr": addr.to_string(),
+            "data": data.display().to_string(), "open": open,
+            "grants": server.grant_key.is_some(), "url": server.url,
+        }));
         axum::serve(listener, router(server))
             .with_graceful_shutdown(async {
                 shutdown_signal().await;
-                eprintln!("{}", json!({ "at": now(), "event": "stopping" }));
+                log(json!({ "event": "stopping" }));
             })
             .await?;
         Ok(())
@@ -137,138 +182,488 @@ async fn shutdown_signal() {
     }
 }
 
-/// One JSON line per request: method, path, status, time. Never a token, a
-/// body or an address.
-async fn log_request(State(s): State<Server>, req: Request, next: Next) -> Response {
-    let (method, path) = (req.method().to_string(), req.uri().path().to_string());
-    let caller = bearer(req.headers())
-        .map(|t| format!("t:{}", &hash(t)[..16]))
-        .unwrap_or_else(|| "anonymous".into());
-    if !allowed(&s, &caller) {
-        return refuse(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many requests: wait a minute",
-        );
+/// One line of this server's log, as JSON, with the time first.
+fn log(what: Value) {
+    let mut line = json!({ "at": stamp::utcnow_iso() });
+    if let (Value::Object(line), Value::Object(what)) = (&mut line, what) {
+        line.extend(what);
     }
-    let started = std::time::Instant::now();
-    let resp = next.run(req).await;
-    eprintln!(
-        "{}",
-        json!({
-            "at": now(), "method": method, "path": path,
-            "status": resp.status().as_u16(), "ms": started.elapsed().as_millis() as u64,
-        })
-    );
-    resp
-}
-
-/// Whether `caller` may make one more request this minute.
-fn allowed(s: &Server, caller: &str) -> bool {
-    let limit = if caller == "anonymous" {
-        ANONYMOUS_MINUTE
-    } else {
-        PER_TOKEN_MINUTE
-    };
-    let mut w = s.window.lock().unwrap_or_else(|e| e.into_inner());
-    let now = std::time::Instant::now();
-    if w.len() > 100_000 {
-        w.retain(|_, (at, _)| now.duration_since(*at).as_secs() < 60);
-    }
-    let slot = w.entry(caller.to_string()).or_insert((now, 0));
-    if now.duration_since(slot.0).as_secs() >= 60 {
-        *slot = (now, 0);
-    }
-    slot.1 += 1;
-    slot.1 <= limit
-}
-
-async fn health(State(s): State<Server>) -> Response {
-    let ok =
-        s.db.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
-            .is_ok();
-    if ok {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the database does not answer",
-        )
-    }
+    eprintln!("{line}");
 }
 
 fn router(server: Server) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/v1/events", get(events))
-        .route("/v1/cores/delete", post(delete_core))
+        .route("/v2/cores", post(create))
+        .route("/v2/cores/delete", post(delete_core))
+        .route("/v2/members", post(invite))
+        .route("/v2/join", post(join))
+        .route("/v2/writers", post(add_writer))
+        .route("/v2/rotate", post(rotate))
+        .route("/v2/keys", get(keys))
+        .route("/v2/push", post(push))
+        .route("/v2/pull", get(pull))
+        .route("/v2/forget", post(forget))
+        .route("/v2/forgotten", get(forgotten))
+        .route("/v2/restore", post(restore))
+        .route("/v2/events", get(events))
+        // The account service calls this one.
         .route("/v1/admin/delete-account", post(delete_account))
-        .route("/v1/cores", post(create))
-        .route("/v1/members", post(invite))
-        .route("/v1/revoke", post(revoke))
-        .route("/v1/push", post(push))
-        .route("/v1/pull", get(pull))
-        .route("/v1/forget", post(forget))
-        .route("/v1/rotate", post(rotate))
-        .route("/v1/keys", get(keys))
-        .layer(DefaultBodyLimit::max(64 << 20))
-        .layer(axum::middleware::from_fn_with_state(
-            server.clone(),
-            log_request,
-        ))
+        .layer(axum::middleware::from_fn_with_state(server.clone(), admit))
         .with_state(server)
 }
 
+// --- What a request is refused with
+
+struct Refusal(StatusCode, String);
+
+type Answer<T> = std::result::Result<T, Refusal>;
+
+fn refuse<T>(status: StatusCode, why: impl Into<String>) -> Answer<T> {
+    Err(Refusal(status, why.into()))
+}
+
+/// The answer to a request that is wrong in itself.
+fn bad(why: impl std::fmt::Display) -> Refusal {
+    Refusal(StatusCode::BAD_REQUEST, why.to_string())
+}
+
+/// The answer when this server fails. The reason is for its operator.
+fn failed(why: impl std::fmt::Display) -> Refusal {
+    log(json!({ "event": "failed", "why": why.to_string() }));
+    Refusal(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the server failed: try again later".into(),
+    )
+}
+
+impl From<rusqlite::Error> for Refusal {
+    fn from(e: rusqlite::Error) -> Refusal {
+        failed(e)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let Refusal(status, why) = self;
+        (status, Json(json!({ "ok": false, "error": why }))).into_response()
+    }
+}
+
+// --- Who is asking
+
+/// Who a request comes from, as its token says.
+#[derive(Clone)]
+enum Caller {
+    /// It names no token.
+    Nobody,
+    Admin,
+    Member(Member),
+    /// It has the token of an invite, which is good for joining and nothing else.
+    Invited(Member),
+}
+
+#[derive(Clone)]
+struct Member {
+    /// The core, by its number here, its id and its name.
+    core: i64,
+    id: [u8; 32],
+    name: String,
+    label: String,
+    is_owner: bool,
+    /// The hash of its token.
+    token: [u8; 32],
+}
+
+impl Caller {
+    fn member(&self, core: &[u8; 32]) -> Answer<&Member> {
+        match self {
+            Caller::Member(member) if member.id == *core => Ok(member),
+            Caller::Invited(_) => refuse(
+                StatusCode::UNAUTHORIZED,
+                "this is the token of an invite: join with it first",
+            ),
+            _ => refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
+        }
+    }
+
+    fn owner(&self, core: &[u8; 32]) -> Answer<&Member> {
+        let member = self.member(core)?;
+        if !member.is_owner {
+            return refuse(StatusCode::FORBIDDEN, "only the core's owner may do this");
+        }
+        Ok(member)
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let given = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    given.strip_prefix("Bearer ").map(str::trim)
+}
+
+impl Server {
+    fn new(
+        db: Connection,
+        admin: Option<String>,
+        grant_key: Option<VerifyingKey>,
+        url: Option<String>,
+    ) -> Server {
+        Server {
+            db: Arc::new(Mutex::new(db)),
+            admin,
+            grant_key,
+            url,
+            bodies: Arc::new(Semaphore::new(BODIES)),
+            window: Default::default(),
+        }
+    }
+
+    /// Runs `f` with the database, off the threads that answer requests.
+    async fn on_db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Answer<T> + Send + 'static,
+    ) -> Answer<T> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || f(&mut db.lock().unwrap_or_else(|e| e.into_inner())))
+            .await
+            .map_err(failed)?
+    }
+
+    /// Who a token belongs to. `None` when this server does not know it.
+    async fn who(&self, token: &str) -> Answer<Option<Caller>> {
+        if let Some(admin) = &self.admin {
+            if crag_crypto::ct_eq(admin.as_bytes(), token.as_bytes()) {
+                return Ok(Some(Caller::Admin));
+            }
+        }
+        let token = wire::token_hash(token);
+        self.on_db(move |db| {
+            let read = |sql: &str| {
+                db.prepare_cached(sql)?
+                    .query_row([token], |r| {
+                        Ok(Member {
+                            core: r.get(0)?,
+                            id: r.get(1)?,
+                            name: r.get(2)?,
+                            label: r.get(3)?,
+                            is_owner: r.get(4)?,
+                            token,
+                        })
+                    })
+                    .optional()
+            };
+            let member = read(
+                "SELECT c.n, c.id, c.name, m.label, m.owner
+                   FROM members m JOIN cores c ON c.n = m.core
+                  WHERE m.token_hash = ?1 AND m.revoked_at IS NULL",
+            )?;
+            if let Some(member) = member {
+                return Ok(Some(Caller::Member(member)));
+            }
+            let invited = read(
+                "SELECT c.n, c.id, c.name, i.label, 0
+                   FROM invites i JOIN cores c ON c.n = i.core WHERE i.token_hash = ?1",
+            )?;
+            Ok(invited.map(Caller::Invited))
+        })
+        .await
+    }
+
+    /// Whether one more request may be made this minute by the holder of this
+    /// token, or by all those together who have none. Tokens nobody knows are
+    /// counted with the latter, so making them up gains nothing and leaves
+    /// nothing here.
+    fn allows(&self, token: Option<[u8; 32]>) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if window.since.elapsed() >= Duration::from_secs(60) {
+            *window = Window::default();
+        }
+        let (made, most) = match token {
+            Some(token) => (window.tokens.entry(token).or_insert(0), PER_TOKEN_MINUTE),
+            None => (&mut window.anonymous, ANONYMOUS_MINUTE),
+        };
+        *made = made.saturating_add(1);
+        *made <= most
+    }
+}
+
+/// Lets a request in once it is known who is asking, before anything of its body
+/// is read, and logs it: method, path, status, time. Never a token, a body or an
+/// address.
+async fn admit(State(s): State<Server>, req: Request, next: Next) -> Response {
+    let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+    let started = Instant::now();
+    let resp = match admitted(s, req, next).await {
+        Ok(resp) => resp,
+        Err(refusal) => refusal.into_response(),
+    };
+    log(json!({
+        "method": method, "path": path, "status": resp.status().as_u16(),
+        "ms": started.elapsed().as_millis() as u64,
+    }));
+    resp
+}
+
+async fn admitted(s: Server, mut req: Request, next: Next) -> Answer<Response> {
+    // Whether this runs is asked by whatever would restart it. Someone who uses
+    // up the allowance of callers without a token must not cause that.
+    if req.uri().path() == "/health" {
+        return Ok(next.run(req).await);
+    }
+    let caller = match bearer(req.headers()) {
+        Some(token) => s.who(token).await?,
+        None => Some(Caller::Nobody),
+    };
+    let token = match &caller {
+        Some(Caller::Member(member) | Caller::Invited(member)) => Some(member.token),
+        // No token has this hash.
+        Some(Caller::Admin) => Some([0; 32]),
+        Some(Caller::Nobody) | None => None,
+    };
+    if !s.allows(token) {
+        return refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests: wait a minute",
+        );
+    }
+    let Some(caller) = caller else {
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            "this server does not know that token",
+        );
+    };
+    req.extensions_mut().insert(caller);
+    Ok(next.run(req).await)
+}
+
+// --- Reading what is asked
+
+/// The body of a request, when it has at most `most` bytes.
+async fn read(req: Request, most: usize) -> Answer<Bytes> {
+    let too_long = || {
+        refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("this call takes at most {most} bytes"),
+        )
+    };
+    let length = req.headers().get(header::CONTENT_LENGTH);
+    let length = length.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if length.is_some_and(|length| length > most as u64) {
+        return too_long();
+    }
+    let read = axum::body::to_bytes(req.into_body(), most);
+    match tokio::time::timeout(BODY_WAIT, read).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(_)) => too_long(),
+        Err(_) => refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come in time"),
+    }
+}
+
+/// A body of JSON.
+struct Said<T>(T);
+
+#[axum::async_trait]
+impl<S: Sync, T: DeserializeOwned> FromRequest<S> for Said<T> {
+    type Rejection = Refusal;
+
+    async fn from_request(req: Request, _: &S) -> Answer<Said<T>> {
+        let body = read(req, wire::JSON_MAX).await?;
+        let said = serde_json::from_slice(&body);
+        said.map(Said)
+            .map_err(|why| bad(format!("the body is not what this call takes: {why}")))
+    }
+}
+
+/// What the calls without a body of JSON are asked with.
+#[derive(Deserialize)]
+struct Asked {
+    core: String,
+    after: Option<String>,
+    sealer: Option<String>,
+}
+
+fn id_of(text: &str) -> Answer<[u8; 32]> {
+    text.parse::<Id>().map(|id| id.0).map_err(bad)
+}
+
+impl Asked {
+    fn core(&self) -> Answer<[u8; 32]> {
+        id_of(&self.core)
+    }
+
+    /// The position to go on after; the start when none is given.
+    fn after(&self) -> Answer<i64> {
+        let after = self.after.as_deref().unwrap_or("0");
+        after
+            .parse()
+            .map_err(|_| bad(format!("{after:?} is not a position")))
+    }
+}
+
+async fn health(State(s): State<Server>) -> Answer<Json<Value>> {
+    s.on_db(|db| match db.query_row("SELECT 1", [], |_| Ok(())) {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(_) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the database does not answer",
+        ),
+    })
+    .await
+}
+
+// --- The database
+
+const SCHEMA: &str = "
+-- `n` is never used again: the audit log keeps it. `bytes` is what the entries
+-- of the core take now.
+CREATE TABLE cores (
+    n           INTEGER PRIMARY KEY AUTOINCREMENT,
+    id          BLOB NOT NULL UNIQUE,
+    name        TEXT NOT NULL UNIQUE,
+    created_at  TEXT NOT NULL,
+    epoch       INTEGER NOT NULL DEFAULT 0,
+    account     TEXT,
+    quota_bytes INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_cores_account ON cores (account);
+CREATE TABLE members (
+    token_hash BLOB PRIMARY KEY,
+    core       INTEGER NOT NULL,
+    label      TEXT NOT NULL,
+    owner      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX idx_members_core ON members (core, label);
+-- `used_by` is the hash of the member's own token, once the invite was used.
+CREATE TABLE invites (
+    token_hash BLOB PRIMARY KEY,
+    core       INTEGER NOT NULL,
+    label      TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_by    BLOB
+);
+CREATE INDEX idx_invites_core ON invites (core, label);
+-- The writer keys a member seals with. A row stays when its member is gone: it
+-- says who sealed what is here.
+CREATE TABLE member_keys (
+    k          INTEGER PRIMARY KEY,
+    core       INTEGER NOT NULL,
+    key        BLOB NOT NULL,
+    token_hash BLOB NOT NULL,
+    added_at   TEXT NOT NULL,
+    UNIQUE (core, key)
+);
+CREATE INDEX idx_member_keys_token ON member_keys (token_hash);
+CREATE TABLE key_envelopes (
+    core  INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    blob  BLOB NOT NULL,
+    PRIMARY KEY (core, label, epoch)
+);
+-- `sealer` is member_keys.k and `signature` the entry's own. `payload` is the
+-- payload part without its key, NULL when there was none and once it is dropped.
+-- `payload_hash` is of the whole part, and stays.
+CREATE TABLE entries (
+    seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+    core             INTEGER NOT NULL,
+    id               BLOB NOT NULL,
+    sealer           INTEGER NOT NULL,
+    epoch            INTEGER NOT NULL,
+    signature        BLOB NOT NULL,
+    sealer_signature BLOB NOT NULL,
+    header           BLOB NOT NULL,
+    payload_len      INTEGER NOT NULL,
+    payload          BLOB,
+    payload_hash     BLOB,
+    at               TEXT NOT NULL,
+    UNIQUE (core, id, sealer)
+);
+CREATE INDEX idx_entries_core ON entries (core, seq);
+-- The start of a payload part, its algorithm and its salt or wrapped key,
+-- without which nobody opens the rest. It is apart so that an operator can leave
+-- it out of a backup that is kept for years: what is dropped here can then not be
+-- read from there either.
+CREATE TABLE entry_keys (seq INTEGER PRIMARY KEY, key BLOB NOT NULL);
+-- The entries whose words a member asked to drop.
+CREATE TABLE forgotten (
+    core INTEGER NOT NULL,
+    id   BLOB NOT NULL,
+    PRIMARY KEY (core, id)
+) WITHOUT ROWID;
+CREATE TABLE events (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    core   INTEGER NOT NULL,
+    at     TEXT NOT NULL,
+    actor  TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail TEXT
+);
+CREATE INDEX idx_events_core ON events (core, id);
+PRAGMA user_version = 2;
+";
+
+const VERSION: i64 = 2;
+/// The tables of the format before this one, whose files have no version.
+const V1_TABLES: [&str; 5] = ["cores", "events", "key_envelopes", "members", "entries"];
+
 fn open_db(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE IF NOT EXISTS cores (
-             core        TEXT PRIMARY KEY,
-             created_at  TEXT NOT NULL,
-             epoch       INTEGER NOT NULL DEFAULT 0,
-             account     TEXT,
-             quota_bytes INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE INDEX IF NOT EXISTS idx_cores_account ON cores (account);
-         CREATE TABLE IF NOT EXISTS events (
-             id     INTEGER PRIMARY KEY AUTOINCREMENT,
-             core   TEXT NOT NULL,
-             at     TEXT NOT NULL,
-             actor  TEXT NOT NULL,
-             action TEXT NOT NULL,
-             detail TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_events_core ON events (core, id);
-         CREATE TABLE IF NOT EXISTS key_envelopes (
-             core  TEXT NOT NULL,
-             label TEXT NOT NULL,
-             epoch INTEGER NOT NULL,
-             blob  BLOB NOT NULL,
-             PRIMARY KEY (core, label, epoch)
-         );
-         CREATE TABLE IF NOT EXISTS members (
-             token_hash TEXT PRIMARY KEY,
-             core       TEXT NOT NULL,
-             label      TEXT NOT NULL,
-             owner      INTEGER NOT NULL DEFAULT 0,
-             created_at TEXT NOT NULL,
-             revoked_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_members_core ON members (core, label);
-         CREATE TABLE IF NOT EXISTS entries (
-             seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-             core     TEXT NOT NULL,
-             entry_id TEXT NOT NULL,
-             blob     BLOB NOT NULL,
-             at       TEXT NOT NULL,
-             UNIQUE (core, entry_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_entries_core ON entries (core, seq);",
-    )?;
+    let is_old = match path.metadata() {
+        Ok(file) => file.len() > 0 && holds_v1(path)?,
+        Err(_) => false,
+    };
+    let opening = || format!("opening {}", path.display());
+    let mut conn = Connection::open(path).with_context(opening)?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // What is dropped is overwritten in the file and not only unlinked.
+    conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        0 => {
+            if is_old {
+                for table in V1_TABLES {
+                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+                }
+            }
+            tx.execute_batch(SCHEMA).with_context(opening)?;
+        }
+        VERSION => {}
+        later => bail!(
+            "{} is of version {later}, which a newer crag serve made: this one reads version \
+             {VERSION}",
+            path.display()
+        ),
+    }
+    tx.commit()?;
     Ok(conn)
+}
+
+/// Whether the file has the tables of the format before this one. An error when
+/// they hold a core, which this server cannot read. The file is opened to be
+/// read here, so that nothing in it is changed then.
+fn holds_v1(path: &Path) -> Result<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let has_cores = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cores'";
+    if version != 0 || !conn.prepare(has_cores)?.exists([])? {
+        return Ok(false);
+    }
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM cores", [], |r| r.get(0))?;
+    if count > 0 {
+        bail!(
+            "{} holds {} in the format before {VERSION}, which this crag serve does not read. \
+             Move the file away to start empty; nothing in it was changed.",
+            path.display(),
+            crag_core::words::plural(usize::try_from(count)?, "core")
+        );
+    }
+    Ok(true)
 }
 
 /// The admin token: `CRAG_SERVE_ADMIN_TOKEN`, else the one written beside
@@ -294,12 +689,29 @@ fn admin_token(data: &Path) -> Result<String> {
     Ok(t)
 }
 
-fn is_admin(s: &Server, headers: &HeaderMap) -> bool {
-    match (&s.admin, bearer(headers)) {
-        (Some(admin), Some(given)) => crag_crypto::ct_eq(admin.as_bytes(), given.as_bytes()),
-        _ => false,
-    }
+fn begin(db: &mut Connection) -> Answer<Transaction<'_>> {
+    Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
+
+/// Write one line to a core's audit log.
+fn event(db: &Connection, core: i64, who: &str, action: &str, detail: Option<&str>) -> Answer<()> {
+    db.prepare_cached(
+        "INSERT INTO events (core, at, actor, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![core, stamp::utcnow_iso(), who, action, detail])?;
+    Ok(())
+}
+
+/// The start of each id, for the audit log: ten of them, and how many more.
+fn few(ids: &[Id]) -> String {
+    let mut named: Vec<String> = ids.iter().take(10).map(Id::short).collect();
+    if ids.len() > named.len() {
+        named.push(format!("and {} more", ids.len() - named.len()));
+    }
+    named.join(" ")
+}
+
+// --- Making a core
 
 /// What a grant from the account service says: this account may make this
 /// core, holding at most this many bytes, until then.
@@ -313,610 +725,848 @@ struct Grant {
     exp: i64,
 }
 
-/// The grant in `Authorization: Grant <payload>.<signature>` (both base64url,
-/// the signature Ed25519 over the payload's bytes), when it verifies, is for
-/// `core`, and has not expired.
-fn grant(s: &Server, headers: &HeaderMap, core: &str) -> std::result::Result<Grant, String> {
-    let key = s.grant_key.as_ref().ok_or("this server takes no grants")?;
-    let raw = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Grant "))
-        .ok_or("no grant")?;
-    let (payload, sig) = raw
-        .trim()
-        .split_once('.')
-        .ok_or("a grant is payload.signature")?;
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let payload = b64
-        .decode(payload)
-        .map_err(|_| "the grant is not base64url")?;
-    let sig = b64
-        .decode(sig)
-        .map_err(|_| "the grant's signature is not base64url")?;
-    key.verify(Message::external(&payload), &sig)
-        .map_err(|_| "the grant's signature does not verify")?;
-    let g: Grant =
-        serde_json::from_slice(&payload).map_err(|_| "the grant is not one this server reads")?;
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    if g.aud != "crag-cores" {
-        return Err("the grant is for another service".into());
-    }
-    if g.exp < now || g.exp > now + GRANT_MAX_SECS {
-        return Err("the grant has expired or lives too long".into());
-    }
-    if g.core != core {
-        return Err("the grant is for another core".into());
-    }
-    Ok(g)
-}
-
-/// Write one line to core `core`'s audit log.
-fn event(conn: &Connection, core: &str, actor: &str, action: &str, detail: Option<&str>) {
-    let _ = conn.execute(
-        "INSERT INTO events (core, at, actor, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![core, now(), actor, action, detail],
-    );
-}
-
-fn hash(token: &str) -> String {
-    crag_core::identity::sha256_hex(token.as_bytes())
-}
-
-fn now() -> String {
-    crag_core::store::stamp::utcnow_iso()
-}
-
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-}
-
-fn refuse(status: StatusCode, why: impl std::fmt::Display) -> Response {
-    (
-        status,
-        Json(json!({ "ok": false, "error": why.to_string() })),
-    )
-        .into_response()
-}
-
-/// The member a token belongs to, in `core`: (label, owner).
-fn member(conn: &Connection, core: &str, headers: &HeaderMap) -> Option<(String, bool)> {
-    let token = bearer(headers)?;
-    conn.query_row(
-        "SELECT label, owner FROM members WHERE token_hash = ?1 AND core = ?2 AND revoked_at IS NULL",
-        params![hash(token), core],
-        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
-    )
-    .optional()
-    .ok()
-    .flatten()
-}
-
-#[derive(Deserialize)]
-struct CreateIn {
-    core: String,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-async fn create(State(s): State<Server>, headers: HeaderMap, Json(b): Json<CreateIn>) -> Response {
-    let core = match crag_core::cores::normalise(&b.core) {
-        Ok(c) if c.contains('/') => c,
-        Ok(c) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                format!("a shared core is named owner/name, not {c}"),
-            )
+impl Server {
+    /// The grant in `Authorization: Grant <payload>.<signature>` (both base64url,
+    /// the signature Ed25519 over the payload's bytes), when it verifies and has
+    /// not expired. Which core it is for is still to be compared.
+    fn grant(&self, headers: &HeaderMap) -> std::result::Result<Grant, String> {
+        let key = self
+            .grant_key
+            .as_ref()
+            .ok_or("this server takes no grants")?;
+        let raw = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Grant "))
+            .ok_or("no grant")?;
+        let (payload, sig) = raw
+            .trim()
+            .split_once('.')
+            .ok_or("a grant is payload.signature")?;
+        let payload = unbase64url(payload).map_err(|_| "the grant is not base64url")?;
+        let sig = unbase64url(sig).map_err(|_| "the grant's signature is not base64url")?;
+        key.verify(Message::external(&payload), &sig)
+            .map_err(|_| "the grant's signature does not verify")?;
+        let g: Grant = serde_json::from_slice(&payload)
+            .map_err(|_| "the grant is not one this server reads")?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if g.aud != "crag-cores" {
+            return Err("the grant is for another service".into());
         }
-        Err(e) => return refuse(StatusCode::BAD_REQUEST, e),
+        if g.exp < now || g.exp > now + GRANT_MAX_SECS {
+            return Err("the grant has expired or lives too long".into());
+        }
+        Ok(g)
+    }
+}
+
+async fn create(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    req: Request,
+) -> Answer<Json<Value>> {
+    let needs = |why: &str| {
+        let why = format!("making a core here needs the admin token or a grant: {why}");
+        Refusal(StatusCode::UNAUTHORIZED, why)
     };
     // The admin may make any core; anyone else needs a grant for this one.
-    let (account, quota) = if s.admin.is_none() || is_admin(&s, &headers) {
-        (None, 0)
-    } else {
-        match grant(&s, &headers, &core) {
-            Ok(g) => (Some(g.account), g.quota_bytes.max(0)),
-            Err(why) => {
-                return refuse(
-                    StatusCode::UNAUTHORIZED,
-                    format!("making a core here needs the admin token or a grant: {why}"),
-                )
-            }
-        }
+    let grant = match (&s.admin, &caller) {
+        (None, _) | (_, Caller::Admin) => None,
+        _ => Some(s.grant(req.headers()).map_err(|why| needs(&why))?),
     };
-    let token = match new_token() {
-        Ok(t) => t,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let made = conn.execute(
-        "INSERT OR IGNORE INTO cores (core, created_at, account, quota_bytes) VALUES (?1, ?2, ?3, ?4)",
-        params![core, now(), account, quota],
-    );
-    match made {
-        Ok(0) => refuse(StatusCode::CONFLICT, format!("{core} already exists here")),
-        Ok(_) => {
-            let label: String = b
-                .label
-                .unwrap_or_else(|| "owner".into())
-                .trim()
-                .chars()
-                .take(64)
-                .collect();
-            match conn.execute(
-                "INSERT INTO members (token_hash, core, label, owner, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
-                params![hash(&token), core, label, now()],
-            ) {
-                Ok(_) => {
-                    event(&conn, &core, &label, "created", account.as_deref());
-                    Json(json!({ "ok": true, "core": core, "token": token })).into_response()
-                }
-                Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-            }
-        }
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let Said(b) = Said::<wire::Share>::from_request(req, &()).await?;
+    let name = cores::normalise(&b.name).map_err(bad)?;
+    if !name.contains('/') {
+        return Err(bad(format!(
+            "a shared core is named owner/name, not {name}"
+        )));
     }
-}
-
-#[derive(Deserialize)]
-struct MemberIn {
-    core: String,
-    label: String,
-}
-
-async fn invite(State(s): State<Server>, headers: HeaderMap, Json(b): Json<MemberIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let owner_label = match member(&conn, &b.core, &headers) {
-        Some((l, true)) => l,
-        Some(_) => return refuse(StatusCode::FORBIDDEN, "only the core's owner invites"),
-        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
-    };
-    let label = b.label.trim();
-    if label.is_empty() || label.len() > 64 {
+    if grant.as_ref().is_some_and(|grant| grant.core != name) {
+        return Err(needs("the grant is for another core"));
+    }
+    let elsewhere = |url: &&String| **url != wire::address(&b.address);
+    if let Some(url) = s.url.as_ref().filter(elsewhere) {
         return refuse(
-            StatusCode::BAD_REQUEST,
-            "a member's label is 1 to 64 characters",
+            StatusCode::FORBIDDEN,
+            format!("this server is {url}, and the proof is for {}", b.address),
         );
     }
-    // A label names one member: the key that member is handed after a
-    // removal is sealed for that label alone.
-    let taken = conn
-        .query_row(
-            "SELECT 1 FROM members WHERE core = ?1 AND label = ?2 AND revoked_at IS NULL",
-            params![b.core, label],
-            |_| Ok(()),
-        )
-        .optional();
-    match taken {
-        Ok(Some(())) => {
+    let proven = check_share(&b.header, &b.proof, &name, &b.address, &b.token_hash);
+    let (id, _) = proven.map_err(|why| {
+        let why = format!("nothing proves that you made this core: {why}");
+        Refusal(StatusCode::FORBIDDEN, why)
+    })?;
+    let label = cores::label(&b.label).map_err(bad)?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let here: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT name, EXISTS (SELECT 1 FROM members
+                                       WHERE core = n AND token_hash = ?2 AND revoked_at IS NULL)
+                   FROM cores WHERE id = ?1",
+                params![id.0, b.token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match here {
+            // The reply to the first call was lost.
+            Some((known, true)) if known == name => return Ok(Json(json!({}))),
+            Some((known, _)) => {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!("this core is shared here already, as {known}"),
+                )
+            }
+            None => {}
+        }
+        let taken = "SELECT 1 FROM cores WHERE name = ?1";
+        if tx.prepare(taken)?.exists([&name])? {
             return refuse(
                 StatusCode::CONFLICT,
-                format!(
-                    "{label} is already a member of {}: give another label",
-                    b.core
-                ),
-            )
+                format!("another core called {name} is here already"),
+            );
         }
-        Ok(None) => {}
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-    let token = match new_token() {
-        Ok(t) => t,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match conn.execute(
-        "INSERT INTO members (token_hash, core, label, owner, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        params![hash(&token), b.core, label, now()],
-    ) {
-        Ok(_) => {
-            event(&conn, &b.core, &owner_label, "invited", Some(label));
-            Json(json!({ "ok": true, "token": token })).into_response()
-        }
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+        must_be_new(&tx, &b.token_hash)?;
+        let (account, quota) = match grant {
+            Some(grant) => (Some(grant.account), grant.quota_bytes.max(0)),
+            None => (None, 0),
+        };
+        tx.execute(
+            "INSERT INTO cores (id, name, created_at, account, quota_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.0, name, stamp::utcnow_iso(), account, quota],
+        )?;
+        let core = tx.last_insert_rowid();
+        add_member(&tx, core, &label, true, &b.token_hash)?;
+        event(&tx, core, &label, "created", account.as_deref())?;
+        tx.commit()?;
+        Ok(Json(json!({})))
+    })
+    .await
 }
 
-async fn revoke(State(s): State<Server>, headers: HeaderMap, Json(b): Json<MemberIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let owner_label = match member(&conn, &b.core, &headers) {
-        Some((l, true)) => l,
-        Some(_) => {
+/// Refuses a token hash that stands for somebody already.
+fn must_be_new(tx: &Connection, token: &[u8; 32]) -> Answer<()> {
+    let known = "SELECT 1 FROM members WHERE token_hash = ?1
+                  UNION ALL SELECT 1 FROM invites WHERE token_hash = ?1";
+    if tx.prepare(known)?.exists([token])? {
+        return refuse(StatusCode::CONFLICT, "this token is in use: make another");
+    }
+    Ok(())
+}
+
+fn add_member(
+    tx: &Connection,
+    core: i64,
+    label: &str,
+    is_owner: bool,
+    token: &[u8; 32],
+) -> Answer<()> {
+    tx.execute(
+        "INSERT INTO members (token_hash, core, label, owner, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![token, core, label, is_owner, stamp::utcnow_iso()],
+    )?;
+    Ok(())
+}
+
+// --- Members and their keys
+
+async fn invite(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Invite>,
+) -> Answer<Json<wire::Invited>> {
+    let owner = caller.owner(&b.core)?.clone();
+    let label = cores::label(&b.label).map_err(bad)?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let (core, now) = (owner.core, stamp::utcnow_iso());
+        let known: Option<String> = tx
+            .query_row(
+                "SELECT expires_at FROM invites
+                  WHERE token_hash = ?1 AND core = ?2 AND label = ?3 AND used_by IS NULL
+                    AND expires_at > ?4",
+                params![b.token_hash, core, label, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let expires_at = match known {
+            // The reply to the first call was lost.
+            Some(expires_at) => expires_at,
+            None => {
+                must_be_new(&tx, &b.token_hash)?;
+                // A label names one member: the keys left here for it are wrapped
+                // for that member alone.
+                let taken = "SELECT 1 FROM members
+                              WHERE core = ?1 AND label = ?2 AND revoked_at IS NULL
+                             UNION ALL
+                             SELECT 1 FROM invites
+                              WHERE core = ?1 AND label = ?2 AND used_by IS NULL
+                                AND expires_at > ?3";
+                if tx.prepare(taken)?.exists(params![core, label, now])? {
+                    return refuse(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "{label} is a member of {} already, or invited: give another label",
+                            owner.name
+                        ),
+                    );
+                }
+                take_back(&tx, core, &label)?;
+                let until = stamp::now_micros() + INVITE.as_micros() as u64;
+                let expires_at = stamp::iso_of_micros(until);
+                tx.execute(
+                    "INSERT INTO invites (token_hash, core, label, expires_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![b.token_hash, core, label, expires_at],
+                )?;
+                event(&tx, core, &owner.label, "invited", Some(&label))?;
+                expires_at
+            }
+        };
+        for Wrapped { epoch, key } in &b.envelopes {
+            leave_key(&tx, core, &label, *epoch, key)?;
+        }
+        tx.commit()?;
+        Ok(Json(wire::Invited { expires_at }))
+    })
+    .await
+}
+
+/// Takes back every invite with this label, used or not, and the keys left for
+/// it.
+fn take_back(tx: &Connection, core: i64, label: &str) -> Answer<()> {
+    for table in ["invites", "key_envelopes"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE core = ?1 AND label = ?2"),
+            params![core, label],
+        )?;
+    }
+    Ok(())
+}
+
+/// Leaves an epoch key for a member, wrapped so that only that member opens it.
+fn leave_key(tx: &Connection, core: i64, label: &str, epoch: u32, key: &[u8]) -> Answer<()> {
+    if key.len() > WRAPPED_MAX {
+        return Err(bad("a wrapped key is not that long"));
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO key_envelopes (core, label, epoch, blob) VALUES (?1, ?2, ?3, ?4)",
+        params![core, label, epoch, key],
+    )?;
+    Ok(())
+}
+
+async fn join(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Join>,
+) -> Answer<Json<Value>> {
+    let invited = match caller {
+        Caller::Invited(invited) if invited.id == b.core => invited,
+        _ => return refuse(StatusCode::UNAUTHORIZED, "this is no invite to that core"),
+    };
+    prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let invite: Option<(String, Option<[u8; 32]>)> = tx
+            .query_row(
+                "SELECT expires_at, used_by FROM invites WHERE token_hash = ?1",
+                [invited.token],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let gone = |why| {
+            let why = format!("this invite {why}: ask the owner for another");
+            refuse(StatusCode::GONE, why)
+        };
+        let is_new = match invite {
+            // The reply to the first call was lost.
+            Some((_, Some(by))) if by == b.token_hash => false,
+            Some((_, Some(_))) => return gone("was used already"),
+            Some((until, None)) if until > stamp::utcnow_iso() => true,
+            Some((_, None)) => return gone("has expired"),
+            None => return gone("was taken back"),
+        };
+        let member = Member {
+            token: b.token_hash,
+            ..invited.clone()
+        };
+        if is_new {
+            must_be_new(&tx, &member.token)?;
+            add_member(&tx, member.core, &member.label, false, &member.token)?;
+            tx.execute(
+                "UPDATE invites SET used_by = ?2 WHERE token_hash = ?1",
+                params![invited.token, member.token],
+            )?;
+            event(&tx, member.core, &member.label, "joined", None)?;
+        }
+        register(&tx, &member, &b.key)?;
+        tx.commit()?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// Checks that whoever has this token holds the private half of the key as well.
+fn prove(core: &[u8; 32], key: &[u8; 32], proof: &[u8; 64], token: &[u8; 32]) -> Answer<()> {
+    check_key(key, proof, &Id(*core), token).map_err(|why| {
+        let why = format!("nothing proves that this key is yours: {why}");
+        Refusal(StatusCode::FORBIDDEN, why)
+    })
+}
+
+/// Lets a member seal with a key it proved to hold. A key that belonged to
+/// another token of this core belongs to this one from now on.
+fn register(tx: &Connection, member: &Member, key: &[u8; 32]) -> Answer<()> {
+    if key_number(tx, member, key)?.is_some() {
+        return Ok(());
+    }
+    let count = "SELECT COUNT(*) FROM member_keys WHERE token_hash = ?1";
+    let count: i64 = tx.query_row(count, [member.token], |r| r.get(0))?;
+    if count >= KEYS_MAX {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("a member registers at most {KEYS_MAX} keys"),
+        );
+    }
+    tx.execute(
+        "INSERT INTO member_keys (core, key, token_hash, added_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (core, key) DO UPDATE
+            SET token_hash = excluded.token_hash, added_at = excluded.added_at",
+        params![member.core, key, member.token, stamp::utcnow_iso()],
+    )?;
+    let start = hex(&key[..4]);
+    let (core, who) = (member.core, &member.label);
+    event(tx, core, who, "writer key added", Some(&start))
+}
+
+/// The number of a key this member registered.
+fn key_number(db: &Connection, member: &Member, key: &[u8; 32]) -> Answer<Option<i64>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT k.k FROM member_keys k JOIN members m ON m.token_hash = k.token_hash
+              WHERE k.core = ?1 AND k.key = ?2 AND k.token_hash = ?3 AND m.revoked_at IS NULL",
+        )?
+        .query_row(params![member.core, key, member.token], |r| r.get(0))
+        .optional()?)
+}
+
+async fn add_writer(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Register>,
+) -> Answer<Json<Value>> {
+    let member = caller.member(&b.core)?.clone();
+    prove(&b.core, &b.key, &b.proof, &member.token)?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        register(&tx, &member, &b.key)?;
+        tx.commit()?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// The owner made the core's next key: from now on entries sealed with an older
+/// one are refused. Each member who stays finds the new key here, wrapped for
+/// that member alone. Everybody else is out from the same moment, with every key
+/// they registered.
+async fn rotate(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Rotate>,
+) -> Answer<Json<wire::Rotated>> {
+    let owner = caller.owner(&b.core)?.clone();
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let core = owner.core;
+        let current = epoch(&tx, core)?;
+        if Some(b.epoch) != current.checked_add(1) {
             return refuse(
-                StatusCode::FORBIDDEN,
-                "only the core's owner removes members",
-            )
+                StatusCode::CONFLICT,
+                format!("the key of {} is number {current}", owner.name),
+            );
         }
-        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
-    };
-    let removed = conn.execute(
-        "UPDATE members SET revoked_at = ?3 WHERE core = ?1 AND label = ?2 AND owner = 0 AND revoked_at IS NULL",
-        params![b.core, b.label, now()],
-    );
-    let dropped = conn.execute(
-        "DELETE FROM key_envelopes WHERE core = ?1 AND label = ?2",
-        params![b.core, b.label],
-    );
-    match (removed, dropped) {
-        (Ok(n), Ok(_)) => {
-            event(&conn, &b.core, &owner_label, "removed", Some(&b.label));
-            Json(json!({ "ok": true, "removed": n })).into_response()
+        let holders: Vec<([u8; 32], String)> = tx
+            .prepare(
+                "SELECT token_hash, label FROM members WHERE core = ?1 AND revoked_at IS NULL
+                 UNION ALL
+                 SELECT token_hash, label FROM invites WHERE core = ?1 AND used_by IS NULL",
+            )?
+            .query_map([core], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let stay: HashSet<&str> = b.envelopes.iter().map(|e| e.label.as_str()).collect();
+        let mut removed: Vec<String> = Vec::new();
+        for (token, label) in &holders {
+            if *token == owner.token || stay.contains(label.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE members SET revoked_at = ?2 WHERE token_hash = ?1",
+                params![token, stamp::utcnow_iso()],
+            )?;
+            // With the invite a member came by: asking a second time with that
+            // would be answered like the first.
+            take_back(&tx, core, label)?;
+            event(&tx, core, &owner.label, "removed", Some(label))?;
+            removed.push(label.clone());
         }
-        (Err(e), _) | (_, Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+        for ForMember { label, key } in &b.envelopes {
+            if holders.iter().any(|(_, held)| held == label) {
+                leave_key(&tx, core, label, b.epoch, key)?;
+            }
+        }
+        let sql = "UPDATE cores SET epoch = ?2 WHERE n = ?1";
+        tx.execute(sql, params![core, b.epoch])?;
+        let number = b.epoch.to_string();
+        event(&tx, core, &owner.label, "key changed", Some(&number))?;
+        tx.commit()?;
+        Ok(Json(wire::Rotated {
+            epoch: b.epoch,
+            removed,
+        }))
+    })
+    .await
+}
+
+/// The keys left for the calling member, still wrapped, and the number of the
+/// core's current key.
+async fn keys(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+) -> Answer<Json<wire::Keys>> {
+    let member = caller.member(&q.core()?)?.clone();
+    s.on_db(move |db| {
+        let mut stmt = db.prepare_cached(
+            "SELECT epoch, blob FROM key_envelopes WHERE core = ?1 AND label = ?2 ORDER BY epoch",
+        )?;
+        let rows = stmt.query_map(params![member.core, member.label], |r| {
+            Ok(Wrapped {
+                epoch: r.get(0)?,
+                key: r.get(1)?,
+            })
+        })?;
+        Ok(Json(wire::Keys {
+            envelopes: rows.collect::<rusqlite::Result<_>>()?,
+            epoch: epoch(db, member.core)?,
+            label: member.label,
+        }))
+    })
+    .await
+}
+
+/// The number of a core's current key.
+fn epoch(db: &Connection, core: i64) -> Answer<u32> {
+    let sql = "SELECT epoch FROM cores WHERE n = ?1";
+    Ok(db.prepare_cached(sql)?.query_row([core], |r| r.get(0))?)
+}
+
+// --- Entries
+
+/// What an entry takes of its core's quota: the size of its envelope as far as it
+/// is still here.
+const SIZE: &str = "171 + length(header) + CASE WHEN payload IS NULL THEN 0 ELSE payload_len END";
+
+async fn push(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+    req: Request,
+) -> Answer<Json<Pushed>> {
+    let member = caller.member(&q.core()?)?.clone();
+    Ok(Json(take_in(&s, member, &q, req, false).await?))
+}
+
+/// Takes back from the owner the words of entries that a member had asked to
+/// drop. Nobody here can tell whether the record holds a deletion of them.
+async fn restore(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+    req: Request,
+) -> Answer<Json<Value>> {
+    let owner = caller.owner(&q.core()?)?.clone();
+    let done = take_in(&s, owner, &q, req, true).await?;
+    Ok(Json(json!({ "restored": done.added })))
+}
+
+/// Reads and stores the envelopes of one request.
+async fn take_in(
+    s: &Server,
+    member: Member,
+    q: &Asked,
+    req: Request,
+    restores: bool,
+) -> Answer<Pushed> {
+    let sealer = id_of(q.sealer.as_deref().unwrap_or_default())?;
+    let who = member.clone();
+    // Nothing of the body is read for a key the caller has not registered.
+    s.on_db(move |db| registered(db, &who, &sealer)).await?;
+    let _held = s.bodies.clone().acquire_owned().await.map_err(failed)?;
+    let body = read(req, wire::PUSH_MAX).await?;
+    let core = Id(member.id);
+    let envelopes = tokio::task::spawn_blocking(move || checked(&body, &core, &sealer))
+        .await
+        .map_err(failed)??;
+    s.on_db(move |db| store(db, &member, &sealer, &envelopes, restores))
+        .await
+}
+
+fn registered(db: &Connection, member: &Member, sealer: &[u8; 32]) -> Answer<i64> {
+    match key_number(db, member, sealer)? {
+        Some(k) => Ok(k),
+        None => refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} has not registered the key {}",
+                member.label,
+                hex(&sealer[..4])
+            ),
+        ),
     }
 }
 
-#[derive(Deserialize)]
-struct Envelope {
-    label: String,
-    blob: String,
-}
-
-#[derive(Deserialize)]
-struct RotateIn {
-    core: String,
-    epoch: i64,
-    envelopes: Vec<Envelope>,
-}
-
-/// The owner made the core's next key: from now on entries sealed with an
-/// older one are refused, and each member who stays finds the new key here,
-/// sealed with that member's own secret. The server cannot open any of it.
-async fn rotate(State(s): State<Server>, headers: HeaderMap, Json(b): Json<RotateIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let owner_label = match member(&conn, &b.core, &headers) {
-        Some((l, true)) => l,
-        Some(_) => {
-            return refuse(
-                StatusCode::FORBIDDEN,
-                "only the core's owner changes its key",
-            )
+/// The envelopes in a body, when `sealer` made every one of them for this core.
+fn checked(body: &[u8], core: &Id, sealer: &[u8; 32]) -> Answer<Vec<Envelope>> {
+    let envelopes = wire::read_envelopes(body).map_err(bad)?;
+    for envelope in &envelopes {
+        let about = |why: String| bad(format!("entry {}: {why}", envelope.id.short()));
+        if envelope.form != Form::Whole {
+            return Err(about("its payload part was dropped".into()));
         }
-        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
-    };
-    let current = epoch(&conn, &b.core);
-    if b.epoch != current + 1 {
+        let sealed = envelope.check(core, sealer);
+        let sound = sealed.and_then(|()| envelope.key_len());
+        sound.map_err(|why| about(why.to_string()))?;
+    }
+    Ok(envelopes)
+}
+
+fn store(
+    db: &mut Connection,
+    member: &Member,
+    sealer: &[u8; 32],
+    envelopes: &[Envelope],
+    restores: bool,
+) -> Answer<Pushed> {
+    let tx = begin(db)?;
+    let core = member.core;
+    // Asked again: the owner can have removed this member while the body came.
+    let sealer = registered(&tx, member, sealer)?;
+    let (current, quota, mut bytes): (u32, i64, i64) = tx.query_row(
+        "SELECT epoch, quota_bytes, bytes FROM cores WHERE n = ?1",
+        [core],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    // Sealed with an older key: a machine that has not yet received the new one.
+    // It syncs again and seals with that.
+    if envelopes.iter().any(|e| e.epoch != current) {
         return refuse(
             StatusCode::CONFLICT,
             format!(
-                "the core's key is number {current}; the next is {}",
-                current + 1
+                "the key of {} is number {current} now: sync again to receive it",
+                member.name
             ),
         );
     }
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let tx = match conn.unchecked_transaction() {
-        Ok(t) => t,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    for e in &b.envelopes {
-        let Ok(blob) = b64.decode(&e.blob) else {
-            return refuse(StatusCode::BAD_REQUEST, "an envelope is not base64");
-        };
-        if let Err(err) = tx.execute(
-            "INSERT OR REPLACE INTO key_envelopes (core, label, epoch, blob) VALUES (?1, ?2, ?3, ?4)",
-            params![b.core, e.label, b.epoch, blob],
-        ) {
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, err);
+    let mut done = Pushed::default();
+    for envelope in envelopes {
+        let id = envelope.id;
+        let has_words = envelope.payload_len > 0;
+        if restores {
+            tx.prepare_cached("DELETE FROM forgotten WHERE core = ?1 AND id = ?2")?
+                .execute(params![core, id.0])?;
         }
-    }
-    if let Err(e) = tx.execute(
-        "UPDATE cores SET epoch = ?2 WHERE core = ?1",
-        params![b.core, b.epoch],
-    ) {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-    match tx.commit() {
-        Ok(()) => {
-            event(
-                &conn,
-                &b.core,
-                &owner_label,
-                "key changed",
-                Some(&b.epoch.to_string()),
-            );
-            Json(json!({ "ok": true, "epoch": b.epoch })).into_response()
+        let here: Option<(i64, bool, i64)> = tx
+            .prepare_cached(&format!(
+                "SELECT seq, payload_len > 0, {SIZE} FROM entries
+                  WHERE core = ?1 AND id = ?2 AND sealer = ?3"
+            ))?
+            .query_row(params![core, id.0, sealer], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        if let Some((seq, had_words, size)) = here {
+            if !restores && (had_words || !has_words) {
+                continue;
+            }
+            // The new one has words this one lacks. It comes after everything
+            // else, so that every copy gets it.
+            for table in ["entries", "entry_keys"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE seq = ?1"), [seq])?;
+            }
+            bytes -= size;
         }
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct KeysIn {
-    core: String,
-}
-
-/// The keys left for the calling member, still sealed, and the core's current
-/// key number.
-async fn keys(State(s): State<Server>, headers: HeaderMap, Query(q): Query<KeysIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((label, _)) = member(&conn, &q.core, &headers) else {
-        return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
-    };
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let rows: rusqlite::Result<Vec<(i64, Vec<u8>)>> = conn
-        .prepare_cached(
-            "SELECT epoch, blob FROM key_envelopes WHERE core = ?1 AND label = ?2 ORDER BY epoch",
-        )
-        .and_then(|mut st| {
-            st.query_map(params![q.core, label], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        });
-    match rows {
-        Ok(rows) => Json(json!({
-            "ok": true,
-            "label": label,
-            "epoch": epoch(&conn, &q.core),
-            "envelopes": rows.iter().map(|(e, b)| json!({ "epoch": e, "blob": b64.encode(b) })).collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-/// The number of core `core`'s current key.
-fn epoch(conn: &Connection, core: &str) -> i64 {
-    conn.query_row("SELECT epoch FROM cores WHERE core = ?1", [core], |r| {
-        r.get(0)
-    })
-    .unwrap_or(0)
-}
-
-/// The number of the key an entry was sealed with: its first four bytes.
-fn epoch_of(sealed: &[u8]) -> Option<u32> {
-    let first = sealed.first_chunk::<4>()?;
-    Some(u32::from_be_bytes(*first))
-}
-
-#[derive(Deserialize)]
-struct PushEntry {
-    id: String,
-    blob: String,
-}
-
-#[derive(Deserialize)]
-struct PushIn {
-    core: String,
-    entries: Vec<PushEntry>,
-}
-
-async fn push(State(s): State<Server>, headers: HeaderMap, Json(b): Json<PushIn>) -> Response {
-    if b.entries.len() > PUSH_MAX {
-        return refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("at most {PUSH_MAX} entries a push"),
-        );
-    }
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    if member(&conn, &b.core, &headers).is_none() {
-        return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
-    }
-    // A core with a quota holds at most that many sealed bytes.
-    let (quota, used): (i64, i64) = conn
-        .query_row(
-            "SELECT c.quota_bytes, COALESCE((SELECT SUM(length(blob)) FROM entries WHERE core = c.core), 0)
-               FROM cores c WHERE c.core = ?1",
-            [&b.core],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((0, 0));
-    let incoming: i64 = b
-        .entries
-        .iter()
-        .map(|e| (e.blob.len() as i64) * 3 / 4)
-        .sum();
-    if quota > 0 && used + incoming > quota {
-        return refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "{} holds {used} of its {quota} bytes; this push would pass the quota",
-                b.core
-            ),
-        );
-    }
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let current = epoch(&conn, &b.core);
-    let tx = match conn.unchecked_transaction() {
-        Ok(t) => t,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let mut added = 0;
-    for e in &b.entries {
-        let ok_id = e.id.len() == 32 && e.id.bytes().all(|c| c.is_ascii_hexdigit());
-        let Ok(blob) = b64.decode(&e.blob) else {
-            return refuse(StatusCode::BAD_REQUEST, "an entry is not base64");
-        };
-        if !ok_id || blob.len() > ENTRY_MAX {
+        let is_forgotten = "SELECT 1 FROM forgotten WHERE core = ?1 AND id = ?2";
+        let drops = has_words
+            && tx
+                .prepare_cached(is_forgotten)?
+                .exists(params![core, id.0])?;
+        let keeps = has_words && !drops;
+        let (key, payload) = envelope.payload.split_at(envelope.key_len().map_err(bad)?);
+        tx.prepare_cached(
+            "INSERT INTO entries (core, id, sealer, epoch, signature, sealer_signature, header,
+                                  payload_len, payload, payload_hash, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute(params![
+            core,
+            id.0,
+            sealer,
+            envelope.epoch,
+            envelope.signature,
+            envelope.sealer_signature,
+            envelope.header,
+            envelope.payload_len,
+            keeps.then_some(payload),
+            has_words.then(|| envelope.payload_hash()),
+            stamp::utcnow_iso(),
+        ])?;
+        let seq = tx.last_insert_rowid();
+        if keeps {
+            tx.prepare_cached("INSERT INTO entry_keys (seq, key) VALUES (?1, ?2)")?
+                .execute(params![seq, key])?;
+        }
+        bytes += tx
+            .prepare_cached(&format!("SELECT {SIZE} FROM entries WHERE seq = ?1"))?
+            .query_row([seq], |r| r.get::<_, i64>(0))?;
+        if quota > 0 && bytes > quota {
             return refuse(
-                StatusCode::BAD_REQUEST,
-                "an entry's name or size is not one this server keeps",
-            );
-        }
-        // Sealed with an older key: a machine that has not yet received the
-        // new one. It syncs again and seals with the new key.
-        if epoch_of(&blob).map(i64::from) != Some(current) {
-            return refuse(
-                StatusCode::CONFLICT,
+                StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
-                    "{}'s key changed to number {current}: sync again to receive it",
-                    b.core
+                    "{} may take {quota} bytes, and this push would take it past that",
+                    member.name
                 ),
             );
         }
-        match tx.execute(
-            "INSERT OR IGNORE INTO entries (core, entry_id, blob, at) VALUES (?1, ?2, ?3, ?4)",
-            params![b.core, e.id, blob, now()],
-        ) {
-            Ok(n) => added += n,
-            Err(err) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, err),
+        done.added += 1;
+        if drops {
+            done.forgotten.push(id.to_string());
         }
     }
-    if let Err(e) = tx.commit() {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let sql = "UPDATE cores SET bytes = ?2 WHERE n = ?1";
+    tx.execute(sql, [core, bytes])?;
+    if restores && !envelopes.is_empty() {
+        let ids: Vec<Id> = envelopes.iter().map(|e| e.id).collect();
+        event(&tx, core, &member.label, "words restored", Some(&few(&ids)))?;
     }
-    let last: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM entries WHERE core = ?1",
-            [&b.core],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    Json(json!({ "ok": true, "added": added, "last": last })).into_response()
+    let last = "SELECT COALESCE(MAX(seq), 0) FROM entries WHERE core = ?1";
+    done.last = tx.query_row(last, [core], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(done)
 }
 
-#[derive(Deserialize)]
-struct PullIn {
-    core: String,
-    #[serde(default)]
-    after: i64,
+async fn pull(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+) -> Answer<Response> {
+    let member = caller.member(&q.core()?)?.clone();
+    let after = q.after()?;
+    let body = s
+        .on_db(move |db| Ok(page(db, member.core, after)?.to_bytes()))
+        .await?;
+    let kind = [(header::CONTENT_TYPE, wire::ENTRIES_TYPE)];
+    Ok((kind, Body::from(body)).into_response())
 }
 
-async fn pull(State(s): State<Server>, headers: HeaderMap, Query(q): Query<PullIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    if member(&conn, &q.core, &headers).is_none() {
-        return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
-    }
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let rows: rusqlite::Result<Vec<(i64, Vec<u8>)>> = conn
-        .prepare_cached(
-            "SELECT seq, blob FROM entries WHERE core = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
-        )
-        .and_then(|mut st| {
-            st.query_map(params![q.core, q.after, PULL_MAX], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect()
-        });
-    match rows {
-        Ok(rows) => {
-            let last = rows.last().map_or(q.after, |r| r.0);
-            let more = rows.len() as i64 == PULL_MAX;
-            let entries: Vec<_> = rows
-                .iter()
-                .map(|(seq, blob)| json!({ "seq": seq, "blob": b64.encode(blob) }))
-                .collect();
-            Json(json!({ "ok": true, "entries": entries, "last": last, "more": more }))
-                .into_response()
-        }
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct ForgetIn {
-    core: String,
-    ids: Vec<String>,
-}
-
-/// Drop entries by name: what a copy asks for the entry of a note that was
-/// deleted, so a copy that joins later never receives its words at all.
-async fn forget(State(s): State<Server>, headers: HeaderMap, Json(b): Json<ForgetIn>) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((actor, _)) = member(&conn, &b.core, &headers) else {
-        return refuse(StatusCode::UNAUTHORIZED, "not a member of this core");
+/// The entries of a core after a position, as many as fit in one reply.
+fn page(db: &Connection, core: i64, after: i64) -> Answer<Page> {
+    let mut stmt = db.prepare_cached(
+        "SELECT e.seq, m.key, e.epoch, e.id, e.signature, e.sealer_signature, e.header,
+                e.payload_len, e.payload, e.payload_hash, k.key
+           FROM entries e JOIN member_keys m ON m.k = e.sealer
+           LEFT JOIN entry_keys k ON k.seq = e.seq
+          WHERE e.core = ?1 AND e.seq > ?2 ORDER BY e.seq",
+    )?;
+    let mut rows = stmt.query([core, after])?;
+    let mut page = Page {
+        last: after,
+        ..Page::default()
     };
-    let mut dropped = 0;
-    for id in &b.ids {
-        match conn.execute(
-            "DELETE FROM entries WHERE core = ?1 AND entry_id = ?2",
-            params![b.core, id],
-        ) {
-            Ok(n) => dropped += n,
-            Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let mut size = 0;
+    while let Some(r) = rows.next()? {
+        if page.entries.len() == wire::ENTRIES_MAX || size > wire::ENTRIES_BYTES {
+            page.more = true;
+            break;
         }
+        let payload_len: u32 = r.get(7)?;
+        let kept: Option<Vec<u8>> = r.get(8)?;
+        let hash: Option<Vec<u8>> = r.get(9)?;
+        let key: Option<Vec<u8>> = r.get(10)?;
+        let (form, payload) = match (key, kept, hash) {
+            _ if payload_len == 0 => (Form::Whole, Vec::new()),
+            (Some(key), Some(kept), _) => (Form::Whole, [key, kept].concat()),
+            // It was dropped, or this file is from a backup that left the keys
+            // out. Nobody can open it any more.
+            (_, _, Some(hash)) => (Form::Dropped, hash),
+            _ => return Err(failed("an entry has neither its payload part nor its hash")),
+        };
+        let envelope = Envelope {
+            form,
+            epoch: r.get(2)?,
+            id: Id(r.get(3)?),
+            signature: r.get(4)?,
+            sealer_signature: r.get(5)?,
+            header: r.get(6)?,
+            payload_len,
+            payload,
+        };
+        size += envelope.header.len() + envelope.payload.len() + 171;
+        page.last = r.get(0)?;
+        page.entries.push((r.get(1)?, envelope));
     }
-    if dropped > 0 {
-        event(
-            &conn,
-            &b.core,
-            &actor,
-            "deleted entries",
-            Some(&dropped.to_string()),
-        );
-    }
-    Json(json!({ "ok": true, "dropped": dropped })).into_response()
+    Ok(page)
 }
 
-#[derive(Deserialize)]
-struct EventsIn {
-    core: String,
-    #[serde(default)]
-    after: i64,
+/// Drops the words of entries, which is what a copy asks for once a deletion of
+/// them counts there: whoever joins later never receives them. The header part,
+/// both signatures and every link stay. An entry without a payload part has
+/// nothing to drop, and the entries that say who may write are such entries.
+async fn forget(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Forget>,
+) -> Answer<Json<wire::Dropped>> {
+    let member = caller.member(&b.core)?.clone();
+    if b.ids.len() > wire::IDS_MAX {
+        return Err(bad(format!("at most {} ids a call", wire::IDS_MAX)));
+    }
+    let ids = b.ids.iter().map(|id| id_of(id).map(Id));
+    let ids = ids.collect::<Answer<Vec<Id>>>()?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let core = member.core;
+        let mut dropped = Vec::new();
+        for id in ids {
+            let rows: Vec<(i64, i64)> = tx
+                .prepare_cached(
+                    "SELECT seq, payload_len FROM entries
+                      WHERE core = ?1 AND id = ?2 AND payload IS NOT NULL",
+                )?
+                .query_map(params![core, id.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (seq, size) in &rows {
+                tx.execute("UPDATE entries SET payload = NULL WHERE seq = ?1", [seq])?;
+                tx.execute("DELETE FROM entry_keys WHERE seq = ?1", [seq])?;
+                let sql = "UPDATE cores SET bytes = bytes - ?2 WHERE n = ?1";
+                tx.execute(sql, [&core, size])?;
+            }
+            if !rows.is_empty() {
+                let sql = "INSERT OR IGNORE INTO forgotten (core, id) VALUES (?1, ?2)";
+                tx.execute(sql, params![core, id.0])?;
+                dropped.push(id);
+            }
+        }
+        if !dropped.is_empty() {
+            let which = few(&dropped);
+            event(&tx, core, &member.label, "words dropped", Some(&which))?;
+        }
+        tx.commit()?;
+        Ok(Json(wire::Dropped {
+            dropped: dropped.len(),
+        }))
+    })
+    .await
 }
 
-/// Core `core`'s audit log, for its owner: who made it, invited, removed,
-/// changed its key and deleted entries, and when.
+/// The entries whose words were dropped on request, in the order of their ids.
+async fn forgotten(
+    State(s): State<Server>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+) -> Answer<Json<wire::Forgotten>> {
+    let owner = caller.owner(&q.core()?)?.clone();
+    let after = q.after.as_deref().map(id_of).transpose()?;
+    s.on_db(move |db| {
+        let mut stmt = db.prepare_cached(
+            "SELECT id FROM forgotten WHERE core = ?1 AND (?2 IS NULL OR id > ?2)
+              ORDER BY id LIMIT ?3",
+        )?;
+        let ids = stmt.query_map(params![owner.core, after, wire::IDS_MAX as i64], |r| {
+            Ok(Id(r.get(0)?).to_string())
+        })?;
+        Ok(Json(wire::Forgotten {
+            ids: ids.collect::<rusqlite::Result<_>>()?,
+        }))
+    })
+    .await
+}
+
+// --- The log, and the end of a core
+
+/// A core's audit log, for its owner: who made it, invited, joined, removed,
+/// changed its key and dropped words, and when.
 async fn events(
     State(s): State<Server>,
-    headers: HeaderMap,
-    Query(q): Query<EventsIn>,
-) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    match member(&conn, &q.core, &headers) {
-        Some((_, true)) => {}
-        Some(_) => return refuse(StatusCode::FORBIDDEN, "only the core's owner reads its log"),
-        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
-    }
-    let rows: rusqlite::Result<Vec<serde_json::Value>> = conn
-        .prepare_cached(
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<Asked>,
+) -> Answer<Json<wire::Events>> {
+    let owner = caller.owner(&q.core()?)?.clone();
+    let after = q.after()?;
+    s.on_db(move |db| {
+        let mut stmt = db.prepare_cached(
             "SELECT id, at, actor, action, detail FROM events
               WHERE core = ?1 AND id > ?2 ORDER BY id LIMIT 1000",
-        )
-        .and_then(|mut st| {
-            st.query_map(params![q.core, q.after], |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?, "at": r.get::<_, String>(1)?,
-                    "actor": r.get::<_, String>(2)?, "action": r.get::<_, String>(3)?,
-                    "detail": r.get::<_, Option<String>>(4)?,
-                }))
-            })?
-            .collect()
-        });
-    match rows {
-        Ok(rows) => Json(json!({ "ok": true, "events": rows })).into_response(),
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+        )?;
+        let events = stmt.query_map([owner.core, after], |r| {
+            Ok(Event {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                detail: r.get(4)?,
+            })
+        })?;
+        Ok(Json(wire::Events {
+            events: events.collect::<rusqlite::Result<_>>()?,
+        }))
+    })
+    .await
 }
 
-/// Everything core `core` holds, gone: entries, members, keys left for
-/// members. The audit log keeps one line saying who deleted it.
-fn erase_core(conn: &Connection, core: &str, actor: &str) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    for table in ["entries", "members", "key_envelopes", "cores"] {
+/// Everything a core holds, gone: entries, members, invites and the keys left
+/// for them. The audit log keeps one line saying who deleted it.
+fn erase_core(tx: &Connection, core: i64, who: &str) -> Answer<()> {
+    let what: String = tx.query_row(
+        "SELECT name || ' ' || lower(hex(id)) FROM cores WHERE n = ?1",
+        [core],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM entry_keys WHERE seq IN (SELECT seq FROM entries WHERE core = ?1)",
+        [core],
+    )?;
+    for table in [
+        "entries",
+        "forgotten",
+        "members",
+        "invites",
+        "member_keys",
+        "key_envelopes",
+        "events",
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [core])?;
     }
-    tx.execute("DELETE FROM events WHERE core = ?1", [core])?;
-    tx.execute(
-        "INSERT INTO events (core, at, actor, action) VALUES (?1, ?2, ?3, 'deleted the core')",
-        params![core, now(), actor],
-    )?;
-    tx.commit()
-}
-
-#[derive(Deserialize)]
-struct CoreIn {
-    core: String,
+    tx.execute("DELETE FROM cores WHERE n = ?1", [core])?;
+    event(tx, core, who, "deleted the core", Some(&what))
 }
 
 async fn delete_core(
     State(s): State<Server>,
-    headers: HeaderMap,
-    Json(b): Json<CoreIn>,
-) -> Response {
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let actor = match member(&conn, &b.core, &headers) {
-        Some((l, true)) => l,
-        Some(_) => return refuse(StatusCode::FORBIDDEN, "only the core's owner deletes it"),
-        None => return refuse(StatusCode::UNAUTHORIZED, "not a member of this core"),
-    };
-    match erase_core(&conn, &b.core, &actor) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    Extension(caller): Extension<Caller>,
+    Said(b): Said<wire::Delete>,
+) -> Answer<Json<Value>> {
+    let owner = caller.owner(&b.core)?.clone();
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        erase_core(&tx, owner.core, &owner.label)?;
+        tx.commit()?;
+        Ok(Json(json!({})))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -928,44 +1578,42 @@ struct AccountIn {
 /// account is deleted. Admin token only.
 async fn delete_account(
     State(s): State<Server>,
-    headers: HeaderMap,
-    Json(b): Json<AccountIn>,
-) -> Response {
-    if !is_admin(&s, &headers) {
+    Extension(caller): Extension<Caller>,
+    req: Request,
+) -> Answer<Json<Value>> {
+    if !matches!(caller, Caller::Admin) {
         return refuse(StatusCode::UNAUTHORIZED, "the admin token is required");
     }
-    let conn = s.db.lock().unwrap_or_else(|e| e.into_inner());
-    let cores: rusqlite::Result<Vec<String>> = conn
-        .prepare("SELECT core FROM cores WHERE account = ?1")
-        .and_then(|mut st| st.query_map([&b.account], |r| r.get(0))?.collect());
-    let cores = match cores {
-        Ok(c) => c,
-        Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    for core in &cores {
-        if let Err(e) = erase_core(&conn, core, "account deleted") {
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let Said(b) = Said::<AccountIn>::from_request(req, &()).await?;
+    s.on_db(move |db| {
+        let tx = begin(db)?;
+        let cores: Vec<(i64, String)> = tx
+            .prepare("SELECT n, name FROM cores WHERE account = ?1 ORDER BY n")?
+            .query_map([&b.account], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (core, _) in &cores {
+            erase_core(&tx, *core, "account deleted")?;
         }
-    }
-    Json(json!({ "ok": true, "deleted": cores })).into_response()
+        tx.commit()?;
+        let names: Vec<String> = cores.into_iter().map(|(_, name)| name).collect();
+        Ok(Json(json!({ "ok": true, "deleted": names })))
+    })
+    .await
 }
 
-/// A server on a free loopback port for tests, with `admin` as its admin
-/// token and its data in memory. Returns its URL.
+/// A server on a free loopback port for a test, with its data in the file `db`
+/// and [`ADMIN`] as its admin token. Returns its URL.
 #[cfg(test)]
-fn for_test(admin: &str) -> String {
-    for_test_with(admin, None)
+pub(crate) fn for_test(db: &Path) -> String {
+    let db = open_db(db).unwrap();
+    start(Server::new(db, Some(ADMIN.into()), None, None))
 }
 
-/// [`for_test`] taking grants signed with the key whose public half is given.
 #[cfg(test)]
-fn for_test_with(admin: &str, grant_key: Option<VerifyingKey>) -> String {
-    let server = Server {
-        db: Arc::new(Mutex::new(open_db(Path::new(":memory:")).unwrap())),
-        admin: Some(admin.to_string()),
-        grant_key,
-        window: Default::default(),
-    };
+pub(crate) const ADMIN: &str = "the admin token of a server for tests";
+
+#[cfg(test)]
+fn start(server: Server) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -985,212 +1633,1075 @@ fn for_test_with(admin: &str, grant_key: Option<VerifyingKey>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crag_core::record::{self, Install, NewNote, Sealer};
+    use crag_core::store::schema;
     use crag_crypto::ed25519::SigningKey;
+    use crag_crypto::encoding::base64url;
+    use crag_record::seal;
+    use std::io::{Read as _, Write as _};
 
-    fn sign(k: &SigningKey, payload: serde_json::Value) -> String {
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let bytes = serde_json::to_vec(&payload).unwrap();
-        format!(
-            "{}.{}",
-            b64.encode(&bytes),
-            b64.encode(k.sign(Message::external(&bytes)))
-        )
+    const EPOCH_KEY: [u8; 32] = [4; 32];
+
+    /// A ledger in memory that signs with a fixed key, and a core it made.
+    struct Ledger {
+        conn: Connection,
+        install: Install,
+        core: i64,
+        id: Id,
     }
 
-    fn post(
-        url: &str,
-        path: &str,
-        auth: &str,
-        body: serde_json::Value,
-    ) -> (u16, serde_json::Value) {
-        match ureq::post(&format!("{url}{path}"))
-            .set("authorization", auth)
-            .send_json(body)
-        {
-            Ok(r) => (r.status(), r.into_json().unwrap()),
-            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or_default()),
-            Err(e) => panic!("{e}"),
+    impl Ledger {
+        fn new(seed: u8, name: &str) -> Ledger {
+            let conn = Connection::open_in_memory().unwrap();
+            schema::ensure(&conn).unwrap();
+            let install = Install {
+                key_file: None,
+                given: Some(hex(&[seed; 32])),
+                person: None,
+                machine: Some("laptop".into()),
+            };
+            let (core, id) = cores::make(&conn, &install, name).unwrap();
+            Ledger {
+                conn,
+                install,
+                core,
+                id,
+            }
+        }
+
+        fn sealer(&self) -> Sealer {
+            record::maker(&self.conn, &self.install, self.core)
+                .unwrap()
+                .sealer
+        }
+
+        fn note(&self, story: &str) -> i64 {
+            let named = cores::Named {
+                name: cores::name_of(&self.conn, self.core).unwrap(),
+                id: Some(self.id),
+                project: None,
+                file: PathBuf::new(),
+            };
+            let new = NewNote {
+                story,
+                note_type: "decision",
+                named: Some(&named),
+                ..NewNote::default()
+            };
+            let saved = record::save(&self.conn, &self.install, &new).unwrap();
+            assert_eq!((saved.wanted, saved.unsigned), (None, None));
+            saved.id
+        }
+
+        /// The entries of the core after number `after`.
+        fn entries(&self, after: i64) -> Vec<(i64, crag_record::Entry)> {
+            let all = record::server::unsent(&self.conn, self.core, after, 1000).unwrap();
+            all.into_iter()
+                .map(|n| (n, record::entry_of(&self.conn, n).unwrap()))
+                .collect()
+        }
+
+        fn last(&self) -> i64 {
+            self.entries(0).last().unwrap().0
+        }
+
+        /// All of them, sealed by this ledger as it stands on a server at this
+        /// epoch.
+        fn sealed(&self, after: i64, epoch: u32) -> Vec<Envelope> {
+            let sealer = self.sealer();
+            let entries = self.entries(after).into_iter();
+            entries
+                .map(|(_, entry)| sealer.seal(&entry, epoch, &EPOCH_KEY).unwrap())
+                .collect()
+        }
+
+        fn share(&self, token: &str, address: &str) -> wire::Share {
+            let made = record::maker(&self.conn, &self.install, self.core).unwrap();
+            let name = cores::name_of(&self.conn, self.core).unwrap();
+            let token_hash = wire::token_hash(token);
+            wire::Share {
+                proof: made.sealer.prove_share(&name, address, &token_hash),
+                name,
+                address: address.into(),
+                header: made.header,
+                label: made.label,
+                token_hash,
+            }
         }
     }
 
-    fn get(url: &str, path: &str, auth: &str) -> (u16, serde_json::Value) {
-        match ureq::get(&format!("{url}{path}"))
-            .set("authorization", auth)
-            .call()
-        {
-            Ok(r) => (r.status(), r.into_json().unwrap()),
-            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or_default()),
+    fn bytes(envelopes: &[Envelope]) -> Vec<u8> {
+        envelopes.iter().flat_map(Envelope::to_bytes).collect()
+    }
+
+    fn reply(done: std::result::Result<ureq::Response, ureq::Error>) -> (u16, Value) {
+        let reply = match done {
+            Ok(reply) | Err(ureq::Error::Status(_, reply)) => reply,
             Err(e) => panic!("{e}"),
+        };
+        (reply.status(), reply.into_json().unwrap_or_default())
+    }
+
+    /// A server, its database, a ledger that shares a core there, and the
+    /// owner's token.
+    struct Bed {
+        dir: PathBuf,
+        url: String,
+        db: Connection,
+        ana: Ledger,
+    }
+
+    const OWNER: &str = "the token ana made";
+
+    impl Bed {
+        fn new(name: &str) -> Bed {
+            let dir =
+                std::env::temp_dir().join(format!("crag-serve-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let url = for_test(&dir.join("cores.db"));
+            let bed = Bed {
+                db: Connection::open(dir.join("cores.db")).unwrap(),
+                ana: Ledger::new(1, "acme/backend"),
+                url,
+                dir,
+            };
+            let share = bed.ana.share(OWNER, &bed.url);
+            let made = bed.post("/v2/cores", ADMIN, &share);
+            assert_eq!(made, (200, json!({})));
+            bed.registers(OWNER, &bed.ana.sealer());
+            bed
+        }
+
+        fn post(&self, path: &str, token: &str, body: &impl serde::Serialize) -> (u16, Value) {
+            let req = ureq::post(&format!("{}{path}", self.url));
+            let req = req.set("authorization", &format!("Bearer {token}"));
+            reply(req.send_json(serde_json::to_value(body).unwrap()))
+        }
+
+        fn get(&self, path: &str, token: &str, more: &[(&str, &str)]) -> (u16, Value) {
+            let req = ureq::get(&format!("{}{path}", self.url));
+            let mut req = req.query("core", &self.ana.id.to_string());
+            for (name, value) in more {
+                req = req.query(name, value);
+            }
+            reply(req.set("authorization", &format!("Bearer {token}")).call())
+        }
+
+        fn register(&self, token: &str, sealer: &Sealer, proves: &str) -> (u16, Value) {
+            let body = wire::Register {
+                core: self.ana.id.0,
+                key: sealer.key(),
+                proof: sealer.prove(&wire::token_hash(proves)),
+            };
+            self.post("/v2/writers", token, &body)
+        }
+
+        fn registers(&self, token: &str, sealer: &Sealer) {
+            assert_eq!(self.register(token, sealer, token), (200, json!({})));
+        }
+
+        fn send(&self, path: &str, token: &str, sealer: &Sealer, body: &[u8]) -> (u16, Value) {
+            let req = ureq::post(&format!("{}{path}", self.url))
+                .query("core", &self.ana.id.to_string())
+                .query("sealer", &hex(&sealer.key()))
+                .set("authorization", &format!("Bearer {token}"));
+            reply(req.send_bytes(body))
+        }
+
+        fn push(&self, token: &str, sealer: &Sealer, sealed: &[Envelope]) -> (u16, Value) {
+            self.send("/v2/push", token, sealer, &bytes(sealed))
+        }
+
+        fn page(&self, token: &str, after: i64) -> Page {
+            let reply = ureq::get(&format!("{}/v2/pull", self.url))
+                .query("core", &self.ana.id.to_string())
+                .query("after", &after.to_string())
+                .set("authorization", &format!("Bearer {token}"))
+                .call()
+                .unwrap();
+            assert_eq!(reply.header("content-type"), Some(wire::ENTRIES_TYPE));
+            let mut body = Vec::new();
+            reply.into_reader().read_to_end(&mut body).unwrap();
+            Page::read(&body).unwrap()
+        }
+
+        fn invite(&self, label: &str, token: &str, epochs: u32) -> (u16, Value) {
+            let wrapped = |epoch| Wrapped {
+                epoch,
+                key: format!("{label} {epoch}").into_bytes(),
+            };
+            let body = wire::Invite {
+                core: self.ana.id.0,
+                label: label.into(),
+                token_hash: wire::token_hash(token),
+                envelopes: (0..epochs).map(wrapped).collect(),
+            };
+            self.post("/v2/members", OWNER, &body)
+        }
+
+        fn join(&self, invite: &str, token: &str, sealer: &Sealer) -> (u16, Value) {
+            let token_hash = wire::token_hash(token);
+            let body = wire::Join {
+                core: self.ana.id.0,
+                token_hash,
+                key: sealer.key(),
+                proof: sealer.prove(&token_hash),
+            };
+            self.post("/v2/join", invite, &body)
+        }
+
+        /// Lets a machine in under this label, whose token is the label too.
+        fn member(&self, label: &str, seed: u8) -> Sealer {
+            let sealer = self.key(seed);
+            let invite = format!("invite {label}");
+            assert_eq!(self.invite(label, &invite, 1).0, 200);
+            assert_eq!(self.join(&invite, label, &sealer), (200, json!({})));
+            sealer
+        }
+
+        /// A key for ana's core, whoever it belongs to.
+        fn key(&self, seed: u8) -> Sealer {
+            let given = Some(hex(&[seed; 32]));
+            let install = Install {
+                given,
+                ..Install::default()
+            };
+            let conn = Connection::open_in_memory().unwrap();
+            schema::ensure(&conn).unwrap();
+            let core = cores::arrive(&conn, &self.ana.id, "acme/backend").unwrap();
+            record::newcomer(&conn, &install, core).unwrap()
+        }
+
+        fn rotate(&self, token: &str, epoch: u32, stay: &[&str]) -> (u16, Value) {
+            let envelope = |label: &&str| ForMember {
+                label: label.to_string(),
+                key: format!("{label} {epoch}").into_bytes(),
+            };
+            let body = wire::Rotate {
+                core: self.ana.id.0,
+                epoch,
+                envelopes: stay.iter().map(envelope).collect(),
+            };
+            self.post("/v2/rotate", token, &body)
+        }
+
+        fn one(&self, sql: &str) -> i64 {
+            self.db.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        /// What the entries of the core take, counted again.
+        fn assert_counted(&self) {
+            let counted = format!("SELECT COALESCE(SUM({SIZE}), 0) FROM entries");
+            let page = self.page(OWNER, 0);
+            let sent = page.entries.iter().map(|(_, envelope)| {
+                let dropped = envelope.form == Form::Dropped;
+                envelope.to_bytes().len() - if dropped { 32 } else { 0 }
+            });
+            let kept = self.one("SELECT bytes FROM cores");
+            assert_eq!(kept, self.one(&counted));
+            assert_eq!(kept, sent.sum::<usize>() as i64);
+        }
+
+        fn log(&self) -> Vec<String> {
+            let (status, log) = self.get("/v2/events", OWNER, &[]);
+            assert_eq!(status, 200, "{log}");
+            let log: wire::Events = serde_json::from_value(log).unwrap();
+            let line =
+                |e: Event| format!("{}: {} {}", e.actor, e.action, e.detail.unwrap_or_default());
+            let lines = log.events.into_iter().map(line);
+            lines.map(|line| line.trim_end().to_string()).collect()
         }
     }
 
-    fn now_s() -> i64 {
-        time::OffsetDateTime::now_utc().unix_timestamp()
+    impl Drop for Bed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+
+    fn why(reply: &(u16, Value)) -> &str {
+        reply.1["error"].as_str().unwrap_or_default()
+    }
+
+    // --- Making a core
 
     #[test]
     fn a_core_is_made_only_with_a_valid_grant_for_it_or_the_admin_token() {
-        let k = SigningKey::generate().unwrap();
-        let url = for_test_with("a".repeat(40).as_str(), Some(k.verifying_key()));
-        let grant = |core: &str, exp: i64| {
-            format!(
-                "Grant {}",
-                sign(
-                    &k,
-                    json!({"aud":"crag-cores","core":core,"account":"acct-1","quota_bytes":4096,"exp":exp})
-                )
-            )
+        let service = SigningKey::generate().unwrap();
+        let db = open_db(Path::new(":memory:")).unwrap();
+        let key = Some(service.verifying_key());
+        let url = start(Server::new(db, Some(ADMIN.into()), key, None));
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let grant = |by: &SigningKey, core: &str, exp: i64| {
+            let grant = json!({
+                "aud": "crag-cores", "core": core, "account": "acct-1", "quota_bytes": 2500,
+                "exp": exp,
+            });
+            let grant = serde_json::to_vec(&grant).unwrap();
+            let signature = by.sign(Message::external(&grant));
+            format!("Grant {}.{}", base64url(&grant), base64url(&signature))
         };
-        let body = json!({"core": "alex/crag", "label": "laptop"});
-        assert_eq!(post(&url, "/v1/cores", "Bearer nope", body.clone()).0, 401);
-        assert_eq!(
-            post(
-                &url,
-                "/v1/cores",
-                &grant("alex/other", now_s() + 60),
-                body.clone()
-            )
-            .0,
-            401
-        );
-        assert_eq!(
-            post(
-                &url,
-                "/v1/cores",
-                &grant("alex/crag", now_s() - 1),
-                body.clone()
-            )
-            .0,
-            401
-        );
-        assert_eq!(
-            post(
-                &url,
-                "/v1/cores",
-                &grant("alex/crag", now_s() + 3600),
-                body.clone()
-            )
-            .0,
-            401
-        );
+        let ana = Ledger::new(1, "alex/crag");
+        let post = |path: &str, authorization: &str, body: Value| {
+            let req = ureq::post(&format!("{url}{path}")).set("authorization", authorization);
+            reply(req.send_json(body))
+        };
+        let share = serde_json::to_value(ana.share(OWNER, &url)).unwrap();
         let other = SigningKey::generate().unwrap();
-        let forged = format!(
-            "Grant {}",
-            sign(
-                &other,
-                json!({"aud":"crag-cores","core":"alex/crag","account":"x","exp":now_s()+60})
-            )
-        );
-        assert_eq!(post(&url, "/v1/cores", &forged, body.clone()).0, 401);
-        let (code, made) = post(
-            &url,
-            "/v1/cores",
-            &grant("alex/crag", now_s() + 60),
-            body.clone(),
-        );
-        assert_eq!(code, 200, "{made}");
-        let owner = format!("Bearer {}", made["token"].as_str().unwrap());
+        for refused in [
+            "Bearer nope".to_string(),
+            String::new(),
+            grant(&service, "alex/other", now + 60),
+            grant(&service, "alex/crag", now - 1),
+            grant(&service, "alex/crag", now + 3600),
+            grant(&other, "alex/crag", now + 60),
+        ] {
+            assert_eq!(
+                post("/v2/cores", &refused, share.clone()).0,
+                401,
+                "{refused}"
+            );
+        }
+        let good = grant(&service, "alex/crag", now + 60);
+        assert_eq!(post("/v2/cores", &good, share).0, 200);
 
-        // The quota from the grant holds: 4096 sealed bytes.
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let blob = |n: usize| {
-            b64.encode(
-                [0u8, 0, 0, 0]
-                    .iter()
-                    .copied()
-                    .chain(std::iter::repeat_n(7, n))
-                    .collect::<Vec<u8>>(),
-            )
+        // The quota from the grant holds, and what is refused leaves nothing.
+        let owner = format!("Bearer {OWNER}");
+        let sealer = ana.sealer();
+        let register = wire::Register {
+            core: ana.id.0,
+            key: sealer.key(),
+            proof: sealer.prove(&wire::token_hash(OWNER)),
         };
-        let push = |id: &str, n: usize| {
-            post(
-                &url,
-                "/v1/push",
-                &owner,
-                json!({"core":"alex/crag","entries":[{"id": id, "blob": blob(n)}]}),
-            )
-            .0
+        let register = serde_json::to_value(register).unwrap();
+        assert_eq!(post("/v2/writers", &owner, register).0, 200);
+        let push = |sealed: &[Envelope]| {
+            let req = ureq::post(&format!("{url}/v2/push"))
+                .query("core", &ana.id.to_string())
+                .query("sealer", &hex(&sealer.key()))
+                .set("authorization", &owner);
+            reply(req.send_bytes(&bytes(sealed)))
         };
-        assert_eq!(push(&"1".repeat(32), 3000), 200);
-        assert_eq!(push(&"2".repeat(32), 3000), 413);
-
-        // The audit log names who did what; only the owner reads it.
-        let (_, inv) = post(
-            &url,
-            "/v1/members",
-            &owner,
-            json!({"core":"alex/crag","label":"desktop"}),
+        let first = ana.sealed(0, 0);
+        let before = ana.last();
+        ana.note(&"x".repeat(1000));
+        let note = ana.sealed(before, 0);
+        let before = ana.last();
+        ana.note("one too many");
+        let more = ana.sealed(before, 0);
+        assert_eq!(push(&first).0, 200);
+        assert_eq!(push(&note).0, 200);
+        assert_eq!(push(&more).0, 413);
+        assert_eq!(
+            push(&note),
+            (200, json!({"added": 0, "last": 3, "forgotten": []}))
         );
-        let member = format!("Bearer {}", inv["token"].as_str().unwrap());
-        post(
-            &url,
-            "/v1/revoke",
-            &owner,
-            json!({"core":"alex/crag","label":"desktop"}),
-        );
-        let (code, log) = get(&url, "/v1/events?core=alex/crag", &owner);
-        assert_eq!(code, 200);
-        let actions: Vec<&str> = log["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["action"].as_str().unwrap())
-            .collect();
-        assert_eq!(actions, ["created", "invited", "removed"]);
-        assert_eq!(get(&url, "/v1/events?core=alex/crag", &member).0, 401);
 
         // Deleting the account deletes its cores; the admin token alone may.
+        let account = json!({ "account": "acct-1" });
+        let delete = "/v1/admin/delete-account";
+        assert_eq!(post(delete, &owner, account.clone()).0, 401);
+        let gone = post(delete, &format!("Bearer {ADMIN}"), account);
+        assert_eq!(gone, (200, json!({ "ok": true, "deleted": ["alex/crag"] })));
+        assert_eq!(push(&more).0, 401, "its members are gone with it");
+    }
+
+    #[test]
+    fn nobody_puts_a_core_on_a_server_that_they_did_not_make() {
+        let db = open_db(Path::new(":memory:")).unwrap();
+        let own = Some("https://cores.example".to_string());
+        let url = start(Server::new(db, None, None, own));
+        let share = |share: &wire::Share| {
+            let body = serde_json::to_value(share).unwrap();
+            reply(ureq::post(&format!("{url}/v2/cores")).send_json(body))
+        };
+        let ana = Ledger::new(1, "acme/backend");
+        let here = "https://cores.example";
+        let good = || ana.share(OWNER, here);
+
+        // A proof for another server, one that was changed to say this one, one
+        // by somebody else's key, for another name or another token, and the
+        // header of an entry that is not the first.
+        let elsewhere = ana.share(OWNER, "https://other.example");
+        let refused = share(&elsewhere);
+        assert_eq!(refused.0, 403);
+        assert!(why(&refused).starts_with("this server is https://cores.example"));
+        let ben = Ledger::new(2, "acme/backend");
+        let header = record::entry_of(&ana.conn, ana.last()).unwrap().header;
+        for wrong in [
+            wire::Share {
+                address: here.into(),
+                ..elsewhere
+            },
+            wire::Share {
+                header: good().header,
+                ..ben.share(OWNER, here)
+            },
+            wire::Share {
+                name: "acme/frontend".into(),
+                ..good()
+            },
+            wire::Share {
+                token_hash: [7; 32],
+                ..good()
+            },
+            wire::Share { header, ..good() },
+        ] {
+            let refused = share(&wrong);
+            assert_eq!(refused.0, 403, "{refused:?}");
+            assert!(why(&refused).starts_with("nothing proves that you made this core"));
+        }
+        for (name, label) in [("backend", "laptop"), ("acme/a b", "laptop")] {
+            let wrong = wire::Share {
+                name: name.into(),
+                label: label.into(),
+                ..good()
+            };
+            assert_eq!(share(&wrong).0, 400, "{name}");
+        }
+
+        assert_eq!(share(&good()), (200, json!({})));
+        assert_eq!(share(&good()), (200, json!({})), "the first reply was lost");
+        assert_eq!(share(&ana.share("another token", here)).0, 409);
+        let taken = share(&ben.share("the token ben made", here));
+        assert_eq!(taken.0, 409);
+        assert!(why(&taken).contains("another core called acme/backend"));
+        let other = Ledger::new(2, "acme/frontend");
         assert_eq!(
-            post(
-                &url,
-                "/v1/admin/delete-account",
-                &owner,
-                json!({"account":"acct-1"})
-            )
-            .0,
-            401
+            share(&other.share(OWNER, here)).0,
+            409,
+            "the token is ana's"
         );
-        let admin = format!("Bearer {}", "a".repeat(40));
-        let (code, gone) = post(
-            &url,
-            "/v1/admin/delete-account",
-            &admin,
-            json!({"account":"acct-1"}),
+        assert_eq!(share(&other.share("ben", "HTTPS://Cores.Example/")).0, 200);
+    }
+
+    // --- Who is asking
+
+    /// Sends these bytes and no more, and gives the first line of the answer.
+    fn answer(url: &str, request: &str) -> String {
+        let addr = url.strip_prefix("http://").unwrap();
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = [0; 512];
+        let n = stream.read(&mut reply).unwrap();
+        let reply = String::from_utf8_lossy(&reply[..n]).into_owned();
+        reply.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// The body is announced and never sent. Whoever is answered was not waited
+    /// for.
+    #[test]
+    fn who_may_not_ask_is_refused_before_the_body_is_read() {
+        let bed = Bed::new("body");
+        let (core, own) = (bed.ana.id, hex(&bed.ana.sealer().key()));
+        let other = hex(&bed.key(9).key());
+        let push = format!("/v2/push?core={core}&sealer=");
+        for (path, token, status) in [
+            (format!("{push}{own}"), "made up", 401),
+            (format!("{push}{other}"), OWNER, 403),
+            (
+                format!("/v2/restore?core={core}&sealer={other}"),
+                OWNER,
+                403,
+            ),
+            ("/v2/forget".into(), "made up", 401),
+            ("/v2/cores".into(), OWNER, 401),
+            ("/v1/admin/delete-account".into(), OWNER, 401),
+        ] {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\
+                 content-length: 900000\r\n\r\n"
+            );
+            let said = answer(&bed.url, &request);
+            assert!(
+                said.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{path}: {said}"
+            );
+        }
+        // One that is too long is not begun either.
+        for (path, length) in [
+            (format!("{push}{own}"), wire::PUSH_MAX + 1),
+            ("/v2/forget".into(), wire::JSON_MAX + 1),
+        ] {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {OWNER}\r\n\
+                 content-length: {length}\r\n\r\n"
+            );
+            let said = answer(&bed.url, &request);
+            assert!(said.starts_with("HTTP/1.1 413 "), "{path}: {said}");
+        }
+    }
+
+    #[test]
+    fn made_up_tokens_use_up_nothing_that_belongs_to_a_member() {
+        let db = open_db(Path::new(":memory:")).unwrap();
+        let server = Server::new(db, None, None, None);
+        for _ in 0..ANONYMOUS_MINUTE {
+            assert!(server.allows(None));
+        }
+        assert!(!server.allows(None));
+        for _ in 0..PER_TOKEN_MINUTE {
+            assert!(server.allows(Some([1; 32])));
+        }
+        assert!(!server.allows(Some([1; 32])));
+        assert!(server.allows(Some([2; 32])));
+        assert_eq!(server.window.lock().unwrap().tokens.len(), 2);
+        // A minute later nothing is left of it.
+        let ago = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        server.window.lock().unwrap().since = ago;
+        assert!(server.allows(None) && server.allows(Some([1; 32])));
+        assert_eq!(server.window.lock().unwrap().tokens.len(), 1);
+
+        let bed = Bed::new("allowance");
+        let mut last = 0;
+        for i in 0..=ANONYMOUS_MINUTE {
+            last = bed.get("/v2/keys", &format!("made up {i}"), &[]).0;
+        }
+        assert_eq!(last, 429);
+        assert_eq!(bed.get("/v2/keys", OWNER, &[]).0, 200);
+        assert_eq!(
+            bed.get("/health", "made up", &[]),
+            (200, json!({ "ok": true }))
+        );
+    }
+
+    // --- Members
+
+    #[test]
+    fn an_invite_is_exchanged_once_for_a_token_and_only_that_gets_the_keys() {
+        let bed = Bed::new("invites");
+        let ben = bed.key(2);
+        let invited = bed.invite("ben", "invite 1", 2);
+        assert_eq!(invited.0, 200);
+        let until = invited.1["expires_at"].as_str().unwrap();
+        let days = (stamp::parse_iso_micros(until).unwrap() - stamp::now_micros()) / 1_000_000;
+        assert!((7 * 86_400 - 60..=7 * 86_400).contains(&days), "{until}");
+        assert_eq!(
+            bed.invite("ben", "invite 1", 2),
+            invited,
+            "the reply was lost"
+        );
+        let taken = bed.invite("ben", "invite 2", 2);
+        assert_eq!(taken.0, 409);
+        assert!(why(&taken).contains("ben is a member of acme/backend already, or invited"));
+        assert_eq!(
+            bed.invite("laptop", "invite 2", 2).0,
+            409,
+            "that is the owner"
         );
         assert_eq!(
-            (code, gone["deleted"][0].as_str()),
-            (200, Some("alex/crag"))
+            bed.invite("cleo", "invite 1", 2).0,
+            409,
+            "that token is ben's"
+        );
+        assert_eq!(bed.invite("a\nb", "invite 2", 2).0, 400);
+
+        // The invite opens nothing by itself, and a key needs its proof.
+        let refused = bed.get("/v2/keys", "invite 1", &[]);
+        assert_eq!(refused.0, 401);
+        assert!(why(&refused).contains("the token of an invite"));
+        let mut stolen = wire::Join {
+            core: bed.ana.id.0,
+            token_hash: wire::token_hash("ben"),
+            key: bed.ana.sealer().key(),
+            proof: ben.prove(&wire::token_hash("ben")),
+        };
+        let refused = bed.post("/v2/join", "invite 1", &stolen);
+        assert_eq!(refused.0, 403);
+        assert!(why(&refused).contains("nothing proves that this key is yours"));
+        stolen.key = ben.key();
+        stolen.token_hash = [7; 32];
+        assert_eq!(
+            bed.post("/v2/join", "invite 1", &stolen).0,
+            403,
+            "for another token"
         );
         assert_eq!(
-            push(&"3".repeat(32), 10),
-            401,
-            "its members are gone with it"
+            bed.join("invite 1", OWNER, &ben).0,
+            409,
+            "that token is ana's"
+        );
+
+        assert_eq!(bed.join("invite 1", "ben", &ben), (200, json!({})));
+        assert_eq!(bed.join("invite 1", "ben", &ben), (200, json!({})), "again");
+        let used = bed.join("invite 1", "somebody", &bed.key(3));
+        assert_eq!(used.0, 410);
+        assert!(why(&used).contains("was used already"));
+        let (_, keys) = bed.get("/v2/keys", "ben", &[]);
+        let keys: wire::Keys = serde_json::from_value(keys).unwrap();
+        assert_eq!((keys.label.as_str(), keys.epoch), ("ben", 0));
+        let keys: Vec<_> = keys
+            .envelopes
+            .iter()
+            .map(|k| (k.epoch, &k.key[..]))
+            .collect();
+        assert_eq!(keys, [(0, &b"ben 0"[..]), (1, b"ben 1")]);
+
+        // One that nobody used in time is no good, and its label is free again.
+        assert_eq!(bed.invite("cleo", "invite 3", 1).0, 200);
+        let ago = stamp::utc_iso_seconds_ago(1);
+        let sql = "UPDATE invites SET expires_at = ?1 WHERE label = 'cleo'";
+        bed.db.execute(sql, [ago]).unwrap();
+        let late = bed.join("invite 3", "cleo", &bed.key(3));
+        assert_eq!(late.0, 410);
+        assert!(why(&late).contains("has expired"));
+        assert_eq!(bed.invite("cleo", "invite 4", 1).0, 200);
+        assert_eq!(bed.join("invite 3", "cleo", &bed.key(3)).0, 401);
+        assert_eq!(bed.join("invite 4", "cleo", &bed.key(3)).0, 200);
+
+        // Only the owner invites, and nobody reads another core's.
+        let body = wire::Invite {
+            core: bed.ana.id.0,
+            label: "dan".into(),
+            token_hash: [9; 32],
+            envelopes: vec![],
+        };
+        assert_eq!(bed.post("/v2/members", "ben", &body).0, 403);
+        let body = wire::Invite {
+            core: [9; 32],
+            ..body
+        };
+        assert_eq!(bed.post("/v2/members", OWNER, &body).0, 401);
+        assert_eq!(
+            bed.log(),
+            [
+                "laptop: created",
+                "laptop: writer key added 8a88e3dd",
+                "laptop: invited ben",
+                "ben: joined",
+                "ben: writer key added 8139770e",
+                "laptop: invited cleo",
+                "laptop: invited cleo",
+                "cleo: joined",
+                "cleo: writer key added ed4928c6",
+            ]
+        );
+        assert_eq!(bed.get("/v2/events", "ben", &[]).0, 403);
+    }
+
+    #[test]
+    fn a_member_registers_keys_it_holds_and_not_without_end() {
+        let bed = Bed::new("keys");
+        let ben = bed.member("ben", 2);
+        let refused = bed.register("ben", &bed.key(3), "another token");
+        assert_eq!(refused.0, 403);
+        for seed in 10..25 {
+            bed.registers("ben", &bed.key(seed));
+        }
+        bed.registers("ben", &ben);
+        assert_eq!(bed.register("ben", &bed.key(25), "ben").0, 409);
+        // A key goes with the machine that has it.
+        bed.member("ben again", 2);
+        assert_eq!(bed.push("ben", &ben, &[]).0, 403);
+        assert_eq!(bed.push("ben again", &ben, &[]).0, 200);
+    }
+
+    #[test]
+    fn a_new_key_ends_everyone_who_does_not_get_it() {
+        let bed = Bed::new("rotate");
+        let [ben, cleo] = [("ben", 2), ("cleo", 3)].map(|(label, seed)| bed.member(label, seed));
+        assert_eq!(bed.invite("dan", "invite dan", 1).0, 200);
+        assert_eq!(bed.invite("eve", "invite eve", 1).0, 200);
+        assert_eq!(bed.rotate("ben", 1, &["ben"]).0, 403);
+        for wrong in [0, 2] {
+            let refused = bed.rotate(OWNER, wrong, &["ben"]);
+            assert_eq!(refused.0, 409);
+            assert_eq!(why(&refused), "the key of acme/backend is number 0");
+        }
+        let done = bed.rotate(OWNER, 1, &["ben", "dan", "nobody"]);
+        assert_eq!(
+            done,
+            (200, json!({ "epoch": 1, "removed": ["cleo", "eve"] }))
+        );
+        for (token, status) in [("ben", 200), ("cleo", 401), (OWNER, 200)] {
+            assert_eq!(bed.get("/v2/keys", token, &[]).0, status, "{token}");
+        }
+        assert_eq!(bed.push("cleo", &cleo, &[]).0, 401);
+        assert_eq!(bed.push("ben", &ben, &[]).0, 200);
+        let again = bed.join("invite cleo", "cleo", &cleo);
+        assert_eq!(
+            again.0, 401,
+            "the invite she came by does not let her back in"
+        );
+        assert_eq!(bed.join("invite eve", "eve", &bed.key(5)).0, 401);
+        assert_eq!(bed.join("invite dan", "dan", &bed.key(4)).0, 200);
+        let (_, keys) = bed.get("/v2/keys", "dan", &[]);
+        let keys: wire::Keys = serde_json::from_value(keys).unwrap();
+        assert_eq!(keys.epoch, 1);
+        let epochs: Vec<u32> = keys.envelopes.iter().map(|key| key.epoch).collect();
+        assert_eq!(epochs, [0, 1]);
+        let left = bed.one("SELECT COUNT(*) FROM key_envelopes WHERE label NOT IN ('ben', 'dan')");
+        assert_eq!(left, 0);
+        let log = bed.log();
+        let end = &log[log.len() - 5..];
+        assert_eq!(
+            end,
+            [
+                "laptop: removed cleo",
+                "laptop: removed eve",
+                "laptop: key changed 1",
+                "dan: joined",
+                "dan: writer key added ca93ac17",
+            ]
+        );
+        // The label is free for somebody else.
+        assert_eq!(bed.invite("cleo", "invite 9", 2).0, 200);
+    }
+
+    // --- Entries
+
+    #[test]
+    fn what_a_member_did_not_seal_for_this_core_and_key_is_not_stored() {
+        let bed = Bed::new("push");
+        let ana = bed.ana.sealer();
+        bed.ana.note("the words");
+        let good = bed.ana.sealed(0, 0);
+        let stored = || bed.one("SELECT COUNT(*) FROM entries");
+        let refuses = |status: u16, token: &str, by: &Sealer, body: &[u8], say: &str| {
+            let refused = bed.send("/v2/push", token, by, body);
+            assert_eq!(refused.0, status, "{refused:?}");
+            assert!(why(&refused).contains(say), "{refused:?}");
+            assert_eq!(stored(), 0);
+        };
+        let stranger = bed.key(9);
+        let not_registered = "laptop has not registered the key";
+        refuses(403, OWNER, &stranger, &bytes(&good), not_registered);
+        // Sealed by somebody else, or for another core.
+        let ben = bed.member("ben", 2);
+        let by_ana = "the signature does not verify";
+        refuses(400, "ben", &ben, &bytes(&good), by_ana);
+        let other = Ledger::new(1, "acme/other").sealed(0, 0);
+        refuses(400, OWNER, &ana, &bytes(&other), by_ana);
+        // Any one byte, in the part the sealer signs itself or by its hash.
+        let whole = bytes(&good);
+        let last = whole.len() - bytes(&good[2..]).len();
+        for at in [1, 7, 40, 110, 170, last + 200, whole.len() - 1] {
+            let mut changed = whole.clone();
+            changed[at] ^= 1;
+            refuses(400, OWNER, &ana, &changed, "");
+        }
+        refuses(400, OWNER, &ana, &whole[..whole.len() - 1], "cut short");
+        let mut dropped = good.clone();
+        dropped[2].drop_payload();
+        refuses(
+            400,
+            OWNER,
+            &ana,
+            &bytes(&dropped),
+            "its payload part was dropped",
+        );
+        let next = bed.ana.sealed(0, 1);
+        refuses(
+            409,
+            OWNER,
+            &ana,
+            &bytes(&next),
+            "is number 0 now: sync again",
+        );
+        let many = good[0].to_bytes().repeat(wire::ENTRIES_MAX + 1);
+        refuses(400, OWNER, &ana, &many, "at most 1000 entries");
+
+        let done = bed.push(OWNER, &ana, &good);
+        assert_eq!(
+            done,
+            (200, json!({ "added": 3, "last": 3, "forgotten": [] }))
+        );
+        let again = bed.push(OWNER, &ana, &good);
+        assert_eq!(again.1["added"], 0);
+        bed.assert_counted();
+        let page = bed.page("ben", 0);
+        let sent: Vec<_> = good.iter().map(|e| (ana.key(), e.clone())).collect();
+        assert_eq!((page.last, page.more, &page.entries), (3, false, &sent));
+        assert_eq!(bed.page("ben", 2).entries, sent[2..]);
+        assert_eq!(
+            bed.page("ben", 3),
+            Page {
+                last: 3,
+                ..Page::default()
+            }
+        );
+
+        // What waits for the owner's new key is refused as soon as there is one.
+        assert_eq!(bed.rotate(OWNER, 1, &["ben"]).0, 200);
+        assert_eq!(bed.push(OWNER, &ana, &good).0, 409);
+        assert_eq!(bed.push(OWNER, &ana, &bed.ana.sealed(3, 1)).0, 200);
+    }
+
+    #[test]
+    fn dropped_words_stay_away_until_the_owner_sends_them_again() {
+        let bed = Bed::new("forget");
+        let ana = bed.ana.sealer();
+        let first = bed.ana.last();
+        bed.ana.note("the token is hunter2");
+        bed.ana.note("another");
+        let all = bed.ana.sealed(0, 0);
+        assert_eq!(bed.push(OWNER, &ana, &all).0, 200);
+        let ben = bed.member("ben", 2);
+        let ids: Vec<Id> = all.iter().map(|e| e.id).collect();
+        let forget = |token: &str, ids: &[Id]| {
+            let body = wire::Forget {
+                core: bed.ana.id.0,
+                ids: ids.iter().map(Id::to_string).collect(),
+            };
+            bed.post("/v2/forget", token, &body)
+        };
+        // The entries that say who may write have nothing to drop, and an id
+        // nobody pushed is not remembered.
+        let done = forget("ben", &[ids[0], ids[1], ids[2], Id([7; 32])]);
+        assert_eq!(
+            done.1,
+            json!({ "dropped": 2 }),
+            "who the key is, and the note"
+        );
+        assert_eq!(forget("ben", &ids[..3]).1, json!({ "dropped": 0 }));
+        assert_eq!(forget("made up", &ids).0, 401);
+        bed.assert_counted();
+        let page = bed.page("ben", 0);
+        let forms: Vec<Form> = page.entries.iter().map(|(_, e)| e.form).collect();
+        assert_eq!(
+            forms,
+            [Form::Whole, Form::Dropped, Form::Dropped, Form::Whole]
+        );
+        for (sealer, envelope) in &page.entries {
+            assert_eq!(envelope.check(&bed.ana.id, sealer), Ok(()));
+        }
+        let note = &page.entries[2].1;
+        let opened = seal::open(&bed.ana.id, note, &EPOCH_KEY).unwrap();
+        assert_eq!(opened.header, bed.ana.entries(first)[0].1.header);
+        assert_eq!(opened.body, None);
+        assert_eq!(bed.one("SELECT COUNT(*) FROM entry_keys"), 1);
+
+        // Somebody else's copy of it does not bring them back.
+        let entry = &bed.ana.entries(first)[0].1;
+        let copy = ben.seal(entry, 0, &EPOCH_KEY).unwrap();
+        let done = bed.push("ben", &ben, std::slice::from_ref(&copy));
+        assert_eq!(done.1["forgotten"], json!([ids[2].to_string()]));
+        bed.assert_counted();
+        let forgotten =
+            |token: &str, after: &[(&str, &str)]| bed.get("/v2/forgotten", token, after);
+        assert_eq!(forgotten("ben", &[]).0, 403);
+        let mut gone = [ids[1].to_string(), ids[2].to_string()];
+        gone.sort();
+        assert_eq!(forgotten(OWNER, &[]).1, json!({ "ids": gone }));
+        let after = forgotten(OWNER, &[("after", &gone[0])]);
+        assert_eq!(after.1, json!({ "ids": [gone[1]] }));
+
+        let again = ana.seal(entry, 0, &EPOCH_KEY).unwrap();
+        let body = again.to_bytes();
+        assert_eq!(
+            bed.send("/v2/restore", "ben", &ben, &copy.to_bytes()).0,
+            403
+        );
+        let done = bed.send("/v2/restore", OWNER, &ana, &body);
+        assert_eq!(done, (200, json!({ "restored": 1 })));
+        bed.assert_counted();
+        let page = bed.page("ben", 5);
+        assert_eq!(page.entries, [(ana.key(), again)], "after everything else");
+        assert_eq!(
+            forgotten(OWNER, &[]).1,
+            json!({ "ids": [ids[1].to_string()] })
+        );
+        let log = bed.log();
+        let short = [ids[1], ids[2]].map(|id| id.short());
+        assert!(
+            log.contains(&format!("ben: words dropped {}", short.join(" "))),
+            "{log:?}"
+        );
+        assert_eq!(
+            log.last(),
+            Some(&format!("laptop: words restored {}", short[1]))
         );
     }
 
     #[test]
-    fn a_push_of_too_many_entries_is_refused_whole() {
-        let url = for_test("admin-token-admin-token-admin-token");
-        let (_, made) = post(
-            &url,
-            "/v1/cores",
-            "Bearer admin-token-admin-token-admin-token",
-            json!({"core":"a/b"}),
-        );
-        let owner = format!("Bearer {}", made["token"].as_str().unwrap());
-        let entries: Vec<_> = (0..=PUSH_MAX)
-            .map(|i| json!({"id": format!("{i:032x}"), "blob": "AAAAAAAA"}))
-            .collect();
-        assert_eq!(
-            post(
-                &url,
-                "/v1/push",
-                &owner,
-                json!({"core":"a/b","entries":entries})
+    fn words_that_came_later_take_the_place_of_an_entry_without() {
+        let bed = Bed::new("late-words");
+        let ana = bed.ana.sealer();
+        bed.ana.note("a note");
+        let (_, mut entry) = bed.ana.entries(0).pop().unwrap();
+        let whole = ana.seal(&entry, 0, &EPOCH_KEY).unwrap();
+        entry.body = None;
+        let without = ana.seal(&entry, 0, &EPOCH_KEY).unwrap();
+        let push = |e: &Envelope| bed.push(OWNER, &ana, std::slice::from_ref(e)).1["added"].clone();
+        assert_eq!(push(&without), 1);
+        assert_eq!(bed.page(OWNER, 0).last, 1);
+        assert_eq!(push(&without), 0);
+        assert_eq!(push(&whole), 1);
+        assert_eq!(push(&without), 0);
+        let page = bed.page(OWNER, 1);
+        assert_eq!((page.last, page.entries), (2, vec![(ana.key(), whole)]));
+        assert_eq!(bed.one("SELECT COUNT(*) FROM entries"), 1);
+        bed.assert_counted();
+    }
+
+    #[test]
+    fn a_page_ends_after_so_many_entries_or_bytes() {
+        let bed = Bed::new("pages");
+        let ana = bed.ana.sealer();
+        for _ in 0..5 {
+            bed.ana.note(&"x".repeat(1 << 20 >> 1));
+        }
+        for _ in 0..10 {
+            bed.ana.note(&"y".repeat(1 << 20 >> 1));
+        }
+        let all = bed.ana.sealed(0, 0);
+        for some in all.chunks(6) {
+            assert_eq!(bed.push(OWNER, &ana, some).0, 200);
+        }
+        let mut got = Vec::new();
+        let mut sizes = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = bed.page(OWNER, after);
+            sizes.push(page.entries.len());
+            got.extend(page.entries.into_iter().map(|(_, e)| e.id));
+            after = page.last;
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(got, all.iter().map(|e| e.id).collect::<Vec<_>>());
+        // Eight halves of a MiB are just over four, with what is around them.
+        assert_eq!(sizes, [10, 7]);
+
+        // A thousand small ones. The rows are made here: pushing them is slow.
+        bed.db
+            .execute(
+                "WITH RECURSIVE i (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 1500)
+                 INSERT INTO entries (core, id, sealer, epoch, signature, sealer_signature, header,
+                                      payload_len, at)
+                 SELECT core, randomblob(32), sealer, 0, signature, sealer_signature, header, 0, at
+                   FROM entries, i WHERE seq = 1",
+                [],
             )
-            .0,
-            413
-        );
+            .unwrap();
+        let page = bed.page(OWNER, after);
+        assert_eq!((page.entries.len(), page.more), (1000, true));
+        let page = bed.page(OWNER, page.last);
+        assert_eq!((page.entries.len(), page.more), (500, false));
+    }
+
+    /// An operator leaves the table of keys out of a backup that is kept for
+    /// years. Nothing in it can be read by anybody, and the record is still whole.
+    #[test]
+    fn a_backup_without_the_keys_of_entries_has_everything_but_the_words() {
+        let bed = Bed::new("backup");
+        let ana = bed.ana.sealer();
+        bed.ana.note("the words");
+        assert_eq!(bed.push(OWNER, &ana, &bed.ana.sealed(0, 0)).0, 200);
+        bed.db.execute("DELETE FROM entry_keys", []).unwrap();
+        let page = bed.page(OWNER, 0);
+        assert_eq!(page.entries.len(), 3);
+        for (sealer, envelope) in &page.entries {
+            assert_eq!(envelope.check(&bed.ana.id, sealer), Ok(()));
+            assert!(seal::open(&bed.ana.id, envelope, &EPOCH_KEY).is_ok());
+        }
+        assert_eq!(page.entries[2].1.form, Form::Dropped);
+    }
+
+    #[test]
+    fn a_deleted_core_leaves_one_line_that_says_who_did_it() {
+        let bed = Bed::new("delete");
+        let ana = bed.ana.sealer();
+        bed.ana.note("the words");
+        assert_eq!(bed.push(OWNER, &ana, &bed.ana.sealed(0, 0)).0, 200);
+        bed.member("ben", 2);
+        let body = wire::Delete { core: bed.ana.id.0 };
+        assert_eq!(bed.post("/v2/cores/delete", "ben", &body).0, 403);
+        assert_eq!(bed.post("/v2/cores/delete", OWNER, &body).0, 200);
+        for table in [
+            "cores",
+            "members",
+            "invites",
+            "member_keys",
+            "key_envelopes",
+            "entries",
+            "entry_keys",
+            "forgotten",
+        ] {
+            assert_eq!(
+                bed.one(&format!("SELECT COUNT(*) FROM {table}")),
+                0,
+                "{table}"
+            );
+        }
+        let line: (i64, String, String, String) = bed
+            .db
+            .query_row("SELECT core, actor, action, detail FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        let what = format!("acme/backend {}", bed.ana.id);
+        assert_eq!(line, (1, "laptop".into(), "deleted the core".into(), what));
+        // It can be shared again, and that log starts with nothing.
+        let share = bed.ana.share(OWNER, &bed.url);
+        assert_eq!(bed.post("/v2/cores", ADMIN, &share).0, 200);
+        assert_eq!(bed.log(), ["laptop: created"]);
+    }
+
+    // --- The file
+
+    /// What the server before this one made.
+    const V1: &str = "
+        CREATE TABLE cores (core TEXT PRIMARY KEY, created_at TEXT NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 0, account TEXT, quota_bytes INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX idx_cores_account ON cores (account);
+        CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, core TEXT NOT NULL,
+            at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT);
+        CREATE INDEX idx_events_core ON events (core, id);
+        CREATE TABLE key_envelopes (core TEXT NOT NULL, label TEXT NOT NULL,
+            epoch INTEGER NOT NULL, blob BLOB NOT NULL, PRIMARY KEY (core, label, epoch));
+        CREATE TABLE members (token_hash TEXT PRIMARY KEY, core TEXT NOT NULL, label TEXT NOT NULL,
+            owner INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, revoked_at TEXT);
+        CREATE INDEX idx_members_core ON members (core, label);
+        CREATE TABLE entries (seq INTEGER PRIMARY KEY AUTOINCREMENT, core TEXT NOT NULL,
+            entry_id TEXT NOT NULL, blob BLOB NOT NULL, at TEXT NOT NULL, UNIQUE (core, entry_id));
+        CREATE INDEX idx_entries_core ON entries (core, seq);
+        INSERT INTO events (core, at, actor, action) VALUES ('a/b', 't', 'x', 'deleted the core');";
+
+    #[test]
+    fn a_file_of_the_server_before_this_one_is_left_alone_when_it_holds_a_core() {
+        let dir = std::env::temp_dir().join(format!("crag-serve-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cores.db");
+        let make = |more: &str| {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(more).unwrap();
+        };
+        make(V1);
+        make("INSERT INTO cores (core, created_at) VALUES ('alex/crag', 't'), ('alex/two', 't')");
+        let before = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let refused = open_db(&path).unwrap_err().to_string();
+            assert_eq!(
+                refused,
+                format!(
+                    "{} holds 2 cores in the format before 2, which this crag serve does not \
+                     read. Move the file away to start empty; nothing in it was changed.",
+                    path.display()
+                )
+            );
+            assert!(std::fs::read(&path).unwrap() == before);
+        }
+        // Without a core there is nothing to keep.
+        make("DELETE FROM cores");
+        let conn = open_db(&path).unwrap();
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 0);
+        drop(conn);
+        assert!(open_db(&path).is_ok(), "and it opens again");
+        make("PRAGMA user_version = 3");
+        let refused = open_db(&path).unwrap_err().to_string();
+        assert!(refused.contains("a newer crag serve made"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

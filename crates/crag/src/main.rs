@@ -18,7 +18,9 @@ mod mcp;
 mod serve;
 mod service;
 mod status;
+mod sync;
 mod telemetry;
+mod wire;
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};

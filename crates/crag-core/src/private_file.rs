@@ -108,6 +108,27 @@ pub fn new_database(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Closes the database at `path` to other accounts, with the files SQLite keeps
+/// beside it, before a secret goes into it that others have a part in. Says what
+/// keeps them out then. On Windows that is the folder, as [`new_database`] says.
+pub fn close_database(path: &Path) -> io::Result<Guard> {
+    #[cfg(unix)]
+    for more in ["", "-wal", "-shm", "-journal"] {
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = path.as_os_str().to_os_string();
+        file.push(more);
+        // Where this does not work, say on a filesystem without modes, what is
+        // returned says so.
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    }
+    let file = File::open(path)?;
+    Ok(if cfg!(windows) {
+        Guard::Folder
+    } else {
+        found_guard(&file, path)
+    })
+}
+
 /// A new empty file at `path`, which must not exist. On Unix nobody else can
 /// open it even while it is empty.
 fn create(path: &Path) -> io::Result<File> {
@@ -300,6 +321,9 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 2);
         drop(conn);
+        let guard = close_database(&path).unwrap();
+        assert_eq!(guard == Guard::Folder, cfg!(windows));
+        assert!(close_database(&dir.join("absent.db")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -355,6 +379,11 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
             new_database(&path).unwrap();
             assert_eq!(mode(&path), 0o640);
+            // Until it holds what other people's machines are let in with.
+            let wal = dir.join("engine.db-wal");
+            std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert_eq!(close_database(&path).unwrap(), Guard::Itself);
+            assert_eq!((mode(&path), mode(&wal)), (0o600, 0o600));
             assert!(new_database(&dir.join("no folder/engine.db")).is_err());
             drop(conn);
             let _ = std::fs::remove_dir_all(&dir);

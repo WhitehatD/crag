@@ -1,13 +1,15 @@
 //! `crag core`: the memory cores on this machine, which one a repository uses,
-//! who wrote what in them, and passing them on as files. See
-//! [`crag_core::cores`] and [`crag_core::record`].
+//! who wrote what in them, and passing them on, as files or through a server.
+//! See [`crag_core::cores`], [`crag_core::record`] and [`crate::sync`].
 //!
 //! Each command makes its text before it prints any of it, so the texts are
 //! tested as they are read.
 
+use crate::sync::{self, Grant, Joined, Synced};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::clock::local_minute;
 use crag_core::cores::{self, Named};
+use crag_core::private_file::{self, Guard};
 use crag_core::record::{self, Install, Meant, Scope, Twice, Verified, Words, WriterSeen};
 use crag_core::store::stamp::iso_of_micros;
 use crag_core::store::{schema, DeviceRoots, Store};
@@ -42,6 +44,28 @@ USAGE:
                                    not the one with this id, and with --complete
                                    when an entry waits for one that is missing
 
+Sharing a core between machines and people, through a `crag serve` server:
+    crag core share <owner/name> [--server <url> [--admin-token <token>]]
+                                   Put a core this machine made on crag.sh (needs
+                                   `crag login`), or on your own server, and send
+                                   what it holds, sealed with a key the server
+                                   never sees
+    crag core invite <owner/name> --label <who>
+                                   One line that lets one machine or teammate in,
+                                   once, within 7 days: pass it on privately
+    crag core join <invite>        Add a shared core here and take in what it holds
+    crag core sync [<owner/name>]  Take in and send now (the daemon also does)
+    crag core remove-member <owner/name> <label> [--last <entry>]...
+                                   End a member's seat, and give the core a new
+                                   key. With --last, nothing it signed after that
+                                   entry counts (owner)
+    crag core restore <owner/name> Send again the words of notes the server dropped
+                                   although nobody deleted them (owner)
+    crag core log <owner/name>     Who made the core, invited, joined, removed,
+                                   changed its key and dropped words (owner)
+    crag core delete <owner/name>  Delete the core on its server (owner); the notes
+                                   stay on this machine
+
 Without .crag/core a note goes to the core `personal`.
 ";
 
@@ -68,6 +92,14 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("export") => here.export(rest),
         Some("import") => here.import(rest),
         Some("verify") => return here.verify(rest).map(|(text, code)| shown(&text, code)),
+        Some("share") => here.share(rest),
+        Some("invite") => here.invite(rest),
+        Some("join") => here.join(rest),
+        Some("sync") => return here.sync(rest).map(|(text, code)| shown(&text, code)),
+        Some("remove-member") => here.remove_member(rest),
+        Some("restore") => here.restore(rest),
+        Some("log") => here.log(rest),
+        Some("delete") => here.delete(rest),
         Some(other) => bail!("unknown core command {other:?}\n\n{USAGE}"),
     };
     done.map(|text| shown(&text, 0))
@@ -91,25 +123,45 @@ struct Given<'a> {
     words: Vec<&'a str>,
     core: Option<record::Id>,
     complete: bool,
+    server: Option<&'a str>,
+    admin: Option<&'a str>,
+    label: Option<&'a str>,
+    last: Vec<&'a str>,
 }
 
 impl<'a> Given<'a> {
     fn read(args: &'a [String], flags: &[&str], shape: &str) -> Result<Given<'a>> {
         let mut given = Given::default();
-        let mut args = args.iter();
+        let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--core" if flags.contains(&"--core") => {
-                    let id = args.next().context("--core needs an id")?;
-                    given.core = Some(id.parse().map_err(|_| {
-                        anyhow!("{id:?} is not the id of a core: that is 64 characters of 0-9 a-f")
+            if !arg.starts_with("--") {
+                given.words.push(arg);
+                continue;
+            }
+            ensure!(
+                flags.contains(&arg),
+                "unknown argument {arg:?}\n\ncrag core {shape}\n\n{USAGE}"
+            );
+            if arg == "--complete" {
+                given.complete = true;
+                continue;
+            }
+            let value = args
+                .next()
+                .with_context(|| format!("{arg} needs a value"))?;
+            match arg {
+                "--core" => {
+                    given.core = Some(value.parse().map_err(|_| {
+                        anyhow!(
+                            "{value:?} is not the id of a core: that is 64 characters of 0-9 a-f"
+                        )
                     })?);
                 }
-                "--complete" if flags.contains(&"--complete") => given.complete = true,
-                flag if flag.starts_with("--") => {
-                    bail!("unknown argument {flag:?}\n\ncrag core {shape}\n\n{USAGE}")
-                }
-                word => given.words.push(word),
+                "--server" => given.server = Some(value),
+                "--admin-token" => given.admin = Some(value),
+                "--label" => given.label = Some(value),
+                "--last" => given.last.push(value),
+                other => unreachable!("no command takes {other}"),
             }
         }
         Ok(given)
@@ -501,6 +553,183 @@ impl Here<'_> {
         Ok((text + &out, code))
     }
 
+    // --- Shared cores
+
+    fn share(&self, args: &[String]) -> Result<String> {
+        let shape = "share <owner/name> [--server <url> [--admin-token <token>]]";
+        let given = Given::read(args, &["--server", "--admin-token"], shape)?;
+        let [name] = given.words[..] else {
+            bail!("crag core {shape}\n\n{USAGE}");
+        };
+        sync::has_owner(name)?;
+        let conn = self.open()?;
+        let core = match cores::find(&conn, name)? {
+            Some(core) => core,
+            None => cores::make(&conn, self.install, name)?.0,
+        };
+        self.sign(&conn, Scope::Core(core))?;
+        let name = cores::name_of(&conn, core)?;
+        let admin = given.admin.map(String::from);
+        let admin = admin.or_else(|| std::env::var("CRAG_SERVE_ADMIN_TOKEN").ok());
+        let server = given.server.map(String::from);
+        let (server, grant) = match (server, admin) {
+            (Some(server), Some(token)) => (server, Grant::Admin(token)),
+            // A server on this machine, started with --open, asks for nothing.
+            (Some(server), None) if crate::account::load().is_none() => (server, Grant::Nothing),
+            (server, _) => {
+                let (grant, theirs) = sync::grant_from_account(&name)?;
+                (server.unwrap_or(theirs), grant)
+            }
+        };
+        self.keep_private(&name)?;
+        let done = sync::share(&conn, self.install, core, &server, &grant)?;
+        Ok(shared_text(&name, &server, &done))
+    }
+
+    fn invite(&self, args: &[String]) -> Result<String> {
+        let shape = "invite <owner/name> --label <who>";
+        let given = Given::read(args, &["--label"], shape)?;
+        let ([name], Some(label)) = (&given.words[..], given.label) else {
+            bail!("crag core {shape}\n\n{USAGE}");
+        };
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let invited = sync::invite(&conn, self.install, core, label)?;
+        eprintln!(
+            "This lets one machine into {name} as {label}, until {}. Whoever uses it first is the \
+             one, so pass it on privately. There: crag core join <this line>\n",
+            local_minute(&invited.expires_at)
+        );
+        Ok(invited.line + "\n")
+    }
+
+    fn join(&self, args: &[String]) -> Result<String> {
+        let line = Given::one(args, "join <invite>")?;
+        let conn = self.open()?;
+        self.keep_private("the core")?;
+        Ok(joined_text(&sync::join(&conn, self.install, line)?))
+    }
+
+    /// The text, and 1 as the exit code when a core could not be synced.
+    fn sync(&self, args: &[String]) -> Result<(String, i32)> {
+        let shape = "sync [<owner/name>]";
+        let given = Given::read(args, &[], shape)?;
+        let conn = self.open()?;
+        let done = match given.words[..] {
+            [] => sync::sync_all(&conn, self.install)?,
+            [name] => {
+                let core = self.core(&conn, name)?;
+                let name = cores::name_of(&conn, core)?;
+                vec![(name, sync::sync(&conn, self.install, core))]
+            }
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        };
+        if done.is_empty() {
+            return Ok(("No core on this machine is shared.\n".into(), 0));
+        }
+        let mut out = String::new();
+        let mut code = 0;
+        for (name, done) in done {
+            match done {
+                Ok(done) => out.push_str(&synced_text(&name, &done)),
+                Err(why) => {
+                    code = 1;
+                    writeln!(out, "{name}: {why:#}")?;
+                }
+            }
+        }
+        Ok((out, code))
+    }
+
+    fn remove_member(&self, args: &[String]) -> Result<String> {
+        let shape = "remove-member <owner/name> <label> [--last <entry>]...";
+        let given = Given::read(args, &["--last"], shape)?;
+        let [name, label] = given.words[..] else {
+            bail!("crag core {shape}\n\n{USAGE}");
+        };
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let last = given.last.iter();
+        let last = last.map(|word| record::entry_named(&conn, core, word));
+        let last = last.collect::<Result<Vec<_>>>()?;
+        let others = sync::remove_member(&conn, self.install, core, label, &last)?;
+        let mut out = format!(
+            "{label} is out of {name}. What {label} signs from now on does not count, and the \
+             core has a new key that only the members who stay receive. What {label} has already \
+             stays there.\n"
+        );
+        if !others.is_empty() {
+            writeln!(
+                out,
+                "This ledger had no secret to give the new key to {}: invite them again.",
+                others.join(", ")
+            )?;
+        }
+        Ok(out)
+    }
+
+    fn restore(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "restore <owner/name>")?;
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let restored = sync::restore(&conn, self.install, core)?;
+        Ok(match restored {
+            0 => format!(
+                "The server of {name} has dropped no words that this machine has and nobody \
+                 deleted.\n"
+            ),
+            n => format!(
+                "The words of {} are back on the server of {name}.\n",
+                many(n, "note")
+            ),
+        })
+    }
+
+    fn log(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "log <owner/name>")?;
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let mut out = String::new();
+        for event in sync::log(&conn, core)? {
+            let detail = event.detail.map(|detail| format!(" {detail}"));
+            writeln!(
+                out,
+                "{}  {:<20} {}{}",
+                local_minute(&event.at),
+                event.actor,
+                event.action,
+                detail.unwrap_or_default()
+            )?;
+        }
+        Ok(out)
+    }
+
+    fn delete(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "delete <owner/name>")?;
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        sync::delete_remote(&conn, core)?;
+        Ok(format!(
+            "{name} is deleted on its server, and no copy of it syncs any more. Its notes stay on \
+             this machine, and on every other one that had them.\n"
+        ))
+    }
+
+    /// Closes the ledger to other accounts before the keys of a shared core go
+    /// into it, and says so when only its folder does that.
+    fn keep_private(&self, core: &str) -> Result<()> {
+        let guard = private_file::close_database(self.db)
+            .with_context(|| format!("closing {} to others", self.db.display()))?;
+        if guard == Guard::Folder && !is_under(self.db, &crate::home_dir()) {
+            eprintln!(
+                "The ledger {} will hold the keys of {core}. It is as private as the folder it is \
+                 in.",
+                crag_core::paths::slash(self.db)
+            );
+        }
+        Ok(())
+    }
+
     /// Signs what waits in a core, also what could not be signed before, and
     /// checks all of it. Returns what is still not signed as well.
     fn check(&self, conn: &Connection, core: i64) -> Result<(Verified, String)> {
@@ -520,6 +749,14 @@ impl Here<'_> {
 /// apart: what everybody else calls it.
 fn plain(name: &str) -> &str {
     name.split('~').next().unwrap_or(name)
+}
+
+/// Whether a file is somewhere under a folder, however either is written.
+fn is_under(file: &Path, folder: &Path) -> bool {
+    match (file.canonicalize(), folder.canonicalize()) {
+        (Ok(file), Ok(folder)) => file.starts_with(folder),
+        _ => false,
+    }
 }
 
 /// Writes a file under another name beside it, and gives it its own once it is
@@ -1050,6 +1287,105 @@ fn moved_text(moved: &[(i64, record::Moved)]) -> String {
     out
 }
 
+fn shared_text(name: &str, server: &str, done: &Synced) -> String {
+    format!(
+        "{name} is shared through {server}: {} sent, sealed with a key the server never sees.\n\
+         `crag core invite {name} --label <who>` lets another machine or person in.\n{}",
+        many(done.pushed, "entry"),
+        trouble(done)
+    )
+}
+
+pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
+    let mut out = format!("{name}: {} came", many(done.pulled, "entry"));
+    let new = [(done.notes, "new note"), (done.deletions, "deletion")];
+    let new: Vec<String> = new
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| many(n, what))
+        .collect();
+    if !new.is_empty() {
+        out.push_str(&format!(" ({})", new.join(", ")));
+    }
+    out.push_str(&format!(
+        ", {} sent.",
+        crag_core::words::grouped(done.pushed)
+    ));
+    if done.new_keys > 0 {
+        out.push_str(" The core has a new key: a member was removed.");
+    }
+    if done.forgotten > 0 {
+        out.push_str(&format!(
+            " The server dropped the words of {}.",
+            many(done.forgotten, "deleted note")
+        ));
+    }
+    out + "\n" + &trouble(done)
+}
+
+/// A line about everything a sync left out, and why.
+pub(crate) fn trouble(done: &Synced) -> String {
+    let mut out = String::new();
+    let mut say = |line: String| out.push_str(&wrapped(2, &line));
+    if done.waiting > 0 {
+        let wait = if done.waiting == 1 { "waits" } else { "wait" };
+        say(format!(
+            "{} {wait} for entries this copy does not have.",
+            many(done.waiting, "entry")
+        ));
+    }
+    for ((sealer, why), n) in &done.unread {
+        say(format!(
+            "{} from {sealer} left out: {why}.",
+            many(*n, "entry")
+        ));
+    }
+    for why in &done.unsent {
+        say(format!("Not sent: {why}."));
+    }
+    out
+}
+
+fn joined_text(joined: &Joined) -> String {
+    let Joined {
+        name,
+        label,
+        synced,
+        wanted,
+        unsure,
+    } = joined;
+    let mut out = format!(
+        "This machine is in {name} as {label}: {} came, {} of them notes.\n\
+         `crag core use {name}` makes a repository save there.\n",
+        many(synced.pulled, "entry"),
+        crag_core::words::grouped(synced.notes)
+    );
+    if !wanted.moved.is_empty() {
+        out.push_str(&format!(
+            "{} waited for it here and {} in it now: {}\n",
+            many(wanted.moved.len(), "note"),
+            if wanted.moved.len() == 1 { "is" } else { "are" },
+            numbers(&wanted.moved)
+        ));
+    }
+    for (id, why) in &wanted.stayed {
+        out.push_str(&format!(
+            "#{id} waited for it here and could not go: {why}\n"
+        ));
+    }
+    if !unsure.is_empty() {
+        let wait = if unsure.len() == 1 { "waits" } else { "wait" };
+        let plain = plain(name);
+        out.push_str(&format!(
+            "{} {wait} for a core named {plain}, and nothing says it is this one. To put them in \
+             it:\ncrag core move {name} {}\n",
+            many(unsure.len(), "note"),
+            numbers(unsure)
+        ));
+    }
+    out + &trouble(synced)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1398,6 +1734,153 @@ mod tests {
             "            says it is person ana, machine laptop"
         );
         assert_eq!(lines.len(), 4, "{said}");
+    }
+
+    /// Every command for a shared core, with what each prints.
+    #[test]
+    fn a_core_is_shared_and_left_by_commands() {
+        let ana = Bed::new("share", "laptop");
+        let url = crate::serve::for_test(&ana.dir.join("cores.db"));
+        let all = |words: &[&str]| -> Vec<String> { words.iter().map(|w| w.to_string()).collect() };
+        let at = ["--server", &url, "--admin-token", crate::serve::ADMIN];
+        let share = |name: &str| ana.here().share(&all(&[&[name], &at[..]].concat()));
+        assert!(why(share("backend")).contains("is named owner/name, for example acme/backend"));
+        assert_eq!(cores::find(&ana.conn(), "backend").unwrap(), None);
+        ana.here().make(&args("acme/backend")).unwrap();
+        ana.save("s", "the first");
+        ana.here().move_notes(&args("acme/backend #1")).unwrap();
+        assert_eq!(
+            share("acme/backend").unwrap(),
+            format!(
+                "acme/backend is shared through {url}: 3 entries sent, sealed with a key the \
+                 server never sees.\n`crag core invite acme/backend --label <who>` lets another \
+                 machine or person in.\n"
+            )
+        );
+        assert!(why(ana.here().invite(&args("acme/backend"))).contains("--label <who>"));
+        let line = |label: &str| {
+            let invite = args(&format!("acme/backend --label {label}"));
+            ana.here().invite(&invite).unwrap()
+        };
+
+        // Somebody else has a core of that name, and notes that wait for one.
+        let ben = Bed::new("join", "desktop");
+        let nothing = "No core on this machine is shared.\n".to_string();
+        assert_eq!(ben.here().sync(&[]).unwrap(), (nothing, 0));
+        ben.here().make(&args("acme/backend")).unwrap();
+        for (id, story) in [(1, "one"), (2, "two")] {
+            assert_eq!(ben.save("s", story), id);
+        }
+        let id = ana.id("acme/backend");
+        let wanted = "UPDATE note_origin SET wanted = 'acme/backend', wanted_id = ?2
+                       WHERE note_id = ?1";
+        let (this, none) = (Some(id.0), None::<[u8; 32]>);
+        ben.conn()
+            .execute(wanted, rusqlite::params![1, this])
+            .unwrap();
+        ben.conn()
+            .execute(wanted, rusqlite::params![2, none])
+            .unwrap();
+        let name = format!("acme/backend~{}", &id.to_string()[..4]);
+        let invited = line("desktop");
+        assert_eq!(
+            ben.here().join(&args(&invited)).unwrap(),
+            format!(
+                "This machine is in {name} as desktop: 4 entries came, 1 of them notes.\n\
+                 `crag core use {name}` makes a repository save there.\n\
+                 1 note waited for it here and is in it now: #1\n\
+                 1 note waits for a core named acme/backend, and nothing says it is this one. To \
+                 put them in it:\ncrag core move {name} #2\n"
+            )
+        );
+        assert_eq!(
+            ana.here().sync(&args("acme/backend")).unwrap(),
+            (
+                "acme/backend: 3 entries came (1 new note), 0 sent.\n".into(),
+                0
+            )
+        );
+        ana.here().delete_note(&args("#1")).unwrap();
+        assert_eq!(
+            ana.here().sync(&[]).unwrap().0,
+            "acme/backend: 0 entries came, 1 sent. The server dropped the words of 1 deleted \
+             note.\n"
+        );
+        let tower = Bed::new("third", "tower");
+        tower.here().join(&args(&line("tower"))).unwrap();
+
+        // A removal, up to an entry that is named.
+        let last = ben.here().note(&args("#1")).unwrap();
+        let last = last
+            .lines()
+            .find_map(|l| l.strip_prefix("  entry    "))
+            .unwrap();
+        let end = |more: &str| {
+            let words = args(&format!("acme/backend desktop {more}"));
+            ana.here().remove_member(&words)
+        };
+        assert!(why(end("--last zz")).contains("acme/backend has no entry zz"));
+        assert_eq!(
+            end(&format!("--last {}", &last[..8])).unwrap(),
+            "desktop is out of acme/backend. What desktop signs from now on does not count, and \
+             the core has a new key that only the members who stay receive. What desktop has \
+             already stays there.\n"
+        );
+        let (said, code) = ben.here().sync(&[]).unwrap();
+        assert!(said.starts_with(&format!(
+            "{name}: this machine is not a member of {name} any"
+        )));
+        assert_eq!(code, 1);
+        assert_eq!(
+            tower.here().sync(&[]).unwrap(),
+            (
+                "acme/backend: 1 entry came, 0 sent. The core has a new key: a member was \
+                 removed.\n"
+                    .into(),
+                0
+            )
+        );
+        assert_eq!(
+            ana.here().restore(&args("acme/backend")).unwrap(),
+            "The server of acme/backend has dropped no words that this machine has and nobody \
+             deleted.\n"
+        );
+        let log = ana.here().log(&args("acme/backend")).unwrap();
+        let says: Vec<&str> = log.lines().map(|line| line[18..].trim_start()).collect();
+        assert_eq!(says[0], "laptop               created");
+        assert_eq!(says[2], "laptop               invited desktop");
+        assert_eq!(says.last(), Some(&"laptop               key changed 1"));
+        assert!(why(tower.here().log(&args("acme/backend"))).contains("ask its owner"));
+        assert_eq!(
+            ana.here().delete(&args("acme/backend")).unwrap(),
+            "acme/backend is deleted on its server, and no copy of it syncs any more. Its notes \
+             stay on this machine, and on every other one that had them.\n"
+        );
+        let (said, code) = ana.here().sync(&args("acme/backend")).unwrap();
+        assert!(said.starts_with("acme/backend: acme/backend is not shared from this machine"));
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn what_a_sync_left_out_is_said_with_why() {
+        let mut done = Synced {
+            pulled: 1234,
+            notes: 2,
+            deletions: 1,
+            waiting: 1,
+            pushed: 1,
+            ..Synced::default()
+        };
+        let from = ("9f3e0c11".to_string(), "does not open".to_string());
+        done.unread.insert(from, 2);
+        done.unsent.insert("the words of #12 were changed".into());
+        assert_eq!(
+            synced_text("acme/backend", &done),
+            "acme/backend: 1,234 entries came (2 new notes, 1 deletion), 1 sent.\n\
+             \x20 1 entry waits for entries this copy does not have.\n\
+             \x20 2 entries from 9f3e0c11 left out: does not open.\n\
+             \x20 Not sent: the words of #12 were changed.\n"
+        );
     }
 
     #[test]

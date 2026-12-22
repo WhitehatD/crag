@@ -212,20 +212,22 @@ INSERT INTO cores (n, name, created_at)
 -- over; NULL for a note saved before the record or by an older crag, and once
 -- it is signed. `harness` and `session_id` are kept until the note is signed,
 -- when they are in its payload. `wanted` and `wanted_id` are the core its
--- repository names when the note could not go there. `unsigned_why` is set
+-- repository names when the note could not go there, and `wanted_project` is
+-- what the repository is called in that core. `unsigned_why` is set
 -- when this one note cannot be signed. `deletion_owed` is 1 for a signed note
 -- whose words were erased before the deletion could be signed.
 CREATE TABLE note_origin (
-    note_id       INTEGER PRIMARY KEY,
-    core          INTEGER NOT NULL DEFAULT 1,
-    entry         INTEGER UNIQUE,
-    held          TEXT,
-    harness       TEXT,
-    session_id    TEXT,
-    wanted        TEXT,
-    wanted_id     BLOB,
-    unsigned_why  TEXT,
-    deletion_owed INTEGER
+    note_id        INTEGER PRIMARY KEY,
+    core           INTEGER NOT NULL DEFAULT 1,
+    entry          INTEGER UNIQUE,
+    held           TEXT,
+    harness        TEXT,
+    session_id     TEXT,
+    wanted         TEXT,
+    wanted_id      BLOB,
+    wanted_project TEXT,
+    unsigned_why   TEXT,
+    deletion_owed  INTEGER
 );
 CREATE INDEX idx_note_origin_unsigned ON note_origin (note_id) WHERE entry IS NULL;
 CREATE INDEX idx_note_origin_owed ON note_origin (note_id) WHERE deletion_owed IS NOT NULL;
@@ -302,7 +304,8 @@ CREATE TABLE record_waiting (
 
 -- Where a shared core syncs. `pulled` is the server's position this copy has
 -- read to, `pushed` the record_entries.n it has sent to, `key` the writer key
--- last registered there.
+-- last registered there. While `key` is NULL the core is not yet shared or
+-- joined to the end, and only the command that began it goes on.
 CREATE TABLE core_remotes (
     core      INTEGER PRIMARY KEY,
     url       TEXT    NOT NULL,
@@ -325,10 +328,13 @@ CREATE TABLE core_keys (
 );
 
 -- On an owner's machine, the secret each member's next key is wrapped with.
+-- `invite` is the line of an invite that was begun and not given out yet, so
+-- that one whose reply was lost can be asked for again.
 CREATE TABLE core_members (
     core   INTEGER NOT NULL,
     label  TEXT    NOT NULL,
     secret TEXT    NOT NULL,
+    invite TEXT,
     PRIMARY KEY (core, label)
 );
 

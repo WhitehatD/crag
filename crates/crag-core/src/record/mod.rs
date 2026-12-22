@@ -18,6 +18,9 @@
 //!   another core. `place` says where a note stands before it is signed.
 //! - [`export`] and [`import`] pass a core on as a file, and [`verify`] checks a
 //!   whole one again.
+//! - [`server`] keeps what the server a core is shared through has of it. A
+//!   [`Sealer`] seals entries for that, and [`let_in`], [`take_seat`] and
+//!   [`remove`] say who may write to such a core.
 //! - [`Install`] is who writes: the ledger's key, the person, the machine.
 //!   [`writers`] and [`about`] say who wrote.
 //!
@@ -29,6 +32,7 @@ mod enter;
 mod file;
 mod key;
 mod place;
+pub mod server;
 mod verify;
 mod view;
 mod who;
@@ -38,14 +42,15 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
-pub use enter::{enter, put, saved_order, try_again, waits_for_a_session};
-pub use enter::{Entered, Moved, Scope, SESSION_WAIT};
+pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
+pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Verified};
-pub use who::{about, outside, own_keys_used_twice, uncounted, unsigned, writers};
+pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
 pub use write::{declare, delete, label, may_write, save, started_again, writer};
+pub use write::{let_in, maker, newcomer, remove, take_seat, Maker, Sealer};
 pub use write::{Deleted, NewNote, Next, Saved, Writer};
 
 /// What [`crate::subject`] asks where notes stand by.

@@ -1,8 +1,9 @@
 //! Writing to a core: saving a note, the place this ledger writes at, the one
 //! function that signs, and what is said about notes that are there: how they
-//! relate, and that one is deleted.
+//! relate, and that one is deleted. Also who may write there, and what a server
+//! that passes the core on is shown and given.
 
-use super::accept::{hands_over, put, Came};
+use super::accept::{hands_over, put, words, Came};
 use super::enter::{enter, Entered, Scope};
 use super::key::{Install, Key};
 use super::{core_id, core_name, header_of, note_of, number, place, rest_of, view, within};
@@ -11,7 +12,10 @@ use crate::files::Declared;
 use crate::refs::{Ref, Relation};
 use crate::store::stamp;
 use anyhow::{bail, ensure, Context, Result};
-use crag_record::{json, sign, Draft, Genesis, Header, Id, Late, LetIn, Link, Payload, Place};
+use crag_crypto::ed25519::SigningKey;
+use crag_record::seal::{self, Envelope};
+use crag_record::{json, sign, Draft, Entry, Genesis, Header, Id, Late, LetIn, Link, Payload};
+use crag_record::{Place, Removed, Role};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
 
@@ -398,6 +402,15 @@ impl Writer {
         Ok(())
     }
 
+    /// The key it signs with, to seal entries for a server. Unlike the place it
+    /// writes at, that stays good after the transaction.
+    pub fn sealer(self) -> Sealer {
+        Sealer {
+            core: self.id,
+            key: self.key.signing,
+        }
+    }
+
     /// Signs what comes before anything else.
     fn ready(mut self, conn: &Connection, install: &Install) -> Result<Writer> {
         self.say_who(conn, install)?;
@@ -700,6 +713,298 @@ pub(super) fn held(conn: &Connection, header: &Header) -> Result<BTreeSet<i64>> 
         }
     }
     Ok(held)
+}
+
+// --- Who may write, and what a server is shown
+
+/// One key of this ledger for one core, as a server sees it. What it is asked to
+/// sign is a proof or an envelope, never an entry.
+pub struct Sealer {
+    core: Id,
+    key: SigningKey,
+}
+
+impl Sealer {
+    /// The public key.
+    pub fn key(&self) -> [u8; 32] {
+        *self.key.verifying_key().as_bytes()
+    }
+
+    /// Proves to a server that this ledger holds the key, for the member whose
+    /// token has this hash.
+    pub fn prove(&self, token_hash: &[u8; 32]) -> [u8; 64] {
+        seal::prove_key(&self.key, &self.core, token_hash)
+    }
+
+    /// Proves to the server at `address` that this key made the core.
+    pub fn prove_share(&self, name: &str, address: &str, token_hash: &[u8; 32]) -> [u8; 64] {
+        seal::prove_share(&self.key, &self.core, name, address, token_hash)
+    }
+
+    /// Seals an entry with the core's key number `epoch`.
+    pub fn seal(&self, entry: &Entry, epoch: u32, epoch_key: &[u8; 32]) -> Result<Envelope> {
+        let salt = crag_crypto::random::<32>()?;
+        let sealed = seal::seal(
+            &self.core,
+            entry,
+            epoch,
+            epoch_key,
+            *salt.expose(),
+            &self.key,
+        )?;
+        Ok(sealed)
+    }
+}
+
+/// What the ledger that made a core has to share it with.
+pub struct Maker {
+    /// The header of its first entry.
+    pub header: Vec<u8>,
+    /// What that calls its maker.
+    pub label: String,
+    /// The key that signed it.
+    pub sealer: Sealer,
+}
+
+/// The key that made core `core`. Only the ledger that has it can share the core:
+/// anyone else could put the core on a server before its owner does.
+pub fn maker(conn: &Connection, install: &Install, core: i64) -> Result<Maker> {
+    let (header, label): (Vec<u8>, String) = conn
+        .query_row(
+            "SELECT e.header, s.label FROM cores c JOIN record_entries e ON e.id = c.id
+               JOIN record_seats s ON s.n = e.n WHERE c.n = ?1",
+            [core],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("the first entry of core {core} is not here"))?;
+    let made = Header::from_bytes(&header)?.writer;
+    let keys = install.keys(conn)?;
+    let key = keys.into_iter().find(|key| key.public == made);
+    let Some(key) = key else {
+        bail!(
+            "only the ledger that made {} can share it",
+            core_name(conn, core)?
+        );
+    };
+    let core = crag_record::id_of(&header);
+    Ok(Maker {
+        header,
+        label,
+        sealer: Sealer {
+            core,
+            key: key.signing,
+        },
+    })
+}
+
+/// The key this ledger would take a seat in core `core` with. It is made when
+/// there is none, or when the current one was in the core before: a removal ends
+/// a seat for every key it had, and a key cannot start twice.
+pub fn newcomer(conn: &Connection, install: &Install, core: i64) -> Result<Sealer> {
+    within(conn, |conn| {
+        Ok(Sealer {
+            core: core_id(conn, core)?.context("the core has no id yet")?,
+            key: unused(conn, install, core)?.signing,
+        })
+    })
+}
+
+fn unused(conn: &Connection, install: &Install, core: i64) -> Result<Key> {
+    let mut keys = install.keys(conn)?;
+    let was_in = match keys.first() {
+        Some(key) => conn
+            .prepare(
+                "SELECT 1 FROM record_writers w WHERE core = ?1 AND key = ?2
+                    AND (let_in IS NOT NULL
+                         OR EXISTS (SELECT 1 FROM record_entries WHERE writer = w.w))",
+            )?
+            .exists(params![core, key.public])?,
+        None => true,
+    };
+    if was_in {
+        install.make(&mut keys)?;
+    }
+    Ok(keys.remove(0))
+}
+
+/// Lets a key in as a writer, under the label an owner gives it. A key that is in
+/// already stays as it is.
+pub fn let_in(
+    conn: &Connection,
+    install: &Install,
+    core: i64,
+    key: &[u8; 32],
+    label: &str,
+) -> Result<()> {
+    within(conn, |conn| {
+        if super::server::is_let_in(conn, core, key)? {
+            return Ok(());
+        }
+        let payload = Payload::Writer(LetIn::Added {
+            key: *key,
+            role: Role::Writer,
+            label: cores::label(label)?,
+        });
+        writer(conn, install, core)?.write(conn, Next::now(&payload))?;
+        Ok(())
+    })
+}
+
+/// Takes the seat an owner opened with an invite. The invite brings the key that
+/// was let in, and that one gives its seat to a key of this ledger, so no owner
+/// has to be there. An invite is good for one ledger: when its key has signed
+/// something this ledger did not write, somebody else has the seat.
+pub fn take_seat(
+    conn: &Connection,
+    install: &Install,
+    core: i64,
+    invite: SigningKey,
+) -> Result<()> {
+    within(conn, |conn| {
+        let name = core_name(conn, core)?;
+        let id = core_id(conn, core)?.context("the core has no id yet")?;
+        let invite = Key::of(invite, false, "");
+        let written = given_to(conn, core, &invite.public)?;
+        if !written.is_empty() {
+            let own = install.keys(conn)?;
+            let is_ours = |key: &Option<[u8; 32]>| own.iter().any(|own| Some(own.public) == *key);
+            ensure!(
+                written.iter().any(is_ours),
+                "this invite was used already, and somebody else has the seat it opened: ask \
+                 the owner of {name} for another"
+            );
+            return Ok(());
+        }
+        let next = spot(conn, core, &invite.public)?.with_context(|| {
+            format!(
+                "{name} does not know this invite yet: its owner has to run `crag core sync \
+                 {name}` first"
+            )
+        })?;
+        ensure!(
+            !next.cut,
+            "the owner of {name} took this invite back: ask for another"
+        );
+        let own = unused(conn, install, core)?;
+        let mut writer = Writer {
+            core,
+            id,
+            key: invite,
+            next,
+        };
+        writer.hand_over(conn, own)?;
+        writer.ready(conn, install)?;
+        Ok(())
+    })
+}
+
+/// For every entry a key signed, the key it gave its seat to there, when it did.
+fn given_to(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Vec<Option<[u8; 32]>>> {
+    let mut stmt = conn.prepare(
+        "SELECT n FROM record_entries
+          WHERE writer = (SELECT w FROM record_writers WHERE core = ?1 AND key = ?2)",
+    )?;
+    let written = stmt.query_map(params![core, key], |r| r.get::<_, i64>(0))?;
+    let mut given = Vec::new();
+    for n in written {
+        let n = n?;
+        given.push(match words(conn, n, &header_of(conn, n)?)? {
+            Some(Payload::Writer(LetIn::Continues { key })) => Some(key),
+            _ => None,
+        });
+    }
+    Ok(given)
+}
+
+/// The most entries a removal names.
+const BRANCHES: usize = 255;
+
+/// Ends every seat of core `core` that an owner gave this label, and says how
+/// many that were. What was signed from it counts as far as this ledger holds it
+/// now, or up to `last` and no further. Whatever is sealed from then on is sealed
+/// with key number `epoch` or a later one.
+pub fn remove(
+    conn: &Connection,
+    install: &Install,
+    core: i64,
+    label: &str,
+    epoch: u32,
+    last: &[Id],
+) -> Result<usize> {
+    within(conn, |conn| {
+        let name = core_name(conn, core)?;
+        let mut stmt = conn.prepare(
+            "SELECT s.n, e.id, e.kind = 0 FROM record_seats s JOIN record_entries e ON e.n = s.n
+              WHERE s.core = ?1 AND s.label = ?2 AND s.cut = 0 ORDER BY s.n",
+        )?;
+        let seats = stmt.query_map(params![core, label], |r| {
+            Ok((r.get(0)?, Id(r.get(1)?), r.get(2)?))
+        })?;
+        let (made, seats): (Vec<_>, Vec<_>) = seats
+            .collect::<rusqlite::Result<Vec<(i64, Id, bool)>>>()?
+            .into_iter()
+            .partition(|(.., made)| *made);
+        ensure!(
+            !seats.is_empty() || made.is_empty(),
+            "{label} made {name}, and nobody can remove whoever made a core"
+        );
+        let mut of = Vec::new();
+        for id in last {
+            let seat: Option<i64> = conn
+                .prepare_cached("SELECT seat FROM record_entries WHERE id = ?1 AND core = ?2")?
+                .query_row(params![id.0, core], |r| r.get(0))
+                .optional()?
+                .flatten();
+            ensure!(
+                seats.iter().any(|(n, ..)| Some(*n) == seat),
+                "{label} did not sign entry {}",
+                id.short()
+            );
+            of.push((seat, *id));
+        }
+
+        for (n, id, _) in &seats {
+            let mut parents = branches(conn, core, *n)?;
+            if !last.is_empty() {
+                let has_entries = !parents.is_empty();
+                parents = of
+                    .iter()
+                    .filter(|(seat, _)| *seat == Some(*n))
+                    .map(|(_, id)| *id)
+                    .collect();
+                ensure!(
+                    !parents.is_empty() || !has_entries,
+                    "{label} has more than one seat in {name}: name the last entry to keep of each"
+                );
+            }
+            if parents.is_empty() {
+                parents.push(*id);
+            }
+            parents.sort_unstable();
+            parents.dedup();
+            let payload = Payload::WriterRemoved(Removed { seat: *id, epoch });
+            let next = Next {
+                parents,
+                ..Next::now(&payload)
+            };
+            writer(conn, install, core)?.write(conn, next)?;
+        }
+        Ok(seats.len())
+    })
+}
+
+/// The last entry of every branch of a seat, through every key it had.
+fn branches(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Id>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM record_entries
+          WHERE core = ?1 AND seat = ?2
+            AND id NOT IN (SELECT substr(header, 83, 32) FROM record_entries
+                            WHERE core = ?1 AND seat = ?2)
+          ORDER BY height DESC, id DESC LIMIT ?3",
+    )?;
+    let last = stmt.query_map(params![core, seat, BRANCHES as i64], |r| Ok(Id(r.get(0)?)))?;
+    Ok(last.collect::<rusqlite::Result<_>>()?)
 }
 
 // --- How notes relate

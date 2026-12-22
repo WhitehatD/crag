@@ -177,7 +177,9 @@ impl Envelope {
         }
     }
 
-    fn payload_hash(&self) -> Vec<u8> {
+    /// The hash of the payload part, also after that was dropped: what is in
+    /// its place then, and what the sealer's signature is over.
+    pub fn payload_hash(&self) -> Vec<u8> {
         match self.form {
             Form::Whole => sha256(PAYLOAD_PART.over(&[&self.payload])).to_vec(),
             Form::Dropped => self.payload.clone(),

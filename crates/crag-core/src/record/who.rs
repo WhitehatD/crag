@@ -4,7 +4,7 @@
 use super::accept::words;
 use super::write::is_failure;
 use super::{core_name, header_of, id_of, may_write, note_named, rest_of, state_of, view, Install};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use crag_crypto::encoding::hex;
 use crag_record::{json, Header, Id, Kind, Late, LetIn, Link, Payload, State};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -107,6 +107,35 @@ pub struct WriterSeen {
     /// until that comes.
     pub removal_waits: bool,
     pub twice: Vec<Twice>,
+}
+
+/// The entry of core `core` a person means: by its id, by at least the first 8
+/// characters of that, or by the number of its note, `#12`.
+pub fn entry_named(conn: &Connection, core: i64, word: &str) -> Result<Id> {
+    let unknown = || {
+        format!(
+            "{} has no entry {word}",
+            core_name(conn, core).unwrap_or_default()
+        )
+    };
+    if let Some(note) = word.strip_prefix('#') {
+        let note: i64 = note.parse().with_context(unknown)?;
+        let sql = "SELECT e.id FROM note_origin o JOIN record_entries e ON e.n = o.entry
+                    WHERE o.note_id = ?1 AND e.core = ?2";
+        let id = conn.query_row(sql, [note, core], |r| r.get(0)).optional()?;
+        return id.map(Id).with_context(unknown);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM record_entries
+          WHERE core = ?1 AND length(?2) BETWEEN 8 AND 64
+            AND substr(lower(hex(id)), 1, length(?2)) = ?2 LIMIT 2",
+    )?;
+    let found = stmt.query_map(params![core, word], |r| Ok(Id(r.get(0)?)))?;
+    match found.collect::<rusqlite::Result<Vec<_>>>()?[..] {
+        [] => bail!(unknown()),
+        [id] => Ok(id),
+        _ => bail!("more than one entry begins with {word}: give more of its id"),
+    }
 }
 
 /// Everyone who signed something in a core.
@@ -221,11 +250,14 @@ fn keys_of(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Key>> {
 
 impl Key {
     fn twice(&self, conn: &Connection) -> Result<Vec<Twice>> {
-        let found = [(self.fork, false), (self.elsewhere, true)];
+        // The machine a key belongs to knows more than that it forked. The key
+        // of an invite belongs to none: whoever used it as well had it too.
+        let is_invite = self.is_first && self.fork == Some(0);
+        let elsewhere = self.elsewhere.filter(|_| !is_invite);
+        let found = [(self.fork, false), (elsewhere, true)];
         let mut twice = Vec::new();
         for (seq, is_elsewhere) in found {
-            // The machine a key belongs to knows more than that it forked.
-            if let Some(seq) = seq.filter(|_| is_elsewhere || self.elsewhere.is_none()) {
+            if let Some(seq) = seq.filter(|_| is_elsewhere || elsewhere.is_none()) {
                 twice.push(Twice {
                     key: short(&self.key),
                     seq,

@@ -11,6 +11,9 @@
 #
 # Configuration, all optional:
 #   CRAG_SERVE_ADMIN_TOKEN  admin token (>= 32 chars); else made in /data
+#   CRAG_SERVE_URL          where clients reach this server, as they write it
+#                           (https://cores.example.com): a core that was meant
+#                           for another server is then refused
 #   CRAG_SERVE_GRANT_KEY    base64 Ed25519 public key of an account service
 #                           whose signed grants may make cores
 

@@ -798,6 +798,69 @@ pub struct Moved {
 /// Notes that are moved together go one after the other, in the order they were
 /// saved ([`saved_order`]). After an error the caller drops its transaction.
 pub fn put(conn: &Connection, install: &Install, id: i64, core: i64) -> Result<Moved> {
+    move_to(conn, install, id, core, None)
+}
+
+/// What came of putting the notes in a core that waited for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wanted {
+    pub moved: Vec<i64>,
+    /// Those that stay in `personal`, each with the reason.
+    pub stayed: Vec<(i64, String)>,
+}
+
+/// Puts the notes in core `core` whose repository named it by its id while this
+/// ledger could not write to it. They link only to each other: whoever wrote them
+/// had not seen what the core holds, so a subject both have is open. The core
+/// calls their repository what its `.crag/core` says.
+pub fn put_wanted(conn: &Connection, install: &Install, core: i64) -> Result<Wanted> {
+    within(conn, |conn| {
+        let mut done = Wanted::default();
+        let Some(id) = super::core_id(conn, core)? else {
+            return Ok(done);
+        };
+        let mut last: HashMap<(Option<String>, String), i64> = HashMap::new();
+        for note in saved_order(conn, &crate::cores::wanted(conn, &id)?)? {
+            let (project, subject): (Option<String>, Option<String>) = conn.query_row(
+                "SELECT COALESCE(o.wanted_project, i.project), i.subject
+                   FROM insights i JOIN note_origin o ON o.note_id = i.id WHERE i.id = ?1",
+                [note],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let on = subject.map(|subject| (project.clone(), subject));
+            let over = on.as_ref().and_then(|on| last.get(on)).copied();
+            let given = Given {
+                held: over.into_iter().collect(),
+                project,
+            };
+            match attempt(conn, || move_to(conn, install, note, core, Some(given))) {
+                Ok(_) => {
+                    done.moved.push(note);
+                    last.extend(on.map(|on| (on, note)));
+                }
+                Err(e) if is_failure(&e) => return Err(e),
+                Err(e) => done.stayed.push((note, format!("{e:#}"))),
+            }
+        }
+        Ok(done)
+    })
+}
+
+/// What is given of a note that is moved, and not worked out from its date.
+struct Given {
+    /// The notes of the core it stands over.
+    held: Vec<i64>,
+    /// What the core calls its repository.
+    project: Option<String>,
+}
+
+fn move_to(
+    conn: &Connection,
+    install: &Install,
+    id: i64,
+    core: i64,
+    given: Option<Given>,
+) -> Result<Moved> {
     within(conn, |conn| {
         conn.prepare_cached(
             "INSERT OR IGNORE INTO note_origin (note_id)
@@ -853,13 +916,19 @@ pub fn put(conn: &Connection, install: &Install, id: i64, core: i64) -> Result<M
             conn.execute(sql, params![n, whole])?;
             old = Some(id_of(conn, n)?);
         }
+        let held = given.as_ref().map(|given| &given.held);
+        let held = held.map(serde_json::to_string).transpose()?;
         conn.execute(
             "UPDATE note_origin
-                SET core = ?2, entry = NULL, held = NULL, wanted = NULL, wanted_id = NULL,
-                    unsigned_why = NULL
+                SET core = ?2, entry = NULL, held = ?3, wanted = NULL, wanted_id = NULL,
+                    wanted_project = NULL, unsigned_why = NULL
               WHERE note_id = ?1",
-            [id, core],
+            params![id, core, held],
         )?;
+        if let Some(Given { project, .. }) = given {
+            let sql = "UPDATE insights SET project = ?2 WHERE id = ?1 AND project IS NOT ?2";
+            conn.execute(sql, params![id, project])?;
+        }
         signing.places.forget();
 
         let mut below = signing.places.below(id)?;

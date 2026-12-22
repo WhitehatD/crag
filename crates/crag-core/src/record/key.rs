@@ -72,7 +72,7 @@ pub(super) struct Key {
 }
 
 impl Key {
-    fn of(signing: SigningKey, given: bool, made: &str) -> Key {
+    pub(super) fn of(signing: SigningKey, given: bool, made: &str) -> Key {
         Key {
             public: *signing.verifying_key().as_bytes(),
             signing,
