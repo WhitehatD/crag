@@ -12,7 +12,7 @@ cargo run -p crag -- --help
 ```
 
 Rust 1.90 or newer (`rust-version` in `Cargo.toml`). One Cargo workspace,
-two crates: `crates/crag-core` (the library: the ledger, recall, refs, files) and `crates/crag` (the binary — daemon, hooks, MCP bridge, CLI).
+four crates: `crates/crag-core` (the library: the ledger, recall, refs, files, the signed record), `crates/crag` (the binary — daemon, hooks, MCP bridge, CLI), `crates/crag-record` (the format of a signed entry) and `crates/crag-crypto` (all cryptography). `AGENTS.md` says what is where.
 The tests are the specification: a change in behaviour changes a test.
 
 ## The gate

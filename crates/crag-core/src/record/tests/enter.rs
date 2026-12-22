@@ -1162,22 +1162,23 @@ fn signing_what_is_there_changes_no_answer_for_long() {
 
 // --- How long it takes
 
-#[test]
-fn five_thousand_notes_are_signed_in_seconds() {
-    let conn = Connection::open_in_memory().unwrap();
-    schema::before_the_record(&conn);
-    conn.execute_batch(
-        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+/// A ledger from before the record that has this many notes, on 900 subjects.
+/// Every fifth of the later ones builds on an earlier one.
+pub(super) fn released_with(notes: usize) -> Machine {
+    released(&format!(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {notes})
          INSERT INTO insights (project, type, content, created_at, status, subject)
          SELECT 'p', 'decision', 'note number ' || i || ' ' || hex(randomblob(400)),
                 strftime('%Y-%m-%dT%H:%M:%SZ', 1700000000 + i * 60, 'unixepoch'),
                 'active', 'subject.' || (i % 900) FROM n;
          INSERT INTO note_refs (note_id, ref_id, relation)
-         SELECT id, id - 700, 'builds on' FROM insights WHERE id > 700 AND id % 5 = 0;",
-    )
-    .unwrap();
-    schema::ensure(&conn).unwrap();
-    let m = personal(Machine::over(conn, install("laptop", Some(seed(1)), None)));
+         SELECT id, id - 700, 'builds on' FROM insights WHERE id > 700 AND id % 5 = 0;"
+    ))
+}
+
+#[test]
+fn five_thousand_notes_are_signed_in_seconds() {
+    let m = released_with(5000);
     let current = current(&m);
     let start = std::time::Instant::now();
     assert_eq!(m.enter(), 5000);

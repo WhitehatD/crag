@@ -75,9 +75,11 @@ pub fn unsent_words(conn: &Connection, core: i64) -> Result<Vec<i64>> {
 /// The entries of a core whose words the server still has although a deletion of
 /// them counts here.
 pub fn to_forget(conn: &Connection, core: i64) -> Result<Vec<(i64, Id)>> {
-    // The index on `about` holds relations and deletions alone.
+    // The index on `about` holds relations and deletions alone. It is named,
+    // because SQLite would rather read every entry of the core.
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT e.n, e.id FROM record_entries d JOIN record_entries e ON e.n = d.about
+        "SELECT DISTINCT e.n, e.id
+           FROM record_entries d INDEXED BY record_entries_about JOIN record_entries e ON e.n = d.about
           WHERE d.about IS NOT NULL AND d.core = ?1 AND d.kind = 5 AND d.state = 0
             AND e.on_server = ?2
           ORDER BY e.n",

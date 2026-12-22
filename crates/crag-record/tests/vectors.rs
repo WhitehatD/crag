@@ -120,6 +120,27 @@ fn the_sample_core_is_made_byte_for_byte() {
     assert!(read(SAMPLE).unwrap() == entries);
 }
 
+/// The README works out one entry by hand. It is the first of these.
+#[test]
+fn the_readme_shows_the_first_entry() {
+    let readme: String = include_str!("../README.md").split_whitespace().collect();
+    let record: Value = serde_json::from_str(RECORD).unwrap();
+    let first = &record["entries"][0];
+    let shown = [
+        "header",
+        "blinder",
+        "payload",
+        "signature",
+        "commitment",
+        "id",
+    ];
+    for field in shown {
+        assert!(readme.contains(text(first, field)), "{field}");
+    }
+    assert!(readme.contains(text(&record["keys"]["ana"], "public")));
+    assert!(readme.contains(text(&record, "sample_sha256")));
+}
+
 #[test]
 fn a_bad_export_is_refused_at_its_line_for_its_reason() {
     let cases = refused();
@@ -266,6 +287,15 @@ fn an_entry_costs_what_the_format_says() {
     };
     let cost = |note: Note, parents| beyond(&signed(&Payload::Note(note), parents), &said);
     assert_eq!(cost(note.clone(), 1), (448, 569));
+    let entry = signed(&Payload::Note(note.clone()), 1);
+    let Body { blinder, payload } = entry.body.as_ref().unwrap();
+    let text: usize = said.iter().map(|text| text.len()).sum();
+    let parts = [
+        entry.header.len(),
+        entry.signature.len() + blinder.len(),
+        payload.len() - text,
+    ];
+    assert_eq!(parts, [180, 96, 172]);
     assert_eq!(cost(migrated.clone(), 1), (498, 619));
     assert_eq!(cost(note.clone(), 2).0, 448 + 32);
     assert!(cost(migrated, 4).0 <= 600);
@@ -282,17 +312,22 @@ fn an_entry_costs_what_the_format_says() {
 
     let whole = |payload: Payload, parents| beyond(&signed(&payload, parents), &[]).0;
     assert_eq!(whole(Payload::Relation(Rel::Replaces), 2), 326);
+    assert_eq!(whole(Payload::Relation(Rel::Replaces), 3), 358);
     assert_eq!(whole(Payload::Deletion, 1), 278);
     let identity = vec![link("person", "ana"), link("machine", "laptop")];
-    assert_eq!(whole(Payload::Identity(identity), 0), 293);
+    let identity = whole(Payload::Identity(identity), 0);
+    assert_eq!(identity, 293);
     let added = LetIn::Added {
         key: [1; 32],
         role: Role::Writer,
         label: "ben".into(),
     };
-    assert_eq!(whole(Payload::Writer(added), 0), 362);
+    let added = whole(Payload::Writer(added), 0);
     let continues = LetIn::Continues { key: [1; 32] };
-    assert_eq!(whole(Payload::Writer(continues), 0), 336);
+    let continues = whole(Payload::Writer(continues), 0);
+    assert_eq!((added, continues), (362, 336));
+    // A member who joins is let in, takes the seat over and says who it is.
+    assert!(added + continues + identity <= 1000);
     let genesis = Genesis {
         name: "acme/backend".into(),
         label: "laptop".into(),
@@ -387,6 +422,20 @@ fn the_fixed_envelopes_open_to_their_entries() {
     }
     let key_len = |s: &Sealed| s.envelope.key_len().unwrap();
     assert_eq!(all.iter().map(key_len).collect::<Vec<_>>(), [33, 63, 0]);
+    // What sealing adds: a note under each algorithm, and an entry whose words
+    // are in the header part.
+    let added = |s: &Sealed| s.envelope.to_bytes().len() - size(&s.entry);
+    assert_eq!(all.iter().map(added).collect::<Vec<_>>(), [197, 227, 136]);
+    let Envelope {
+        header, payload, ..
+    } = &all[0].envelope;
+    let words = all[0].entry.body.as_ref().unwrap().payload.len();
+    let parts = [
+        header.len() - all[0].entry.header.len(),
+        payload.len() - (32 + words),
+    ];
+    assert_eq!(parts, [29, 61]);
+    assert_eq!(1 + 4 + 32 + 64 + 6 + 29 + 61, 197);
 }
 
 /// Every byte of an envelope is changed to every other value. The entry's own

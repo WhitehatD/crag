@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// What an entry costs, on disk and in work.
+mod cost;
 /// Notes that have no entry: signing, relating, deleting and moving them.
 mod enter;
 /// Cores as files, the full check, and what a person is shown.

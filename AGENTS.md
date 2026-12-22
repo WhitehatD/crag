@@ -17,7 +17,7 @@ are the daemon's only calls.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
 - `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. Every other crate takes its cryptography from here; its README has the rules.
-- `crates/crag-record/`: the format of the signed record: canonical payloads, headers, ids, signatures and export lines; the rules that say whether an entry counts; the heads of a subject; sealing for a server. Bytes in, bytes out: no SQLite, network, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. `tests/vectors/` was made by a separate implementation, and `tests/verify_core.py` checks a core without crag; the tests compare the two. The format changes only with a new version.
+- `crates/crag-record/`: the format of the signed record: canonical payloads, headers, ids, signatures and export lines; the rules that say whether an entry counts; the heads of a subject; sealing for a server. Bytes in, bytes out: no SQLite, network, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. Its README is the format, whole, and what a check does and does not prove. `tests/vectors/` was made by a separate implementation, and `tests/verify_core.py` checks a core without crag; the tests compare the two. The format changes only with a new version.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/record/`: the signed record in this ledger. `accept.rs` takes entries in and says what they are worth; `view.rs` sets the notes tables from them: a signed note's status, what replaces it and what it says about others; `write.rs` saves a note, gives the place this ledger writes at, is the only thing that signs, and declares relations and deletes; `place.rs` says where a note stands on its subject before it is signed, `enter.rs` signs it there and puts notes in another core; `file.rs` exports and imports a core; `verify.rs` is the full check; `who.rs` reads what a person is shown; `server.rs` keeps what the server of a shared core has of it; `key.rs` keeps the ledger's key in `<ledger>.key`. Every write runs in `record::begin`.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
@@ -51,7 +51,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and checks on Linux that `crag-record` builds for wasm.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder.
 
 ## Rules
 

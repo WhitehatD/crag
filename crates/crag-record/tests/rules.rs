@@ -656,6 +656,15 @@ fn the_sample_core_is_read_as_the_program_reads_it() {
     assert_agrees(&[SAMPLE.to_vec(), early]);
 }
 
+#[test]
+fn the_readme_says_what_the_program_prints() {
+    let Some(said) = program(&[SAMPLE.to_vec()]) else {
+        return;
+    };
+    let readme = include_str!("../README.md");
+    assert!(readme.contains(&said[0]), "{}", said[0]);
+}
+
 /// Whether the entry on this line of the sample is one of those after the first
 /// nine.
 fn said_later(line: &[u8]) -> bool {

@@ -750,6 +750,13 @@ impl TextEmbedder for Hashed {
 /// `cache_dir` on first use. One per process.
 #[cfg(feature = "embed")]
 pub fn open_engine(cache_dir: &std::path::Path, workers: usize) -> Result<Arc<EmbedEngine>> {
+    // The library that fetches the model panics where there is no home folder,
+    // also when it is told where the files go.
+    #[cfg(unix)]
+    anyhow::ensure!(
+        std::env::home_dir().is_some_and(|home| !home.as_os_str().is_empty()),
+        "this process has no home folder, which loading the model needs: set HOME"
+    );
     let workers = workers.max(1);
     bge::init_threads(workers * super::engine::THREADS_PER_WORKER)?;
     let mut all: Vec<Box<dyn TextEmbedder>> = Vec::with_capacity(workers);

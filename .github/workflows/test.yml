@@ -41,6 +41,7 @@ jobs:
               - 'rust-toolchain*'
               - '.cargo/**'
               - 'agents.json'
+              - '.github/e2e/small_machine.py'
               - '.github/workflows/test.yml'
             install:
               - 'install.sh'
@@ -97,6 +98,15 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check -p crag-record --target wasm32-unknown-unknown --locked
+
+      # 5,000 notes with 64 MB of memory, a read-only disk and no home folder.
+      # The container is of the runner's own release, for its C library.
+      - name: A small machine
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p crag --locked
+          . /etc/os-release
+          python3 .github/e2e/small_machine.py target/debug/crag "ubuntu:$VERSION_ID"
 
   # The installers and the npm shim are what every user runs first. The
   # release workflow installs each release on ten machines; this catches a

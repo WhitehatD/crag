@@ -1,4 +1,6 @@
-//! The format of crag's signed record: bytes in, bytes out.
+//! The format of crag's signed record: bytes in, bytes out. The README has all
+//! of it, for whoever writes another implementation or checks a core without
+//! crag.
 //!
 //! A core is a set of entries that starts with one genesis entry. An entry is
 //! a signed [`Header`] of 148 bytes and 32 more for each parent, and the words
@@ -51,6 +53,11 @@ use crag_crypto::encoding::{hex, unhex};
 use crag_crypto::Domain;
 use std::fmt;
 use std::str::FromStr;
+
+/// Compiles and runs the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 /// The version of the format, and the first byte of every header.
 pub const FORMAT: u8 = 2;
