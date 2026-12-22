@@ -708,9 +708,10 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
 const MERGED: &str = "full-text index merged";
 
 /// Takes the last traces of erased words out of the full-text index. It only
-/// marks a word as deleted until its parts are merged, which writes all of it.
-/// So this is done once for everything a change erased, and once for whatever
-/// was marked before the record began.
+/// marks a word as deleted until its parts are merged, and merging all of them
+/// (`optimize`) keeps the mark, with the word, when an empty level is left above
+/// them. So the index is made anew from the notes, once for everything a change
+/// erased, and once for whatever was marked before the record began.
 pub(super) fn merge_index(conn: &Connection) -> Result<()> {
     let merged = conn
         .prepare_cached("SELECT 1 FROM jobs_done WHERE name = ?1")?
@@ -718,7 +719,7 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
     if merged {
         return Ok(());
     }
-    conn.execute_batch("INSERT INTO insights_fts (insights_fts) VALUES ('optimize');")?;
+    conn.execute_batch("INSERT INTO insights_fts (insights_fts) VALUES ('rebuild');")?;
     conn.execute(
         "INSERT INTO jobs_done (name, done_at) VALUES (?1, ?2)",
         [MERGED, &stamp::utcnow_iso()],
