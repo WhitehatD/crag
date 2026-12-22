@@ -63,6 +63,9 @@ fn render(db: &Path) -> String {
             String::new()
         }
     ));
+    if let Some(line) = crate::moving::said(&conn, db) {
+        out.push_str(&format!("moving    {line}\n"));
+    }
 
     let notes = n("SELECT COUNT(*) FROM insights
                     WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'");

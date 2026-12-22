@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use crag_core::index::{self, notes, seen};
+use crag_core::moving::{stage, Stage};
 use crag_core::store::{open, stamp};
 use crag_core::Deadline;
 use rusqlite::{params, Connection};
@@ -19,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime};
 /// What a job works with.
 pub(crate) struct Work<'a> {
     pub(crate) conn: &'a Connection,
-    #[allow(dead_code, reason = "moving a ledger over asks who else has it open")]
     pub(crate) db: &'a Path,
     /// The user's home folder: transcripts, and what crag keeps beside them.
     pub(crate) home: &'a Path,
@@ -34,6 +34,7 @@ pub(crate) type Job = (&'static str, fn(&Work) -> Result<bool>);
 /// Everything there is to do, in the order it is done in. Each step of the
 /// design puts its work behind the function named here, not in this list.
 pub(crate) const JOBS: &[Job] = &[
+    ("ending the old service", end_service),
     ("reading notes", read_notes),
     ("reading what was said", read_said),
     ("packing what was seen", fold_seen),
@@ -42,6 +43,15 @@ pub(crate) const JOBS: &[Job] = &[
     ("which session saved a note", sessions),
     ("reports", reports),
 ];
+
+/// First, so that nothing an older crag left running outlives the first run.
+/// Once the ledger is packed there is none.
+fn end_service(w: &Work) -> Result<bool> {
+    if stage(w.conn)? < Stage::Packed {
+        crate::moving::end_service(w.home)?;
+    }
+    Ok(false)
+}
 
 /// Notes the encoder reads in one piece: a few seconds of one processor.
 const NOTES_AT_ONCE: usize = 64;
@@ -60,11 +70,14 @@ fn read_said(w: &Work) -> Result<bool> {
 }
 
 fn fold_seen(w: &Work) -> Result<bool> {
-    seen::fold(w.conn, seen::WAITING)
+    if !crate::moving::may_pack(w.conn, w.db)? {
+        return Ok(false);
+    }
+    crate::moving::giving_way(|| seen::fold(w.conn, seen::WAITING))
 }
 
 fn move_over(w: &Work) -> Result<bool> {
-    crag_core::moving::step(w.conn, w.until)
+    crate::moving::giving_way(|| crate::moving::step(w.conn, w.db, w.until))
 }
 
 /// Whether the job named `name` was ever finished on this ledger.
