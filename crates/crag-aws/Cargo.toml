@@ -1,0 +1,24 @@
+[package]
+name = "crag-aws"
+description = "AWS request signing (Signature Version 4) and the AWS credential chain."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Signs with the AWS-LC FIPS module: the same switch as crag-crypto's.
+fips = ["crag-crypto/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+ureq.workspace = true
+url.workspace = true
+zeroize = { workspace = true, features = ["serde"] }

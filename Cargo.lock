@@ -384,6 +384,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crag-aws"
+version = "1.0.8"
+dependencies = [
+ "crag-crypto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "ureq 2.12.1",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "crag-core"
 version = "1.0.8"
 dependencies = [
@@ -2264,6 +2278,7 @@ dependencies = [
  "powerfmt",
  "serde_core",
  "time-core",
+ "time-macros",
 ]
 
 [[package]]
@@ -2271,6 +2286,16 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
 
 [[package]]
 name = "tinystr"
@@ -3065,6 +3090,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"
