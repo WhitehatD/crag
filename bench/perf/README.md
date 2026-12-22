@@ -175,7 +175,7 @@ python crowd.py --crag target/release/crag --ledger /tmp/copy.db
 
 - **Crowd**: 10, 50 and 200 hooks side by side, in the mix a session makes. None may fail, and every
   prompt, tool result and reply that was sent has to be in the ledger. A crag that answers with silence
-  under a crowd, as its daemon once did, fails here.
+  under a crowd fails here.
 - **Kills**: for a minute, saves, hooks and `crag tidy` are started six at a time and half of them killed
   within milliseconds. Every save that was answered has to be there, whole, and found again; the ledger
   has to pass `PRAGMA integrity_check`; and in the end nothing may be left running.
