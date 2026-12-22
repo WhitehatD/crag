@@ -229,7 +229,8 @@ def speed(places, ledger, asks, n):
     """Rounds by turns, A B then B A, so whatever else the machine does falls on both."""
     got = []
     for p in places:
-        p.use(ledger, "speed")
+        # At rest: what a ledger of another format costs to bring up to date is asked nowhere here.
+        p.use(quality.readied(p, ledger), "speed", take=True)
         got.append({"start": [], "first": [], "nothing": collections.defaultdict(list), "ms": collections.defaultdict(list),
                     "own": collections.defaultdict(list), "rounds": collections.defaultdict(list), "hook_peak_kb": [], "service_peak_kb": [], "degraded": 0,
                     "hook_read": collections.defaultdict(list), "hook_cpu": collections.defaultdict(list),
@@ -652,7 +653,8 @@ class Box:
         if fresh:
             # Outside the limits: copying half a gigabyte is not what they are for.
             docker("run", "--rm", "-v", f"{self.volume}:/data", "alpine:3", "sh", "-c",
-                   "rm -rf /data/ledger && mkdir -p /data/ledger /data/home && cp /data/original.db /data/ledger/engine.db && "
+                   "rm -rf /data/ledger && mkdir -p /data/ledger /data/home && "
+                   "for f in /data/original.db*; do cp $f /data/ledger/engine.db${f#/data/original.db}; done && "
                    "chown -R 12345:12345 /data/ledger /data/home")
         self.name = f"{self.volume}-{limits}"
         docker("rm", "-f", self.name)
@@ -668,6 +670,17 @@ class Box:
             self.d.do("env", "CRAG_MODELS", self.models)
         self.stand("/data/ledger/engine.db")
         self.d.do("log", "/tmp/service.log")
+
+    def ready(self):
+        """The ledger with everything worked out that this binary works out of it, once and with room
+        to spare: what is compared is what it answers, not how far it had come by then."""
+        self.open("roomy")
+        self.d.do("env", "HOME", "/data/home")
+        nothing = rig.write(os.path.join(self.dir, "in", "ready.json"), "{}")
+        self.go("run", ["	".join([nothing, "", "index", "--db", self.db])], give_up=1800)
+        self.close()
+        docker("run", "--rm", "-v", f"{self.volume}:/data", "alpine:3", "sh", "-c",
+               "for f in engine.db engine.db-wal; do if [ -e /data/ledger/$f ]; then mv /data/ledger/$f /data/original.db${f#engine.db}; fi; done")
 
     def stand(self, db):
         self.db = db
@@ -750,6 +763,7 @@ def in_box(box, asks):
     answers = {}
     rig.write = write
     try:
+        box.ready()
         for limits in ("roomy", "small"):
             o = out[limits] = {"finished": False}
             try:

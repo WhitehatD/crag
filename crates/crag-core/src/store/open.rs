@@ -164,6 +164,25 @@ fn wait(n: i32, most: Duration) -> bool {
     SINCE.get().elapsed() < most
 }
 
+/// A place in the line of hooks that want to write to the ledger at `path`, kept
+/// for as long as it is held and let go of when its process ends, however it
+/// ends. The system wakes them one at a time and in the order they came, so in a
+/// crowd nobody is passed over again and again, and none spends the processor on
+/// asking. Whoever has it waits for the writers outside the line, a bridge or
+/// `crag tidy`, as anyone does. `None` where a file cannot be locked: then all
+/// of them ask.
+///
+/// It has no limit of its own: a hook ends itself before its harness gives up.
+pub fn in_line(path: &Path) -> Option<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-line");
+    let mut how = std::fs::File::options();
+    let line = how.write(true).create(true).truncate(false);
+    let line = line.open(name).ok()?;
+    line.lock().ok()?;
+    Some(line)
+}
+
 /// How long the log may grow before it is copied back, in bytes.
 const LOG: u64 = 512 << 10;
 
@@ -282,6 +301,24 @@ mod tests {
         };
         assert_eq!(ask("SELECT CAST(COUNT(*) AS TEXT) FROM insights"), "16");
         assert_eq!(ask("PRAGMA integrity_check"), "ok");
+    }
+
+    #[test]
+    fn those_in_line_have_the_place_one_at_a_time() {
+        let db = place("line");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let first = in_line(&db).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _second = in_line(&db).unwrap();
+                tell.send(()).unwrap();
+            });
+            let early = told.recv_timeout(Duration::from_millis(50));
+            assert!(early.is_err(), "the place is taken");
+            drop(first);
+            told.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
     }
 
     #[test]

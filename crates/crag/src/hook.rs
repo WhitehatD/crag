@@ -229,7 +229,7 @@ impl Run {
             }
         }
         let kept = match &ledger {
-            Some(l) if l.ready && l.keeps => self.keep(&l.conn, took).map(|due| {
+            Some(l) if l.ready && l.keeps => self.keep(&l.conn, db, took).map(|due| {
                 match self.event {
                     Event::Reply => open::empty_log(&l.conn, db, Who::Hook),
                     _ => open::empty_long_log(&l.conn, db, Who::Hook),
@@ -532,7 +532,7 @@ impl Run {
     /// Keep what the moment leaves behind: what was seen, what the agent
     /// touched, what it was shown, and that the hook ran. Everything slow comes
     /// first, then one transaction. Whether enough has gathered for `crag tidy`.
-    fn keep(&mut self, conn: &Connection, took: Duration) -> Result<bool> {
+    fn keep(&mut self, conn: &Connection, db: &Path, took: Duration) -> Result<bool> {
         // Before a tool runs nothing has been seen yet, and nothing is written.
         if self.event == Event::PreTool && self.failed.is_none() {
             return Ok(false);
@@ -543,6 +543,7 @@ impl Run {
         let seen = observation_of(self.speaks(), self.event, &self.incoming, project);
         let by = self.caller();
         let at = stamp::now().as_secs() as i64;
+        let _line = open::in_line(db);
         together(conn, |conn| {
             if let Some(seen) = &seen {
                 moments::observe(conn, seen)?;
