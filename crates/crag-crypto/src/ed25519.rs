@@ -10,8 +10,7 @@
 
 use crate::backend::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use crate::wiped::Wiped;
-use crate::{Error, Message};
-use zeroize::Zeroizing;
+use crate::{Error, Message, Secret};
 
 /// An Ed25519 secret key, wiped when dropped.
 ///
@@ -23,7 +22,7 @@ use zeroize::Zeroizing;
 /// println!("{key:?}");
 /// ```
 pub struct SigningKey {
-    seed: Box<Zeroizing<[u8; 32]>>,
+    seed: Secret<[u8; 32]>,
     pair: Wiped<Ed25519KeyPair>,
 }
 
@@ -39,23 +38,23 @@ impl SigningKey {
             let pair = Ed25519KeyPair::generate().map_err(|_| Error::Backend)?;
             let bytes = pair.seed().and_then(|seed| seed.as_be_bytes());
             let bytes = bytes.map_err(|_| Error::Backend)?;
-            Zeroizing::new(<[u8; 32]>::try_from(bytes.as_ref()).map_err(|_| Error::Backend)?)
+            Secret::new(<[u8; 32]>::try_from(bytes.as_ref()).map_err(|_| Error::Backend)?)
         };
-        Self::from_seed(&seed)
+        Self::from_seed(seed.expose())
     }
 
     /// The key a 32-byte seed stands for (RFC 8032's "secret key").
     pub fn from_seed(seed: &[u8; 32]) -> Result<SigningKey, Error> {
         let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| Error::Backend)?;
         Ok(SigningKey {
-            seed: Box::new(Zeroizing::new(*seed)),
+            seed: Secret::new(*seed),
             pair: Wiped::new(pair),
         })
     }
 
     /// The seed, to store where secrets are stored.
     pub fn expose_seed(&self) -> &[u8; 32] {
-        &self.seed
+        self.seed.expose()
     }
 
     pub fn verifying_key(&self) -> VerifyingKey {

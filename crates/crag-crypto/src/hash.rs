@@ -1,8 +1,7 @@
 //! SHA-256, HMAC-SHA256 and HKDF-SHA256.
 
 use crate::backend::{digest, hkdf, hmac};
-use crate::{ct_eq, Error, Message};
-use zeroize::Zeroizing;
+use crate::{ct_eq, Error, Message, Secret};
 
 fn array(bytes: &[u8]) -> [u8; 32] {
     bytes.try_into().expect("SHA-256 gives 32 bytes")
@@ -62,7 +61,7 @@ pub fn hkdf_sha256<const N: usize>(
     secret: &[u8],
     salt: &[u8],
     info: Message<'_>,
-) -> Zeroizing<[u8; N]> {
+) -> Secret<[u8; N]> {
     const { assert!(N > 0 && N <= 255 * 32, "HKDF-SHA256 gives 1 to 8,160 bytes") };
 
     struct Len(usize);
@@ -72,11 +71,11 @@ pub fn hkdf_sha256<const N: usize>(
         }
     }
 
-    let mut out = Zeroizing::new([0u8; N]);
+    let mut out = Secret::new([0u8; N]);
     hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
         .extract(secret)
         .expand(&[&info.to_bytes()], Len(N))
-        .and_then(|okm| okm.fill(out.as_mut_slice()))
+        .and_then(|okm| okm.fill(out.expose_mut()))
         .expect("the length is checked at compile time");
     out
 }

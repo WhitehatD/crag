@@ -98,7 +98,7 @@ fn rfc_5869_hkdf_sha256() {
     // A shorter output is the start of a longer one.
     for case in cases {
         let okm = bytes(case, "okm");
-        assert_eq!(&derive(case)[..okm.len()], okm);
+        assert_eq!(&derive(case).expose()[..okm.len()], okm);
     }
     let case = &cases[0];
     let short = hkdf_sha256::<42>(
@@ -106,7 +106,7 @@ fn rfc_5869_hkdf_sha256() {
         &bytes(case, "salt"),
         Message::external(&bytes(case, "info")),
     );
-    assert_eq!(short.as_slice(), bytes(case, "okm"));
+    assert_eq!(short.expose().as_slice(), bytes(case, "okm"));
 }
 
 #[test]
@@ -207,6 +207,56 @@ fn wycheproof_ed25519() {
 fn pkcs8(private: &str, public: &str) -> Vec<u8> {
     let head = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420";
     unhex(&[head, private, "a144034200", public].concat()).unwrap()
+}
+
+/// ring and AWS-LC each read some documents the other refuses, so only the
+/// form both write is a key here. A key stored under one opens under the
+/// other.
+#[test]
+fn a_p256_key_has_one_pkcs8_form_on_both_backends() {
+    let case = &json(RFC)["rfc6979_p256_sha256"];
+    let (private, public) = (text(case, "private"), text(case, "public"));
+    let read = |der: &[u8]| p256::SigningKey::from_pkcs8(der).map(|_| ());
+    let refused = Err(Error::Key("not a P-256 key in PKCS#8 with its public key"));
+    let good = pkcs8(private, public);
+    assert_eq!(read(&good), Ok(()));
+
+    const CURVE: &str = "301306072a8648ce3d020106082a8648ce3d030107";
+    let whole = |head: &str, key: &str, tail: &str| {
+        unhex(&[head, CURVE, key, private, tail].concat()).unwrap()
+    };
+    let public_field = ["a144034200", public].concat();
+    let compressed = ["a12403220003", &public[2..66]].concat();
+    let attributes = [&public_field, "a000"].concat();
+    let with_curve = ["a00a06082a8648ce3d030107", &public_field].concat();
+    for (what, der) in [
+        (
+            "no public key",
+            whole("3041020100", "042730250201010420", ""),
+        ),
+        (
+            "a compressed public key",
+            whole("3067020100", "044d304b0201010420", &compressed),
+        ),
+        (
+            "attributes",
+            whole("308189020100", "046d306b0201010420", &attributes),
+        ),
+        (
+            "the curve named twice",
+            whole("308193020100", "047930770201010420", &with_curve),
+        ),
+        ("another key's public key", {
+            let other = p256::SigningKey::generate().unwrap();
+            pkcs8(private, &hex(other.verifying_key().as_sec1()))
+        }),
+        ("the secret number 0", pkcs8(&"00".repeat(32), public)),
+        ("a byte more", [good.as_slice(), &[0]].concat()),
+        ("a byte less", good[..good.len() - 1].to_vec()),
+        ("nothing", vec![]),
+    ] {
+        assert_eq!(read(&der), refused, "{what}");
+    }
 }
 
 /// ECDSA signing here draws its own `k`, so the published signatures are
@@ -378,7 +428,8 @@ fn keys_survive_being_stored() {
 
 #[test]
 fn random_bytes_and_equality() {
-    assert_ne!(*random::<32>().unwrap(), *random::<32>().unwrap());
+    let (a, b) = (random::<32>().unwrap(), random::<32>().unwrap());
+    assert_ne!(a.expose(), b.expose());
     assert!(ct_eq(b"", b"") && ct_eq(b"abc", b"abc"));
     assert!(!ct_eq(b"abc", b"abd") && !ct_eq(b"abc", b"ab") && !ct_eq(b"a", b""));
 }

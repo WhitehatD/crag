@@ -8,8 +8,7 @@
 
 use crate::backend::aead::{Aad, Nonce, AES_256_GCM, NONCE_LEN};
 use crate::wiped::Wiped;
-use crate::{Domain, Error, Message};
-use zeroize::Zeroizing;
+use crate::{Domain, Error, Message, Secret};
 
 #[cfg(feature = "fips")]
 use crate::backend::aead::RandomizedNonceKey as Cipher;
@@ -49,7 +48,7 @@ impl Key {
         domain: Domain,
         aad: &[&[u8]],
         sealed: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    ) -> Result<Secret<Vec<u8>>, Error> {
         self.open_message(domain.over(aad), sealed)
     }
 
@@ -60,7 +59,7 @@ impl Key {
         text.extend_from_slice(plaintext);
         #[cfg(not(feature = "fips"))]
         let nonce = {
-            let nonce = *crate::random::<NONCE_LEN>()?;
+            let nonce = *crate::random::<NONCE_LEN>()?.expose();
             let once = Nonce::assume_unique_for_key(nonce);
             let sealed = self.0.seal_in_place_append_tag(once, aad, &mut text);
             sealed.map(|()| nonce)
@@ -76,21 +75,21 @@ impl Key {
         Ok([nonce.as_slice(), &text].concat())
     }
 
-    fn open_message(&self, aad: Message<'_>, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn open_message(&self, aad: Message<'_>, sealed: &[u8]) -> Result<Secret<Vec<u8>>, Error> {
         let (nonce, text) = sealed
             .split_first_chunk::<NONCE_LEN>()
             .ok_or(Error::Rejected)?;
-        let mut text = Zeroizing::new(text.to_vec());
+        let mut text = Secret::new(text.to_vec());
         let length = self
             .0
             .open_in_place(
                 Nonce::assume_unique_for_key(*nonce),
                 Aad::from(aad.to_bytes()),
-                &mut text,
+                text.expose_mut(),
             )
             .map_err(|_| Error::Rejected)?
             .len();
-        text.truncate(length);
+        text.expose_mut().truncate(length);
         Ok(text)
     }
 }
@@ -104,7 +103,7 @@ mod tests {
         let key = Key::new(&unhex(key).unwrap().try_into().unwrap());
         let sealed = unhex(&[iv, ct, tag].concat()).unwrap();
         key.open_message(Message::external(&unhex(aad).unwrap()), &sealed)
-            .map(|text| text.to_vec())
+            .map(|text| text.expose().to_vec())
     }
 
     #[test]
@@ -166,7 +165,8 @@ mod tests {
         let sealed = key.seal(NOTE, &[b"core", b"0"], b"hello").unwrap();
         assert_eq!(sealed.len(), NONCE_LEN + 5 + TAG_LEN);
         let open = |key: &Key, domain, aad: &[&[u8]], sealed: &[u8]| {
-            key.open(domain, aad, sealed).map(|text| text.to_vec())
+            key.open(domain, aad, sealed)
+                .map(|text| text.expose().to_vec())
         };
         assert_eq!(
             open(&key, NOTE, &[b"core", b"0"], &sealed).unwrap(),

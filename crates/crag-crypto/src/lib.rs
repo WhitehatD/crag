@@ -12,7 +12,9 @@
 //!   request). Bytes signed for one purpose never verify for another.
 //! - What a caller could get wrong is not asked for. A nonce is never a
 //!   parameter, associated data always is, a weak public key is refused where
-//!   it enters, and a secret key has no `Debug`, `Display` or `Clone`.
+//!   it enters, and nothing secret has a `Debug`, `Display` or `Clone`: not
+//!   the key types, and not the [`Secret`] that random and derived keys and
+//!   opened texts come in.
 
 #![deny(unsafe_code)]
 
@@ -28,14 +30,15 @@ mod hash;
 mod message;
 pub mod p256;
 pub mod rsa;
+mod secret;
 mod wiped;
 
 pub use hash::{hkdf_sha256, hmac_sha256, hmac_sha256_verify, sha256, Sha256};
 pub use message::{Domain, Message};
+pub use secret::Secret;
 
 use backend::rand::SecureRandom;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
 
 /// Why an operation gave nothing. It never says which check failed, and never
 /// carries key material or the data that was checked.
@@ -63,11 +66,11 @@ pub enum Error {
 struct Readme;
 
 /// `N` bytes from the system's random generator (the module's own in a FIPS
-/// build). Wiped when dropped, because most of them become keys.
-pub fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Error> {
-    let mut bytes = Zeroizing::new([0u8; N]);
+/// build), as a [`Secret`] because most of them become keys.
+pub fn random<const N: usize>() -> Result<Secret<[u8; N]>, Error> {
+    let mut bytes = Secret::new([0u8; N]);
     backend::rand::SystemRandom::new()
-        .fill(bytes.as_mut_slice())
+        .fill(bytes.expose_mut())
         .map_err(|_| Error::Backend)?;
     Ok(bytes)
 }
