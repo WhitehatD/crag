@@ -127,7 +127,7 @@ impl State {
             self.prompt = start(typed.trim(), PROMPT_CHARS);
         }
         if let Some(reply) = &did.replied {
-            self.reply = end(reply.trim(), REPLY_CHARS).to_string();
+            self.reply = last(reply.trim(), REPLY_CHARS);
         }
         if did.prompted {
             self.prompts = self.prompts.saturating_add(1);
@@ -174,6 +174,14 @@ fn start(text: &str, most: usize) -> String {
     let line = text[cut..].find('\n').map_or(text.len(), |n| cut + n);
     let kept = crate::observe::scrub_lines(&text[..line], usize::MAX);
     kept.chars().take(most).collect()
+}
+
+/// The last `most` characters of `text`, kept as [`start`] keeps the first.
+fn last(text: &str, most: usize) -> String {
+    let cut = text.len() - end(text, most).len();
+    let line = text[..cut].rfind('\n').map_or(0, |n| n + 1);
+    let kept = crate::observe::scrub_lines(&text[line..], usize::MAX);
+    end(&kept, most).to_string()
 }
 
 /// The last `most` characters of `text`.
@@ -387,6 +395,16 @@ mod tests {
                 "x ".repeat(before / 2)
             ));
             assert!(!kept.contains("sk-abc"), "{kept}");
+        }
+        // The end of a reply is kept the same way, and may begin in that line.
+        for after in [10, REPLY_CHARS - 12] {
+            let said = format!("so:\nOPENAI_API_KEY={key}\n{}", "x ".repeat(after / 2));
+            state.take(&Did {
+                replied: Some(said),
+                ..Default::default()
+            });
+            let kept = &state.reply;
+            assert!(!kept.contains("0123"), "{kept}");
         }
     }
 
