@@ -44,7 +44,7 @@ has them. 65 to 69 are feat/optimise's.
 | **A** | 70: `public_logs`, `record_proofs` | `log_leaves`, `log_checkpoints`, and the list's files in `<data>/list/` |
 | **B** | 71: `core_sign_ins` | `member_accounts` (built), `sessions`, and what approving a device needs |
 | **C** | 72: `core_teams`, and the folder `<ledger>.team/<core id>/` | crag-mls's own (built), `team_cores` |
-| **D** | none | `entry_locks` (built), `audit`, `holds`, `core_orgs` (built), `account_ends`, and what the keys of companies and destroying need |
+| **D** | none | `entry_locks`, `company_keys`, `destroying`, `destroyed`, `audit`, `holds`, `core_orgs`, `core_plans`, `account_ends`, `account_news` |
 
 `tables` runs at every start, so each statement is `IF NOT EXISTS`. The server's
 file stays at version 2. A new column of a shared table is a new table of yours.
@@ -151,9 +151,15 @@ Change one only with a reason, and say so.
 12. **Who is taken out of their company loses the token at once**
     (`POST /v1/admin/revoke-account`, D). The core gets a new key when an owner's
     computer syncs next: it asks `wire::team::OUT` who that was and removes them (C).
+    A computer that joined without anybody saying whose it is can be theirs: then the
+    answer is 409 and names it, so that crag.sh goes on asking and its owner looks.
 13. **When the company's key cannot be asked, nothing goes out.** 503 with
     `the key of <core> cannot be used now`, for a pull and for a push. Never a page
-    with some of its entries.
+    with some of its entries, and none without words either: the key is tried first.
+14. **Entries go nowhere without a yes about the plan,** on a server that has an
+    account service. The last yes stands for a day when nobody answers, and then the
+    answer is 503. A 404 is no answer: `CRAG_SERVE_ACCOUNTS_URL` is set once crag.sh has
+    the call.
 
 ## What the site says, which has to be true
 
@@ -195,12 +201,15 @@ without, and nobody is stopped by it.
   made a core and for nobody who joined, and `revoke-account` finds only the first.
 - `GET /v1/cores/covered/<core id>` with the admin token, answered with
   `{ covered, error? }`. Its `may-sync` takes calls from its proxy alone, and asks
-  this server again with the caller's token, which would never end. 404 or no answer
-  is a yes.
+  this server again with the caller's token, which would never end. It has to be there
+  before the server is told where crag.sh is (14).
 - Where a company names its key: a route, a table and a screen. A server takes it by
-  `PUT /v1/admin/company-key { org, key }`.
+  `PUT /v1/admin/company-key { org, key }`, and `GET ...?org=` says how many entries
+  are still to come under it.
 - It takes four of the feed's events, for cores of an organization, in a form of its
-  own (`POST /v1/cores/events`). Send those, beside the feed.
+  own (`POST /v1/cores/events`). They are sent, beside the feed. What was read and saved
+  is not among them, and the page for companies shows both: it can read them at
+  `GET /v1/audit?org=<id>&cursor=` with the admin token.
 
 ## Tests
 

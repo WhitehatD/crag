@@ -139,10 +139,12 @@ added:
 | `Action` | `metadata.event_code` | Class | Activity |
 | --- | --- | --- | --- |
 | `SignIn` | `sign_in` | 3002 Authentication | Logon |
-| `AccountDelete` | `account.delete` | 3001 Account Change | Delete |
+| `AccountDelete`, `AccountRevoke` | `account.delete`, `account.revoke` | 3001 Account Change | Delete, Disable |
 | `CoreCreate`, `CoreDelete` | `core.create`, `core.delete` | 3004 Entity Management | Create, Delete |
 | `MemberAdd`, `MemberRemove` | `core.member.add`, `core.member.remove` | 3004 | Create, Delete |
+| `WriterAdd` | `core.writer.add` | 3004 | Create |
 | `KeyChange` | `core.key.change` | 3004 | Update |
+| `CompanyKeySet`, `CompanyKeyRemove` | `company_key.set`, `company_key.remove` | 3004 | Update, Delete |
 | `HoldPlace`, `HoldRelease` | `core.hold.place`, `core.hold.release` | 3004 | Create, Delete |
 | `RetentionSet` | `core.retention.set` | 3004 | Update |
 | `Push` | `core.push` | 6003 API Activity | Create |
@@ -150,6 +152,8 @@ added:
 | `Check` | `core.check` | 6003 | Read |
 | `Cosign` | `core.cosign` | 6003 | Create |
 | `EntriesDelete` | `core.entries.delete` | 6003 | Delete |
+| `EntriesRestore` | `core.entries.restore` | 6003 | Update |
+| `Call`: a refused call that has no kind of its own | `call` | 6003 | 99, by its code |
 | `Other`: a later version wrote it | as it was written | 6003 | 99, by its code |
 
 - **`metadata.uid` is the event's number and its time.** A collector that gets an
@@ -162,6 +166,8 @@ added:
   vouches for: an enrolled device its key, the same one, and anybody else
   `ISSUER#SUBJECT`. An agent that another started counts as whoever started it.
   The whole chain, with its name, is in `unmapped.chain`.
+- **`src_endpoint` is where it came from.** With an address it is that. Without one it
+  is the member's computer, by its label and its key, as crag.sh gives a linked one.
 - **`unmapped` has the details** that OCSF has no place for, as the server
   recorded them, and in `policies` the rules that allowed the request or forbade
   it.
@@ -174,7 +180,11 @@ added:
   Account Change in 1.9.0 for a class that 1.5.0 does not have; it is still valid
   in 1.10.0, the newest.
 
-## Wiring it into `crag serve`
+## How `crag serve` uses it
+
+`crates/crag/src/serve/audit.rs` does what this section says, but for what is marked
+**not yet**. It has the feed, the holds and what was refused. It gives no addresses:
+crag serve keeps none, so an event says from which computer it came.
 
 **A core gets an id that no other core has later.** Its name is not one: when a
 core is deleted, its name is free, and whoever makes the next one with it would
@@ -196,7 +206,8 @@ CREATE INDEX idx_audit_core ON audit (core_id, id);
 when it is read, so a better mapping also applies to old events. `core_id` is
 `NULL` for what is about no core that exists, such as a name that was asked for
 without a valid grant. `AUTOINCREMENT` keeps SQLite from giving the number of a
-deleted row again.
+deleted row again. crag serve also keeps the organization of each event, so that an
+account service reads all of one, and the time, to let go of events after two years.
 
 Write an event in the transaction of the change it is about, and let the change
 fail if the event cannot be written. Today's `event()` ignores the error.
@@ -232,8 +243,9 @@ in one transaction, before the first new event. `tests/sqlite.rs` has the query,
 with the times in milliseconds. What is older than the last deletion of a core with
 that name gets no `core_id`: it is of another core.
 
-**The feed** is one route, `GET /v1/audit?core=...&cursor=...&limit=...`. A
-core's owner reads that core's events, and the admin those of the whole server:
+**The feed** is one route, `GET /v1/audit?core=...&org=...&cursor=...&limit=...`. A
+core's owner reads that core's events, and the admin those of the whole server, of a
+core or of an organization:
 
 ```rust
 use crag_audit::{page, Cursor, Error, Page, Reader};
@@ -285,18 +297,23 @@ the same one.
 - **To make the log shorter,** delete the oldest events when every collector is past
   them, and always keep the last one. A cursor at an event that is gone is an error.
 
-**Holds** need a table: the core's id, the scope as JSON, the reason, who placed it
-and when. Make each with `Hold::new`, which refuses one without a reason or a
+**Holds** need a table: the core's id, and the hold as JSON. Make each with
+`Hold::new`, which refuses one without a reason or a
 name. Placing and releasing one is an event. Releasing deletes the row; the log
 says who did it. A row that cannot be read may be from a later version: destroy
 nothing in that core until somebody has looked at it.
 
-**What the server knows of an entry** is one row for each entry, whoever sealed
+**What the server knows of an entry** can be one row for each entry, whoever sealed
 it: when it came first, its writer's key, label and person, and its subject where
 that is not sealed. A time that cannot be read is `None` and never 0. `entries.at`
-is text today; `tests/sqlite.rs` has the conversion.
+is text; `tests/sqlite.rs` has the conversion. crag serve keeps no such row. It tries
+the keys it knows when somebody wants to delete and there is a hold, and a sweep by age
+would need the row.
 
-**Destroying** is decided in one transaction and done after it. A data key cannot
+**Destroying by age is not wired yet.** Nothing sets a number of days, and no sweep
+runs. This is how it goes.
+
+It is decided in one transaction and done after it. A data key cannot
 be destroyed inside one: SQLite does not overwrite it before the end, and a
 rollback would leave a signed record of something that did not happen. The table
 `destroyed` from crag-keys' README says what was decided on, by the core's and the

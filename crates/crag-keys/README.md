@@ -188,10 +188,24 @@ revoke the token. Three times add up until nothing opens any more:
 
 If the key itself is deleted, every entry under it is gone for good.
 
-## Wiring it into `crag serve`
+## How `crag serve` uses it
+
+`crates/crag/src/serve/company.rs` does what this section says, with these choices:
+
+- It keeps no data key in memory: `EntryKeys::new(key, Duration::ZERO)`. So nothing
+  opens any more with the first request that the customer's KMS refuses, and every
+  time an entry goes out is in the customer's own log.
+- It seals what follows the start of a payload part. The start, with the salt, is in
+  `entry_keys` as it always was, and the wrapped key in a table of its own.
+- `Place::version` is a key's number on the whole server, so no two customers have a
+  key with the same number.
+- A page without words, or with none under the key of now, goes out only after that
+  key was tried.
+- An owner can bring back the words of an entry that a member had dropped. They are
+  sealed anew, with another data key: the one in the record stays destroyed.
 
 One `EntryKeys` for each key a customer has set up, kept for as long as the
-server runs. A customer without one has their entries stored as today.
+server runs. A customer without one has their entries stored as they come.
 
 **Push.** After `Envelope::check`, for an envelope with a payload part:
 
@@ -210,9 +224,9 @@ server runs. A customer without one has their entries stored as today.
   gives the name of a deleted core to whoever asks for it next, so use the
   core's id, as crag-principal, crag-mls and crag-audit do. The policy above then
   names that id.
-- **Do not take back an entry that was destroyed, from anyone.** Other members
-  have it too, and a device pushes what it has under its own seal. Leave that
-  entry out and say so in the answer. A push that was refused whole would come
+- **Do not take back an entry that was destroyed, from any member.** Others
+  have it too, and a device pushes what it has under its own seal. Leave its words
+  out and say so in the answer. A push that was refused whole would come
   again for ever.
 
 **Pull.** `open` each payload part and send what comes out. The device gets the

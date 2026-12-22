@@ -185,6 +185,7 @@ struct Parts {
     company: company::Company,
     identity: identity::Identity,
     public_log: public_log::PublicLog,
+    audit: audit::Audit,
 }
 
 /// What a part is made from when the server starts.
@@ -211,7 +212,6 @@ impl Setup<'_> {
     /// The key this server signs with for one purpose, made the first time and kept
     /// in `<name>.key` beside the database. A key that is there and cannot be read is
     /// never replaced: somebody holds what it signed.
-    #[cfg_attr(not(test), allow(dead_code))] // Until the first part signs.
     fn key(&self, name: &str) -> Result<SigningKey> {
         let path = self.data.join(format!("{name}.key"));
         match private_file::read(&path) {
@@ -240,6 +240,7 @@ impl Parts {
             company: company::Company::open(setup)?,
             identity: identity::Identity::open(setup)?,
             public_log: public_log::PublicLog::open(setup)?,
+            audit: audit::Audit::default(),
         })
     }
 }
@@ -247,6 +248,7 @@ impl Parts {
 /// Starts what the parts do beside answering requests.
 fn keep_up(server: &Server) {
     tokio::spawn(account::keep_up(server.clone()));
+    tokio::spawn(audit::keep_up(server.clone()));
     tokio::spawn(company::keep_up(server.clone()));
     tokio::spawn(public_log::keep_up(server.clone()));
 }
@@ -1264,8 +1266,9 @@ fn tell(tx: &Transaction, told: &Told) -> Answer<()> {
     if let Some((action, detail)) = line {
         event(tx, told.core.n, who, action, detail.as_deref())?;
     }
-    account::heard(tx, told)?;
+    // Before the account service's part, which forgets whose a deleted core was.
     audit::heard(tx, told)?;
+    account::heard(tx, told)?;
     company::heard(tx, told)?;
     identity::heard(tx, told)?;
     public_log::heard(tx, told)?;
@@ -1311,7 +1314,6 @@ struct Grant {
     #[serde(default)]
     quota_bytes: i64,
     /// When it was signed.
-    #[allow(dead_code)] // For `account::takes`.
     iat: Option<i64>,
     exp: i64,
 }
@@ -1967,7 +1969,12 @@ fn store(
     }
     let mut done = Pushed::default();
     let mut stored: Vec<&Envelope> = Vec::new();
-    for ToStore { envelope, lock } in sent {
+    for ToStore {
+        envelope,
+        payload_hash,
+        lock,
+    } in sent
+    {
         let id = envelope.id;
         let has_words = envelope.payload_len > 0;
         if restores {
@@ -2003,6 +2010,10 @@ fn store(
         let keeps = has_words && !drops;
         let (key, payload) = envelope.payload.split_at(envelope.key_len().map_err(bad)?);
         let payload = lock.as_ref().map_or(payload, |lock| &lock.text);
+        let hash = || {
+            let hash = payload_hash.clone();
+            hash.unwrap_or_else(|| envelope.payload_hash())
+        };
         tx.prepare_cached(
             "INSERT INTO entries (core, id, sealer, epoch, signature, sealer_signature, header,
                                   payload_len, payload, payload_hash, at)
@@ -2018,7 +2029,7 @@ fn store(
             envelope.header,
             envelope.payload_len,
             keeps.then_some(payload),
-            has_words.then(|| envelope.payload_hash()),
+            has_words.then(hash),
             stamp::utcnow_iso(),
         ])?;
         let seq = tx.last_insert_rowid();
@@ -2070,7 +2081,9 @@ async fn pull(
     let mut held = s.memory.take(&member.who, wire::PAGE_MAX, turn).await?;
     let core = member.core;
     let (page, locked) = s.on_db(move |db| page(db, core, after)).await?;
-    let page = company::unlock(&s, &member, page, locked).await?.to_bytes();
+    let page = company::unlock(&s, &member, page, locked).await?;
+    audit::read(&s, &member, page.entries.len()).await?;
+    let page = page.to_bytes();
     held.keep(page.len());
     let about = [
         (header::CONTENT_TYPE, wire::ENTRIES_TYPE.to_string()),
@@ -2192,10 +2205,14 @@ async fn forget(
     let ids = b.ids.into_iter().map(|id| Id(id.0));
     let ids: Vec<Id> = ids.collect();
     let in_log = s.in_log.clone();
-    s.on_db(move |db| {
+    let work = move |db: &mut Connection| {
         let tx = begin(db)?;
         let core = member.core;
-        audit::may_destroy(&tx, member.core(), Some(&ids))?;
+        if let Err(held) = audit::may_destroy(&tx, member.core(), Some(&ids)) {
+            drop(tx);
+            audit::was_held(db, member.core(), By::Member(&member), Some(&ids))?;
+            return Err(held);
+        }
         let mut dropped = Vec::new();
         for id in ids {
             let rows: Vec<(i64, i64)> = tx
@@ -2208,7 +2225,7 @@ async fn forget(
             for (seq, size) in &rows {
                 tx.execute("UPDATE entries SET payload = NULL WHERE seq = ?1", [seq])?;
                 tx.execute("DELETE FROM entry_keys WHERE seq = ?1", [seq])?;
-                company::forget(&tx, *seq)?;
+                company::destroy(&tx, *seq, &member.label)?;
                 let sql = "UPDATE cores SET bytes = bytes - ?2 WHERE n = ?1";
                 tx.execute(sql, [&core, size])?;
             }
@@ -2226,8 +2243,10 @@ async fn forget(
         Ok(Json(wire::Dropped {
             dropped: dropped.len(),
         }))
-    })
-    .await
+    };
+    let done = s.on_db(work).await?;
+    company::finish_destroying(&s).await;
+    Ok(done)
 }
 
 /// The entries whose words were dropped on request, in the order of their ids.
@@ -2322,7 +2341,12 @@ async fn delete_core(
     let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
-        erase_core(&tx, owner.core(), By::Member(&owner))?;
+        let by = By::Member(&owner);
+        if let Err(why) = erase_core(&tx, owner.core(), by) {
+            drop(tx);
+            audit::was_held(db, owner.core(), by, None)?;
+            return Err(why);
+        }
         in_log.store(true, Ordering::Relaxed);
         tx.commit()?;
         Ok(Json(json!({})))
@@ -2353,14 +2377,22 @@ async fn delete_account(
             .prepare("SELECT n, id, name FROM cores WHERE account = ?1 ORDER BY n")?
             .query_map([&b.account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let by = By::Admin("account deleted");
         for (n, id, name) in &cores {
-            erase_core(
-                &tx,
-                CoreRef { n: *n, id, name },
-                By::Admin("account deleted"),
-            )?;
+            let core = CoreRef { n: *n, id, name };
+            audit::forget_core(&tx, core)?;
+            if let Err(why) = erase_core(&tx, core, by) {
+                drop(tx);
+                audit::was_held(db, core, by, None)?;
+                return Err(why);
+            }
             in_log.store(true, Ordering::Relaxed);
         }
+        let what = crag_audit::Action::AccountDelete {
+            account: b.account,
+            cores: cores.len() as u64,
+        };
+        audit::write(&tx, None, None, audit::actor(by), what, None)?;
         tx.commit()?;
         let names: Vec<String> = cores.into_iter().map(|(_, _, name)| name).collect();
         Ok(Json(json!({ "ok": true, "deleted": names })))
@@ -2870,7 +2902,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What is under a company's key is given to nobody as if it was not.
+    /// What is under a company's key is given to nobody as if it was not, by a server
+    /// that has no such key.
     #[test]
     fn a_locked_entry_never_goes_out_locked() {
         let bed = Bed::new("locked");
@@ -2881,22 +2914,8 @@ mod tests {
         let lock = "INSERT INTO entry_locks (seq, version, wrapped_key)
                     SELECT seq, 1, x'00' FROM entry_keys LIMIT 1";
         assert_eq!(bed.db.execute(lock, []).unwrap(), 1);
-        assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 501);
-        // Its lock goes with its words.
-        let id: [u8; 32] = bed
-            .db
-            .query_row(
-                "SELECT id FROM entries WHERE payload IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let body = wire::Forget {
-            core: bed.ana.id.0,
-            ids: vec![wire::EntryId(id)],
-        };
-        assert_eq!(bed.post("/v2/forget", OWNER, &body).0, 200);
-        assert_eq!(bed.one("SELECT COUNT(*) FROM entry_locks"), 0);
+        assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 503);
+        bed.db.execute("DELETE FROM entry_locks", []).unwrap();
         assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 200);
     }
 

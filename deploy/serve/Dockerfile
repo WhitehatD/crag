@@ -18,7 +18,15 @@
 #   CRAG_SERVE_GRANT_KEY    base64 Ed25519 public key of an account service
 #                           whose signed grants may make cores
 #   CRAG_SERVE_ACCOUNTS_URL where that account service is reached, to ask it
-#                           about plans and to tell it what happened
+#                           about plans and to tell it what happened. Entries go
+#                           nowhere without its yes, so set it once the service
+#                           answers GET /v1/cores/covered/<core id>
+#   CRAG_SERVE_COMPANY_KEYS a TOML file that names the key in a company's own
+#                           cloud which locks every entry here once more, on AWS,
+#                           Google Cloud, Azure or HashiCorp Vault. The form is
+#                           in crates/crag/src/serve/company.rs. The server signs
+#                           in to the first three as the machine it runs on, or
+#                           with their usual variables
 
 FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
@@ -31,6 +39,10 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/crag /usr/local/bin/crag
 # Owned by the runtime user, so a volume mounted here is writable without root.
 COPY --from=build --chown=65532:65532 /data /data
+# The C library gives each thread a pool of memory of its own and keeps what was freed
+# there. With one pool for all of them the server stays within 64 MB, also while large
+# pages of several cores are opened with companies' keys at once.
+ENV MALLOC_ARENA_MAX=1
 USER nonroot:nonroot
 VOLUME ["/data"]
 EXPOSE 8790

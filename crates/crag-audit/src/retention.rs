@@ -25,8 +25,9 @@ pub struct Policy {
     pub holds: Vec<Hold>,
 }
 
-/// An order to destroy nothing of what it is on, until it is released.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An order to destroy nothing of what it is on, until it is released. A server keeps
+/// it as the JSON that serde makes of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Hold {
     pub on: Scope,

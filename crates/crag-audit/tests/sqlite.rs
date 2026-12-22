@@ -73,6 +73,7 @@ impl Server {
             by: Actor::Member {
                 label: by.into(),
                 key: None,
+                account: None,
             },
             from: None,
             what,
