@@ -10,11 +10,14 @@ feature. No cipher, hash or curve is implemented here.
 | Authenticating with a shared key | `hmac_sha256`, `hmac_sha256_verify` |
 | Deriving keys | `hkdf_sha256` |
 | Signing crag's own data | `ed25519` |
+| A key of any kind: its public half, and what signs with it | `PublicKey`, `KeyStore` |
 | Hardware keys, KMS keys, ES256 tokens | `p256` |
+| ES384 tokens, SPIFFE certificates and their keys | `p384` |
 | RS256 tokens (verify only) | `rsa` |
 | Sealing | `aead` (AES-256-GCM) |
 | Randomness, comparing secrets | `random`, `ct_eq` |
-| Hex, base64 | `encoding` |
+| MLS, for crag-mls alone | `mls`, with the feature of that name |
+| Hex, base64 | `encoding`; with the feature `serde`, `encoding::bytes` for fields |
 
 ## Name the purpose
 
@@ -41,6 +44,30 @@ A signer outside this crate, such as a hardware key, signs
 `message.to_bytes()`: `crag`, a zero byte, the name's length in one byte, the
 name, then each part after its length in 8 big-endian bytes.
 
+## One key for a device
+
+A device has one key: the Ed25519 key its ledger signs with. The same key signs
+it in to a server and makes it a member of a team, so an administrator, a rule,
+the team's keys and the audit log all mean one thing by it. What needs a key
+takes a `KeyStore`. A `SigningKey` of this crate is one, and a key in hardware
+takes one implementation.
+
+A `PublicKey` has one text, `ed25519:` and 64 hex characters, or `p256:` and
+`p384:` with the uncompressed point. The hex is what the record shows of the
+key. With the feature `serde` it is that text in JSON. In a database it can be
+its bytes: no two kinds have the same length.
+
+## MLS
+
+`crag_crypto::mls` has the primitives of the two MLS cipher suites crag uses:
+HKDF in its two halves, AES-128-GCM with the caller's nonce, and HPKE
+(RFC 9180) in base mode. MLS derives its own nonces and writes the purpose into
+what it derives, so the rules above cannot hold there, and nothing that is
+crag's own format should use it. That is why it needs a feature.
+
+ring cannot do key agreement with a stored key. In a ring build that one step is
+`x25519-dalek` and `p256`; in a FIPS build it is the module's.
+
 ## Threat model
 
 What it protects against:
@@ -50,15 +77,17 @@ What it protects against:
 - **One signature that fits many messages.** Ed25519 public keys of small
   order are refused when they are read, as is any `S`, `R` or key with a
   second spelling. Every verifier gives the same answer.
-- **A repeated nonce.** `aead` draws each nonce itself. The one limit left to
-  the caller is 2^32 sealed texts for a key, on all machines together.
+- **A repeated nonce.** `aead` draws each nonce itself (`mls` does not). The one
+  limit left to the caller is 2^32 sealed texts for a key, on all machines
+  together.
 - **A sealed text moved elsewhere.** `seal` always takes a domain and
   associated data, and `open` needs the same.
 - **Weak RSA keys.** The modulus is at least 2,048 bits and the exponent at
   least 65,537. A key with exponent 3 is refused.
 - **A secret in a log.** Secret keys have no `Debug`, `Display` or `Clone`.
   Nor has `Secret`, which `random`, `hkdf_sha256` and `aead`'s `open` return:
-  its bytes come out through `expose()` alone. A failed check gives one error,
+  its bytes come out through `expose()` alone. `Secret::new` takes in one that
+  came from a file or another library. A failed check gives one error,
   which does not say what failed.
 - **A secret left in memory.** Keys and `Secret`s are held on the heap and
   overwritten when dropped.
@@ -81,8 +110,8 @@ What it does not:
 
 `--features fips` sends every operation to the AWS-LC FIPS module through
 `aws-lc-rs`. The API and the bytes are the same, and a key stored under one
-backend opens under the other. P-256 keys are read in one PKCS#8 form for that:
-of the other forms, each backend reads some that the other refuses.
+backend opens under the other. P-256 and P-384 keys are read in one PKCS#8 form
+for that: of the other forms, each backend reads some that the other refuses.
 
 `fips_mode()` asks the module whether it is in FIPS mode; a deployment that must
 be refuses to start on `false`. In this build the module also draws the AES-GCM
@@ -92,7 +121,7 @@ ones.
 What was tested, with aws-lc-rs 1.20.0 and aws-lc-fips-sys 0.14.6:
 
 - Linux x86-64 (Debian 12, CMake 3.25, Go 1.19): builds, and every test here
-  passes.
+  passes, those of `mls` too.
 - Windows x86-64: does not build without NASM. It was not tried with it.
 - macOS and ARM: not tried.
 - CI does not build it.
@@ -112,6 +141,7 @@ built. They are in `tests/vectors`:
 | File | From |
 | --- | --- |
 | `rfc.json` | RFC 6234, 4231, 5869, 8032 and 6979, taken from the RFC texts by a script. The three SHA-256 cases that are not whole bytes are left out. |
+| `rfc9180.json` | RFC 9180, appendices A.1.1 and A.3.1: the setup and the first message of each, taken from the text by a script |
 | `nist_gcmDecrypt256_excerpt.rsp` | NIST CAVP `gcmtestvectors.zip`: three whole sections of `gcmDecrypt256.rsp`, 45 cases |
 | `wycheproof_*.json` | [C2SP/wycheproof](https://github.com/C2SP/wycheproof) at `cb2308fa`, unchanged |
 | `ed25519_speccheck.json` | [ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck) at `65519336`, the cases of "Taming the many EdDSAs" |

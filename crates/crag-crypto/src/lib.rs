@@ -27,13 +27,18 @@ pub mod aead;
 pub mod ed25519;
 pub mod encoding;
 mod hash;
+mod key;
 mod message;
+#[cfg(feature = "mls")]
+pub mod mls;
 pub mod p256;
+pub mod p384;
 pub mod rsa;
 mod secret;
 mod wiped;
 
 pub use hash::{hkdf_sha256, hmac_sha256, hmac_sha256_verify, sha256, Sha256};
+pub use key::{KeyError, KeyStore, PublicKey};
 pub use message::{Domain, Message};
 pub use secret::Secret;
 

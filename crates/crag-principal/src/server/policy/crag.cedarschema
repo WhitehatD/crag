@@ -1,0 +1,65 @@
+namespace Crag {
+  // Who asks: a principal chain. It is `in` every name an issuer vouches for.
+  entity Chain in [
+    Person, Agent, Harness, Session, Workload,
+    Job, Repository, Organisation, Device, SubAgent
+  ] = {
+    // The links an issuer vouches for. It is not there when there are none.
+    vouched?: Links,
+    // The links that are their writer's word alone.
+    claimed?: Links,
+  };
+
+  // The name of a link, as `principal in Crag::Repository::"octo-org/app"`.
+  // Another issuer can use the same name for something else.
+  entity Person, Agent, Harness, Session, Workload,
+         Job, Repository, Organisation, Device, SubAgent;
+
+  // The links by their kind. Of two of one kind it is the one nearer to who
+  // acts; `principal in` sees both. An actor that a token names as an earlier
+  // one is in neither.
+  type Links = {
+    person?: Link,
+    agent?: Link,
+    harness?: Link,
+    session?: Link,
+    workload?: Link,
+    job?: Link,
+    repository?: Link,
+    organisation?: Link,
+    device?: Link,
+    sub_agent?: Link,
+  };
+
+  // Its tags are the link's attributes, such as a job's `ref`, or the `role`
+  // an administrator gave a device.
+  entity Link = {
+    subject: String,
+    // Only a link that is vouched for has these two.
+    issuer?: String,
+    method?: String,
+  } tags String;
+
+  entity Core = {
+    // What names it for good. No other core has it, later either.
+    id: String,
+    // Such as `acme/notes`, and what a rule calls it: `Crag::Core::"acme/notes"`.
+    name: String,
+    // The owner's name on this server, which no issuer chose.
+    organisation: String,
+    // Whether it belongs to one person and not to a team.
+    personal: Bool,
+  };
+
+  type Context = { now: datetime };
+
+  action read_only;
+
+  action read, check, export in [read_only] appliesTo {
+    principal: Chain, resource: Core, context: Context
+  };
+
+  action append, admin appliesTo {
+    principal: Chain, resource: Core, context: Context
+  };
+}

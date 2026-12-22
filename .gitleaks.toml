@@ -16,11 +16,20 @@ description = "Model-name slugs and published test vectors are not credentials"
 regexes = [
   '''claude-[a-z]+-[0-9][-0-9a-z]*''',
   '''deepseek/deepseek-[-0-9a-z.]+''',
+  # In crag-keys' record of a destroyed key: the hash of a wrapped key, which
+  # opens nothing. One in a test, one in the README.
+  '''0f48081e9633674efb681239b4f144ede76f57a3e586ddffe1acdba895539420''',
+  '''de83518435479af840ab95cc25e3c43b7c3e4d30784b6067eeb5e5abeac63483''',
 ]
 
-# Vectors published by NIST, the RFCs and Wycheproof, copied whole, and those
-# of the record's format. Their keys are printed for everyone to test with.
+# Vectors published by NIST, the RFCs, Wycheproof and AWS, copied whole, and
+# those of the record's format. Their keys are printed for everyone to test with.
 paths = [
   '''crates/crag-crypto/tests/vectors/''',
   '''crates/crag-record/tests/vectors/''',
+  '''crates/crag-aws/tests/aws-signing-test-suite/''',
+  '''crates/crag-principal/tests/vectors/''',
+  # The MLS working group's vectors, and the saved file of a member that exists
+  # only in a test.
+  '''crates/crag-mls/tests/vectors/''',
 ]

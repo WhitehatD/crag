@@ -1,4 +1,4 @@
-//! Secret bytes that leave this crate.
+//! Secret bytes that leave this crate, or come into it.
 
 use zeroize::Zeroize;
 
@@ -24,7 +24,9 @@ use zeroize::Zeroize;
 pub struct Secret<T: Zeroize>(Box<T>);
 
 impl<T: Zeroize> Secret<T> {
-    pub(crate) fn new(value: T) -> Self {
+    /// Takes in a secret that came from elsewhere: a file, another library.
+    /// The copy it was made from is the caller's to clear.
+    pub fn new(value: T) -> Self {
         Secret(Box::new(value))
     }
 
