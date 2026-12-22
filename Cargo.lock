@@ -392,6 +392,7 @@ dependencies = [
  "crag-crypto",
  "crag-record",
  "fastembed",
+ "libc",
  "ort",
  "regex",
  "rusqlite",

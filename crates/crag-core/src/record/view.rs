@@ -18,6 +18,7 @@ use anyhow::{ensure, Result};
 use crag_record::{json, Body, Header, Id, Kind, Payload, State};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// Stores the words of entry `n`, which this ledger does not have yet. Those of
 /// a note go into its row as far as `insights` has a column for them. The row
@@ -861,11 +862,11 @@ fn is_in_log(conn: &Connection) -> Result<()> {
 /// it is kept. Says whether they can still be in it or in the file: a long read,
 /// or another process that writes, stands in the way of that. Then the next
 /// change to the ledger tries again.
-pub(super) fn empty_log(conn: &Connection) -> Result<bool> {
+pub(super) fn empty_log(conn: &Connection, wait: Duration) -> Result<bool> {
     let Some(since) = in_log(conn)? else {
         return Ok(false);
     };
-    if !crate::store::empty_log(conn, LOG_WAIT)? {
+    if !crate::store::empty_log(conn, wait)? {
         return Ok(true);
     }
     // Another process can have erased something since, which this did not reach.
@@ -877,7 +878,7 @@ pub(super) fn empty_log(conn: &Connection) -> Result<bool> {
 }
 
 /// How long a change waits for others to let go of the log.
-const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const LOG_WAIT: Duration = Duration::from_secs(1);
 
 /// Since when the log can keep erased words in the files of the ledger.
 pub(super) fn in_log(conn: &Connection) -> Result<Option<String>> {

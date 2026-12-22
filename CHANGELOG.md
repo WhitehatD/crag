@@ -5,6 +5,48 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The daemon no longer goes silent when its ledger is slow to write. A
+  request that waited for the ledger held up the threads that also serve the
+  network, so one slow write could leave every agent without memory, and even
+  `/health` without an answer, until it ended. Requests now wait without
+  holding a thread.
+- A recall whose caller has gone stops reading, and every request has a
+  deadline.
+- A save is written in one step instead of a few dozen, so it holds up other
+  agents far less. If it fails, nothing of it is kept, and the same is true
+  of relations declared on a note that exists: either can be sent again.
+- A save waits up to 20 seconds for a ledger another program holds, then says
+  the daemon is busy and nothing was written, instead of failing with
+  `database is locked`.
+- A hook's record that has to be tried again is written once and whole.
+- The end of a turn no longer reads every message in the ledger with the
+  ledger held: it reads its own session's, and holds the ledger only to write.
+- A `git` that does not end within 10 seconds is ended, with every process it
+  started.
+- A recall, a prompt's hook and the first prompt in a new folder no longer read
+  whole tables of the ledger, which took seconds once the ledger was hundreds
+  of megabytes. They find the same notes in the same order. The daemon adds two
+  small indexes to an existing ledger the first time it runs, while it answers.
+- The daemon no longer looks through every note after every tool call of every
+  agent for something left to embed. It looks when something was said or saved,
+  and by the notes' numbers, not their text.
+
+### Added
+
+- When more is asked of the daemon than it can do, it says `the daemon is
+  busy` at once instead of leaving the agent to time out, and a hook whose
+  record cannot be written yet is told it is queued.
+- `/health` says what the daemon is doing: requests in flight and waiting,
+  which write holds the ledger and for how long, and how many requests were
+  refused, timed out or given up on. A write that takes more than 2 seconds,
+  waiting for another program included, is named in the log.
+- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
+  own and measures whether it keeps answering.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

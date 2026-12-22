@@ -787,6 +787,10 @@ fn ask_daemon(req: ureq::Request, body: &impl serde::Serialize) -> Asked<serde_j
     let wait = wait_or(std::time::Duration::from_secs(3));
     let refused = |v: &serde_json::Value| {
         let why = v["error"].as_str().unwrap_or("no reason given");
+        // Busy is not a refusal of what was asked: the reply says so itself.
+        if v["busy"] == true {
+            return Asked::Failed(why.to_string());
+        }
         Asked::Failed(format!("daemon refused: {why}"))
     };
     match req.timeout(wait).send_json(body) {

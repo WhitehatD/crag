@@ -145,10 +145,7 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// before crag was attached is brought into the stream at the time it was
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
-    let tx = conn.unchecked_transaction()?;
-    let id = insert(&tx, o, seen_at)?;
-    tx.commit()?;
-    Ok(id)
+    crate::store::atomically(conn, |tx| insert(tx, o, seen_at))
 }
 
 /// The two inserts of one observation, inside the caller's transaction.
@@ -270,11 +267,14 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
     let folder = folder.as_str();
     let below = format!("{}/%", escape_like(folder));
     // A session the harness gave no id cannot be told apart from another,
-    // and from the one asking: it never counts as "the last one".
+    // and from the one asking: it never counts as "the last one". The rows
+    // are found in the index of folders first: walking back from the newest
+    // reads the whole stream for a folder nothing was ever seen in.
     let last = conn
         .query_row(
             "SELECT session_id, harness, seen_at FROM observations
-              WHERE (folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
+              WHERE id IN (SELECT id FROM observations
+                            WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
                 AND session_id IS NOT NULL AND session_id IS NOT ?3
               ORDER BY id DESC LIMIT 1",
             params![folder, below, asking],
@@ -442,12 +442,15 @@ pub fn search(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
+    // Ordered by `rank`, which is bm25 worked out inside the index: ordered by
+    // bm25() itself, every observation sharing a word with the query is read
+    // from the table before the first is chosen.
     let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS}, bm25(observations_fts),
+        "SELECT {COLUMNS}, observations_fts.rank,
                 snippet(observations_fts, 1, '[', ']', '…', 16)
            FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid
           WHERE observations_fts MATCH ?1
-          ORDER BY bm25(observations_fts) LIMIT ?2"
+          ORDER BY observations_fts.rank LIMIT ?2"
     ))?;
     let pool = (limit * 8).max(40) as i64;
     let rows = stmt.query_map(params![terms.join(" OR "), pool], |r| {

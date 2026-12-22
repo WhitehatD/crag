@@ -241,11 +241,14 @@ pub fn has(conn: &Connection, id: i64) -> bool {
 /// At most `n` active notes with no sentences recorded, as `(id, content,
 /// headline)`.
 pub fn pending(conn: &Connection, n: usize) -> Result<Vec<(i64, String, Option<String>)>> {
+    // By the two tables' keys first: usually none is left, and that is known
+    // without reading a note.
     let mut stmt = conn.prepare(
         "SELECT i.id, i.content, i.headline FROM insights i
-          WHERE i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+          WHERE i.id IN (SELECT id FROM insights WHERE superseded_by IS NULL
+                         EXCEPT SELECT note_id FROM note_sentences)
+            AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
             AND length(i.content) > ?2
-            AND NOT EXISTS (SELECT 1 FROM note_sentences s WHERE s.note_id = i.id)
           ORDER BY i.id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![n as i64, MIN_SENTENCE as i64 * 2], |r| {

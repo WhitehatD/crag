@@ -36,6 +36,7 @@
 //! much room and so much time to say what it wants ([`answer_on`]).
 
 use crate::auth::new_token;
+use crate::load::Gate;
 use crate::wire::{self, Event, ForMember, Page, Pushed, Wrapped};
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
@@ -105,6 +106,9 @@ const HEAD_MAX: usize = 16 << 10;
 /// dropped.
 const LOG_WAIT: Duration = Duration::from_secs(1);
 
+/// Work that has the database longer than this is named in the log.
+const SLOW: Duration = Duration::from_secs(2);
+
 /// How long this server waits for others.
 #[derive(Clone, Copy)]
 struct Patience {
@@ -116,6 +120,11 @@ struct Patience {
     body: Duration,
     /// Somebody who was sent a page, to read it.
     page: Duration,
+    /// A request for its turn with the database.
+    db: Duration,
+    /// What that turn may take. What has begun goes on, and only its answer does
+    /// not come: whoever asked is told, and asks again.
+    work: Duration,
 }
 
 const PATIENCE: Patience = Patience {
@@ -123,11 +132,17 @@ const PATIENCE: Patience = Patience {
     turn: Duration::from_secs(5),
     body: Duration::from_secs(10),
     page: Duration::from_secs(120),
+    // Together less than a copy of a core waits for an answer.
+    db: Duration::from_secs(15),
+    work: Duration::from_secs(40),
 };
 
 #[derive(Clone)]
 struct Server {
+    /// Taken on a blocking thread, by whoever has the turn.
     db: Arc<Mutex<Connection>>,
+    /// The queue for `db`, waited in without a thread.
+    turns: Arc<Gate>,
     /// `None` when anyone may make a core.
     admin: Option<String>,
     /// The account service's Ed25519 public key, for grants.
@@ -224,8 +239,7 @@ impl Memory {
         let theirs = self.share(Share::Account(who.account.clone()), MEMORY >> 11);
         let why = "too many large requests for the cores of this account: try again in a minute";
         let theirs = take(theirs, n, mine, why).await?;
-        let why = "this server is busy: try again in a minute";
-        let all = take(self.all.clone(), n, busy, why).await?;
+        let all = take(self.all.clone(), n, busy, BUSY).await?;
         Ok(Held {
             _turn,
             taken: [theirs, all],
@@ -449,6 +463,8 @@ fn router(server: Server) -> Router {
 
 // --- What a request is refused with
 
+const BUSY: &str = "this server is busy: try again in a minute";
+
 struct Refusal(StatusCode, String);
 
 type Answer<T> = std::result::Result<T, Refusal>;
@@ -568,6 +584,8 @@ impl Server {
     ) -> Server {
         Server {
             db: Arc::new(Mutex::new(db)),
+            // A connection has one request, which waits for one thing at a time.
+            turns: Gate::new(1, CONNECTIONS + OWN_CONNECTIONS),
             admin,
             grant_key,
             url,
@@ -619,13 +637,20 @@ impl Server {
         }
     }
 
-    /// Runs `f` with the database, off the threads that answer requests.
+    /// Runs `f` with the database, off the threads that answer requests, once it
+    /// has the turn. Whoever does not get it in time is told so, and nothing was
+    /// done.
     async fn on_db<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Answer<T> + Send + 'static,
     ) -> Answer<T> {
+        let busy = || Refusal(StatusCode::SERVICE_UNAVAILABLE, BUSY.into());
+        let until = tokio::time::Instant::now() + self.patience.db;
+        let turn = self.turns.enter(until).await.map_err(|_| busy())?;
         let (db, in_log) = (self.db.clone(), self.in_log.clone());
-        tokio::task::spawn_blocking(move || {
+        let work = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let started = Instant::now();
             let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
             let was_in_log = in_log.load(Ordering::Relaxed);
             let done = f(&mut db);
@@ -639,10 +664,16 @@ impl Server {
                     Err(why) => log(json!({ "event": "failed", "why": format!("{why:#}") })),
                 }
             }
+            if started.elapsed() > SLOW {
+                let ms = started.elapsed().as_millis() as u64;
+                log(json!({ "event": "slow", "what": "the database", "ms": ms }));
+            }
             done
-        })
-        .await
-        .map_err(failed)?
+        });
+        match tokio::time::timeout(self.patience.work, work).await {
+            Ok(done) => done.map_err(failed)?,
+            Err(_) => Err(busy()),
+        }
     }
 
     /// Who a token belongs to. `None` when this server does not know it.
@@ -787,15 +818,10 @@ impl Asked {
     }
 }
 
-async fn health(State(s): State<Server>) -> Answer<Json<Value>> {
-    s.on_db(|db| match db.query_row("SELECT 1", [], |_| Ok(())) {
-        Ok(()) => Ok(Json(json!({ "ok": true }))),
-        Err(_) => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the database does not answer",
-        ),
-    })
-    .await
+/// That this server runs. It asks nobody, so it answers whatever the database is
+/// doing: a restart in the middle of that would help nobody.
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
 }
 
 // --- The database
@@ -2678,6 +2704,48 @@ mod tests {
         let said = rest(open(health));
         assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
         assert!(said.contains("connection: close\r\n"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Something has the database for long: a slow disk, or a program that copies
+    /// it. Whoever waits for it is told in time, and whether this server runs is
+    /// answered at once.
+    #[test]
+    fn a_database_that_does_not_come_free_silences_nobody() {
+        let dir = std::env::temp_dir().join(format!("crag-serve-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = Server {
+            patience: Patience {
+                db: Duration::from_millis(400),
+                work: Duration::from_millis(1500),
+                ..PATIENCE
+            },
+            ..test_server(&dir.join("cores.db"))
+        };
+        let db = server.db.clone();
+        let url = start_with(server, 30);
+        let health = "GET /health HTTP/1.1\r\nhost: x\r\n\r\n";
+        let asks = "GET /v2/keys?core=x HTTP/1.1\r\nhost: x\r\nauthorization: Bearer t\r\n\r\n";
+        assert_eq!(answer(&url, asks), "HTTP/1.1 401 Unauthorized");
+        let held = db.lock().unwrap();
+        // The first gets its turn and nothing comes of it. The others do not.
+        let start = Instant::now();
+        let asking: Vec<_> = (0..12)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || answer(&url, asks))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(answer(&url, health), "HTTP/1.1 200 OK");
+        assert!(start.elapsed() < Duration::from_millis(400));
+        for asked in asking {
+            assert_eq!(asked.join().unwrap(), "HTTP/1.1 503 Service Unavailable");
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert_eq!(answer(&url, asks), "HTTP/1.1 401 Unauthorized");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

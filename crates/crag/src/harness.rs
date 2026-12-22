@@ -4300,12 +4300,20 @@ pub(crate) fn settle_sessions<C>(conn: impl Fn() -> C, home: &Path) -> anyhow::R
 where
     C: std::ops::Deref<Target = rusqlite::Connection>,
 {
+    use crag_core::origin;
+    let found = match origin::awaits_sessions(&conn())? {
+        true => saves_in_transcripts(home),
+        false => Vec::new(),
+    };
+    origin::settle_sessions(&conn(), &found)
+}
+
+/// Every save the Claude Code and Codex transcripts under `home` show, with the
+/// session that made it.
+pub(crate) fn saves_in_transcripts(home: &Path) -> Vec<crag_core::origin::SavedIn> {
     use crag_core::origin::{self, SavedIn};
     use std::fs::File;
     use std::io::BufReader;
-    if !origin::awaits_sessions(&conn())? {
-        return origin::settle_sessions(&conn(), &[]);
-    }
     let mut found = Vec::new();
     for (dir, read) in [
         (
@@ -4322,7 +4330,7 @@ where
             }
         }
     }
-    origin::settle_sessions(&conn(), &found)
+    found
 }
 
 /// How much of a transcript is read at a time. They are gigabytes together.

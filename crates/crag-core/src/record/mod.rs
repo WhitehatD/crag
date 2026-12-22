@@ -50,7 +50,7 @@ pub use verify::{verify, verify_file, Verified};
 pub use view::forget_vectors;
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
-pub use write::{declare, delete, label, may_write, save, started_again, writer};
+pub use write::{attempt, declare, delete, label, may_write, save, started_again, writer};
 pub use write::{let_in, maker, newcomer, remove, take_seat, Maker, Sealer};
 pub use write::{Deleted, NewNote, Next, Saved, Writer};
 
@@ -67,6 +67,7 @@ use crag_record::json::{self, Object, Value};
 use crag_record::{Body, Entry, Header, Kind, Links, Note, Payload};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::ops::Deref;
+use std::time::Duration;
 
 /// The transaction everything that writes to the record runs in ([`begin`]).
 /// Dropped without [`Change::commit`], it changes nothing.
@@ -95,11 +96,16 @@ impl Change<'_> {
     /// full-text index, and in the write-ahead log unless somebody is reading
     /// from that ([`has_erased_in_log`]).
     pub fn commit(self) -> Result<()> {
+        self.commit_within(view::LOG_WAIT)
+    }
+
+    /// [`Change::commit`], waiting no longer than `wait` for those who read from
+    /// the log. The next change tries again.
+    pub fn commit_within(self, wait: Duration) -> Result<()> {
         view::merge_index(&self.transaction)?;
         self.transaction.commit()?;
-        // The change is kept whatever comes of this, and the next one tries
-        // again.
-        let _ = view::empty_log(self.conn);
+        // The change is kept whatever comes of this.
+        let _ = view::empty_log(self.conn, wait);
         Ok(())
     }
 }

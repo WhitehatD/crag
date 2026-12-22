@@ -243,9 +243,18 @@ pub(crate) fn standing(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
     }
     use rusqlite::types::Value;
 
-    // The session records of every project the hits belong to, newest first.
+    // The session records of every project a hit is one of, newest first. A
+    // hit that is no session record is marked by none, so its project's notes
+    // are not read for it.
     let projects: Vec<Value> = {
-        let mut p: Vec<&str> = hits.iter().filter_map(|h| h.project.as_deref()).collect();
+        let mut p: Vec<&str> = hits
+            .iter()
+            .filter(|h| {
+                let head: String = h.content.chars().take(HEADLINE_SCAN).collect();
+                is_session_record(&h.note_type, &head)
+            })
+            .filter_map(|h| h.project.as_deref())
+            .collect();
         p.sort_unstable();
         p.dedup();
         p.into_iter().map(|p| Value::Text(p.to_string())).collect()
@@ -376,7 +385,11 @@ fn headline(content: &str) -> &str {
 /// subject or headline the agent wrote says more about what a note is for
 /// than the same term somewhere in its story; the note's type (`decision`,
 /// `pattern`) says nothing about its topic.
-const BM25: &str = "bm25(insights_fts, 1.0, 1.0, 1.0, 0.0, 4.0, 2.0)";
+///
+/// Given to the index as how its `rank` column is worked out, so the best are
+/// chosen inside it. Called in ORDER BY instead, it answers the same and reads
+/// every note sharing a word with the query first.
+const BM25: &str = "bm25(1.0, 1.0, 1.0, 0.0, 4.0, 2.0)";
 
 /// A note's label: its subject and headline, as one text. Empty for a note
 /// saved without them.
@@ -405,15 +418,16 @@ pub(crate) fn ranked(
     let needles: Vec<Vec<String>> = terms.iter().map(|t| tokens(t)).collect();
     let (in_scope, scope_args) = scope.clause("i.project", 2);
     let sql = format!(
-        "SELECT i.id, i.project, i.type, i.content, i.tags, {BM25}, i.created_at,
+        "SELECT i.id, i.project, i.type, i.content, i.tags, fts.rank, i.created_at,
                 i.subject, i.headline
            FROM insights_fts fts
            JOIN insights i ON i.id = fts.rowid
           WHERE insights_fts MATCH ?1
+            AND fts.rank MATCH '{BM25}'
             AND i.status = 'active'
             AND i.superseded_by IS NULL
             AND {in_scope}
-          ORDER BY {BM25}
+          ORDER BY fts.rank
           LIMIT ?{}",
         2 + scope_args.len()
     );
@@ -930,6 +944,52 @@ mod tests {
         assert!(hits[1..]
             .iter()
             .all(|h| dense.contains(&h.id) && h.score == 0.5));
+    }
+
+    #[test]
+    fn notes_of_equal_coverage_stand_in_the_order_of_the_weighted_bm25() {
+        let conn = ledger("recall-weights");
+        // One word in each place a note is searched in, among more or less
+        // text: what each place weighs decides the order.
+        for i in 0..24 {
+            let filler = "unrelated matters at length ".repeat(1 + i % 5);
+            let (story, tags, subject, headline) = match i % 4 {
+                0 => (format!("the daemon and {filler}"), "", "", ""),
+                1 => (filler, "daemon", "", ""),
+                2 => (filler, "", "daemon.port", ""),
+                _ => (filler, "", "", "which port the daemon binds"),
+            };
+            let id = note(&conn, &story, Some(tags));
+            conn.execute(
+                "UPDATE insights SET subject = ?1, headline = ?2 WHERE id = ?3",
+                rusqlite::params![subject, headline, id],
+            )
+            .unwrap();
+        }
+        let weighted: Vec<i64> = conn
+            .prepare(
+                "SELECT rowid FROM insights_fts WHERE insights_fts MATCH 'daemon'
+                  ORDER BY bm25(insights_fts, 1.0, 1.0, 1.0, 0.0, 4.0, 2.0)",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let unweighted: Vec<i64> = conn
+            .prepare(
+                "SELECT rowid FROM insights_fts WHERE insights_fts MATCH 'daemon'
+                  ORDER BY bm25(insights_fts)",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_ne!(weighted, unweighted, "the fixture tells the weights apart");
+        let hits = ranked(&conn, "daemon", &Scope::All, 100, 100).unwrap();
+        let got: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(got, weighted);
     }
 
     #[test]

@@ -27,6 +27,19 @@ pub fn ensure(conn: &Connection) -> Result<()> {
     migrate(conn, MIGRATIONS)
 }
 
+/// Indexes a search and the daemon's upkeep look up by, added to ledgers
+/// already in use. Each is built by reading its table once, so the daemon
+/// builds them after it has begun to answer, not here in [`ensure`], which
+/// runs before. Without them every answer is the same, read from the whole
+/// table. Idempotent; an older crag keeps them in step without knowing them.
+pub fn late_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_passages_project ON passages (project);
+         CREATE INDEX IF NOT EXISTS idx_source_embeddings_model ON source_embeddings (model);",
+    )?;
+    Ok(())
+}
+
 /// One migration: its version, its name, and what it does.
 pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 

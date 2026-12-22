@@ -341,7 +341,7 @@ impl Spot {
 
 /// Runs `f`, and undoes what it did when it fails. The transaction it is in
 /// goes on either way.
-pub(super) fn attempt<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn attempt<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let run = |sql: &str| conn.prepare_cached(sql)?.execute([]);
     run("SAVEPOINT attempt")?;
     let done = f();
