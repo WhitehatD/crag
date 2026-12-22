@@ -199,7 +199,7 @@ mod tests {
         let server = SigningKey::generate().unwrap();
         let mut store = One(Found::Key(sealed.wrapped_key.clone()));
         let record = keys
-            .destroy(&mut store, &PLACE, "alice", &server, at(1_800_000_000))
+            .destroy(&mut store, &PLACE, "emily", &server, at(1_800_000_000))
             .unwrap();
 
         assert_eq!(store.0, Found::Destroyed(record.clone()));
@@ -211,7 +211,7 @@ mod tests {
             key_id: "k1".into(),
             wrapped_key_sha256: hex(&sha256(Message::external(&sealed.wrapped_key))),
             at: 1_800_000_000,
-            by: "alice".into(),
+            by: "emily".into(),
             signature: record.signature.clone(),
         };
         assert_eq!(record, expected);
@@ -224,7 +224,7 @@ mod tests {
         assert!(matches!(opened, Err(Error::Refused { .. })));
 
         // Asked again, it says who did it and when.
-        let again = keys.destroy(&mut store, &PLACE, "bob", &server, at(1_900_000_000));
+        let again = keys.destroy(&mut store, &PLACE, "josh", &server, at(1_900_000_000));
         assert_eq!(again.unwrap(), record);
     }
 
@@ -236,7 +236,7 @@ mod tests {
         let server = SigningKey::generate().unwrap();
         let mut store = One(Found::Key(sealed.wrapped_key));
         assert!(keys
-            .destroy(&mut store, &PLACE, "alice", &server, at(0))
+            .destroy(&mut store, &PLACE, "emily", &server, at(0))
             .is_ok());
     }
 
@@ -248,20 +248,20 @@ mod tests {
         let destroy =
             |store: &mut dyn DekStore, by| keys.destroy(store, &PLACE, by, &server, at(0));
         assert_eq!(
-            destroy(&mut One(Found::Nothing), "alice"),
+            destroy(&mut One(Found::Nothing), "emily"),
             Err(Error::NoKey)
         );
 
         let mut store = Halfway(One(Found::Key(sealed.wrapped_key.clone())), 0);
         let error = Error::Store("a reader is in the way".into());
-        assert_eq!(destroy(&mut store, "alice"), Err(error));
+        assert_eq!(destroy(&mut store, "emily"), Err(error));
         // It is out of memory already.
         let asked = kms.unwrapped();
         keys.open(&PLACE, &sealed, at(0)).unwrap();
         assert_eq!(kms.unwrapped(), asked + 1);
 
-        let record = destroy(&mut store, "bob").unwrap();
-        assert_eq!((store.1, record.by.as_str()), (2, "alice"));
+        let record = destroy(&mut store, "josh").unwrap();
+        assert_eq!((store.1, record.by.as_str()), (2, "emily"));
         record.verify(&server.verifying_key()).unwrap();
     }
 
@@ -271,7 +271,7 @@ mod tests {
         let (keys, sealed) = sealed(&kms);
         let server = SigningKey::generate().unwrap();
         let mut store = One(Found::Key(sealed.wrapped_key));
-        let record = keys.destroy(&mut store, &PLACE, "alice", &server, at(5));
+        let record = keys.destroy(&mut store, &PLACE, "emily", &server, at(5));
         let record = record.unwrap();
         let text = serde_json::to_value(&record).unwrap();
         let read: Sanitised = serde_json::from_value(text.clone()).unwrap();

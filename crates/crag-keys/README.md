@@ -252,8 +252,8 @@ for the server to read either.
   "key_id": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
   "wrapped_key_sha256": "e70f677752dd242578b15e030be880b71f1b439c8c8b4804a5f2fa6b883a9f25",
   "at": 1797918536,
-  "by": "alice",
-  "signature": "AcPDwguQobZKoEifHjYv1OyrFMXaV4mwYgUfWi6u4YYSw+nYVk6F..."
+  "by": "emily",
+  "signature": "xZt8cqIgnGzQE62kmdWmpShghtKW3XkIfts5FjT++lfaC6lUcA4f..."
 }
 ```
 

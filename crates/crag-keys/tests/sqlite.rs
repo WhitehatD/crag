@@ -145,7 +145,7 @@ fn a_destroyed_key_is_gone_from_the_file() {
     assert!(folder.holds(&sealed.wrapped_key));
 
     let record = keys
-        .destroy(&mut store, &place(7), "alice", &server, now)
+        .destroy(&mut store, &place(7), "emily", &server, now)
         .unwrap();
     record.verify(&server.verifying_key()).unwrap();
     assert!(!folder.holds(&sealed.wrapped_key));
