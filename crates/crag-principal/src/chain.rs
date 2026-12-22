@@ -44,6 +44,9 @@ pub enum Method {
     X509Svid,
     /// A key an administrator enrolled.
     EnrolledKey,
+    /// An account of the service that keeps them for the server, on that
+    /// service's signed word.
+    Account,
     /// A [`Pass`](crate::Pass) narrowed for a sub-agent. The issuer is the
     /// server that made it for the links before; the name is the word of the
     /// agent before.

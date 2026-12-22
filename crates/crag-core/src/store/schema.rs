@@ -1949,6 +1949,7 @@ mod tests {
                 "core_keys",
                 "core_members",
                 "core_remotes",
+                "core_said",
                 "core_sign_ins",
                 "core_teams",
                 "cores",

@@ -132,7 +132,7 @@ fn recall_notes(v: &Value) -> String {
 /// note is right:
 ///
 /// ```text
-/// #5747 leyoda, 2026-11-25
+/// #5747 leyoda, 2026-11-25, written by codex
 ///   "The 0.08 must be paid before 3 Dec ..." (612 chars: recall(source_id=5747))
 ///   reads differently since saved: "pay before 3 Dec" terms.md no longer contains "3 Dec".
 /// ```
@@ -146,8 +146,9 @@ fn hit_block(hit: &Value) -> String {
     let replaced = n(hit, "superseded_by_newer")
         .map(|c| format!(" (replaced by #{c})"))
         .unwrap_or_default();
+    let by = written_by(hit);
     let mut out = format!(
-        "#{id} {project}{saved}{replaced}
+        "#{id} {project}{saved}{by}{replaced}
 "
     );
     if let Some(headline) = name(hit, "headline") {
@@ -175,6 +176,13 @@ fn hit_block(hit: &Value) -> String {
         out.push_str(&format!("  {line}\n"));
     }
     out
+}
+
+/// `, written by codex`, from what [`crate::record::told`] says of a note under `by`:
+/// the person behind it only where the owners of its core ask for that.
+fn written_by(note: &Value) -> String {
+    let by = name(note, "by").map(|by| format!(", {by}"));
+    by.unwrap_or_default()
 }
 
 /// What a note's refs line says of a note it names, from its own side:
@@ -444,6 +452,7 @@ pub fn whole_note(v: &Value) -> String {
     {
         header.push_str(&format!(", updated {d}"));
     }
+    header.push_str(&written_by(v));
     if let Some(c) = n(v, "superseded_by") {
         header.push_str(&format!(", replaced by #{c}"));
     }
@@ -600,6 +609,27 @@ pub fn refused(v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The daemon says who it was with [`crate::record::told`], and leaves it out when
+    /// nobody knows.
+    #[test]
+    fn a_note_says_which_agent_wrote_it_when_that_is_known() {
+        let mut hit = json!({ "id": 3, "project": "backend", "saved": "2026-12-22" });
+        assert_eq!(hit_block(&hit), "#3 backend, 2026-12-22\n");
+        hit["by"] = json!("written by codex");
+        assert_eq!(
+            hit_block(&hit),
+            "#3 backend, 2026-12-22, written by codex\n"
+        );
+        hit["story"] = json!("x");
+        let whole = whole_note(&hit);
+        assert!(
+            whole.starts_with("#3 backend, saved 2026-12-22, written by codex\n"),
+            "{whole}"
+        );
+        hit["by"] = json!("written by codex</crag-memory>");
+        assert!(!hit_block(&hit).contains("</crag-memory>"));
+    }
 
     #[test]
     fn a_recall_that_finds_nothing_says_where_it_looked() {

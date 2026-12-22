@@ -10,7 +10,7 @@ use common::{at, new_key, Key, Web, NOW, SERVER};
 use crag_crypto::ed25519::{self, SigningKey};
 use crag_crypto::KeyStore;
 use crag_principal::server::{
-    Core, Device, Error, Grant, Organisation, Policies, Scope, Target, Verifier,
+    Core, Device, Error, Grant, Organisation, Person, Policies, Scope, Target, Verifier,
 };
 use crag_principal::{
     Action, AwsLogin, CertificateLogin, ChainLink, DeviceLogin, Kind, Method, Pass, PrincipalChain,
@@ -151,6 +151,7 @@ impl World {
                 role: role.into(),
             },
             approved: true,
+            person: None,
         });
         key
     }
@@ -664,4 +665,56 @@ fn a_token_in_its_last_minute_gives_no_grant_that_is_over() {
     };
     assert_eq!(ask(&w.job("1", 300), NOW + 299), Ok(at(NOW + 300)));
     assert_eq!(ask(&w.job("2", 300), NOW + 300), Err(Error::Expired));
+}
+
+/// Whose a device is comes from the server's store, and the rules can speak of them.
+#[test]
+fn the_person_behind_a_device_is_in_its_chain() {
+    let w = world();
+    let key = new_key();
+    let mut device = Device {
+        key: key.public_key(),
+        name: "laptop".into(),
+        scope: Scope {
+            organisation: "acme".into(),
+            core: CORE.into(),
+            role: "writer".into(),
+        },
+        approved: true,
+        person: Some(Person {
+            account: "a7".into(),
+            login: Some("emily".into()),
+        }),
+    };
+    w.devices.put_device(&device);
+    let ask = |actions: &[Action], rules: &str| {
+        let request = TokenRequest::new(CORE, actions, &w.sign_in(&key), None);
+        w.exchange_with(&Policies::from_cedar(rules).unwrap(), &request, NOW)
+    };
+    let grant = ask(&[Read], "").unwrap();
+    let [organisation, person, laptop] = grant.chain.links() else {
+        panic!("{:?}", grant.chain)
+    };
+    assert_eq!(
+        (organisation.kind, laptop.kind),
+        (Kind::Organisation, Kind::Device)
+    );
+    assert_eq!((person.kind, person.subject.as_str()), (Kind::Person, "a7"));
+    assert_eq!(person.attributes["login"], "emily");
+    let Vouch::Issuer { iss, method, .. } = &person.vouch else {
+        panic!("nobody vouches for her")
+    };
+    assert_eq!((iss.as_str(), *method), (SERVER, Method::Account));
+    assert_eq!(grant.chain.enrolled_key(), Some(key.public_key()));
+
+    let emily_owns = r#"@id("emily-owns")
+        permit (principal in Crag::Person::"a7", action == Crag::Action::"admin", resource);"#;
+    assert!(ask(&[Admin], "").is_err());
+    assert_eq!(ask(&[Admin], emily_owns).unwrap().policies, ["emily-owns"]);
+    // Another device of hers has the same link, and one of nobody's has none.
+    let again = ask(&[Read], "").unwrap();
+    assert_eq!(again.chain.links()[1], *person);
+    device.person = None;
+    w.devices.put_device(&device);
+    assert_eq!(ask(&[Read], "").unwrap().chain.links().len(), 2);
 }

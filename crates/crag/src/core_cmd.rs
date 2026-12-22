@@ -18,6 +18,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+pub mod device;
+
 pub const USAGE: &str = "\
 crag core: named memories, who may write to them, and who wrote what
 
@@ -32,7 +34,12 @@ USAGE:
     crag core note <#id>           Who wrote a note, and what it was written over
     crag core delete-note <#id>    Erase a note's words here, and from every copy
                                    of its core when that gets the deletion
-    crag core writers <name>       Who may write, their keys, and forks
+    crag core writers <name>       Who may write, their keys, and forks. One person's
+                                   computers stand together
+    crag core authors <name> [people|agents]
+                                   What agents are told of who wrote a note: the
+                                   agent alone, or the person and the computer too
+                                   (an owner decides)
     crag core export <name> [<file>]
                                    Every entry of a core as one file
     crag core import <file> [--core <id>]
@@ -90,6 +97,7 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("note") => here.note(rest),
         Some("delete-note") => here.delete_note(rest),
         Some("writers") => here.writers(rest),
+        Some("authors") => here.authors(rest),
         Some("export") => here.export(rest),
         Some("import") => here.import(rest),
         Some("verify") => return here.verify(rest).map(|(text, code)| shown(&text, code)),
@@ -453,6 +461,48 @@ impl Here<'_> {
         writers_text(&conn, core)
     }
 
+    /// Says whether agents are told of the people behind notes, or changes it.
+    fn authors(&self, args: &[String]) -> Result<String> {
+        let shape = "authors <name> [people|agents]";
+        let words = Given::read(args, &[], shape)?.words;
+        let (name, change) = match words[..] {
+            [name] => (name, None),
+            [name, "people"] => (name, Some(true)),
+            [name, "agents"] => (name, Some(false)),
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        };
+        let conn = self.open_to_sign()?;
+        let core = self.core(&conn, name)?;
+        let name = cores::name_of(&conn, core)?;
+        if let Some(people) = change {
+            let id = record::is_owner(&conn, self.install, core)?;
+            let id = id.with_context(|| format!("only an owner of {name} decides that"))?;
+            record::identity::show_people(&conn, &id, people)?;
+            // The next entry says it. It is written now.
+            let change = record::begin(&conn)?;
+            record::writer(&change, self.install, core)?;
+            change.commit()?;
+        }
+        let shows = record::identity::shows_people(&conn, core)?;
+        let mut out = match shows {
+            true => format!(
+                "Agents are told which agent wrote a note in {name}, for whom, and on which \
+                 computer.\n"
+            ),
+            false => {
+                format!("Agents are told which agent wrote a note in {name}, and not for whom.\n")
+            }
+        };
+        if change == Some(true) && !shows {
+            out.push_str("Another owner of it said no, and one no is enough.\n");
+        }
+        let is_shared = sync::remotes(&conn)?.iter().any(|r| r.core == core);
+        if change.is_some() && is_shared {
+            out.push_str("The others have that when both have synced.\n");
+        }
+        Ok(out)
+    }
+
     fn export(&self, args: &[String]) -> Result<String> {
         let shape = "export <name> [<file>]";
         let (name, file) = match Given::read(args, &[], shape)?.words[..] {
@@ -616,6 +666,7 @@ impl Here<'_> {
         };
         let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
+        sync::devices::not_begun(&conn, core, label)?;
         let invited = sync::invite(&conn, self.install, core, label)?;
         eprintln!(
             "This lets one machine into {name} as {label}, until {}. Whoever uses it first is the \
@@ -1051,8 +1102,18 @@ fn writers_text(conn: &Connection, core: i64) -> Result<String> {
         .map(|seat| printable(&seat.label).chars().count());
     let wide = wide.max().unwrap_or(0).clamp(9, 32);
     let mut out = format!("{name} {}\n", id.short());
-    for seat in &seats {
-        out.push_str(&seat_text(&name, seat, wide));
+    // The computers of one person stand under the first of them.
+    let mut shown = vec![false; seats.len()];
+    for at in 0..seats.len() {
+        let person = &seats[at].person;
+        let is_theirs =
+            |label: &String| person.also.contains(label) || person.also_says_server.contains(label);
+        for (other, seat) in seats.iter().enumerate().skip(at) {
+            if !shown[other] && (other == at || is_theirs(&seat.label)) {
+                shown[other] = true;
+                out.push_str(&seat_text(&name, seat, wide));
+            }
+        }
     }
     for (key, entries) in strangers {
         out.push_str(&format!(
@@ -1085,6 +1146,42 @@ fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
         out.push_str(&wrapped(
             indent,
             &format!("says it is {}", links(&seat.says)),
+        ));
+    }
+    if let Some(server) = &seat.person.known_by {
+        let server = printable(server);
+        let who = match (&seat.person.name, &seat.person.named_by) {
+            (Some(name), Some(_)) => format!("{server} says it is {}'s", printable(name)),
+            _ => format!("{server} knows whose it is, and says no name"),
+        };
+        out.push_str(&wrapped(indent, &who));
+    }
+    let listed = |labels: &[String]| {
+        let labels = labels.iter().map(|label| printable(label));
+        labels.collect::<Vec<_>>().join(", ")
+    };
+    if !seat.person.also.is_empty() {
+        let also = listed(&seat.person.also);
+        out.push_str(&wrapped(
+            indent,
+            &format!("one person with {also}: each says so of the other"),
+        ));
+    }
+    if !seat.person.also_says_server.is_empty() {
+        let also = listed(&seat.person.also_says_server);
+        let server = seat.person.known_by.as_deref().unwrap_or("a server");
+        let line = format!("one person with {also}: only {} says so", printable(server));
+        out.push_str(&wrapped(indent, &line));
+    }
+    for link in &seat.unproven {
+        let by = link.vouched.as_ref().map(|by| printable(&by.issuer));
+        out.push_str(&wrapped(
+            indent,
+            &format!(
+                "claims that {} says it is {}, and nothing here shows that",
+                by.unwrap_or_default(),
+                links(std::slice::from_ref(link))
+            ),
         ));
     }
     if seat.is_removed && seat.key.is_some() {
@@ -1206,13 +1303,39 @@ fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
         ", writer"
     };
     let role = if signed.label.is_some() { role } else { "" };
+    let moved = signed.entered == Some(Late::Moved) && !signed.written_by.is_empty();
+    let own = |links: Vec<record::Link>| format!("{} (its own word)", self::links(&links));
+    if !moved {
+        let named = |kind: &str| {
+            let link = signed.says.iter().find(|link| link.kind == kind);
+            link.map(|link| printable(&link.name))
+        };
+        let session = named("session").map(|session| format!("session {session}"));
+        let agent: Vec<String> = named("agent").into_iter().chain(session).collect();
+        if !agent.is_empty() {
+            say("agent", &format!("{} (its own word)", agent.join(", ")));
+        }
+        let person = signed.person.as_ref();
+        if let Some(name) = person.and_then(|person| person.name.as_deref()) {
+            let named_by = person.and_then(|person| person.named_by.as_deref());
+            let by = match named_by {
+                Some(server) => format!("{} says so", printable(server)),
+                None => "its own word".into(),
+            };
+            say("for", &format!("{} ({by})", printable(name)));
+        }
+    }
     say("by", &format!("{label}{role}, key {}", signed.key));
-    if signed.entered == Some(Late::Moved) && !signed.written_by.is_empty() {
+    if moved {
         let wrote = signed.written_by.iter();
         let wrote = names(wrote.map(|(kind, name)| (kind.as_str(), name.as_str())));
         say("moved", &format!("by {label}, who says {wrote} wrote it"));
-    } else if !signed.says.is_empty() {
-        say("says", &format!("{} (its own word)", links(&signed.says)));
+    } else {
+        let mut rest = signed.says.clone();
+        rest.retain(|link| !["agent", "session", "person"].contains(&link.kind.as_str()));
+        if !rest.is_empty() {
+            say("says", &own(rest));
+        }
     }
     if !signed.over.is_empty() {
         say("over", &signed.over.join(" "));
@@ -1447,14 +1570,14 @@ mod tests {
     use super::*;
 
     /// A folder with a ledger of its own and its key, removed with it.
-    struct Bed {
-        dir: PathBuf,
+    pub(super) struct Bed {
+        pub(super) dir: PathBuf,
         db: PathBuf,
         install: Install,
     }
 
     impl Bed {
-        fn new(name: &str, machine: &str) -> Bed {
+        pub(super) fn new(name: &str, machine: &str) -> Bed {
             let dir = std::env::temp_dir().join(format!("crag-core-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -1469,7 +1592,7 @@ mod tests {
             Bed { dir, db, install }
         }
 
-        fn here(&self) -> Here<'_> {
+        pub(super) fn here(&self) -> Here<'_> {
             Here {
                 folder: self.dir.clone(),
                 home: self.dir.clone(),
@@ -1510,7 +1633,7 @@ mod tests {
         }
     }
 
-    fn args(words: &str) -> Vec<String> {
+    pub(super) fn args(words: &str) -> Vec<String> {
         words.split_whitespace().map(String::from).collect()
     }
 
@@ -1905,8 +2028,9 @@ mod tests {
             "  entry    ",
             "  saved    ",
             "  signed   ",
+            "  for      ana (its own word)",
             "  by       laptop, owner, key ",
-            "  says     person ana, machine laptop (its own word)",
+            "  says     machine laptop (its own word)",
             "  over     #1",
             "  counts   yes",
         ];

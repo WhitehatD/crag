@@ -347,6 +347,7 @@ pub fn login(argv: &[String]) -> Result<()> {
                 }
                 // Tell the account at once rather than at the daemon's next hour.
                 let _ = heartbeat(&l, &crate::default_db());
+                whose_it_is_changed(&crate::default_db());
                 return Ok(());
             }
             Reply::Refused(_, e) => match e.as_str() {
@@ -357,6 +358,16 @@ pub fn login(argv: &[String]) -> Result<()> {
                 other => bail!("the server refused: {other}"),
             },
         }
+    }
+}
+
+/// Has the servers of shared cores say whose this machine is at the next sync, and not up
+/// to an hour later. A ledger that cannot be opened now does it then.
+fn whose_it_is_changed(db: &Path) {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(db, flags) {
+        let _ = conn.busy_timeout(Duration::from_secs(2));
+        let _ = crag_core::record::identity::ask_again(&conn);
     }
 }
 
@@ -373,6 +384,7 @@ pub fn logout() -> Result<()> {
         Duration::from_secs(5),
     );
     forget();
+    whose_it_is_changed(&crate::default_db());
     match revoked {
         Ok(_) => println!("Logged out. This machine is no longer linked to {}.", l.login),
         Err(_) => println!(
@@ -380,6 +392,55 @@ pub fn logout() -> Result<()> {
         ),
     }
     Ok(())
+}
+
+/// What the account service signs about whose machine this is, for a server of a core
+/// that works with that service: the core's id, the machine's key, the account. `None`
+/// when this machine is linked to none, when `server` is not one of that service, which is
+/// then told nothing of it, and when it does not answer.
+pub fn seat(server: &str, core: &str, key: &str) -> Option<String> {
+    let linked = linked()?;
+    let api = linked.api.trim_end_matches('/');
+    if !is_one_service(api, server) {
+        return None;
+    }
+    crate::sync::identity::ask_for_seat(api, &linked.token, core, key)
+}
+
+#[cfg(not(test))]
+fn linked() -> Option<Linked> {
+    load()
+}
+
+/// In a test never the account of whoever runs it.
+#[cfg(test)]
+fn linked() -> Option<Linked> {
+    FOR_TEST.with_borrow(Clone::clone)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FOR_TEST: std::cell::RefCell<Option<Linked>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether two addresses are of one service: they have one host, or hosts of one domain,
+/// as api.crag.sh and cores.crag.sh have.
+fn is_one_service(one: &str, other: &str) -> bool {
+    fn domain(url: &str) -> Option<String> {
+        let host = url.split_once("://")?.1;
+        let host = host.split(['/', '?', '#']).next()?;
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        let name = host.split(':').next()?.to_ascii_lowercase();
+        // An address, or a name without a domain, is one machine.
+        let is_name = name.contains('.') && name.contains(|c: char| c.is_ascii_alphabetic());
+        if !is_name {
+            return Some(name);
+        }
+        let labels: Vec<&str> = name.rsplit('.').take(2).collect();
+        Some(format!("{}.{}", labels[1], labels[0]))
+    }
+    domain(one).is_some_and(|one| !one.is_empty() && domain(other) == Some(one))
 }
 
 /// `crag whoami`.
@@ -543,6 +604,31 @@ mod tests {
         assert_eq!(load_from(&p), Some(l));
         std::fs::write(&p, "api = \"x\"\ntoken = \"not-a-machine-token\"\n").unwrap();
         assert_eq!(load_from(&p), None);
+    }
+
+    /// Whose machine this is goes to servers of the service it is linked to alone, and
+    /// that service hears of no other.
+    #[test]
+    fn a_server_is_of_the_account_service_by_its_domain() {
+        for (server, is) in [
+            ("https://cores.crag.sh", true),
+            ("https://CORES.crag.sh/v2", true),
+            ("https://cores.crag.sh.example", false),
+            ("https://crag.sh@evil.example", false),
+            ("https://evilcrag.sh", false),
+            ("https://cores.acme.example", false),
+            ("http://127.0.0.1:8790", false),
+            ("cores.crag.sh", false),
+        ] {
+            assert_eq!(
+                is_one_service("https://api.crag.sh", server),
+                is,
+                "{server}"
+            );
+        }
+        let (one, other) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+        assert!(is_one_service(one, other));
+        assert!(!is_one_service(one, "http://128.0.0.1:2"));
     }
 
     #[test]

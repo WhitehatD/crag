@@ -19,6 +19,11 @@
 #                           whose signed grants may make cores
 #   CRAG_SERVE_ACCOUNTS_URL where that account service is reached, to ask it
 #                           about plans and to tell it what happened
+#   CRAG_SERVE_TRUST        a TOML file: whose tokens sign people and jobs in,
+#                           such as the company's login. crates/crag-principal
+#                           has the settings. Needs CRAG_SERVE_URL
+#   CRAG_SERVE_RULES        a Cedar file: what whoever signs in may do, besides
+#                           the rules every core starts with
 
 FROM rust:1.99.1-bookworm AS build
 WORKDIR /src

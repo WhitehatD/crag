@@ -17,6 +17,7 @@
 //! fixed places: who this machine is to the server ([`identity`]), the keys of a core
 //! from its team ([`team`]), and the public list ([`public_log`]).
 
+pub mod devices;
 pub mod identity;
 pub mod public_log;
 pub mod team;
@@ -1227,7 +1228,7 @@ fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Invite) -
         token_hash: hash,
         key: sealer.key(),
         proof: sealer.prove(&hash),
-        account: identity::account(&r.name, &sealer)?,
+        account: identity::account(r, &sealer)?,
     };
     let bearer = format!("Bearer {}", invite.token);
     if let Err(e) = post::<Value>(&r.url, "/v2/join", &bearer, &body) {
