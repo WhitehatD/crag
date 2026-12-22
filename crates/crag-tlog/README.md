@@ -142,6 +142,11 @@ A log says no time. A witness says that at a time, by its clock, it knew of no
 larger tree. So a checkpoint cosigned at or before T shows what the log held by
 T, and `Policy::as_of` finds the last such one.
 
+Under a policy of K witnesses, the time of a checkpoint is the K-th earliest of
+its cosignatures: by then enough had signed. With K of 2 or more, one witness
+whose clock is wrong can neither date a checkpoint nor hide it, as long as K
+others cosigned it.
+
 Two things it does not show. What was added after that cosignature and before T
 is missing, and the times are there so the reader sees how long that was. And
 the one who exports chooses the checkpoint: an earlier one is as genuine.
@@ -165,8 +170,8 @@ What a device can catch, with the keys it pinned and the last checkpoint it saw:
   witnesses. To get both histories cosigned, 2K - N of them must cheat. So K
   must be more than half of N: at 1 of 2, two honest witnesses can each have
   been shown another history.
-- **A false date**, as far as the witnesses' clocks are right. The time is part
-  of what they sign.
+- **A false date.** The time is part of what a witness signs. For a checkpoint
+  to pass for older than it is, K of their clocks must be wrong.
 
 What the server side does so that an honest keeper is never caught by accident:
 
@@ -174,15 +179,17 @@ What the server side does so that an honest keeper is never caught by accident:
   was made from, also between processes. A log is made by `create` and never by
   `open`, so a disk that is not mounted is an error and not an empty log.
 - **It stops anywhere without harm.** Tiles are on disk before the checkpoint
-  that needs them, and the checkpoint is there before anyone is given it.
+  that needs them, and the checkpoint is there before anyone is given it. So are
+  the names of the directories `FsStore` made for them.
 - **It signs and proves nothing from damaged files.** Each append and proof is
   checked against the last signed checkpoint first.
 
 A witness is held to the same. Its last checkpoint is on disk before the
 cosignature leaves it, and is replaced only by one that extends it, also between
-processes. It cosigns nothing for a log whose stored checkpoint is damaged,
-nothing at all where its state went missing, and nothing while its clock is
-behind its last cosignature.
+processes. It keeps on record every log it was ever started for, so one whose
+stored checkpoint is gone is not taken for a new log. It cosigns nothing for a
+log whose checkpoint is damaged or gone, nothing at all where the record is, and
+nothing while its clock is behind its last cosignature.
 
 What it does not do:
 
@@ -248,15 +255,19 @@ the payload it commits to is blinded.
   this witness saw another history of it: storage was put back, or the key is
   in use elsewhere.
 - Once enough have answered, store the cosigned checkpoint in a row of its own,
-  with its size and `Cosigned::time`. A cosignature that comes later is not
-  added to a stored row, because its time would move: it makes another row.
+  with its size and its `Cosigned::time` under the policy the devices have. The
+  line of a witness that answers later may be added to the row. That never makes
+  its time later, but may make it earlier: store the time again. When a witness
+  cosigns the same tree again, that makes another row, because its time is later.
 - Serve the last stored one as `checkpoint`, in place of what `Log::read` gives.
   Devices refuse one without a quorum.
 
 **A witness.** Any that speaks tlog-witness will do. crag's own is
 `witness::router(Witness::open(dir, signer, logs)?)`, in a process and on a
-machine that the log's keeper does not run. It must be told the key of each log.
-It asks nobody who they are, so limit requests as for any public address.
+machine that the log's keeper does not run. `Witness::create` makes its
+directory, once. It must be told the key of each log, and may be told of more at
+any start. It asks nobody who they are, so limit requests as for any public
+address.
 
 **Sync.** The invitation to a core carries the log's key and the policy: the
 witnesses' keys and how many it takes. A device keeps them with the last
@@ -272,8 +283,8 @@ SELECT note FROM checkpoint WHERE core = ?1 AND time <= ?2
 ORDER BY size DESC, time DESC LIMIT 1
 ```
 
-This is `Policy::as_of` for a server that checked each checkpoint when it stored
-it. `as_of` itself checks every signature it is given.
+This is `Policy::as_of` for a server that checked each checkpoint, under the same
+policy, when it stored it. `as_of` itself checks every signature it is given.
 
 **`crag verify`.** Parse the bundle, make the leaf of each entry, and call
 `Bundle::verify` with the verifier's own copy of the log's key and policy, never
@@ -311,7 +322,7 @@ On a server, `FsStore` on an NVMe disk under Windows, 96-byte leaves:
 | One append of one leaf | 5 ms, nearly all of it waiting for the disk |
 | One proof, in a log of 100,000 | 0.4 to 0.5 ms |
 | To a witness and back | under 1 KB, and 130 bytes |
-| At the witness | 2 ms a request, and one small file for each log |
+| At the witness | 2 ms a request, one small file for each log, and one with all their names |
 
 A partial tile is one file, replaced as it grows, so a small log is four small
 files. Memory is a few tiles for each call, and the leaves of the append.
@@ -341,7 +352,8 @@ pass with it on Linux x86-64; crag-crypto's README says where it builds.
 Two of the 196 cases are answered differently, and one of torchwood's: the tests
 say why. The rest of the tests stop an append at each of its steps, damage each
 file, run several writers and readers on one directory at once, send a witness
-every kind of step back and aside, and change every byte of a bundle.
+every kind of step back and aside, take away what it stored, and change every
+byte of a bundle.
 
 By hand, with torchwood:
 

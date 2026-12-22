@@ -24,13 +24,24 @@ pub struct Cosigned {
     /// One for each witness of the policy that cosigned, enough or more, in
     /// the order they are written.
     pub cosignatures: Vec<Cosignature>,
+    /// How many the policy asks for.
+    quorum: usize,
 }
 
 impl Cosigned {
-    /// The time of the last cosignature. All of them were made by then, so the
-    /// log held at least this tree. `None` without any: a log says no time.
+    /// The time by which enough witnesses had cosigned, so the log held at least
+    /// this tree. `None` if the policy asks for none: a log says no time.
+    ///
+    /// Of a policy of K witnesses it is the K-th earliest time. The later ones
+    /// do not move it, so one witness whose clock is ahead cannot hide what the
+    /// others saw in time.
     pub fn time(&self) -> Option<u64> {
-        self.cosignatures.iter().map(|c| c.time).max()
+        // Sorting them would add 3 KB to a device's program.
+        let by = |time| self.cosignatures.iter().filter(|c| c.time <= time).count();
+        let times = self.cosignatures.iter().map(|c| c.time);
+        times
+            .filter(|time| self.quorum > 0 && by(*time) >= self.quorum)
+            .min()
     }
 }
 
@@ -88,11 +99,12 @@ impl Policy {
         Ok(Cosigned {
             checkpoint,
             cosignatures,
+            quorum: self.quorum,
         })
     }
 
-    /// The log as of `time`: of these checkpoints of it, the latest whose
-    /// cosignatures were all made at or before then.
+    /// The log as of `time`: of these checkpoints of it, the latest that enough
+    /// witnesses had cosigned at or before then.
     ///
     /// One with too few cosignatures, or with none, is passed over. Any other
     /// fault in one is an error, for it is not as it was stored.
@@ -114,7 +126,7 @@ impl Policy {
                 Err(Error::Quorum { .. }) => continue,
                 cosigned => cosigned?,
             };
-            if cosigned.time().is_some_and(|last| last <= time)
+            if cosigned.time().is_some_and(|by| by <= time)
                 && latest
                     .as_ref()
                     .is_none_or(|(_, l)| rank(l) < rank(&cosigned))

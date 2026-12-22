@@ -17,21 +17,25 @@ pub use http::router;
 
 use crate::checkpoint::{decimal, hash, Checkpoint};
 use crate::cosignature::{cosigned_text, Cosigned, Policy, WitnessKey};
-use crate::log::{sync_dir, Commit, FsStore, TileStore, CHECKPOINT};
+use crate::log::{Commit, FsStore, TileStore, CHECKPOINT};
 use crate::merkle::{verify_consistency, Hash, Tree};
 use crate::note::{SecretKey, Unverified, VerifierKey, COSIGNATURE};
 use crag_crypto::encoding::hex;
 use crag_crypto::{sha256, Message};
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The most proof lines a request may have ("add-checkpoint").
 const MAX_PROOF: usize = 63;
 
-/// The file that says whose state a directory holds.
-const IDENTITY: &str = "witness";
+/// The file that says whose state a directory holds and for which logs: the
+/// witness's key, and the name of each log it was ever started for, a line each.
+const RECORD: &str = "witness";
+
+/// What a log on record has in place of a checkpoint until one is cosigned. So
+/// a file that is not there was lost.
+const NOTHING_YET: &str = "nothing cosigned yet\n";
 
 /// The key a witness signs with, under its name.
 pub type Signer = SecretKey<COSIGNATURE>;
@@ -73,7 +77,7 @@ pub enum Error {
     #[error("this witness's clock is behind its last cosignature")]
     Clock,
     /// What is stored for this log is not a checkpoint of it that this witness
-    /// cosigned. It cosigns nothing more for that log.
+    /// cosigned, or is gone. It cosigns nothing more for that log.
     #[error("the state of this witness is damaged for the log {0}: {1}")]
     Damaged(String, crate::Error),
     #[error("the state of this witness failed: {0}")]
@@ -167,21 +171,26 @@ pub struct Witness {
 
 struct Watched {
     key: VerifierKey,
-    /// Holds the last cosigned checkpoint and nothing else. Its `commit`
+    /// Holds the last cosigned checkpoint, or [`NOTHING_YET`]. Its `commit`
     /// replaces the one it was given and no other, which is what keeps two
     /// requests at once from taking the log back ("add-checkpoint", the race).
     state: FsStore,
 }
 
 impl Watched {
-    fn latest(&self, own: &Policy) -> Result<Option<(String, Cosigned)>, Error> {
-        let Some(note) = self.state.read(CHECKPOINT)? else {
-            return Ok(None);
-        };
+    /// What is stored, and the checkpoint it is once one was cosigned.
+    fn latest(&self, own: &Policy) -> Result<(String, Option<Cosigned>), Error> {
+        // A missing file is as damaged as an empty one. Taken for a log never
+        // cosigned, it would let in a history that contradicts the one lost
+        // (tlog-cosignature, "Cosigners").
+        let note = self.state.read(CHECKPOINT)?.unwrap_or_default();
+        if note == NOTHING_YET.as_bytes() {
+            return Ok((NOTHING_YET.to_owned(), None));
+        }
         let cosigned = own.check(&note, &self.key);
         let cosigned = cosigned.map_err(|e| Error::Damaged(self.key.name().to_owned(), e))?;
         let note = String::from_utf8(note).expect("a checkpoint that opens is UTF-8");
-        Ok(Some((note, cosigned)))
+        Ok((note, Some(cosigned)))
     }
 }
 
@@ -197,49 +206,41 @@ impl Witness {
         logs: Vec<VerifierKey>,
     ) -> Result<Witness, Error> {
         let dir = dir.into();
-        fs::create_dir_all(&dir)?;
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(IDENTITY));
-        let mut file = file.map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => Error::Exists,
-            _ => Error::State(e),
+        let created = FsStore::with_head(&dir, RECORD).commit(&Commit {
+            old: None,
+            new: &identity(&signer),
+            tiles: Vec::new(),
+            superseded: Vec::new(),
         })?;
-        file.write_all(identity(&signer).as_bytes())?;
-        file.sync_all()?;
+        if !created {
+            return Err(Error::Exists);
+        }
         Witness::open(dir, signer, logs)
     }
 
     /// Opens a witness that [`Witness::create`] made, with the same key.
     ///
     /// `logs` are the ones it cosigns for. One may be added or left out from
-    /// one start to the next. What is stored for one left out stays.
+    /// one start to the next. What is stored for one left out stays, and the
+    /// witness stays bound to it: a log it was once started for is never taken
+    /// for a new one, also if its state goes missing.
     pub fn open(
         dir: impl AsRef<Path>,
         signer: Signer,
         logs: Vec<VerifierKey>,
     ) -> Result<Witness, Error> {
         let dir = dir.as_ref();
-        match fs::read_to_string(dir.join(IDENTITY)) {
-            Ok(stored) if stored == identity(&signer) => {}
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(Error::State(e)),
-            _ => return Err(Error::NoWitness),
-        }
         let mut watched = HashMap::new();
         for key in logs {
             let hash = origin_hash(key.name());
-            // Made here, so that no cosigned checkpoint is in a directory a
-            // power cut could still take away.
-            let state = dir.join(&hash);
-            fs::create_dir_all(&state)?;
-            let state = FsStore::new(state);
+            let state = FsStore::new(dir.join(&hash));
             let name = key.name().to_owned();
             if watched.insert(hash, Watched { key, state }).is_some() {
                 return Err(Error::TwoKeys(name));
             }
         }
-        sync_dir(dir)?;
+        let record = FsStore::with_head(dir, RECORD);
+        while !put_on_record(&record, &identity(&signer), &watched)? {}
         let own = Policy::new(1, vec![signer.verifier_key().clone()]);
         Ok(Witness {
             signer,
@@ -266,9 +267,9 @@ impl Witness {
         let of_log = signatures.next().expect("the log's signature was checked");
 
         loop {
-            let latest = log.latest(&self.own)?;
+            let (stored, latest) = log.latest(&self.own)?;
             let (tree, time) = match &latest {
-                Some((_, last)) => (last.checkpoint.tree, last.time()),
+                Some(last) => (last.checkpoint.tree, last.time()),
                 None => (Tree::empty(), None),
             };
             request.check(&tree, &new.tree)?;
@@ -276,8 +277,8 @@ impl Witness {
                 return Err(Error::Clock);
             }
             let line = self.signer.cosign(note.text, now);
-            let stored = log.state.commit(&Commit {
-                old: latest.as_ref().map(|(note, _)| note.as_str()),
+            let replaced = log.state.commit(&Commit {
+                old: Some(&stored),
                 // What is served later: the signatures that were checked and
                 // no others.
                 new: &format!("{}\n{of_log}{line}", note.text),
@@ -286,7 +287,7 @@ impl Witness {
             })?;
             // Not when another request was faster: this one is checked again,
             // against what that one stored.
-            if stored {
+            if replaced {
                 return Ok(line);
             }
         }
@@ -299,13 +300,48 @@ impl Witness {
         let Some(log) = self.logs.get(origin_hash) else {
             return Ok(None);
         };
-        Ok(log.latest(&self.own)?.map(|(note, _)| note))
+        let (note, latest) = log.latest(&self.own)?;
+        Ok(latest.map(|_| note))
     }
 }
 
-/// What the identity file of this witness holds.
+/// The first line of this witness's [`RECORD`].
 fn identity(signer: &Signer) -> String {
     format!("{}\n", signer.verifier_key())
+}
+
+/// Starts the logs that are not on record yet: each has [`NOTHING_YET`] stored
+/// for good before its name is. `Ok(false)` when the record changed meanwhile.
+fn put_on_record(
+    record: &FsStore,
+    identity: &str,
+    logs: &HashMap<String, Watched>,
+) -> Result<bool, Error> {
+    let old = record.read(RECORD)?.ok_or(Error::NoWitness)?;
+    let old = String::from_utf8(old).map_err(|_| Error::NoWitness)?;
+    let names = old.strip_prefix(identity).ok_or(Error::NoWitness)?;
+    let names: HashSet<&str> = names.lines().collect();
+    let (mut new, mut tiles) = (old.clone(), Vec::new());
+    for (hash, log) in logs {
+        if names.contains(log.key.name()) {
+            continue;
+        }
+        new.push_str(log.key.name());
+        new.push('\n');
+        // A checkpoint may be here all the same, if the record is an older one
+        // put back. It stays.
+        let stored = log.state.read(CHECKPOINT)?;
+        if stored.is_none_or(|stored| stored == NOTHING_YET.as_bytes()) {
+            tiles.push((format!("{hash}/{CHECKPOINT}"), NOTHING_YET.into()));
+        }
+    }
+    Ok(new == old
+        || record.commit(&Commit {
+            old: Some(&old),
+            new: &new,
+            tiles,
+            superseded: Vec::new(),
+        })?)
 }
 
 /// "The SHA-256 hash of the log's origin, hex encoded, in lowercase."

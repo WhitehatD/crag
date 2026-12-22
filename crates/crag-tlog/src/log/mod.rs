@@ -4,7 +4,7 @@
 mod store;
 mod tile;
 
-pub(crate) use store::{sync_dir, CHECKPOINT};
+pub(crate) use store::CHECKPOINT;
 pub use store::{Commit, FsStore, MemStore, TileStore};
 
 use crate::bundle::Bundle;

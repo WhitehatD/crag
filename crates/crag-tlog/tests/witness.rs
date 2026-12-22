@@ -197,7 +197,10 @@ fn a_checkpoint_needs_its_log_and_a_quorum() {
         ("w3.example", 103),
     ];
     assert_eq!(times(&cosigned), three);
-    assert_eq!(cosigned.time(), Some(103));
+    for (quorum, time) in [(0, None), (1, Some(101)), (2, Some(102)), (3, Some(103))] {
+        let cosigned = check(&all, quorum, &[1, 2, 3]).unwrap();
+        assert_eq!(cosigned.time(), time);
+    }
 
     // Each choice of the four signature lines, the log's first.
     let (text, lines) = all.split_once("\n\n").unwrap();
@@ -406,6 +409,7 @@ fn what_is_not_a_request_is_refused() {
     let one = witness(&dir, 1);
     let note = log_of(3).1.note;
     let hash = format!("{}\n", base64(&[1; 32]));
+    let before = state(&dir);
     let ask = |body: &[u8]| one.add_checkpoint(body, 1);
     for bad in [
         String::new(),
@@ -432,12 +436,13 @@ fn what_is_not_a_request_is_refused() {
         let refused = ask(bad.as_bytes());
         assert!(matches!(refused, Err(Error::Malformed)), "{bad:?}");
     }
+    assert_eq!(state(&dir), before);
     let mut bytes = format!("old 0\n\n{note}").into_bytes();
     bytes.push(0xff);
     assert!(matches!(ask(&bytes), Err(Error::Malformed)));
     let most = format!("old 0\n{}\n{note}", hash.repeat(63));
     assert!(matches!(ask(most.as_bytes()), Err(Error::Inconsistent)));
-    assert_eq!(state(&dir).len(), 1, "the witness's name and nothing else");
+    assert_eq!(state(&dir), before);
 }
 
 /// The path of the log's checkpoint at a witness.
@@ -537,6 +542,109 @@ fn a_witness_with_damaged_state_cosigns_nothing() {
     }
     fs::write(&file, &good).unwrap();
     cosign(&log, (&one, 1), 4, &next.note, 101).unwrap();
+}
+
+/// The state of one log goes missing and the rest stays. That log is not new:
+/// the witness would cosign a history that contradicts the one it cosigned.
+#[test]
+fn a_witness_that_lost_a_log_does_not_start_it_again() {
+    let (other, aside) = forked(3, 12);
+    for cosigned in [true, false] {
+        for whole_directory in [true, false] {
+            let dir = TempDir::new();
+            let one = witness(&dir, 1);
+            let (log, head) = log_of(10);
+            if cosigned {
+                cosign(&log, (&one, 1), 0, &head.note, 100).unwrap();
+            }
+            let place = dir.0.join("w1");
+            let lost = place.join(origin_hash());
+            match whole_directory {
+                true => fs::remove_dir_all(&lost).unwrap(),
+                false => fs::remove_file(lost.join("checkpoint")).unwrap(),
+            }
+            let before = state(&dir);
+            let open = |logs| Witness::open(&place, witness_signer(1), logs).unwrap();
+            // As it runs, started again, and started again after a start without
+            // the log.
+            let again = open(vec![log_key()]);
+            open(vec![]);
+            for one in [one, again, open(vec![log_key()])] {
+                for old in [0, 10] {
+                    let refused = cosign(&other, (&one, 1), old, &aside.note, 101);
+                    assert!(matches!(refused, Err(Error::Damaged(..))), "{old}");
+                }
+                assert!(matches!(
+                    one.checkpoint(&origin_hash()),
+                    Err(Error::Damaged(..))
+                ));
+            }
+            assert_eq!(state(&dir), before);
+        }
+    }
+}
+
+/// `w1.example`'s record: its key, and the logs it was started for.
+fn record(dir: &TempDir) -> Vec<String> {
+    let record = fs::read_to_string(dir.0.join("w1/witness")).unwrap();
+    record.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn a_witness_records_each_log_it_is_started_for() {
+    let dir = TempDir::new();
+    let open = |logs| Witness::open(dir.0.join("w1"), witness_signer(1), logs).unwrap();
+    let one = witness(&dir, 1);
+    assert_eq!(record(&dir), [&witness_key(1).to_string(), "log.example"]);
+    let (log, head) = log_of(10);
+    cosign(&log, (&one, 1), 0, &head.note, 100).unwrap();
+
+    // Eight processes start at once, each with a log of its own besides.
+    let names: Vec<String> = (0..8).map(|n| format!("log{n}.example")).collect();
+    std::thread::scope(|scope| {
+        for name in &names {
+            let logs = vec![log_key(), VerifierKey::new(name, public(1)).unwrap()];
+            scope.spawn(move || open(logs));
+        }
+    });
+    let mut recorded = record(&dir).split_off(2);
+    recorded.sort();
+    assert_eq!(recorded, names);
+
+    // An older record put back: a log it does not have is put on it again, and
+    // keeps its checkpoint.
+    let key = format!("{}\n", witness_key(1));
+    fs::write(dir.0.join("w1/witness"), key).unwrap();
+    let one = open(vec![log_key()]);
+    assert_eq!(record(&dir)[1..], ["log.example"]);
+    let (other, aside) = forked(3, 12);
+    let refused = cosign(&other, (&one, 1), 0, &aside.note, 101);
+    assert!(matches!(refused, Err(Error::Conflict(10))));
+}
+
+/// Whatever stops `create`, the directory is as good as new or holds a witness.
+#[test]
+fn a_witness_half_created_is_none() {
+    let dir = TempDir::new();
+    let place = dir.0.join("w1");
+    let create = || Witness::create(&place, witness_signer(1), vec![log_key()]);
+    let open = || Witness::open(&place, witness_signer(1), vec![log_key()]);
+    // The record cannot be written: a directory is in the way.
+    let unfinished = place.join(".witness");
+    fs::create_dir_all(&unfinished).unwrap();
+    assert!(matches!(create(), Err(Error::State(_))));
+    assert!(matches!(open(), Err(Error::NoWitness)));
+    // The machine stopped with half of it written.
+    fs::remove_dir(&unfinished).unwrap();
+    fs::write(&unfinished, "w1.exam").unwrap();
+    assert!(matches!(open(), Err(Error::NoWitness)));
+    let one = create().unwrap();
+
+    let (log, head) = log_of(4);
+    cosign(&log, (&one, 1), 0, &head.note, 100).unwrap();
+    assert!(matches!(create(), Err(Error::Exists)));
+    let refused = cosign(&log, (&open().unwrap(), 1), 0, &head.note, 101);
+    assert!(matches!(refused, Err(Error::Conflict(4))));
 }
 
 #[test]
@@ -731,6 +839,48 @@ fn the_log_as_of_a_time() {
     let notes = [notes[0].as_str(), &spoiled];
     let refused = policy(2).as_of(u64::MAX, notes, &log_key());
     assert!(matches!(refused, Err(crag_tlog::Error::Signature(_))));
+}
+
+/// One witness of three has a clock that is far ahead, or far behind. The other
+/// two are enough, so the date is what they make it.
+#[test]
+fn one_wrong_clock_does_not_change_the_date() {
+    let dir = TempDir::new();
+    let witnesses = [1, 2, 3].map(|n| witness(&dir, n));
+    let policy = Policy::new(2, vec![witness_key(1), witness_key(2), witness_key(3)]).unwrap();
+    let year_2100 = 4_102_444_800;
+    let (log, _) = log_of(0);
+    let mut notes = Vec::new();
+    // Behind for the first checkpoint, ahead from the second on.
+    for (size, times) in [(5, [100, 110, 1]), (6, [200, 210, year_2100])] {
+        let head = grow(&log, size);
+        let old = if size == 5 { 0 } else { 5 };
+        let mut note = head.note;
+        for ((n, witness), time) in (1..).zip(&witnesses).zip(times) {
+            note = cosign(&log, (witness, n), old, &note, time).unwrap();
+        }
+        notes.push(note);
+    }
+    let as_of = |time| {
+        let notes = notes.iter().map(String::as_str);
+        let found = policy.as_of(time, notes, &log_key()).unwrap();
+        found.map(|(_, cosigned)| (cosigned.checkpoint.tree.size, cosigned.time().unwrap()))
+    };
+    for (time, found) in [
+        // One clock says it was there by then, and one is not enough.
+        (99, None),
+        (100, Some((5, 100))),
+        (209, Some((5, 100))),
+        (210, Some((6, 210))),
+        (year_2100, Some((6, 210))),
+    ] {
+        assert_eq!(as_of(time), found, "{time}");
+    }
+    // The checkpoint counts from the same time without that cosignature.
+    let kept = notes[1].lines().filter(|line| !line.starts_with("— w3."));
+    let two: String = kept.map(|line| format!("{line}\n")).collect();
+    let two = policy.check(two.as_bytes(), &log_key()).unwrap();
+    assert_eq!((two.cosignatures.len(), two.time()), (2, Some(210)));
 }
 
 /// A witness on a port of its own.
