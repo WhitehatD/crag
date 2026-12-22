@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 /// The path of the signed checkpoint (tlog-tiles, "Checkpoints").
-pub(super) const CHECKPOINT: &str = "checkpoint";
+pub(crate) const CHECKPOINT: &str = "checkpoint";
 
 /// Storage for one log: a map from paths to bytes, changed one [`Commit`] at
 /// a time.
@@ -176,7 +176,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Makes the names in a directory durable, a separate step from the contents of
 /// its files. Without it a power cut could bring back a checkpoint older than
 /// one the log has already given out.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     let mut options = File::options();
     #[cfg(unix)]
     options.read(true);

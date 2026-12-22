@@ -435,10 +435,13 @@ dependencies = [
 name = "crag-tlog"
 version = "1.0.8"
 dependencies = [
+ "axum",
  "crag-crypto",
  "crag-tlog",
  "serde_json",
  "thiserror",
+ "tokio",
+ "ureq 2.12.1",
 ]
 
 [[package]]

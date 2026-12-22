@@ -4,15 +4,17 @@
 mod store;
 mod tile;
 
+pub(crate) use store::{sync_dir, CHECKPOINT};
 pub use store::{Commit, FsStore, MemStore, TileStore};
 
+use crate::bundle::Bundle;
 use crate::checkpoint::Checkpoint;
-use crate::merkle::{self, leaf_hash, node_hash, Hash, Tree};
+use crate::merkle::{self, leaf_hash, node_hash, split, Hash, Tree};
 use crate::note::Signer;
-use std::collections::HashMap;
+use crag_crypto::encoding::base64;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::{Mutex, PoisonError};
-use store::CHECKPOINT;
 use tile::{hashes_at, split_entry, Tile, WIDTH};
 
 /// The longest leaf, in bytes: a bundle gives its length in 16 bits
@@ -32,8 +34,9 @@ pub enum Error {
     NoLog,
     #[error("this storage already holds a log")]
     Exists,
-    /// The stored checkpoint is not one this log's key signed.
-    #[error("the stored checkpoint is not this log's: {0}")]
+    /// The stored checkpoint, or the one given, is not one this log's key
+    /// signed.
+    #[error("the checkpoint is not this log's: {0}")]
     Checkpoint(crate::Error),
     /// A file is missing, or not what the signed checkpoint commits to. The
     /// log signs and proves nothing from it.
@@ -103,9 +106,8 @@ impl<S: TileStore> Log<S> {
     /// The last checkpoint signed.
     pub fn head(&self) -> Result<Head, Error> {
         let note = self.store.read(CHECKPOINT)?.ok_or(Error::NoLog)?;
-        let checkpoint = Checkpoint::open(&note, self.signer.verifier_key());
         Ok(Head {
-            tree: checkpoint.map_err(Error::Checkpoint)?.tree,
+            tree: self.signed(&note)?,
             note: String::from_utf8(note).expect("a checkpoint that opens is UTF-8"),
         })
     }
@@ -201,12 +203,56 @@ impl<S: TileStore> Log<S> {
                 return Err(Error::OutOfRange);
             }
             let (tree, _) = tiles.checked_tree(size, &head.tree)?;
-            let proof = tiles.path(index, 0, size)?;
-            let leaf = tiles.subtree(index, 1)?;
-            merkle::verify_hash_inclusion(&proof, index, leaf, &tree)
-                .map_err(|_| Error::Damaged(format!("the tiles of leaf {index}")))?;
-            Ok(proof)
+            tiles.inclusion(&[index], &tree)
         })
+    }
+
+    /// A [`Bundle`]: `checkpoint`, and one proof that the leaves with these
+    /// numbers are in its tree.
+    ///
+    /// `checkpoint` is any this log signed, with the cosignatures it was given
+    /// since, which go into the bundle as they are.
+    pub fn bundle(
+        &self,
+        checkpoint: &str,
+        leaves: impl IntoIterator<Item = u64>,
+    ) -> Result<Bundle, Error> {
+        let leaves: BTreeSet<u64> = leaves.into_iter().collect();
+        let leaves: Vec<u64> = leaves.into_iter().collect();
+        self.at(checkpoint, |tree, tiles| {
+            if leaves.last().is_some_and(|last| *last >= tree.size) {
+                return Err(Error::OutOfRange);
+            }
+            let proof = tiles.inclusion(&leaves, tree)?;
+            Ok(Bundle::new(leaves.clone(), proof, checkpoint))
+        })
+    }
+
+    /// The body of `POST <prefix>/add-checkpoint`, which asks a witness to
+    /// cosign one of this log's checkpoints (tlog-witness, "add-checkpoint").
+    /// [`crate::witness::read_answer`] reads what comes back.
+    ///
+    /// `old` is the size this witness cosigned last. 0 will do where it is not
+    /// known: the answer is then [`crate::witness::Error::Conflict`] with the
+    /// size to ask again with.
+    pub fn witness_request(&self, old: u64, checkpoint: &str) -> Result<String, Error> {
+        let proof = self.at(checkpoint, |tree, tiles| {
+            if old > tree.size {
+                return Err(Error::OutOfRange);
+            }
+            Ok(tiles.checked_tree(old, tree)?.1)
+        })?;
+        let mut body = format!("old {old}\n");
+        for hash in proof {
+            body += &format!("{}\n", base64(&hash));
+        }
+        Ok(body + "\n" + checkpoint)
+    }
+
+    /// The tree of a checkpoint this log signed.
+    fn signed(&self, checkpoint: &[u8]) -> Result<Tree, Error> {
+        let checkpoint = Checkpoint::open(checkpoint, self.signer.verifier_key());
+        Ok(checkpoint.map_err(Error::Checkpoint)?.tree)
     }
 
     /// The proof that the tree of the first `new` leaves only added to that
@@ -220,6 +266,26 @@ impl<S: TileStore> Log<S> {
             let (new, _) = tiles.checked_tree(new, &head.tree)?;
             let (_, proof) = tiles.checked_tree(old, &new)?;
             Ok(proof)
+        })
+    }
+
+    /// Runs `f` on the tree of a checkpoint this log signed, checked to be the
+    /// one it still holds, and the tiles.
+    fn at<T>(
+        &self,
+        checkpoint: &str,
+        f: impl Fn(&Tree, &mut Tiles<'_, S>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let tree = self.signed(checkpoint.as_bytes())?;
+        self.at_head(|head, tiles| {
+            if tree.size > head.tree.size {
+                return Err(Error::OutOfRange);
+            }
+            if tiles.checked_tree(tree.size, &head.tree)?.0 != tree {
+                let leaves = format!("the tiles of the first {} leaves", tree.size);
+                return Err(Error::Damaged(leaves));
+            }
+            f(&tree, tiles)
         })
     }
 
@@ -447,20 +513,43 @@ impl<S: TileStore> Tiles<'_, S> {
         }
     }
 
-    /// `PATH(leaf, D[from:to])` of RFC 9162 section 2.1.3.1. Leaves keep
-    /// their numbers in the whole tree here, and below.
-    fn path(&mut self, leaf: u64, from: u64, to: u64) -> Result<Vec<Hash>, Error> {
-        if to - from == 1 {
-            return Ok(Vec::new());
+    /// The proof that the leaves with these numbers, in order, are in `tree`,
+    /// checked.
+    fn inclusion(&mut self, leaves: &[u64], tree: &Tree) -> Result<Vec<Hash>, Error> {
+        let mut proof = Vec::new();
+        self.path(leaves, 0, tree.size, &mut proof)?;
+        let hashes = leaves.iter().map(|i| Ok((*i, self.subtree(*i, 1)?)));
+        let hashes = hashes.collect::<Result<Vec<_>, Error>>()?;
+        merkle::verify_leaf_hashes(&proof, &hashes, tree).map_err(|_| {
+            let (first, last) = (leaves[0], leaves[leaves.len() - 1]);
+            Error::Damaged(format!("the tiles of the leaves from {first} to {last}"))
+        })?;
+        Ok(proof)
+    }
+
+    /// `PATH(leaf, D[from:to])` of RFC 9162 section 2.1.3.1, for several leaves
+    /// at once: the root of each subtree that has none of them and whose
+    /// sibling has. Leaves keep their numbers in the whole tree here, and below.
+    fn path(
+        &mut self,
+        leaves: &[u64],
+        from: u64,
+        to: u64,
+        proof: &mut Vec<Hash>,
+    ) -> Result<(), Error> {
+        if leaves.is_empty() || to - from == 1 {
+            return Ok(());
         }
         let middle = from + split(to - from);
-        let (mut proof, sibling) = if leaf < middle {
-            (self.path(leaf, from, middle)?, self.root(middle, to)?)
-        } else {
-            (self.path(leaf, middle, to)?, self.root(from, middle)?)
-        };
-        proof.push(sibling);
-        Ok(proof)
+        let (left, right) = leaves.split_at(leaves.partition_point(|i| *i < middle));
+        self.path(left, from, middle, proof)?;
+        self.path(right, middle, to, proof)?;
+        if left.is_empty() {
+            proof.push(self.root(from, middle)?);
+        } else if right.is_empty() {
+            proof.push(self.root(middle, to)?);
+        }
+        Ok(())
     }
 
     /// `PROOF(old, D[0:new])` of RFC 9162 section 2.1.4.1, and an empty proof
@@ -507,9 +596,4 @@ impl<S: TileStore> Tiles<'_, S> {
             .map_err(|_| Error::Damaged(format!("the tiles of the first {size} leaves")))?;
         Ok((tree, proof))
     }
-}
-
-/// The largest power of two smaller than `leaves`, which is at least 2.
-fn split(leaves: u64) -> u64 {
-    1 << (leaves - 1).ilog2()
 }

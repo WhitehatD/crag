@@ -10,16 +10,27 @@
 //! - consistency: a later checkpoint only added to an earlier one
 //!   ([`verify_consistency`]).
 //!
+//! What they do not show is that everyone is given the same checkpoints. For
+//! that, others who keep watch over the log, its *witnesses*, cosign each one
+//! after checking that it extends the last. A [`Policy`] says whose
+//! cosignatures count and how many are needed. Each has a time in it, so they
+//! also say when.
+//!
+//! A [`Bundle`] is all of this in one file, to be checked offline.
+//!
 //! The formats are the public C2SP ones, so the log can be read, mirrored and
 //! witnessed by programs that know nothing of crag: [signed-note],
-//! [tlog-checkpoint] and [tlog-tiles].
+//! [tlog-checkpoint], [tlog-tiles], [tlog-cosignature] and [tlog-witness].
 //!
 //! # Two sides
 //!
-//! - **A device** checks. That is this crate as it comes: [`Checkpoint::open`]
-//!   with a pinned [`note::VerifierKey`], then the two `verify_` functions.
-//! - **A server** keeps the log. That is the `log` feature: `log::Log`, over a
-//!   `log::TileStore`. A program that runs on a device must not turn it on.
+//! - **A device** checks. That is this crate as it comes: [`Policy::check`]
+//!   with a pinned [`note::VerifierKey`], then the two `verify_` functions, or
+//!   [`Bundle::verify`] for a file.
+//! - **A server** keeps the log, or is a witness of others' logs. That is the
+//!   `log` feature: `log::Log`, and `witness::Witness`. The feature `server`
+//!   adds the witness's HTTP interface, an axum router. A program that runs on
+//!   a device must turn on neither.
 //!
 //! The README has the threat model and says how to wire the log into crag.
 //!
@@ -27,16 +38,24 @@
 //! [signed-note]: https://c2sp.org/signed-note@v1.1.0
 //! [tlog-checkpoint]: https://c2sp.org/tlog-checkpoint@v1.1.0
 //! [tlog-tiles]: https://c2sp.org/tlog-tiles@v1.0.0
+//! [tlog-cosignature]: https://c2sp.org/tlog-cosignature@v1.1.0
+//! [tlog-witness]: https://c2sp.org/tlog-witness@v1.1.0
 
 #![deny(unsafe_code)]
 
+mod bundle;
 mod checkpoint;
+mod cosignature;
 #[cfg(feature = "log")]
 pub mod log;
 mod merkle;
 pub mod note;
+#[cfg(feature = "log")]
+pub mod witness;
 
+pub use bundle::Bundle;
 pub use checkpoint::Checkpoint;
+pub use cosignature::{Cosignature, Cosigned, Policy, WitnessKey};
 pub use merkle::{verify_consistency, verify_inclusion, Hash, Tree};
 
 /// Why a note, a checkpoint or a proof was not accepted.
@@ -59,6 +78,14 @@ pub enum Error {
     Origin,
     #[error("the proof does not hold")]
     Proof,
+    /// Fewer of the policy's witnesses cosigned the checkpoint than it asks
+    /// for.
+    #[error("cosigned by {found} of the {needed} witnesses it takes")]
+    Quorum { needed: usize, found: usize },
+    /// Two witnesses share a name or a key, or there are fewer of them than
+    /// must cosign.
+    #[error("not a witness policy: a name or key twice, or too few witnesses")]
+    Policy,
 }
 
 /// Compiles and runs the examples in the README.

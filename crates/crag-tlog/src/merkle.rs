@@ -47,42 +47,67 @@ pub(crate) fn node_hash(left: &Hash, right: &Hash) -> Hash {
 /// It takes the leaf's bytes, not its hash: an inner node of the tree given
 /// as a "leaf hash" would have a valid proof.
 pub fn verify_inclusion(proof: &[Hash], index: u64, leaf: &[u8], tree: &Tree) -> Result<(), Error> {
-    verify_hash_inclusion(proof, index, leaf_hash(leaf), tree)
+    verify_leaf_hashes(proof, &[(index, leaf_hash(leaf))], tree)
 }
 
-/// RFC 9162 section 2.1.3.2, step by step.
-pub(crate) fn verify_hash_inclusion(
+/// Checks that each of these is the hash of the leaf with this number. They
+/// are in the order of their numbers, and one proof covers all of them.
+pub(crate) fn verify_leaf_hashes(
     proof: &[Hash],
-    index: u64,
-    leaf: Hash,
+    leaves: &[(u64, Hash)],
     tree: &Tree,
 ) -> Result<(), Error> {
-    if index >= tree.size {
-        return Err(Error::Proof);
-    }
-    let (mut node, mut last) = (index, tree.size - 1);
-    let mut root = leaf;
-    for sibling in proof {
-        if last == 0 {
-            return Err(Error::Proof);
-        }
-        if node & 1 == 1 || node == last {
-            root = node_hash(sibling, &root);
-            while node & 1 == 0 && node != 0 {
-                node >>= 1;
-                last >>= 1;
-            }
-        } else {
-            root = node_hash(&root, sibling);
-        }
-        node >>= 1;
-        last >>= 1;
-    }
-    if last == 0 && root == tree.root {
+    let in_order = leaves.is_sorted_by(|a, b| a.0 < b.0);
+    let in_tree = leaves.last().is_none_or(|(last, _)| *last < tree.size);
+    let mut rest = proof.iter();
+    let valid = in_order
+        && in_tree
+        && (leaves.is_empty() || root_over(leaves, 0, tree.size, &mut rest) == Some(tree.root))
+        && rest.next().is_none();
+    if valid {
         Ok(())
     } else {
         Err(Error::Proof)
     }
+}
+
+/// `MTH(D[from:to])` of RFC 9162 section 2.1.1, from the hashes of some of
+/// those leaves, at least one. Each subtree that has none of them takes its
+/// root from the proof.
+///
+/// The roots come in the order of `PATH` in section 2.1.3.1: a half with
+/// leaves in it goes before its sibling. So with one leaf the proof is the
+/// inclusion proof of the RFC.
+fn root_over(
+    leaves: &[(u64, Hash)],
+    from: u64,
+    to: u64,
+    proof: &mut std::slice::Iter<'_, Hash>,
+) -> Option<Hash> {
+    if to - from == 1 {
+        return Some(leaves[0].1);
+    }
+    let middle = from + split(to - from);
+    let (left, right) = leaves.split_at(leaves.partition_point(|(i, _)| *i < middle));
+    let (left, right) = if left.is_empty() {
+        let right = root_over(right, middle, to, proof)?;
+        (*proof.next()?, right)
+    } else if right.is_empty() {
+        let left = root_over(left, from, middle, proof)?;
+        (left, *proof.next()?)
+    } else {
+        (
+            root_over(left, from, middle, proof)?,
+            root_over(right, middle, to, proof)?,
+        )
+    };
+    Some(node_hash(&left, &right))
+}
+
+/// The largest power of two smaller than `leaves`, which is at least 2: where
+/// a tree of that many parts in its two halves (RFC 9162 section 2.1.1).
+pub(crate) fn split(leaves: u64) -> u64 {
+    1 << (leaves - 1).ilog2()
 }
 
 /// Checks that `new` holds the leaves of `old`, unchanged and in the same
@@ -230,7 +255,7 @@ mod tests {
             };
             let index = case["leafIdx"].as_u64().unwrap();
             let leaf = hash(&case["leafHash"]);
-            verify_hash_inclusion(&hashes(&case["proof"]), index, leaf, &tree)
+            verify_leaf_hashes(&hashes(&case["proof"]), &[(index, leaf)], &tree)
         });
     }
 

@@ -10,10 +10,12 @@ repository.workspace = true
 publish = false
 
 [features]
-# Keeps a log: the appender, its storage and the making of proofs. Only a
-# server asks for it. Without it the crate checks checkpoints and proofs,
-# which is all a device does.
+# Keeps a log, has it witnessed, and is a witness for others' logs. Only a
+# server asks for it. Without it the crate checks checkpoints, cosignatures
+# and proofs, which is all a device does.
 log = []
+# The witness's HTTP interface, an axum router.
+server = ["log", "dep:axum", "dep:tokio"]
 # Hashes and signs with the AWS-LC FIPS module: the same switch as
 # crag-crypto's.
 fips = ["crag-crypto/fips"]
@@ -21,9 +23,13 @@ fips = ["crag-crypto/fips"]
 [dependencies]
 crag-crypto = { path = "../crag-crypto" }
 thiserror.workspace = true
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Itself, with `log`: the tests need both sides, and `log` stays off for
-# whoever does not ask for it.
-crag-tlog = { path = ".", features = ["log"] }
+# Itself, with `server`: the tests need both sides, and the features stay off
+# for whoever does not ask for them.
+crag-tlog = { path = ".", features = ["server"] }
 serde_json.workspace = true
+# The log's end of the HTTP between a log and a witness, as crag would have it.
+ureq.workspace = true

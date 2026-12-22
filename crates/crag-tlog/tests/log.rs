@@ -1,5 +1,8 @@
 //! Keeping a log, and checking it from the outside with what a device has.
 
+mod common;
+
+use common::{leaf, TempDir};
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{hex, unhex};
 use crag_crypto::{sha256, Message};
@@ -9,7 +12,6 @@ use crag_tlog::{verify_consistency, verify_inclusion, Checkpoint, Hash, Tree};
 use serde_json::Value;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -27,10 +29,6 @@ fn mem() -> Log<MemStore> {
     Log::create(MemStore::default(), signer()).unwrap()
 }
 
-fn leaf(i: u64) -> Vec<u8> {
-    format!("leaf {i}").into_bytes()
-}
-
 fn append(log: &Log<impl TileStore>, leaves: impl IntoIterator<Item = Vec<u8>>) -> (u64, Head) {
     let leaves: Vec<_> = leaves.into_iter().collect();
     let leaves: Vec<_> = leaves.iter().map(Vec::as_slice).collect();
@@ -44,52 +42,6 @@ fn tree(head: &Head) -> Tree {
         .tree;
     assert_eq!(tree, head.tree);
     tree
-}
-
-/// A directory of its own for one test, removed at the end.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> TempDir {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "crag-tlog-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    fn store(&self) -> FsStore {
-        FsStore::new(&self.0)
-    }
-
-    /// Every file but the lock, by its path in the log.
-    fn files(&self) -> Vec<(String, Vec<u8>)> {
-        fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(root, &path, files);
-                } else if path.file_name().unwrap() != ".lock" {
-                    let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-                    files.push((name.replace('\\', "/"), fs::read(&path).unwrap()));
-                }
-            }
-        }
-        let mut files = Vec::new();
-        walk(&self.0, &self.0, &mut files);
-        files.sort();
-        files
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn hashes(list: &Value) -> Vec<Hash> {
