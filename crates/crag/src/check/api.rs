@@ -1,0 +1,336 @@
+//! The calls to GitHub that `crag check --github` makes: they read pull requests
+//! and who said what about them, and write one comment and one status.
+//!
+//! Everything read here was written by somebody else, and stays data. A name is
+//! compared and never made into an address, and an id of a commit goes into one
+//! only once it looks like that.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use crag_core::words::printable;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::time::Duration;
+
+/// A repository on GitHub, as the token may use it.
+pub struct GitHub {
+    /// As in `https://api.github.com/repos/acme/shop`.
+    repo: String,
+    graphql: String,
+    token: String,
+    agent: ureq::Agent,
+    /// How long GitHub is waited for before something is read again.
+    ask_again: Vec<Duration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct User {
+    pub login: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Pull {
+    pub number: u64,
+    pub html_url: String,
+    state: String,
+    /// `None` for somebody who is not on GitHub any more.
+    pub user: Option<User>,
+    pub created_at: String,
+    pub head: Side,
+    pub base: Side,
+}
+
+/// One of the two branches of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Side {
+    #[serde(rename = "ref")]
+    pub branch: String,
+    pub sha: String,
+    /// `None` for a fork that is deleted.
+    pub repo: Option<Repository>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Repository {
+    pub full_name: String,
+    /// Not said is public: that is the one with less to show.
+    #[serde(default)]
+    pub private: bool,
+    pub default_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Review {
+    pub user: Option<User>,
+    pub state: String,
+    pub commit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub html_url: String,
+    pub user: Option<User>,
+    body: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Status {
+    context: String,
+    pub state: String,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
+}
+
+impl Pull {
+    pub fn is_open(&self) -> bool {
+        self.state == "open"
+    }
+}
+
+impl Comment {
+    /// What it says. GitHub gives lines that end in two characters once somebody
+    /// wrote in it on the website.
+    pub fn text(&self) -> String {
+        let body = self.body.as_deref().unwrap_or_default();
+        body.replace("\r\n", "\n").trim_end().to_string()
+    }
+}
+
+/// What GitHub answered instead of doing what it was asked.
+#[derive(Debug)]
+struct Refused {
+    status: u16,
+    why: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub refused it ({}): {}", self.status, self.why)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The most of a reply that is read: a hundred of anything, each as long as it can
+/// be.
+const REPLY_MAX: u64 = 64 << 20;
+
+/// How many of something one reply has.
+const PAGE: usize = 100;
+
+impl GitHub {
+    pub fn new(
+        api: &str,
+        graphql: Option<String>,
+        repo: &str,
+        token: String,
+        ask_again: Vec<Duration>,
+    ) -> Result<GitHub> {
+        let api = api.trim_end_matches('/');
+        let is_name = |part: &str| {
+            let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+            !part.is_empty() && part.chars().all(is_plain)
+        };
+        let is_repo = repo.split('/').count() == 2 && repo.split('/').all(is_name);
+        ensure!(is_repo, "{repo:?} is no repository. That is owner/name");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .timeout_write(Duration::from_secs(60))
+            // The token is for GitHub alone.
+            .redirects(0)
+            .user_agent("crag")
+            .build();
+        Ok(GitHub {
+            repo: format!("{api}/repos/{repo}"),
+            graphql: graphql.unwrap_or_else(|| format!("{api}/graphql")),
+            token,
+            agent,
+            ask_again,
+        })
+    }
+
+    fn call(&self, method: &str, url: &str, body: Option<&Value>) -> Result<Value> {
+        let request = self
+            .agent
+            .request(method, url)
+            .set("authorization", &format!("Bearer {}", self.token))
+            .set("accept", "application/vnd.github+json")
+            .set("x-github-api-version", "2022-11-28");
+        let reply = match body {
+            Some(body) => request
+                .set("content-type", "application/json")
+                .send_bytes(&serde_json::to_vec(body)?),
+            None => request.call(),
+        };
+        let read = |reply: ureq::Response| -> Result<Value> {
+            let mut text = Vec::new();
+            reply.into_reader().take(REPLY_MAX).read_to_end(&mut text)?;
+            match text.is_empty() {
+                true => Ok(Value::Null),
+                false => Ok(serde_json::from_slice(&text)?),
+            }
+        };
+        match reply {
+            Ok(reply) if (200..300).contains(&reply.status()) => {
+                read(reply).context("GitHub's reply cannot be read")
+            }
+            Ok(reply) | Err(ureq::Error::Status(_, reply)) => {
+                let status = reply.status();
+                let said = read(reply).unwrap_or_default();
+                let why = printable(said["message"].as_str().unwrap_or("it gave no reason"));
+                Err(anyhow!(Refused { status, why }))
+            }
+            Err(why) => bail!("GitHub did not answer: {why}"),
+        }
+    }
+
+    /// Reads something, and once more when GitHub did not answer or failed.
+    fn get(&self, url: &str) -> Result<Value> {
+        for wait in &self.ask_again {
+            match self.call("GET", url, None) {
+                Err(why) if why.downcast_ref().is_none_or(|r: &Refused| r.status >= 500) => {
+                    std::thread::sleep(*wait);
+                }
+                done => return done,
+            }
+        }
+        self.call("GET", url, None)
+    }
+
+    /// Every page of a list. `within` is where the list is in the reply, when it is
+    /// not the reply.
+    fn all<T: DeserializeOwned>(&self, path: &str, within: Option<&str>) -> Result<Vec<T>> {
+        let mut found = Vec::new();
+        let and = if path.contains('?') { '&' } else { '?' };
+        for page in 1.. {
+            let url = format!("{}{path}{and}per_page={PAGE}&page={page}", self.repo);
+            let mut reply = self.get(&url)?;
+            let list = match within {
+                Some(name) => reply[name].take(),
+                None => reply,
+            };
+            let list: Vec<T> = serde_json::from_value(list)
+                .with_context(|| format!("GitHub's reply about {path} is not one crag reads"))?;
+            let is_last = list.len() < PAGE;
+            found.extend(list);
+            if is_last {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    // --- What is asked
+
+    pub fn open_pulls(&self) -> Result<Vec<Pull>> {
+        self.all("/pulls?state=open&sort=created&direction=desc", None)
+    }
+
+    pub fn pull(&self, number: u64) -> Result<Pull> {
+        let reply = self.get(&format!("{}/pulls/{number}", self.repo))?;
+        serde_json::from_value(reply).context("GitHub's reply is not one crag reads")
+    }
+
+    /// Everything said in the reviews of a pull request, the oldest first.
+    pub fn reviews(&self, number: u64) -> Result<Vec<Review>> {
+        self.all(&format!("/pulls/{number}/reviews"), None)
+    }
+
+    /// Who the token belongs to, as GitHub names them under what they write.
+    pub fn me(&self) -> Result<String> {
+        let asks = json!({ "query": "query { viewer { login } }" });
+        let reply = self.call("POST", &self.graphql, Some(&asks))?;
+        let login = reply["data"]["viewer"]["login"].as_str();
+        Ok(login
+            .context("GitHub did not say whose token this is")?
+            .into())
+    }
+
+    /// The comments on a pull request that `me` wrote and that start with this line,
+    /// the oldest first. Anybody can write the same line.
+    pub fn own_comments(&self, number: u64, me: &str, first_line: &str) -> Result<Vec<Comment>> {
+        let all: Vec<Comment> = self.all(&format!("/issues/{number}/comments"), None)?;
+        let is_own = |comment: &Comment| {
+            let by = comment.user.as_ref();
+            let starts = comment.text().lines().next() == Some(first_line);
+            starts && by.is_some_and(|user| user.is(me))
+        };
+        let mut own: Vec<Comment> = all.into_iter().filter(is_own).collect();
+        own.sort_by_key(|comment| comment.id);
+        Ok(own)
+    }
+
+    /// The newest status of this name on a commit.
+    pub fn status(&self, sha: &str, context: &str) -> Result<Option<Status>> {
+        let path = format!("/commits/{}/status", hex(sha)?);
+        let all: Vec<Status> = self.all(&path, Some("statuses"))?;
+        // GitHub reads the name without regard to case.
+        let is_this = |status: &Status| status.context.eq_ignore_ascii_case(context);
+        Ok(all.into_iter().find(is_this))
+    }
+
+    // --- What is written
+
+    pub fn comment(&self, number: u64, body: &str) -> Result<Comment> {
+        let url = format!("{}/issues/{number}/comments", self.repo);
+        let reply = self.call("POST", &url, Some(&json!({ "body": body })));
+        serde_json::from_value(needs(reply, "pull-requests")?)
+            .context("GitHub's reply is not one crag reads")
+    }
+
+    pub fn change_comment(&self, id: u64, body: &str) -> Result<()> {
+        let url = format!("{}/issues/comments/{id}", self.repo);
+        let reply = self.call("PATCH", &url, Some(&json!({ "body": body })));
+        needs(reply, "pull-requests").map(drop)
+    }
+
+    pub fn delete_comment(&self, id: u64) -> Result<()> {
+        let url = format!("{}/issues/comments/{id}", self.repo);
+        needs(self.call("DELETE", &url, None), "pull-requests").map(drop)
+    }
+
+    pub fn set_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &str,
+        says: &str,
+        leads_to: Option<&str>,
+    ) -> Result<()> {
+        let url = format!("{}/statuses/{}", self.repo, hex(sha)?);
+        let body = json!({
+            "context": context, "state": state, "description": says, "target_url": leads_to,
+        });
+        needs(self.call("POST", &url, Some(&body)), "statuses").map(drop)
+    }
+}
+
+impl User {
+    /// Whether this is who the token belongs to. GitHub gives an app two spellings.
+    pub fn is(&self, me: &str) -> bool {
+        let plain = self.login.strip_suffix("[bot]");
+        self.login == me || (self.kind == "Bot" && plain == Some(me))
+    }
+}
+
+/// Says which permission is missing when GitHub refuses to write something.
+fn needs(done: Result<Value>, permission: &str) -> Result<Value> {
+    done.map_err(|why| match why.downcast_ref::<Refused>() {
+        Some(Refused { status: 403, .. }) => why.context(format!(
+            "GitHub did not let crag write this. The workflow needs the permission {permission} \
+             with write"
+        )),
+        _ => why,
+    })
+}
+
+fn hex(sha: &str) -> Result<&str> {
+    let is_hex = sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    ensure!(is_hex, "GitHub gave a commit without an id");
+    Ok(sha)
+}

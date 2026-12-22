@@ -5,8 +5,10 @@
 //! its one commit from the 14th, and a change begins on the 20th unless a test
 //! says otherwise. Notes are signed by the keys of three people in one ledger.
 
+mod hub;
+
 use super::*;
-use crag_core::record::{Install, Next};
+use crag_core::record::Next;
 use crag_crypto::ed25519::SigningKey;
 use crag_record::{FileSeen, Late, Note, Payload, Rel};
 

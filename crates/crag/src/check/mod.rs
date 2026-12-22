@@ -3,9 +3,13 @@
 //!
 //! It reads this machine's ledger, or a file `crag core export` wrote, and writes
 //! to neither. No daemon has to run. The rules are in [`crag_core::check`], what
-//! git knows is asked in `compare`, and `print` says what came of it.
+//! git knows is asked in `compare`, and `print` says what came of it. `github` does
+//! the same for the pull requests of a repository on GitHub, with the calls in
+//! `api`, and reads the record from the team's server.
 
+mod api;
 mod compare;
+mod github;
 mod print;
 
 #[cfg(test)]
@@ -17,11 +21,12 @@ use crag_core::check::{
     judge, Change, Changed, How, Review, Said, Saw, Settings, SETTINGS, UNREADABLE,
 };
 use crag_core::cores::{self, Named, CORE_FILE};
-use crag_core::record::{self, Id, Meant};
+use crag_core::record::{self, Id, Install, Meant};
 use crag_core::store::{schema, stamp, DeviceRoots, Store};
 use print::Shown;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Seek};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
@@ -60,6 +65,19 @@ It exits with 0 when nobody has to answer, with 1 while it waits for somebody, a
 with 2 when it could not look. With --warn all three are 0. A flag it does not know
 is always 2.
 
+On GitHub, where it answers with one comment and one status on each pull request:
+
+    crag check key <owner/name> [--label <name>]
+                                   Make a key that reads a shared core and can do
+                                   nothing else, for the repository's secret
+                                   CRAG_CHECK_KEY (owner)
+    crag check --github [--record <file>] [--warn] [--show-words]
+                                   What the GitHub Action runs. Here --record is a
+                                   file on the default branch, for a team without a
+                                   server. --show-words writes what was decided in a
+                                   public repository too. It exits with 0 once every
+                                   pull request has its answer, whatever that is
+
 Who is who on GitHub is in .crag/check.toml on the default branch:
 
     stand_in = []                          # who may answer for anybody
@@ -83,6 +101,11 @@ const UNSEEN: i32 = 2;
 /// Runs the command, and returns the exit code.
 pub fn command(args: &[String]) -> i32 {
     let done = Asked::read(args).and_then(|asked| {
+        if asked.on_github {
+            let env = |name: &str| std::env::var(name).ok();
+            let mut log = std::io::stdout();
+            return Ok((String::new(), github::run(&asked, &env, &mut log)));
+        }
         let here = std::env::current_dir().context("reading the current folder")?;
         Ok(asked.answer(&here, crate::default_db))
     });
@@ -98,6 +121,27 @@ pub fn command(args: &[String]) -> i32 {
     }
 }
 
+/// `crag check key`, for the ledger `db`. Returns the exit code.
+pub fn make_key(args: &[String], db: &Path, install: &Install) -> i32 {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (core, label) = match words[..] {
+        [core] => (core, "github"),
+        [core, "--label", label] | ["--label", label, core] => (core, label),
+        _ => ("", ""),
+    };
+    if core.is_empty() || core.starts_with('-') {
+        eprintln!("crag check key <owner/name> [--label <name>]\n\n{USAGE}");
+        return UNSEEN;
+    }
+    match crate::core_cmd::read_key(core, label, db, install) {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("crag: {why:#}");
+            1
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Form {
     #[default]
@@ -107,7 +151,7 @@ enum Form {
 }
 
 /// What a command line asks.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Asked {
     repo: Option<PathBuf>,
     base: Option<String>,
@@ -121,6 +165,8 @@ struct Asked {
     approved_by: Vec<(String, Option<String>)>,
     warn: bool,
     form: Form,
+    on_github: bool,
+    show_words: bool,
 }
 
 /// Why the check could not look.
@@ -147,7 +193,36 @@ struct Record {
     core: i64,
     /// Whether the numbers of its notes mean something to whoever asks.
     is_ledger: bool,
+    /// The file of the repository it was read from.
+    file: Option<String>,
     remarks: Vec<String>,
+}
+
+/// What the default branch says: who is who, and which core the repository saves
+/// to.
+struct Merged {
+    settings: Settings,
+    named: Option<Named>,
+}
+
+/// One change, and what is known of it that git does not know.
+struct Asks {
+    /// The commit it goes into.
+    base: String,
+    /// `None` for the files as they are here.
+    head: Option<String>,
+    author: Option<String>,
+    opened: Option<u64>,
+    reviews: Vec<Reviewed>,
+    warn: bool,
+}
+
+/// What somebody said about a change.
+struct Reviewed {
+    by: String,
+    said: Said,
+    /// The version they looked at, or `None` for the one that is checked.
+    commit: Option<String>,
 }
 
 impl Asked {
@@ -158,6 +233,14 @@ impl Asked {
             match arg.as_str() {
                 "--warn" => {
                     asked.warn = true;
+                    continue;
+                }
+                "--github" => {
+                    asked.on_github = true;
+                    continue;
+                }
+                "--show-words" => {
+                    asked.show_words = true;
                     continue;
                 }
                 "--json" | "--markdown" => {
@@ -206,6 +289,22 @@ impl Asked {
             asked.db.is_none() || asked.record.is_none(),
             "--db and --record both say where the decisions are. Give one of them"
         );
+        ensure!(
+            asked.on_github || !asked.show_words,
+            "--show-words goes with --github"
+        );
+        let with_github = Asked {
+            record: asked.record.clone(),
+            warn: asked.warn,
+            on_github: true,
+            show_words: asked.show_words,
+            ..Asked::default()
+        };
+        ensure!(
+            !asked.on_github || asked == with_github,
+            "--github reads from GitHub what else there is to know. It goes with --record, \
+             --warn and --show-words"
+        );
         Ok(asked)
     }
 
@@ -217,7 +316,7 @@ impl Asked {
                 let text = match self.form {
                     Form::Text => print::text(&shown),
                     Form::Json => print::json(&shown),
-                    Form::Markdown => print::markdown(&shown),
+                    Form::Markdown => print::markdown(&shown, true),
                 };
                 (text, code)
             }
@@ -252,11 +351,6 @@ impl Asked {
             .as_ref()
             .map(|head| repo.commit(head))
             .transpose()?;
-        let last = match &head {
-            Some(head) => head.clone(),
-            None => repo.commit("HEAD")?,
-        };
-        let fork = repo.fork(&base, &last)?;
 
         // A change must not say who answers for it, not even by going into another
         // branch. Only where the files here are looked at, and nothing is merged
@@ -265,102 +359,36 @@ impl Asked {
         let trusted = trusted.as_ref().unwrap_or(&base);
         let setting = |path: &str| {
             let here = || std::fs::read_to_string(repo.folder.join(path)).ok();
-            let merged = repo.text(trusted, path);
-            merged.or_else(|| head.is_none().then(here).flatten())
+            let merged = repo.text(trusted, path)?;
+            Ok(merged.or_else(|| head.is_none().then(here).flatten()))
         };
-        let settings = match setting(SETTINGS) {
-            Some(text) => Settings::read(&text).map_err(anyhow::Error::msg)?,
-            None => Settings::default(),
-        };
-        let named = match setting(CORE_FILE) {
-            Some(text) => Some(cores::read_named(&text).with_context(|| {
-                format!("{CORE_FILE} names no core. Its first line has to be the core's name")
-            })?),
-            None => None,
-        };
-
+        let merged = Merged::read(setting)?;
+        let named = merged.named.as_ref();
         let record = match &self.record {
-            Some(file) => self.read_file(&here.join(file), named.as_ref()),
+            Some(file) => self.read_file(&here.join(file), named),
             None => {
                 let db = self.db.as_ref().map(|db| here.join(db));
-                self.read_ledger(&db.unwrap_or_else(default_db), named.as_ref())
+                self.read_ledger(&db.unwrap_or_else(default_db), named)
             }
         };
         let record = record.map_err(unreadable)?;
-        let project = named.and_then(|named| named.project);
-        let project = project.filter(|name| !name.is_empty()).or_else(|| {
+        let project = merged.project().or_else(|| {
             crate::hook::project_at(&repo.folder, &record.store, &DeviceRoots::load(None))
         });
-
-        let mut change = Change {
-            files: repo.changed(&fork, head.as_deref(), &settings.ignore)?,
+        let reviews = self.approved_by.iter().map(|(by, commit)| Reviewed {
+            by: by.clone(),
+            said: Said::Approved,
+            commit: commit.clone(),
+        });
+        let asks = Asks {
+            base,
+            head,
             author: self.author.clone(),
             opened: self.opened,
-            reviews: self.reviews(&repo, &base, &settings)?,
+            reviews: reviews.collect(),
+            warn: self.warn,
         };
-        let conn = record.store.conn();
-        let core = cores::name_of(conn, record.core).map_err(unreadable)?;
-        let named = record::named_files(conn, record.core, project.as_deref());
-        let named = named.map_err(unreadable)?;
-        let is_empty = named.is_empty();
-        let names = Names::of(&repo, &base, named, &mut change)?;
-        let began = repo.began(&base, &last, &fork)?;
-        let meets = |path: &str| names.meets(path);
-        let found = record::decisions(conn, record.core, project.as_deref(), began, &meets);
-        let mut found = found.map_err(unreadable)?;
-        names.name_now(&repo, &mut found);
-        let mut report = judge(&found, &change, &settings);
-        if self.warn {
-            report.warn_only();
-        }
-        report.remarks.extend(record.remarks);
-        let plain = crate::core_cmd::plain(&core);
-        if is_empty {
-            // A name that is written differently would pass everything for ever.
-            let here = project.as_deref().unwrap_or("this repository");
-            report.remarks.push(format!(
-                "No note in {plain} is about a file of {here}. That is what this repository is \
-                 called there."
-            ));
-        }
-        for path in [SETTINGS, CORE_FILE] {
-            if change.files.iter().any(|file| file.path == path) {
-                report.remarks.push(format!(
-                    "This change also edits {path}. What it says there counts once it is merged."
-                ));
-            }
-        }
-        Ok(Shown {
-            report,
-            core_id: cores::id_of(conn, &core).map_err(unreadable)?,
-            core: plain.into(),
-            base: fork,
-            head,
-            is_warning: self.warn,
-            is_numbered: record.is_ledger,
-        })
-    }
-
-    fn reviews(&self, repo: &Repo, base: &str, settings: &Settings) -> Result<Vec<Review>> {
-        let mut found = Vec::new();
-        for (by, commit) in &self.approved_by {
-            let saw = match commit {
-                None => Saw::This,
-                Some(commit) => match repo.find(commit) {
-                    None => Saw::Unknown,
-                    Some(commit) => {
-                        let fork = repo.fork(base, &commit)?;
-                        Saw::Files(repo.changed(&fork, Some(&commit), &settings.ignore)?)
-                    }
-                },
-            };
-            found.push(Review {
-                by: by.clone(),
-                said: Said::Approved,
-                saw,
-            });
-        }
-        Ok(found)
+        asks.answer(&repo, &merged, &record, project.as_deref())
     }
 
     /// A core out of a file, in a ledger that is only in memory.
@@ -368,30 +396,7 @@ impl Asked {
         let name = crag_core::paths::slash(file);
         ensure!(file.is_file(), "There is no file {name}");
         let input = std::fs::File::open(file).with_context(|| format!("opening {name}"))?;
-        let conn = Connection::open_in_memory()?;
-        schema::ensure(&conn)?;
-        let id = self.meant(named)?;
-        let input = std::io::BufReader::new(input);
-        let taken = record::import(&conn, input, Meant { id, named })?;
-        let mut remarks = Vec::new();
-        if !taken.is_vouched {
-            remarks.push(format!(
-                "Nothing here says which core is meant, so crag took the one in the file. Its id \
-                 is {}. Check that with whoever made the core, and put it in {CORE_FILE}.",
-                taken.id
-            ));
-        }
-        if taken.waiting > 0 {
-            remarks.push(
-                "The record file is not complete. A newer decision can be missing here.".into(),
-            );
-        }
-        Ok(Record {
-            store: Store::over(conn),
-            core: taken.n,
-            is_ledger: false,
-            remarks,
-        })
+        Record::from_export(std::io::BufReader::new(input), self.core, named)
     }
 
     fn read_ledger(&self, db: &Path, named: Option<&Named>) -> Result<Record> {
@@ -412,7 +417,7 @@ impl Asked {
             "The ledger {name} is from an older crag. Run crag core list once to bring it up to \
              date"
         );
-        let core = match (self.meant(named)?, named) {
+        let core = match (meant(self.core, named)?, named) {
             (Some(id), _) => cores::with_id(conn, &id)?
                 .with_context(|| format!("This machine does not have the core with the id {id}"))?,
             (None, Some(named)) if named.name != cores::PERSONAL => cores::resolve(conn, named)?
@@ -423,18 +428,165 @@ impl Asked {
             store,
             core,
             is_ledger: true,
+            file: None,
             remarks: Vec::new(),
         })
     }
+}
 
-    /// The id of the core that is meant, by who asks or else by the repository.
-    fn meant(&self, named: Option<&Named>) -> Result<Option<Id>> {
-        let id = self.core.or(named.and_then(|named| named.id));
-        ensure!(
-            id != Some(Id::NONE),
-            "The id in {CORE_FILE} is not one. It has 64 characters of 0-9 a-f"
-        );
-        Ok(id)
+/// The id of the core that is meant, by who asks or else by the repository.
+fn meant(asked: Option<Id>, named: Option<&Named>) -> Result<Option<Id>> {
+    let id = asked.or(named.and_then(|named| named.id));
+    ensure!(
+        id != Some(Id::NONE),
+        "The id in {CORE_FILE} is not one. It has 64 characters of 0-9 a-f"
+    );
+    Ok(id)
+}
+
+/// What is said when entries of a core wait for some that are not there.
+const INCOMPLETE: &str = "The record is not complete. A newer decision can be missing here.";
+
+impl Record {
+    /// A core out of what `crag core export` wrote.
+    fn from_export(
+        input: impl BufRead + Seek,
+        asked: Option<Id>,
+        named: Option<&Named>,
+    ) -> Result<Record> {
+        let conn = Connection::open_in_memory()?;
+        schema::ensure(&conn)?;
+        let id = meant(asked, named)?;
+        let taken = record::import(&conn, input, Meant { id, named })?;
+        let mut remarks = Vec::new();
+        if !taken.is_vouched {
+            remarks.push(format!(
+                "Nothing here says which core is meant, so crag took the one in the file. Its id \
+                 is {}. Check that with whoever made the core, and put it in {CORE_FILE}.",
+                taken.id
+            ));
+        }
+        if taken.waiting > 0 {
+            remarks.push(INCOMPLETE.into());
+        }
+        Ok(Record {
+            store: Store::over(conn),
+            core: taken.n,
+            is_ledger: false,
+            file: None,
+            remarks,
+        })
+    }
+}
+
+impl Merged {
+    /// Reads what the default branch says, by the text of each of its files.
+    fn read(text_of: impl Fn(&str) -> Result<Option<String>>) -> Result<Merged> {
+        let settings = match text_of(SETTINGS)? {
+            Some(text) => Settings::read(&text).map_err(anyhow::Error::msg)?,
+            None => Settings::default(),
+        };
+        let named = match text_of(CORE_FILE)? {
+            Some(text) => Some(cores::read_named(&text).with_context(|| {
+                format!("{CORE_FILE} names no core. Its first line has to be the core's name")
+            })?),
+            None => None,
+        };
+        Ok(Merged { settings, named })
+    }
+
+    /// What the repository is called in its core, when it says so.
+    fn project(&self) -> Option<String> {
+        let project = self.named.as_ref()?.project.clone();
+        project.filter(|name| !name.is_empty())
+    }
+}
+
+impl Asks {
+    /// Says where every decision about a file of the change stands with it.
+    fn answer(
+        &self,
+        repo: &Repo,
+        merged: &Merged,
+        record: &Record,
+        project: Option<&str>,
+    ) -> std::result::Result<Shown, Failed> {
+        let (base, settings) = (&self.base, &merged.settings);
+        let last = match &self.head {
+            Some(head) => head.clone(),
+            None => repo.commit("HEAD")?,
+        };
+        let fork = repo.fork(base, &last)?;
+        let mut change = Change {
+            files: repo.changed(&fork, self.head.as_deref(), &settings.ignore)?,
+            author: self.author.clone(),
+            opened: self.opened,
+            reviews: self.reviews(repo, settings)?,
+        };
+        let conn = record.store.conn();
+        let core = cores::name_of(conn, record.core).map_err(unreadable)?;
+        let named = record::named_files(conn, record.core, project);
+        let named = named.map_err(unreadable)?;
+        let is_empty = named.is_empty();
+        let names = Names::of(repo, base, named, &mut change)?;
+        let began = repo.began(base, &last, &fork)?;
+        let meets = |path: &str| names.meets(path);
+        let found = record::decisions(conn, record.core, project, began, &meets);
+        let mut found = found.map_err(unreadable)?;
+        names.name_now(repo, &mut found);
+        let mut report = judge(&found, &change, settings);
+        if self.warn {
+            report.warn_only();
+        }
+        report.remarks.extend(record.remarks.iter().cloned());
+        let plain = crate::core_cmd::plain(&core);
+        if is_empty {
+            // A name that is written differently would pass everything for ever.
+            let here = project.unwrap_or("this repository");
+            report.remarks.push(format!(
+                "No note in {plain} is about a file of {here}. That is what this repository is \
+                 called there."
+            ));
+        }
+        let read = [SETTINGS, CORE_FILE].into_iter();
+        for path in read.chain(record.file.as_deref()) {
+            if change.files.iter().any(|file| file.path == path) {
+                report.remarks.push(format!(
+                    "This change also edits {path}. What it says there counts once it is merged."
+                ));
+            }
+        }
+        Ok(Shown {
+            report,
+            core_id: cores::id_of(conn, &core).map_err(unreadable)?,
+            core: plain.into(),
+            base: fork,
+            head: self.head.clone(),
+            is_warning: self.warn,
+            is_numbered: record.is_ledger,
+        })
+    }
+
+    fn reviews(&self, repo: &Repo, settings: &Settings) -> Result<Vec<Review>> {
+        let mut found = Vec::new();
+        for Reviewed { by, said, commit } in &self.reviews {
+            let saw = match commit {
+                None => Saw::This,
+                Some(commit) => match repo.find(commit) {
+                    None => Saw::Unknown,
+                    Some(commit) => {
+                        let fork = repo.fork(&self.base, &commit)?;
+                        Saw::Files(repo.changed(&fork, Some(&commit), &settings.ignore)?)
+                    }
+                },
+            };
+            found.push(Review {
+                by: by.clone(),
+                said: *said,
+                saw,
+            });
+        }
+        Ok(found)
     }
 }
 

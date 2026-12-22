@@ -65,6 +65,15 @@ crag runs on a developer's machine, as the user who installed it.
   - only after `crag login`: an hourly heartbeat to your account (crag
     version, connected agents, the ledger's size band) and the same counts.
     `crag logout` stops both and revokes the machine's token.
+- **`crag check --github`** runs in a workflow of the default branch and talks
+  to GitHub and to the server the team's core is shared through. It sends that
+  server nothing but its key. To GitHub it sends the comment and the status: who
+  decided about the files that changed, when, and what, which in a public
+  repository is left out unless `show-words` is on. No code of a pull request is
+  checked out or run, and what a pull request changes in `.crag/` counts once it
+  is merged. The key reads every note of the core: keep it in a GitHub environment
+  that only the default branch can use. Whoever may push to the repository can set
+  a status of the same name by hand.
 - **What the installers check, and what you can check.** `install.sh`,
   `install.ps1` and the npm shim download one release asset and compare it
   with the checksum published in the same release. That catches a corrupted

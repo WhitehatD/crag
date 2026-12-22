@@ -120,12 +120,16 @@ pub struct Wrapped {
     pub key: Vec<u8>,
 }
 
-/// `POST /v2/members`: opens an invite.
+/// `POST /v2/members`: opens an invite, or lets in a member that only reads.
 #[derive(Serialize, Deserialize)]
 pub struct Invite {
     #[serde(with = "as_hex")]
     pub core: [u8; 32],
     pub label: String,
+    /// The token is the member's own from the start, and good for reading the core
+    /// and nothing else.
+    #[serde(default)]
+    pub reads: bool,
     #[serde(with = "as_hex")]
     pub token_hash: [u8; 32],
     /// Every key of the core so far.
@@ -135,7 +139,8 @@ pub struct Invite {
 
 #[derive(Serialize, Deserialize)]
 pub struct Invited {
-    pub expires_at: String,
+    /// `None` for a member that only reads: there is nothing to exchange.
+    pub expires_at: Option<String>,
 }
 
 /// `POST /v2/join`: exchanges the token of an invite for one of the member's own.

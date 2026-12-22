@@ -206,8 +206,26 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A server that could not be asked, and why.
+#[derive(Debug)]
+struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server did not answer: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 fn status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<Refused>().map(|refused| refused.status)
+}
+
+/// Whether the server refused a call because somebody has that name or that token
+/// already.
+pub fn is_taken(e: &anyhow::Error) -> bool {
+    status(e) == Some(409)
 }
 
 /// Whether a call certainly did nothing, and would do nothing when made again.
@@ -270,7 +288,7 @@ fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Res
             let why = printable(why);
             Err(anyhow!(Refused { status, why }))
         }
-        Err(e) => bail!("the server did not answer: {e}"),
+        Err(e) => Err(anyhow!(NoAnswer(e.to_string()))),
     }
 }
 
@@ -923,48 +941,80 @@ pub fn log(conn: &Connection, core: i64) -> Result<Vec<wire::Event>> {
 
 // --- Inviting and joining
 
-/// What an invite carries. None of the core's keys is in it: they are on the
-/// server, wrapped with the member's secret, and only a member's own token gets
-/// them.
+/// What gets a member into a core. None of the core's keys is in it: they are on
+/// the server, wrapped with the member's secret, and only a member's own token
+/// gets them.
 #[derive(Serialize, Deserialize)]
-struct Invite {
+struct Pass {
     url: String,
     core: String,
     #[serde(with = "as_hex")]
     id: [u8; 32],
-    /// Exchanged for the member's own token at the first join.
     token: String,
     label: String,
     #[serde(with = "as_hex")]
     member: [u8; 32],
-    /// Of the key that was let in for whoever joins.
-    #[serde(with = "as_hex")]
-    seed: [u8; 32],
     /// The core's key number when this was made.
     epoch: u32,
 }
 
-const INVITE_PREFIX: &str = "crag-core-invite:";
+/// What an invite carries. Its token is exchanged for the member's own at the
+/// first join.
+#[derive(Serialize, Deserialize)]
+struct Invite {
+    #[serde(flatten)]
+    pass: Pass,
+    /// Of the key that was let in for whoever joins.
+    #[serde(with = "as_hex")]
+    seed: [u8; 32],
+}
 
-impl Invite {
-    fn to_line(&self) -> Result<String> {
-        let text = serde_json::to_vec(self)?;
-        Ok(format!("{INVITE_PREFIX}{}", base64url(&text)))
+const INVITE_PREFIX: &str = "crag-core-invite:";
+const KEY_PREFIX: &str = "crag-check-key:";
+
+fn to_line(prefix: &str, carried: &impl Serialize) -> Result<String> {
+    let text = serde_json::to_vec(carried)?;
+    Ok(format!("{prefix}{}", base64url(&text)))
+}
+
+/// What a line carries. What is wrong with it is not said: it is made of secrets.
+fn from_line<T: DeserializeOwned>(prefix: &str, line: &str, what: &str) -> Result<T> {
+    let text = line.trim().strip_prefix(prefix);
+    let text = text.with_context(|| format!("that is not a {what}"))?;
+    let carried = unbase64url(text).ok();
+    let carried = carried.and_then(|text| serde_json::from_slice(&text).ok());
+    carried.with_context(|| format!("the {what} is damaged: copy the whole line"))
+}
+
+impl Pass {
+    fn new(r: &Remote, label: &str, keys: &Keys) -> Result<Pass> {
+        Ok(Pass {
+            url: r.url.clone(),
+            core: r.name.clone(),
+            id: r.id.0,
+            token: new_token()?,
+            label: label.into(),
+            member: random()?,
+            epoch: keys.keys().last().copied().unwrap_or(0),
+        })
     }
 
+    /// The same, once everything in it is what it has to be.
+    fn checked(self) -> Result<Pass> {
+        Ok(Pass {
+            core: cores::normalise(&self.core)?,
+            label: cores::label(&self.label)?,
+            url: address(&self.url),
+            ..self
+        })
+    }
+}
+
+impl Invite {
     fn read(line: &str) -> Result<Invite> {
-        let text = line
-            .trim()
-            .strip_prefix(INVITE_PREFIX)
-            .context("that is not a crag core invite")?;
-        // What is wrong with it is not said: it is made of secrets.
-        let text = unbase64url(text).ok();
-        let invite = text.and_then(|text| serde_json::from_slice::<Invite>(&text).ok());
-        let mut invite = invite.context("the invite is damaged: copy the whole line")?;
-        invite.core = cores::normalise(&invite.core)?;
-        invite.label = cores::label(&invite.label)?;
-        invite.url = address(&invite.url);
-        Ok(invite)
+        let invite: Invite = from_line(INVITE_PREFIX, line, "crag core invite")?;
+        let pass = invite.pass.checked()?;
+        Ok(Invite { pass, ..invite })
     }
 }
 
@@ -981,68 +1031,19 @@ pub fn invite(conn: &Connection, install: &Install, core: i64, label: &str) -> R
     let r = owned(conn, core)?;
     let label = cores::label(label)?;
     record::may_write(conn, install, core)?;
-    let begun: Option<Option<String>> = conn
-        .query_row(
-            "SELECT invite FROM core_members WHERE core = ?1 AND label = ?2",
-            params![core, label],
-            |r| r.get(0),
-        )
-        .optional()?;
     let keys = keys_of(conn, core)?;
-    let new = match begun.flatten() {
-        Some(line) => Invite::read(&line)?,
-        None => {
-            let new = Invite {
-                url: r.url.clone(),
-                core: r.name.clone(),
-                id: r.id.0,
-                token: new_token()?,
-                label: label.clone(),
-                member: random()?,
-                seed: random()?,
-                epoch: keys.keys().last().copied().unwrap_or(0),
-            };
-            conn.execute(
-                "INSERT INTO core_members (core, label, secret, invite) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (core, label) DO UPDATE SET invite = excluded.invite",
-                params![core, label, hex(&new.member), new.to_line()?],
-            )?;
-            new
-        }
+    let new = match begun(conn, core, &label)?.map(|line| Invite::read(&line)) {
+        Some(Ok(new)) => new,
+        _ => Invite {
+            pass: Pass::new(&r, &label, &keys)?,
+            seed: random()?,
+        },
     };
-    let wrapped = |(epoch, key): (&u32, &[u8; 32])| {
-        Ok(Wrapped {
-            epoch: *epoch,
-            key: wrap_epoch(&new.member, &r.id, &label, *epoch, key)?,
-        })
-    };
-    let body = wire::Invite {
-        core: r.id.0,
-        label: label.clone(),
-        token_hash: token_hash(&new.token),
-        envelopes: keys.iter().map(wrapped).collect::<Result<_>>()?,
-    };
-    let opened = match r.post::<wire::Invited>("/v2/members", &body) {
-        Ok(opened) => opened,
-        Err(e) => {
-            if is_final(&e) {
-                // The label may be somebody's who is in the core, with the
-                // secret that member's next key is wrapped with.
-                conn.execute(
-                    "DELETE FROM core_members WHERE core = ?1 AND label = ?2 AND secret = ?3",
-                    params![core, label, hex(&new.member)],
-                )?;
-                given_out(conn, core, &label)?;
-            }
-            return Err(e);
-        }
-    };
+    let line = to_line(INVITE_PREFIX, &new)?;
+    let opened = open_to(conn, &r, &keys, &new.pass, &line, false)?;
+    let expires_at = opened.expires_at.context("the server opened no invite")?;
     let key = SigningKey::from_seed(&new.seed)?;
     let change = record::begin(conn)?;
-    change.execute(
-        "UPDATE core_members SET secret = ?3 WHERE core = ?1 AND label = ?2",
-        params![core, label, hex(&new.member)],
-    )?;
     record::let_in(
         &change,
         install,
@@ -1054,12 +1055,81 @@ pub fn invite(conn: &Connection, install: &Install, core: i64, label: &str) -> R
     sync(conn, install, core).with_context(|| {
         format!("{label} is invited, and the others do not know yet: run this again for the line")
     })?;
-    let line = new.to_line()?;
     given_out(conn, core, &label)?;
-    Ok(Invited {
-        line,
-        expires_at: opened.expires_at,
-    })
+    Ok(Invited { line, expires_at })
+}
+
+/// Makes a key that reads core `core` and can do nothing else, called `label`, and
+/// gives its line. Nobody is let in to write by it, so nothing is signed. Like an
+/// invite it is kept until it can be given out.
+pub fn read_key(conn: &Connection, core: i64, label: &str) -> Result<String> {
+    let r = owned(conn, core)?;
+    let label = cores::label(label)?;
+    let keys = keys_of(conn, core)?;
+    let pass = match begun(conn, core, &label)?.map(|line| ReadKey::read(&line)) {
+        Some(Ok(ReadKey(pass))) => pass,
+        _ => Pass::new(&r, &label, &keys)?,
+    };
+    let line = to_line(KEY_PREFIX, &pass)?;
+    open_to(conn, &r, &keys, &pass, &line, true)?;
+    given_out(conn, core, &label)?;
+    Ok(line)
+}
+
+/// The line that was made for a label and not given out yet.
+fn begun(conn: &Connection, core: i64, label: &str) -> Result<Option<String>> {
+    let sql = "SELECT invite FROM core_members WHERE core = ?1 AND label = ?2";
+    let begun: Option<Option<String>> = conn
+        .query_row(sql, params![core, label], |r| r.get(0))
+        .optional()?;
+    Ok(begun.flatten())
+}
+
+/// Has the server open a core to whoever has this pass, with every key the core
+/// has had. `line` is stored first, and given out once this is done.
+fn open_to(
+    conn: &Connection,
+    r: &Remote,
+    keys: &Keys,
+    pass: &Pass,
+    line: &str,
+    only_reads: bool,
+) -> Result<wire::Invited> {
+    let (core, label) = (r.core, &pass.label);
+    conn.execute(
+        "INSERT INTO core_members (core, label, secret, invite) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (core, label) DO UPDATE SET invite = excluded.invite",
+        params![core, label, hex(&pass.member), line],
+    )?;
+    let wrapped = |(epoch, key): (&u32, &[u8; 32])| {
+        Ok(Wrapped {
+            epoch: *epoch,
+            key: wrap_epoch(&pass.member, &r.id, label, *epoch, key)?,
+        })
+    };
+    let body = wire::Invite {
+        core: r.id.0,
+        label: label.clone(),
+        reads: only_reads,
+        token_hash: token_hash(&pass.token),
+        envelopes: keys.iter().map(wrapped).collect::<Result<_>>()?,
+    };
+    let opened = r.post::<wire::Invited>("/v2/members", &body);
+    if opened.as_ref().is_err_and(is_final) {
+        // The label may be somebody's who is in the core, with the secret that
+        // member's next key is wrapped with.
+        conn.execute(
+            "DELETE FROM core_members WHERE core = ?1 AND label = ?2 AND secret = ?3",
+            params![core, label, hex(&pass.member)],
+        )?;
+        given_out(conn, core, label)?;
+    }
+    let opened = opened?;
+    conn.execute(
+        "UPDATE core_members SET secret = ?3 WHERE core = ?1 AND label = ?2",
+        params![core, label, hex(&pass.member)],
+    )?;
+    Ok(opened)
 }
 
 fn given_out(conn: &Connection, core: i64, label: &str) -> Result<()> {
@@ -1086,30 +1156,15 @@ pub struct Joined {
 /// to be there. Run again with the same line it goes on where it was cut short.
 pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> {
     let invite = Invite::read(line)?;
-    let r = begin_join(conn, &invite)?;
+    let pass = &invite.pass;
+    let r = begin_join(conn, pass)?;
     let mut synced = Synced::default();
     let mut wanted = record::Wanted::default();
     if !r.is_ready() {
-        let key = exchange(conn, install, &r, &invite)?;
-        let (keys, _) = take_keys(conn, &r, &mut synced)?;
-        let newest = keys.keys().last().copied();
-        if newest < Some(invite.epoch) {
+        let key = exchange(conn, install, &r, pass)?;
+        if let Some(why) = take_core(conn, &r, pass, "invite", &mut synced)? {
             leave(conn, &r)?;
-            bail!(
-                "the server has no key as new as this invite: {} had key {} when it was made. \
-                 Ask its owner",
-                invite.core,
-                invite.epoch
-            );
-        }
-        pull(conn, &r, &keys, &mut synced)?;
-        if !server::has_first(conn, r.core)? {
-            leave(conn, &r)?;
-            bail!(
-                "the server does not have the first entry of core {}: what it has is not the \
-                 core this invite is for",
-                r.id
-            );
+            bail!(why);
         }
         let change = record::begin(conn)?;
         record::take_seat(
@@ -1119,7 +1174,7 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
             SigningKey::from_seed(&invite.seed)?,
         )?;
         cores::confirm(&change, r.core)?;
-        raise_floor(&change, r.core, invite.epoch)?;
+        raise_floor(&change, r.core, pass.epoch)?;
         change.execute("UPDATE cores SET shared = 1 WHERE n = ?1", [r.core])?;
         wanted = record::put_wanted(&change, install, r.core)?;
         change.execute(
@@ -1131,7 +1186,7 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
     let r = shared(conn, r.core)?;
     run(conn, install, &r, &mut synced)?;
     Ok(Joined {
-        unsure: cores::wanted_by_name(conn, &invite.core)?,
+        unsure: cores::wanted_by_name(conn, &pass.core)?,
         name: r.name,
         label: r.label,
         synced,
@@ -1139,9 +1194,37 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
     })
 }
 
+/// Takes in everything the server has of the core a pass is for. Gives why that
+/// cannot be the whole core, when it cannot.
+fn take_core(
+    conn: &Connection,
+    r: &Remote,
+    pass: &Pass,
+    what: &str,
+    done: &mut Synced,
+) -> Result<Option<String>> {
+    let (keys, _) = take_keys(conn, r, done)?;
+    if keys.keys().last() < Some(&pass.epoch) {
+        return Ok(Some(format!(
+            "the server has no key as new as this {what}: {} had key {} when it was made. Ask \
+             its owner",
+            pass.core, pass.epoch
+        )));
+    }
+    pull(conn, r, &keys, done)?;
+    if !server::has_first(conn, r.core)? {
+        return Ok(Some(format!(
+            "the server does not have the first entry of core {}: what it has is not the core \
+             this {what} is for",
+            r.id
+        )));
+    }
+    Ok(None)
+}
+
 /// Stores what is needed to join, with a token of this machine's own, unless a
 /// run with the same line did already.
-fn begin_join(conn: &Connection, invite: &Invite) -> Result<Remote> {
+fn begin_join(conn: &Connection, invite: &Pass) -> Result<Remote> {
     let id = Id(invite.id);
     if let Some(core) = cores::with_id(conn, &id)? {
         if let Some(r) = Remote::of(conn, core)? {
@@ -1190,7 +1273,7 @@ fn begin_join(conn: &Connection, invite: &Invite) -> Result<Remote> {
 
 /// Exchanges the token of an invite for this machine's own, and gives the key
 /// that was registered with it.
-fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Invite) -> Result<[u8; 32]> {
+fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Pass) -> Result<[u8; 32]> {
     let sealer = record::newcomer(conn, install, r.core)?;
     let hash = token_hash(&r.token);
     let body = wire::Join {
@@ -1226,24 +1309,117 @@ fn leave(conn: &Connection, r: &Remote) -> Result<()> {
     change.commit()
 }
 
+// --- Reading a core where nobody writes
+
+/// A key that reads one core and can do nothing else.
+pub struct ReadKey(Pass);
+
+/// A core as its server has it, in a ledger that is only in memory.
+pub struct ReadCore {
+    pub conn: Connection,
+    pub core: i64,
+    pub synced: Synced,
+}
+
+/// How long a server that does not answer is waited for before it is asked again.
+/// One key can be in use by several runs at once, and the server answers them one
+/// after another.
+pub const ASK_AGAIN: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
+
+impl ReadKey {
+    pub fn read(line: &str) -> Result<ReadKey> {
+        let pass: Pass = from_line(KEY_PREFIX, line, "key of a crag check")?;
+        Ok(ReadKey(pass.checked()?))
+    }
+
+    pub fn id(&self) -> Id {
+        Id(self.0.id)
+    }
+
+    pub fn core(&self) -> &str {
+        &self.0.core
+    }
+
+    /// Reads all of the core, and checks every signature in it. Nothing is written
+    /// down and nothing is sent. The reason it gives when it cannot is one a person
+    /// can act on.
+    pub fn open(&self, ask_again: &[Duration]) -> Result<ReadCore> {
+        let mut waits = ask_again.iter();
+        loop {
+            let why = match self.take() {
+                Ok(Ok(read)) => return Ok(read),
+                Ok(Err(why)) => bail!(why),
+                Err(why) => why,
+            };
+            let core = self.core();
+            if status(&why) == Some(401) {
+                bail!(
+                    "The key of this check does not open {core} any more. Its owner can make \
+                     another one with crag check key {core}"
+                );
+            }
+            match waits.next() {
+                Some(wait) if !is_final(&why) => std::thread::sleep(*wait),
+                _ => {
+                    let did_not = match why.downcast_ref() {
+                        Some(NoAnswer(_)) => "did not answer",
+                        None => "did not give it out",
+                    };
+                    let url = &self.0.url;
+                    return Err(why.context(format!("The server of {core}, {url}, {did_not}")));
+                }
+            }
+        }
+    }
+
+    /// [`ReadKey::open`], once. The inner reason is one that asking again does not
+    /// change.
+    fn take(&self) -> Result<std::result::Result<ReadCore, String>> {
+        let pass = &self.0;
+        let conn = Connection::open_in_memory()?;
+        crag_core::store::schema::ensure(&conn)?;
+        let core = cores::arrive(&conn, &self.id(), &pass.core)?;
+        let r = Remote {
+            core,
+            id: self.id(),
+            name: pass.core.clone(),
+            url: pass.url.clone(),
+            token: pass.token.clone(),
+            label: pass.label.clone(),
+            member: pass.member,
+            is_owner: false,
+            pulled: 0,
+            pushed: 0,
+            key: None,
+            synced_at: None,
+        };
+        r.keep(&conn)?;
+        let mut synced = Synced::default();
+        if let Some(why) = take_core(&conn, &r, pass, "key", &mut synced)? {
+            return Ok(Err(why));
+        }
+        synced.waiting = server::waiting(&conn, core)?;
+        Ok(Ok(ReadCore { conn, core, synced }))
+    }
+}
+
 // --- Removing a member, and what one had dropped
 
 /// Removes everyone called `label` from a core. What they signed counts as far as
 /// it is here now, or up to `last` and no further. The core gets a new key that
 /// only those who stay receive, and the server ends the tokens of the others in
-/// the same step. Returns whoever else that ended, because this ledger has no
-/// secret of theirs: it was restored from before they came.
+/// the same step.
 pub fn remove_member(
     conn: &Connection,
     install: &Install,
     core: i64,
     label: &str,
     last: &[Id],
-) -> Result<Vec<String>> {
+) -> Result<Removed> {
     let r = owned(conn, core)?;
     // Everything sealed with the old key goes first.
     sync(conn, install, core)?;
-    end_seat(conn, install, &r, label, last)?;
+    let could_write = end_seat(conn, install, &r, label, last)?;
     let mut done = sync(conn, install, core).with_context(|| {
         format!(
             "{label} is removed here, and the server does not know yet: it keeps {label}'s token \
@@ -1251,18 +1427,32 @@ pub fn remove_member(
         )
     })?;
     done.ended.retain(|ended| ended != label);
-    Ok(done.ended)
+    let others = done.ended;
+    Ok(Removed {
+        could_write,
+        others,
+    })
+}
+
+/// What came of removing a member.
+pub struct Removed {
+    /// `false` for a key that only read the core.
+    pub could_write: bool,
+    /// Whoever else that ended, because this ledger has no secret of theirs: it was
+    /// restored from before they came.
+    pub others: Vec<String>,
 }
 
 /// The part of a removal that is done here, all of it or nothing. It leaves the
-/// core above the server's key, and an owner's next sync does the rest.
+/// core above the server's key, and an owner's next sync does the rest. Says
+/// whether anybody was there who could write.
 fn end_seat(
     conn: &Connection,
     install: &Install,
     r: &Remote,
     label: &str,
     last: &[Id],
-) -> Result<()> {
+) -> Result<bool> {
     let core = r.core;
     let change = record::begin(conn)?;
     let newest = keys_of(&change, core)?.keys().last().copied().unwrap_or(0);
@@ -1280,7 +1470,8 @@ fn end_seat(
     );
     keep_key(&change, core, next, &random()?)?;
     raise_floor(&change, core, next)?;
-    change.commit()
+    change.commit()?;
+    Ok(seats > 0)
 }
 
 /// Sends the words of entries again that the server dropped on a member's word,
@@ -1448,8 +1639,10 @@ mod tests {
             done
         }
 
+        /// Gives whoever else that ended.
         fn remove(&self, label: &str) -> Result<Vec<String>> {
-            remove_member(&self.conn, &self.install, self.core(), label, &[])
+            let done = remove_member(&self.conn, &self.install, self.core(), label, &[]);
+            done.map(|removed| removed.others)
         }
 
         /// The repository's `.crag/core`, as a clone has it.
@@ -2032,6 +2225,132 @@ mod tests {
         );
         assert!(!cores::is_confirmed(&desktop.conn, desktop.core()).unwrap());
         assert_eq!(desktop.answers("s"), [] as [&str; 0]);
+    }
+
+    // --- A key that only reads
+
+    /// What the notes of a core that was read say.
+    fn stories(read: &ReadCore) -> Vec<String> {
+        let sql = "SELECT i.content FROM insights i JOIN note_origin o ON o.note_id = i.id
+                    WHERE o.core = ?1 ORDER BY i.id";
+        let mut stmt = read.conn.prepare(sql).unwrap();
+        let stories = stmt.query_map([read.core], |r| r.get(0)).unwrap();
+        stories.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn a_read_key_reads_the_core_and_leaves_no_trace() {
+        let bed = Bed::new("read-key");
+        let between = Between::new(&bed.url);
+        let laptop = bed.machine("laptop", "backend");
+        laptop.make();
+        laptop.share(&between.url).unwrap();
+        let desktop = bed.member(&laptop, "desktop");
+        laptop.save("deploy.day", "on Tuesdays");
+        laptop.synced();
+        desktop.synced();
+
+        let make = |label: &str| read_key(&laptop.conn, laptop.core(), label);
+        // The same key when its reply was lost.
+        between.lose("/v2/members");
+        assert!(why(make("github")).contains("the server did not answer"));
+        let line = make("github").unwrap();
+        assert!(is_taken(&make("github").unwrap_err()));
+        assert!(is_taken(&make("desktop").unwrap_err()));
+        assert!(why(read_key(&desktop.conn, desktop.core(), "x")).contains("ask its owner"));
+        let text = unbase64url(line.strip_prefix(KEY_PREFIX).unwrap()).unwrap();
+        for (_, key) in keys_of(&laptop.conn, laptop.core()).unwrap() {
+            assert!(!holds(&text, &hex(&key)), "the core's key is not in it");
+        }
+        // An invite is no key and a key is no invite.
+        let invite = laptop.invite("tower").unwrap().line;
+        assert!(ReadKey::read(&invite).is_err());
+        assert!(why(desktop.join(&line)).contains("not a crag core invite"));
+
+        between.asked();
+        let writes = || -> i64 {
+            let sql = "SELECT (SELECT COUNT(*) FROM events) + (SELECT COUNT(*) FROM member_keys)
+                            + (SELECT COUNT(*) FROM entries)";
+            bed.db().query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let before = writes();
+        let key = ReadKey::read(&format!(" {line}\n")).unwrap();
+        assert_eq!((key.core(), key.id()), (NAME, laptop.remote().id));
+        let read = key.open(&[]).unwrap();
+        assert_eq!(stories(&read), ["on Tuesdays"]);
+        assert_eq!((read.synced.waiting, read.synced.unread.len()), (0, 0));
+        assert_eq!(between.asked(), ["/v2/keys", "/v2/pull"]);
+        assert_eq!(writes(), before);
+        let found = record::verify(&read.conn, read.core).unwrap();
+        assert_eq!((found.damaged, found.waiting), (0, 0));
+        // It can sign nothing, so nobody has to be told of a writer.
+        let seats = record::writers(&laptop.conn, laptop.core()).unwrap().seats;
+        assert!(!seats.iter().any(|seat| seat.label == "github"));
+
+        // A reply that is lost is asked for again.
+        between.lose("/v2/pull");
+        assert!(key.open(&[Duration::ZERO]).is_ok());
+        between.lose("/v2/pull");
+        let refused = why(key.open(&[]));
+        let says = format!(
+            "The server of acme/backend, {}, did not answer: ",
+            between.url
+        );
+        assert!(refused.starts_with(&says), "{refused}");
+
+        // The core gets another key, and it goes on.
+        laptop.remove("desktop").unwrap();
+        laptop.save("deploy.day", "on Wednesdays");
+        laptop.synced();
+        assert_eq!(laptop.floor(), 1);
+        assert_eq!(
+            stories(&key.open(&[]).unwrap()),
+            ["on Tuesdays", "on Wednesdays"]
+        );
+
+        // Until somebody takes it back.
+        let removed = remove_member(&laptop.conn, &laptop.install, laptop.core(), "github", &[]);
+        assert!(!removed.unwrap().could_write);
+        assert_eq!(laptop.floor(), 2);
+        between.asked();
+        assert_eq!(
+            why(key.open(&[Duration::from_secs(60)])),
+            "The key of this check does not open acme/backend any more. Its owner can make \
+             another one with crag check key acme/backend"
+        );
+        assert_eq!(between.asked(), ["/v2/keys"], "once is enough");
+        laptop.assert_verifies();
+    }
+
+    #[test]
+    fn a_read_key_takes_nothing_for_the_core_that_is_not_all_of_it() {
+        let bed = Bed::new("read-less");
+        let laptop = bed.owner();
+        bed.member(&laptop, "tower");
+        laptop.remove("tower").unwrap();
+        let line = read_key(&laptop.conn, laptop.core(), "github").unwrap();
+        let key = ReadKey::read(&line).unwrap();
+        let db = bed.db();
+        let sql = "UPDATE key_envelopes SET epoch = epoch + 7 WHERE epoch = 1";
+        db.execute(sql, []).unwrap();
+        assert!(key.open(&[]).is_err(), "a key under another number");
+        db.execute("DELETE FROM key_envelopes WHERE epoch > 0", [])
+            .unwrap();
+        assert!(why(key.open(&[])).contains("no key as new as this key"));
+
+        let second = read_key(&laptop.conn, laptop.core(), "second").unwrap();
+        let key = ReadKey::read(&second).unwrap();
+        assert!(key.open(&[]).is_ok());
+        db.execute("DELETE FROM entries WHERE seq = 1", []).unwrap();
+        let refused = why(key.open(&[]));
+        assert!(
+            refused.contains("does not have the first entry of core"),
+            "{refused}"
+        );
+        for damaged in ["", "crag-check-key:", &second[..second.len() - 9], "hello"] {
+            let refused = why(ReadKey::read(damaged));
+            assert!(!refused.contains(&second[20..40]), "{refused}");
+        }
     }
 
     // --- The key number

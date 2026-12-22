@@ -30,9 +30,23 @@ pub struct Shown {
 /// The first line of the comment, which finds it again. Nobody sees it.
 pub const MARK: &str = "<!-- crag check -->";
 
-/// How many decisions a comment writes out, and whether with the whole of each
-/// note, from the fullest that is tried to the shortest.
-const ROOM: [(usize, bool); 4] = [(20, true), (20, false), (5, false), (0, false)];
+/// How much of the words of a note a comment has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Words {
+    Whole,
+    Headline,
+    /// None, where everybody on the internet reads it.
+    Left,
+}
+
+/// How many decisions a comment writes out, and with how much of each note, from
+/// the fullest that is tried to the shortest.
+const ROOM: [(usize, Words); 4] = [
+    (20, Words::Whole),
+    (20, Words::Headline),
+    (5, Words::Headline),
+    (0, Words::Headline),
+];
 
 /// GitHub takes 65,536 characters.
 const COMMENT_MAX: usize = 60_000;
@@ -97,11 +111,12 @@ fn about(file: &Touched, show: &dyn Fn(&str) -> String) -> String {
     }
 }
 
-/// What is said about a note itself.
-fn about_note(judged: &Judged) -> Vec<String> {
+/// What is said about a note itself. Without `with_words` nothing that only stands
+/// in it.
+fn about_note(judged: &Judged, with_words: bool) -> Vec<String> {
     let mut said = Vec::new();
     let decision = &judged.decision;
-    if let [(kind, writer), ..] = &decision.written_by[..] {
+    if let ([(kind, writer), ..], true) = (&decision.written_by[..], with_words) {
         let person = decision
             .written_by
             .iter()
@@ -224,7 +239,7 @@ pub fn text(shown: &Shown) -> String {
             let more = judged.files.len() - FILES;
             lines.push(format!("And about {}", many(more, "more file")));
         }
-        let said = about_note(judged).into_iter();
+        let said = about_note(judged, true).into_iter();
         for sentence in said.chain(about_answer(judged, false)) {
             // One sentence alone on its line is as good as a label.
             let alone = sentence.strip_suffix('.').filter(|s| !s.contains(". "));
@@ -252,20 +267,22 @@ pub fn failed_text(says: &str, why: &anyhow::Error) -> String {
     format!("{says}.\n{}\n", reasons(why))
 }
 
-fn reasons(why: &anyhow::Error) -> String {
-    let sentence = |reason: String| {
-        let reason = reason.trim().trim_end_matches('.');
-        let is_name = ["crag ", "git "].iter().any(|n| reason.starts_with(n));
-        let mut letters = reason.chars();
-        match letters.next() {
-            Some(first) if !is_name => format!("{}{}.", first.to_uppercase(), letters.as_str()),
-            _ => format!("{reason}."),
-        }
-    };
-    let all = why
-        .chain()
-        .map(|reason| sentence(visible(&reason.to_string())));
-    all.collect::<Vec<_>>().join(" ")
+/// Each reason as a sentence, the one a person can act on first.
+pub fn reasons(why: &anyhow::Error) -> String {
+    let all: Vec<String> = why.chain().map(|reason| sentence(reason)).collect();
+    all.join(" ")
+}
+
+/// A reason as a sentence.
+pub fn sentence(reason: &dyn std::fmt::Display) -> String {
+    let reason = visible(&reason.to_string());
+    let reason = reason.trim().trim_end_matches('.');
+    let is_name = ["crag ", "git "].iter().any(|n| reason.starts_with(n));
+    let mut letters = reason.chars();
+    match letters.next() {
+        Some(first) if !is_name => format!("{}{}.", first.to_uppercase(), letters.as_str()),
+        _ => format!("{reason}."),
+    }
 }
 
 // --- For a program
@@ -380,10 +397,14 @@ fn json_date(decision: &Decision) -> Value {
 
 // --- For a pull request
 
-pub fn markdown(shown: &Shown) -> String {
+/// The comment. Without `with_words` it names who decided, when and about which
+/// file, and not what: anybody can open a pull request that changes every file, and
+/// would be handed every decision of the team.
+pub fn markdown(shown: &Shown, with_words: bool) -> String {
     let mut out = String::new();
-    for (most, is_whole) in ROOM {
-        out = comment(&shown.report, most, is_whole);
+    for (most, words) in ROOM {
+        let words = if with_words { words } else { Words::Left };
+        out = comment(&shown.report, most, words);
         if out.len() <= COMMENT_MAX {
             break;
         }
@@ -391,7 +412,7 @@ pub fn markdown(shown: &Shown) -> String {
     out
 }
 
-fn comment(report: &Report, most: usize, is_whole: bool) -> String {
+fn comment(report: &Report, most: usize, words: Words) -> String {
     let decisions = &report.decisions;
     if decisions.is_empty() {
         return format!("{MARK}\n{}.\n", report.says());
@@ -419,14 +440,14 @@ fn comment(report: &Report, most: usize, is_whole: bool) -> String {
     )];
     let is_only = decisions.len() == 1;
     for judged in decisions.iter().take(most) {
-        parts.push(quoted(judged, is_whole));
+        parts.push(quoted(judged, words));
         let mut said = Vec::new();
         for file in judged.files.iter().take(FILES) {
             if files.len() > 1 || file.named.is_some() || file.how == How::Deleted {
                 said.push(format!("About {}.", about(file, &code)));
             }
         }
-        let others = about_note(judged).into_iter();
+        let others = about_note(judged, words != Words::Left).into_iter();
         let others = others.chain(about_answer(judged, is_only));
         said.extend(others.map(|sentence| plain(&sentence)));
         if !said.is_empty() {
@@ -436,28 +457,36 @@ fn comment(report: &Report, most: usize, is_whole: bool) -> String {
     if decisions.len() > most {
         parts.push(left_out(&decisions[most..]));
     }
+    if words == Words::Left {
+        let decided = verb(decisions.len(), "the decision says", "the decisions say");
+        parts.push(format!(
+            "This repository is public, so what {decided} is not shown here. People on the team \
+             can read it with `crag check`."
+        ));
+    }
     parts.extend(last(report).map(|sentence| plain(&sentence)));
     parts.extend(report.remarks.iter().map(|remark| plain(remark)));
     format!("{MARK}\n{}\n", parts.join("\n\n"))
 }
 
 /// A decision in a frame, and the one that took its place in another.
-fn quoted(judged: &Judged, is_whole: bool) -> String {
+fn quoted(judged: &Judged, shown: Words) -> String {
     let frame = |decision: &Decision, by: Option<&Who>, is_gone: bool| {
         let by = by.map(|by| format!("**{}**, ", plain(&by.name)));
         let by = by.unwrap_or_default();
         let (day, signed) = (day_of(decision), signed(decision));
         let words = words_of(decision);
-        let mut lines = if is_gone {
-            vec![
-                format!("{by}{day}. Replaced"),
-                String::new(),
-                format!("<del>{}</del>", plain(&words)),
-            ]
-        } else {
-            vec![format!("{by}{day}. {signed}"), String::new(), plain(&words)]
-        };
-        if is_whole && !is_gone && one_line(&visible(&decision.story)) != words {
+        let state = if is_gone { "Replaced" } else { signed };
+        let mut lines = vec![format!("{by}{day}. {state}")];
+        if shown != Words::Left {
+            lines.push(String::new());
+            lines.push(match is_gone {
+                true => format!("<del>{}</del>", plain(&words)),
+                false => plain(&words),
+            });
+        }
+        let has_more = !is_gone && one_line(&visible(&decision.story)) != words;
+        if shown == Words::Whole && has_more {
             lines.push(String::new());
             lines.push("<details><summary>Read the whole note</summary>".into());
             lines.push(String::new());
@@ -578,7 +607,7 @@ const APART: &str = "&#8203;";
 
 /// One line of `text` for a comment, where it shows as it is and does nothing: no
 /// markup, no picture, no link, and nobody is called.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let text = one_line(&visible(text));
     let mut out = String::with_capacity(text.len() + 16);
     // What makes a list or a line only does so where a line starts.

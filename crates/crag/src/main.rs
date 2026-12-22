@@ -169,6 +169,10 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
         }
+        Some("check") if args.get(1).is_some_and(|word| word == "key") => {
+            let db = default_db();
+            std::process::exit(check::make_key(&args[2..], &db, &install(&db)))
+        }
         Some("check") => std::process::exit(check::command(&args[1..])),
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;

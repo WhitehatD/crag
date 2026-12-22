@@ -1,0 +1,55 @@
+name: crag check
+description: A pull request waits for whoever decided about the files it changes.
+
+# Runs in a workflow of the default branch: README.md here has it in full.
+# Everything the check does is in crag itself. This only fetches the crag of the
+# same version, makes sure that crag's own release workflow built it, and starts it.
+
+inputs:
+  key:
+    description: The line `crag check key` printed, from a secret. It reads your team's decisions and can do nothing else.
+    required: false
+  record:
+    description: A file on the default branch that `crag core export` wrote, for a team without a server. Instead of a key.
+    required: false
+  warn:
+    description: true to show the decisions and hold nothing back.
+    default: 'false'
+  show-words:
+    description: true to write what was decided in a public repository too, where everybody can read it.
+    default: 'false'
+  token:
+    description: What the comment and the status are written with. The token of a GitHub App writes them in its name.
+    default: ${{ github.token }}
+
+outputs:
+  state:
+    description: passed, waiting, or unreadable when it could not look.
+    value: ${{ steps.check.outputs.state }}
+  decisions:
+    description: How many decisions are about the files that changed.
+    value: ${{ steps.check.outputs.decisions }}
+  waiting-for:
+    description: The GitHub names of whoever is waited for, with commas between them.
+    value: ${{ steps.check.outputs.waiting-for }}
+
+runs:
+  using: composite
+  steps:
+    # The key is not here yet: nothing that is downloaded can read it before it is
+    # known where it comes from.
+    - id: get
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/get.sh"
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - id: check
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
+      env:
+        CRAG: ${{ steps.get.outputs.crag }}
+        CRAG_CHECK_KEY: ${{ inputs.key }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        RECORD: ${{ inputs.record }}
+        WARN: ${{ inputs.warn }}
+        SHOW_WORDS: ${{ inputs.show-words }}

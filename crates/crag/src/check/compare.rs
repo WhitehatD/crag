@@ -19,6 +19,8 @@ pub struct Repo {
     /// The top of its files, or its git folder when it has none.
     pub folder: PathBuf,
     has_files: bool,
+    /// What git is told in its environment ([`git::run_with`]).
+    env: Vec<(String, Option<String>)>,
 }
 
 /// What a file is called now, and which commit renamed it first.
@@ -33,6 +35,10 @@ pub struct Moved {
 /// The most names or commits that are given to git at once: a command line is
 /// short on Windows.
 const BATCH_BYTES: usize = 16_000;
+
+/// The most new or deleted files in one commit that git compares with each other to
+/// find renames, unless it is told otherwise.
+const RENAMES: usize = 1000;
 
 /// How long before a commit the work on it can have begun, in seconds. A note about
 /// that is often saved before there is anything to commit.
@@ -58,6 +64,7 @@ impl Repo {
             return Ok(Repo {
                 folder: PathBuf::from(line_of(&top.stdout)),
                 has_files: true,
+                env: Vec::new(),
             });
         }
         let bare = ask(&["--is-bare-repository", "--absolute-git-dir"])?;
@@ -66,6 +73,7 @@ impl Repo {
             ["true", folder] => Ok(Repo {
                 folder: PathBuf::from(folder),
                 has_files: false,
+                env: Vec::new(),
             }),
             _ => bail!(
                 "{} is in no git repository that git can read. {}",
@@ -75,8 +83,98 @@ impl Repo {
         }
     }
 
+    /// A new one in an empty folder. It has nothing until [`Repo::fetch`] takes
+    /// something from its `origin`, which is named in `env`.
+    pub fn empty(folder: &Path, env: Vec<(String, Option<String>)>) -> Result<Repo> {
+        let repo = Repo {
+            folder: folder.to_path_buf(),
+            has_files: false,
+            env,
+        };
+        // Without a template it has no hooks.
+        repo.git(&["init", "-q", "--bare", "--template="])?;
+        Ok(repo)
+    }
+
+    /// Takes commits from `origin`, each named by its id or by where it goes. They
+    /// come with the names of their files. What is in a file is fetched when git
+    /// needs it to tell a rename, or when it is read here, and no file is ever
+    /// checked out.
+    pub fn fetch(&self, what: &[String]) -> Result<()> {
+        self.take(&[], what)
+    }
+
+    fn take(&self, settings: &[&str], what: &[String]) -> Result<()> {
+        let mut args = settings.to_vec();
+        args.extend(["fetch", "-q", "--no-tags", "--no-write-fetch-head"]);
+        args.extend(["--no-recurse-submodules", "--filter=blob:none", "origin"]);
+        args.extend(what.iter().map(String::as_str));
+        self.git(&args)?;
+        Ok(())
+    }
+
+    /// Fetches what git reads to tell the renames in these commits, in one go. By
+    /// itself it would ask for it commit by commit, and a team that has notes about
+    /// files of years ago would wait for minutes.
+    fn fetch_renamed(&self, commits: &[String]) -> Result<()> {
+        if self.env.is_empty() {
+            return Ok(());
+        }
+        let mut wanted: HashSet<String> = HashSet::new();
+        for commits in batches(commits) {
+            let mut args = vec![
+                "show",
+                "--no-show-signature",
+                "--no-ext-diff",
+                "-z",
+                "--raw",
+            ];
+            args.extend([
+                "--no-renames",
+                "--no-abbrev",
+                "--diff-filter=AD",
+                "--format=%x01",
+            ]);
+            args.extend(commits.iter().map(String::as_str));
+            args.push("--");
+            let out = self.git(&args)?;
+            let (mut added, mut deleted) = (HashSet::new(), HashSet::new());
+            let mut end = |added: &mut HashSet<String>, deleted: &mut HashSet<String>| {
+                // One that moved as it was is told by its id. Where there are more than
+                // these, git does not look into them either.
+                let is_looked_into = added.len().max(deleted.len()) <= RENAMES;
+                if is_looked_into && !added.is_empty() && !deleted.is_empty() {
+                    wanted.extend(added.symmetric_difference(deleted).cloned());
+                }
+                added.clear();
+                deleted.clear();
+            };
+            for word in split(&out) {
+                if word.starts_with('\u{1}') {
+                    end(&mut added, &mut deleted);
+                }
+                // As in `:100644 000000 <id before> <id after> D`. The rest are paths.
+                let raw = word.trim_start_matches(['\u{1}', '\n']).strip_prefix(':');
+                let words: Vec<&str> = raw.unwrap_or_default().split(' ').collect();
+                match words[..] {
+                    [_, _, _, id, "A"] => added.insert(id.into()),
+                    [_, _, id, _, "D"] => deleted.insert(id.into()),
+                    _ => continue,
+                };
+            }
+            end(&mut added, &mut deleted);
+        }
+        let wanted: Vec<String> = wanted.into_iter().collect();
+        for some in batches(&wanted) {
+            // Nothing that is here helps to say what is wanted.
+            self.take(&["-c", "fetch.negotiationAlgorithm=noop"], some)?;
+        }
+        Ok(())
+    }
+
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = git::run(args, &self.folder).context("crag could not start git")?;
+        let out = git::run_with(args, &self.folder, &self.env);
+        let out = out.context("crag could not start git")?;
         ensure!(out.status.success(), "{}", refusal(&out));
         Ok(out.stdout)
     }
@@ -157,10 +255,25 @@ impl Repo {
         changes(&self.git(&[&["diff-tree", "-r"], &how[..], &[from, to], &paths].concat())?)
     }
 
-    /// The text of a file in a commit. `None` when it is not there.
-    pub fn text(&self, commit: &str, path: &str) -> Option<String> {
-        let text = self.git(&["cat-file", "blob", &format!("{commit}:{path}")]);
-        Some(String::from_utf8_lossy(&text.ok()?).into_owned())
+    /// What is in a file in a commit. `None` when the commit has no such file. One
+    /// that is there and cannot be read is an error: it can say which core is meant,
+    /// and without that no decision would seem to apply.
+    pub fn file(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let file = format!("{commit}:{path}");
+        // This asks the names in the commit, and not what is in the file.
+        let id = ["rev-parse", "-q", "--verify", "--end-of-options", &file];
+        let Ok(id) = self.line(&id) else {
+            return Ok(None);
+        };
+        let read = self.git(&["cat-file", "blob", &id]);
+        read.map(Some)
+            .with_context(|| format!("crag cannot read {path}"))
+    }
+
+    /// [`Repo::file`] as text.
+    pub fn text(&self, commit: &str, path: &str) -> Result<Option<String>> {
+        let file = self.file(commit, path)?;
+        Ok(file.map(|file| String::from_utf8_lossy(&file).into_owned()))
     }
 
     /// When work on a change began, in microseconds since the epoch.
@@ -282,6 +395,7 @@ impl Repo {
     ) -> Result<HashMap<(String, String), Moved>> {
         let commits: HashSet<String> = commits.cloned().collect();
         let commits: Vec<String> = commits.into_iter().collect();
+        self.fetch_renamed(&commits)?;
         let mut found = HashMap::new();
         for commits in batches(&commits) {
             let mut args = vec!["show", "--no-show-signature", "--no-ext-diff", "-z", "-M"];

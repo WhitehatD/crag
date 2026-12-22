@@ -56,9 +56,10 @@ Sharing a core between machines and people, through a `crag serve` server:
     crag core join <invite>        Add a shared core here and take in what it holds
     crag core sync [<owner/name>]  Take in and send now (the daemon also does)
     crag core remove-member <owner/name> <label> [--last <entry>]...
-                                   End a member's seat, and give the core a new
-                                   key. With --last, nothing it signed after that
-                                   entry counts (owner)
+                                   End a member's seat, or a key that `crag check
+                                   key` made, and give the core a new key. With
+                                   --last, nothing it signed after that entry
+                                   counts (owner)
     crag core restore <owner/name> Send again the words of notes the server dropped
                                    although nobody deleted them (owner)
     crag core log <owner/name>     Who made the core, invited, joined, removed,
@@ -104,6 +105,21 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some(other) => bail!("unknown core command {other:?}\n\n{USAGE}"),
     };
     done.map(|text| shown(&text, 0))
+}
+
+/// `crag check key`: a key called `label` that reads core `name`. The line alone
+/// goes to stdout, so that it can be handed on without anybody seeing it.
+pub fn read_key(name: &str, label: &str, db: &Path, install: &Install) -> Result<()> {
+    let here = Here {
+        folder: std::env::current_dir().context("reading the current folder")?,
+        home: crate::home_dir(),
+        db,
+        install,
+    };
+    let (line, what_to_do) = here.read_key(name, label)?;
+    eprint!("{what_to_do}");
+    print!("{line}");
+    Ok(())
 }
 
 fn shown(text: &str, code: i32) -> i32 {
@@ -675,20 +691,50 @@ impl Here<'_> {
         let last = given.last.iter();
         let last = last.map(|word| record::entry_named(&conn, core, word));
         let last = last.collect::<Result<Vec<_>>>()?;
-        let others = sync::remove_member(&conn, self.install, core, label, &last)?;
-        let mut out = format!(
-            "{label} is out of {name}. What {label} signs from now on does not count, and the \
-             core has a new key that only the members who stay receive. What {label} has already \
-             stays there.\n"
-        );
-        if !others.is_empty() {
+        let removed = sync::remove_member(&conn, self.install, core, label, &last)?;
+        let mut out = if removed.could_write {
+            format!(
+                "{label} is out of {name}. What {label} signs from now on does not count, and \
+                 the core has a new key that only the members who stay receive. What {label} has \
+                 already stays there.\n"
+            )
+        } else {
+            format!(
+                "{label} is out of {name}. It could only read, and now it reads nothing more: \
+                 the core has a new key that only the members who stay receive.\n"
+            )
+        };
+        if !removed.others.is_empty() {
             writeln!(
                 out,
                 "This ledger had no secret to give the new key to {}: invite them again.",
-                others.join(", ")
+                removed.others.join(", ")
             )?;
         }
         Ok(out)
+    }
+
+    /// The line of a key that reads a core, and what to do with it.
+    fn read_key(&self, name: &str, label: &str) -> Result<(String, String)> {
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let line = sync::read_key(&conn, core, label).map_err(|why| {
+            if !sync::is_taken(&why) {
+                return why;
+            }
+            anyhow!(
+                "{name} has a key or a member called {label} already, and a key is shown only \
+                 once. Give this one another name with --label, or take that one back first with \
+                 crag core remove-member {name} {label}"
+            )
+        })?;
+        let what_to_do = format!(
+            "This key reads {name} and can do nothing else. Save the line below as the secret \
+             CRAG_CHECK_KEY of your repository on GitHub, and nowhere else. Whoever has it can \
+             read every note in {name}.\n\
+             To take it back: crag core remove-member {name} {label}\n\n"
+        );
+        Ok((line + "\n", what_to_do))
     }
 
     fn restore(&self, args: &[String]) -> Result<String> {
@@ -2014,6 +2060,34 @@ mod tests {
         let tower = Bed::new("third", "tower");
         tower.here().join(&args(&line("tower"))).unwrap();
 
+        // A key for a check, which nobody can write with.
+        let key = |label: &str| ana.here().read_key("acme/backend", label);
+        let (line, what_to_do) = key("github").unwrap();
+        assert!(line.starts_with("crag-check-key:") && line.lines().count() == 1);
+        assert_eq!(
+            what_to_do,
+            "This key reads acme/backend and can do nothing else. Save the line below as the \
+             secret CRAG_CHECK_KEY of your repository on GitHub, and nowhere else. Whoever has it \
+             can read every note in acme/backend.\n\
+             To take it back: crag core remove-member acme/backend github\n\n"
+        );
+        assert!(why(tower.here().join(&args(&line))).contains("that is not a crag core invite"));
+        let taken = "acme/backend has a key or a member called github already, and a key is shown \
+                     only once. Give this one another name with --label, or take that one back \
+                     first with crag core remove-member acme/backend github";
+        assert_eq!(why(key("github")), taken);
+        assert!(why(key("tower")).contains("called tower already"));
+        assert!(key("shop").is_ok());
+        assert_eq!(
+            ana.here()
+                .remove_member(&args("acme/backend github"))
+                .unwrap(),
+            "github is out of acme/backend. It could only read, and now it reads nothing more: \
+             the core has a new key that only the members who stay receive.\n"
+        );
+        ben.here().sync(&[]).unwrap();
+        tower.here().sync(&[]).unwrap();
+
         // A removal, up to an entry that is named.
         let last = ben.here().note(&args("#1")).unwrap();
         let last = last
@@ -2054,7 +2128,9 @@ mod tests {
         let says: Vec<&str> = log.lines().map(|line| line[18..].trim_start()).collect();
         assert_eq!(says[0], "laptop               created");
         assert_eq!(says[2], "laptop               invited desktop");
-        assert_eq!(says.last(), Some(&"laptop               key changed 1"));
+        assert!(says.contains(&"laptop               read key made github"));
+        assert!(says.contains(&"laptop               removed github"));
+        assert_eq!(says.last(), Some(&"laptop               key changed 2"));
         assert!(why(tower.here().log(&args("acme/backend"))).contains("ask its owner"));
         assert_eq!(
             ana.here().delete(&args("acme/backend")).unwrap(),

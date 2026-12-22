@@ -12,11 +12,26 @@ use std::process::{Child, Command, Output, Stdio};
 /// Run `git <args>` in `cwd` and wait for it. `Err` when git could not be
 /// started at all — `ErrorKind::NotFound` when it is not installed here.
 pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<Output> {
-    Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
+    run_with(args, cwd, &[])
+}
+
+/// [`run`] with these variables in git's environment, or without one that has no
+/// value. What git must know and nobody else should see goes here: an argument is
+/// for everybody on the machine to read.
+pub fn run_with(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(String, Option<String>)],
+) -> std::io::Result<Output> {
+    let mut git = Command::new("git");
+    git.args(args).current_dir(cwd).stdin(Stdio::null());
+    for (name, value) in env {
+        match value {
+            Some(value) => git.env(name, value),
+            None => git.env_remove(name),
+        };
+    }
+    git.output()
 }
 
 /// `git <args>`'s stdout when it ran and succeeded; `None` for every reason
