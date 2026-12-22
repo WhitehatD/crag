@@ -336,8 +336,9 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
     match (tool, ok) {
         (_, false) => text::refused(body),
+        ("recall", true) if body["moment"].is_object() => text::moment(&body["moment"]),
         ("recall", true) if given("source_id") => text::whole_note(body),
-        ("recall", true) if given("session") => text::session(body),
+        ("recall", true) if given("session") && body["within"].is_null() => text::session(body),
         ("recall", true) => text::recall_hits(body),
         ("save", true) => text::saved(body),
         _ => body.to_string(),

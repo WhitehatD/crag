@@ -13,6 +13,7 @@
 //! "I looked and it is gone" are different facts and collapsing them is how a
 //! memory system starts lying.
 
+pub mod checkout;
 pub mod git;
 pub mod gitdir;
 pub mod redact;

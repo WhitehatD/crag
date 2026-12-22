@@ -520,19 +520,22 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
         who.get(at)
             .map(|(session, turns)| Passage::of(number, *session, turns))
     };
-    let but = ask.but.map(rows::number);
+    let may_take = ask.may_take();
     let mut rows = Rows::new(conn);
     let mut out: Vec<Talk> = Vec::new();
     for (number, score) in ranked {
         if out.len() == most {
             break;
         }
-        let Some(p) = passage(i64::from(number)).filter(|p| Some(p.session) != but) else {
+        let Some(p) = passage(i64::from(number)).filter(|p| may_take(p.session)) else {
             continue;
         };
         let Some(Said { row, until }) = p.said(&mut rows, true)? else {
             continue;
         };
+        if !ask.takes(row.session_id.as_deref()) {
+            continue;
+        }
         // The very same said again is given once, with when else.
         if let Some(before) = out.iter_mut().find(|f| f.0.row.text == row.text) {
             again(&mut before.0, row.seen_at);

@@ -61,6 +61,10 @@ const QUOTE_CHARS: usize = 200;
 /// The most characters of the note a tool call is given: a whole headline.
 const TOOL_NOTE_CHARS: usize = 200;
 
+/// The most characters of the last session's answer where the prompt was not found
+/// to go on with it.
+const BRIEF_CHARS: usize = 240;
+
 /// The most characters of a handoff a session's first prompt opens with.
 const HANDOFF_CHARS: usize = 200;
 
@@ -276,23 +280,53 @@ pub(crate) struct Handoff {
     pub(crate) opens: String,
 }
 
+/// Where the last session here left its work: who it was and until when, then a
+/// line for each thing that says where the work stands ([`crag_core::text::left_off`]).
+///
 /// ```text
-/// Last session here: claude-code, last seen 2026-11-25 21:58; recall(session="9f1c…") has its record.
+/// Last session here: claude-code, until 2026-11-25 21:58; recall(session="9f1c2a77") has more.
+///   asked last: "now the booking links"
+///   answered last: "The meetings page is live. ... Building now: booking links."
 /// ```
 ///
-/// A pointer, not the record: the same for whatever the first prompt asks,
-/// and the agent opens the record when its work picks that session up.
-pub(crate) fn left_off_paragraph(left: &crag_core::observe::LeftOff) -> String {
-    let who = left
-        .harness
-        .as_deref()
-        .map(|h| format!("{h}, "))
-        .unwrap_or_default();
-    format!(
-        "Last session here: {who}last seen {}; recall(session=\"{}\") has its record.",
-        crag_core::clock::local_minute(&left.last_seen_at),
-        left.session_id.as_deref().unwrap_or_default()
-    )
+/// It is handed over, not only pointed to: an agent that has to go and look up
+/// where it stands does so in several calls, or not at all.
+///
+/// `goes_on` says whether the prompt was found to go on with it. Where it was not,
+/// it still may, in words nobody can foresee ("that agent has been at it for an
+/// hour now"): then less of the answer is given, and nobody is sent to read more.
+pub(crate) fn left_off_paragraph(
+    left: &crag_core::observe::LeftOff,
+    here: &str,
+    goes_on: bool,
+) -> String {
+    let who = left.harness.as_deref().filter(|h| *h != "unknown");
+    let who = who.map(|h| format!("{h}, ")).unwrap_or_default();
+    let id = short(left.session_id.as_deref().unwrap_or_default());
+    let (more, most) = match goes_on {
+        true => (
+            format!("; recall(session=\"{id}\") has more."),
+            crag_core::text::ANSWER_CHARS,
+        ),
+        false => (String::new(), BRIEF_CHARS),
+    };
+    let until = crag_core::clock::local_minute(&left.last_seen_at);
+    let mut out = format!("Last session here: {who}until {until}{more}");
+    let stood = crag_core::text::left_off(left, Some(here), most);
+    for line in stood {
+        out.push_str(&format!("\n  {line}"));
+    }
+    out
+}
+
+/// As much of a session's id as names it: of a UUID its first part, a fifth of its
+/// tokens. `recall` takes the start of an id where one session has it.
+fn short(id: &str) -> &str {
+    let is_uuid = id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    match id.split_once('-') {
+        Some((first, _)) if is_uuid => first,
+        _ => id,
+    }
 }
 
 /// `Last handoff here, #5422 2026-10-18: ...`, the paragraph a session's first
@@ -783,27 +817,84 @@ mod tests {
     }
 
     #[test]
-    fn where_work_stopped_is_a_pointer_to_the_last_sessions_record() {
-        let mut left = crag_core::observe::LeftOff {
-            session_id: Some("old".into()),
+    fn a_new_session_is_handed_where_the_last_one_left_its_work() {
+        let long = format!(
+            "The meetings page is live. {} Building now: links.",
+            "It works. ".repeat(90)
+        );
+        let git = |branch: &str, uncommitted, ahead| {
+            Some(crag_core::read::checkout::Checkout {
+                branch: Some(branch.into()),
+                uncommitted,
+                ahead: Some(ahead),
+                ..Default::default()
+            })
+        };
+        let open = |at: &str, git, changed: &[&str]| crag_core::observe::Open {
+            at: at.into(),
+            unread: at.ends_with("old"),
+            late: at.ends_with("large"),
+            git,
+            changed: changed.iter().map(|c| c.to_string()).collect(),
+        };
+        let left = crag_core::observe::LeftOff {
+            session_id: Some("9f1c2a77-1b01-4d4e-b72c-054224108b2c".into()),
             harness: Some("codex".into()),
             last_seen_at: "2026-11-25T20:58:00+00:00".into(),
-            said: vec!["add observations".into()],
+            asked: Some("now the booking links".into()),
+            replied: vec!["You've hit your limit".into(), long],
+            running: vec!["Booking links".into(), "Backend tests".into()],
+            open: vec![
+                open("D:/w/crm", git("main", 0, 0), &["a.rs"]),
+                open("D:/w/crm-links", git("links", 17, 2), &["V174.sql"]),
+                open("D:/w/looked-at", git("main", 0, 0), &[]),
+                open("D:/Downloads/offer.docx", None, &[]),
+                open("D:/w/crm-old", None, &["a.java", "b.java"]),
+                open("D:/w/very-old", None, &[]),
+                open("D:/w/large", None, &["d.java"]),
+                open("D:/w/crm/gone", None, &["c.java"]),
+            ],
             ..Default::default()
         };
-        let p = left_off_paragraph(&left);
+        let p = left_off_paragraph(&left, "D:/w/crm", true);
+        let lines: Vec<&str> = p.lines().collect();
         assert!(
-            p.starts_with("Last session here: codex, last seen 2026-11-2"),
+            lines[0].starts_with("Last session here: codex, until 2026-11-2")
+                && lines[0].ends_with("; recall(session=\"9f1c2a77\") has more."),
             "{p}"
         );
+        assert_eq!(lines[1], "  asked last: \"now the booking links\"");
+        assert_eq!(lines[2], "  answered last: \"You've hit your limit\"");
         assert!(
-            p.ends_with("; recall(session=\"old\") has its record."),
+            lines[3].starts_with("  answered before that: \"The meetings page is live.")
+                && lines[3].ends_with("Building now: links.\""),
             "{p}"
         );
-        assert!(!p.contains("add observations"), "{p}");
-        left.harness = None;
-        let p = left_off_paragraph(&left);
-        assert!(p.starts_with("Last session here: last seen "), "{p}");
+        assert_eq!(
+            lines[4..],
+            [
+                "  started, no end seen: Booking links; Backend tests",
+                "  D:/w/crm-links [links]: 17 files not committed (last changed V174.sql), 2 commits not pushed",
+                "  D:/w/large: last changed d.java; git was too slow to say more",
+                "  changed outside git: D:/Downloads/offer.docx",
+                "  also worked in, not readable just now: D:/w/crm-old/a.java and 1 more place",
+            ],
+            "nothing is said of a place where nothing waits"
+        );
+        // Paid once a session.
+        assert!(tokens(&p) <= 350, "{} tokens", tokens(&p));
+        let brief = left_off_paragraph(&left, "D:/w/crm", false);
+        assert!(!brief.contains("recall("), "{brief}");
+        assert!(brief.contains("Building now: links."), "{brief}");
+        assert!(tokens(&brief) <= 230, "{} tokens", tokens(&brief));
+
+        let bare = crag_core::observe::LeftOff {
+            session_id: Some("ses_1".into()),
+            ..Default::default()
+        };
+        let p = left_off_paragraph(&bare, "", true);
+        assert!(p.starts_with("Last session here: until "), "{p}");
+        assert!(p.ends_with("recall(session=\"ses_1\") has more."), "{p}");
     }
 
     #[test]

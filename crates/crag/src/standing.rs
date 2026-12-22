@@ -61,7 +61,8 @@ impl Standing {
     /// comes first changes as the session works.
     pub(crate) fn folder(&self, cwd: Option<&Path>) -> String {
         let holds = cwd.filter(|cwd| !is_ancestor_of(self.root(), cwd));
-        crag_core::observe::folder_key(&holds.unwrap_or(self.root()).to_string_lossy())
+        let folder = crate::left_off::resolved(holds.unwrap_or(self.root()));
+        crag_core::observe::folder_key(&folder.to_string_lossy())
     }
 
     /// Every project in the chain, innermost first, deduplicated.

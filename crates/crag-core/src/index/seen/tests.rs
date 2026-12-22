@@ -569,7 +569,7 @@ fn what_is_packed_is_still_where_a_session_and_a_folder_stood() {
     let left = |asking| observe::left_off(&conn, "/w/crag", Some(asking)).unwrap();
     let of_old = || {
         (
-            observe::session(&conn, "old").unwrap(),
+            observe::session(&conn, "old", None, observe::Depth::WHOLE).unwrap(),
             observe::last_reply(&conn, "old").unwrap(),
             observe::last_prompt_at(&conn, "old").unwrap(),
         )

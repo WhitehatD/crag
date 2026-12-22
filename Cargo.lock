@@ -201,6 +201,7 @@ dependencies = [
  "http-body-util",
  "idna_adapter",
  "libc",
+ "memchr",
  "ring",
  "rusqlite",
  "serde",

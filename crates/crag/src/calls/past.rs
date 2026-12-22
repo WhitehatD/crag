@@ -30,6 +30,8 @@ pub(crate) struct Ask<'a> {
     /// The session that what is found is put in front of unasked: what was said in
     /// it is passed over, since its agent has that already.
     pub(crate) but: Option<&'a str>,
+    /// The one session that is asked about.
+    pub(crate) only: Option<&'a str>,
     /// How many things seen, and how many things said, are wanted.
     pub(crate) seen: usize,
     pub(crate) said: usize,
@@ -57,6 +59,7 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         folder: ask.folder,
         here: ask.here,
         but: ask.but,
+        only: ask.only,
     };
     let or_none = |what: &str, found: Result<Vec<Found>>| {
         found.unwrap_or_else(|e| {
@@ -69,9 +72,46 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
     let mut disk = Disk::default();
     let home = crag_core::paths::slash(crate::home_dir());
     Past {
-        seen: seen.into_iter().map(|f| row(f, &home, &mut disk)).collect(),
+        seen: seen
+            .into_iter()
+            .enumerate()
+            .map(best_first)
+            .map(|f| row(f, &home, &mut disk))
+            .collect(),
         said: said.into_iter().map(passage).collect(),
     }
+}
+
+/// The most characters given of the best of what was seen: a whole passage of what
+/// was said, or as much of a result. With less of it an agent asks again for the
+/// words beside those it was given.
+const BEST_CHARS: usize = 600;
+
+/// The best of what was found is given with more around what answers.
+fn best_first((n, mut f): (usize, Found)) -> Found {
+    if n == 0 {
+        f.part = crag_core::text::wider(&f.row.text, &f.part, BEST_CHARS);
+    }
+    f
+}
+
+/// One thing seen, whole, by its number: what was sent and what came back, as it
+/// was kept.
+pub(crate) fn whole(conn: &Connection, id: i64) -> Result<Option<Value>> {
+    let Some(r) = seen::one(conn, id)? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "id": r.id,
+        "seen_at": r.seen_at,
+        "folder": r.folder,
+        "seen": r.seen,
+        "said_by": r.said_by,
+        "session_id": r.session_id,
+        "tool": r.tool,
+        "subject": r.subject,
+        "text": r.text,
+    })))
 }
 
 /// One thing seen: the record the notes were made from, and everything no note
@@ -139,13 +179,8 @@ fn files_of(r: &Row, home: &str, disk: &mut Disk) -> Vec<String> {
 /// shorter says what the call was about. They may have been cut short, so each is
 /// looked for by its name.
 fn arguments(json: &str) -> Vec<String> {
-    let value = |name: &str| {
-        let (_, after) = json.split_once(&format!("\"{name}\":"))?;
-        let mut values = serde_json::Deserializer::from_str(after).into_iter::<Value>();
-        let value = values.next()?.ok()?;
-        value.as_str().filter(|v| !v.is_empty()).map(str::to_string)
-    };
     let names = harness::path_arguments();
+    let value = |name: &str| named::argument(json, name);
     names.into_iter().filter_map(value).collect()
 }
 

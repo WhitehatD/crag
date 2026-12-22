@@ -599,7 +599,8 @@ A bridge's save is slower since each waits until the encoder has read the note b
 each: a prompt has an own p50 of 21 ms, the other hooks 5 to 7. The p95 of a prompt (80 to 120 ms) says more about
 the laptop than about crag, but the limit of 10 ms is not met there either.
 
-**A session is pointed to the last one only when its first prompt goes on with it**
+**A session is pointed to the last one only when its first prompt goes on with it** (changed since: see
+"Where the last session left its work")
 (`crag-core/src/session/goes_on.rs`). Before, every first prompt was, and agents followed the pointer on
 prompts that had nothing to do with it. It is given when the prompt names a file the last session touched,
 shares a word with it that is not common, or has no subject of its own. The index says which words are
@@ -853,6 +854,67 @@ is until the whole program can be measured.
 
 **Not tried:** real ARM and RISC-V processors, Windows itself, macOS, a phone, and a loss of power. The
 workflows try ARM64, Windows and macOS on GitHub's own machines.
+
+## Where the last session left its work
+
+Built after the steps. The returns were measured on steps 2 to 7 joined, time, size and the public sets on all eight. A new session used to be told that there was a last one and how
+to read its record. The record held what the person had said and which files and commands the session had touched,
+and left out every answer of the agent: what is done, what still runs and what waits was in none of it. Agents had
+to go and search for it, or did not.
+
+A session's first prompt now opens with it:
+
+```text
+Last session here: claude-code, until 2026-11-25 18:41; recall(session="718d5a17") has more.
+  asked last: "now the booking links, and stop when they are done"
+  answered last: "You've hit your limit"
+  answered before that: "The meetings page is live. ... Building now: booking links."
+  started, no end seen: Booking links; Backend tests
+  D:/w/crm-links [feat/links]: 17 files not committed (last changed V174.sql), branch never pushed
+  changed outside git: D:/Downloads/offer.docx
+```
+
+- **The last answer, and the one before it where the last is only a few words** (under 200 characters). A usage limit or
+  an error is known by its length. There is no list of such messages. Both are given, so nothing is hidden.
+- **An answer is given by how it begins and how it ends**, a third and two thirds of 480 characters: first what came of
+  it, last what is still to do. Where links lead is left out.
+- **What was started and not seen to end.** Which call goes on by itself, and how its end is told, is data in each
+  agent's record (`Dialect::background`). Only Claude Code was seen to say so; of the others nothing is said. A hook alone
+  would be wrong: of 548 runs in the owner's record, 336 have no end that a hook heard of, and for 299 of those the
+  transcript has one. So the transcript is read, once, by whoever goes on. Where it cannot be read nothing is said.
+- **What is open is asked of git at that moment**: the checkouts the session worked in, then other working trees of the
+  repository that git changed something of within a day. Three at most, side by side, 0.3 s at most, while the notes
+  are looked for. A place that cannot be read is said to be not readable just now, never to be gone.
+- **Every new session gets it.** The rule of step 5 (does the prompt go on with that session?) decides how much of the
+  answer is given and whether the agent is told how to read more. In a ledger a few weeks old the rule said no to
+  "keep going with it im back".
+- **`recall(session)` says the same**, takes the first characters of an id, and with a query searches that session alone.
+- **Anything seen has a number**, below zero, and `recall(source_id=-80211)` opens it whole. The best of what was seen
+  comes with 600 characters around the answer, the others with 200.
+
+What it does, before (the joined steps) and after. The returns are the 30 of the pilot, the history played into each
+build in turn; "resumed" are returns after a break inside one session, where a real agent still has the conversation.
+
+| | n | Before | After |
+|---|---|---|---|
+| facts a return needed that the first prompt was handed, all returns | 51 | 13 | 38 |
+| of those, new sessions / resumed | 23 / 28 | 7 / 6 | 18 / 20 |
+| returns handed one of them at least | 21 | 9 | 18 |
+| tokens of a first prompt, mean (most) | 30 | 236 (287) | 388 (541) |
+| sessions the pilot's agents tried to open, and could not | 9 | 6 | 1 |
+| tokens of a recall's reply, the pilot's own searches | 131 | 1,300 | 1,422 |
+| `past-tool`: the reply has the turn that answers | 759 | 53.9% | 61.1% (+5.4 to +9.1) |
+
+- The facts were written down by one reader who had already seen what an early build hands over at 14 of the returns.
+  They are kind to the new build, and say that something is there, not that an agent does better with it.
+- `past-tool` and the other public sets went through the scoreboard in one sandbox (Linux, 4 vCPU): 13 measures, none
+  worse, the notes and their order unchanged.
+- **A first prompt takes longer**, once a session: 38 ms against 23 in the middle on Linux (45 against 33 at p95), with a
+  transcript of 20 MB and two checkouts of 1,500 files. On the owner's Windows laptop, busy with other work, some
+  200 ms more in a large repository. Every other prompt is as it was.
+- **The program grows by 0.1 MB**: 8,072,416 bytes on Linux x64. On Windows x64 it has 8,461,312, 72,704 more than the
+  limit; before it there were 35,840 to spare. Something has to go there before this ships.
+- Cursor, Grok Build and Copilot drop what a prompt hook prints. There only `recall(session)` has it.
 
 ## The steps
 

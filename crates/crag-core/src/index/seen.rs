@@ -108,6 +108,27 @@ pub struct Ask<'a> {
     pub here: &'a [String],
     /// A session whose own rows are passed over: it has them already.
     pub but: Option<&'a str>,
+    /// The one session whose rows are wanted.
+    pub only: Option<&'a str>,
+}
+
+impl Ask<'_> {
+    /// Whether what `session` saw may be an answer.
+    fn takes(&self, session: Option<&str>) -> bool {
+        self.but.is_none_or(|but| session != Some(but))
+            && self.only.is_none_or(|only| session == Some(only))
+    }
+
+    /// The same, by the number a session goes by: two may share one.
+    fn may_take(&self) -> impl Fn(u32) -> bool {
+        let (but, only) = (self.but.map(rows::number), self.only.map(rows::number));
+        move |session| but != Some(session) && only.is_none_or(|only| only == session)
+    }
+}
+
+/// One row whole, by its number. `None` when there is none.
+pub fn one(conn: &Connection, id: i64) -> Result<Option<Row>> {
+    at_one_moment(conn, |conn| rows::Rows::new(conn).get(id))
 }
 
 /// A row a search found; of what was said, a passage: the row of its first turn,

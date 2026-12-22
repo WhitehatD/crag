@@ -3,8 +3,9 @@
 
 use super::{past, refuse, Caller, Ledger};
 use anyhow::Result;
+use crag_core::observe::Depth;
 use crag_core::store::open;
-use crag_core::{clock, files, later, source, Deadline, Hit, Origin, Scope};
+use crag_core::{clock, files, later, source, text, Deadline, Hit, Origin, Scope};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,11 +43,14 @@ pub(crate) struct Recall {
     /// for a caller asking for notes only.
     #[serde(default)]
     pub(crate) said: Option<usize>,
-    /// One note whole, instead of searching.
+    /// One note whole, instead of searching; or, below zero, one thing seen: what
+    /// a recall numbers it by.
     #[serde(default)]
     pub(crate) source_id: Option<i64>,
     /// One session's record whole, instead of searching: what was said in it,
-    /// by whom its harness recorded, and what it last did.
+    /// by whom its harness recorded, what it last did, and where it left its work.
+    /// With a query, what was seen in that session about it. The start of an id is
+    /// enough where one session has it.
     #[serde(default)]
     pub(crate) session: Option<String>,
     /// One project to search in. Absent, the project of the repository the
@@ -90,8 +94,10 @@ pub(crate) struct Answer {
 pub(crate) fn recall(on: Ledger, by: &Caller, ask: &Recall, until: Deadline) -> Result<Answer> {
     let mut answer = match (ask.query.as_deref(), ask.source_id, ask.session.as_deref()) {
         (Some(query), None, None) => search(on, by, ask, query, until)?,
+        (None, Some(id), None) if id < 0 => moment(on.conn, -id)?,
         (None, Some(id), None) => whole(on.conn, id, until)?,
-        (None, None, Some(session)) => record(on.conn, session)?,
+        (Some(query), None, Some(session)) => within(on.conn, ask, query, session, until)?,
+        (None, None, Some(session)) => record(on.conn, session, until)?,
         (None, None, None) => {
             return refuse(
                 "a search needs a query; or give a source_id for one note whole, or a session \
@@ -143,6 +149,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         here,
         // A hook puts it in front of a session, which has its own words already.
         but: by.session.as_deref().filter(|_| ask.reports_shown),
+        only: None,
         seen: if ask.notes_only { 0 } else { ask.limit() },
         said,
     };
@@ -227,24 +234,92 @@ fn notes(
 }
 
 /// One session's record ([`crag_core::observe::session`]): what was said in it,
-/// by whom, and what it last did.
-fn record(conn: &Connection, session: &str) -> Result<Answer> {
-    let Some(r) = crag_core::observe::session(conn, session)? else {
+/// by whom, what it last did and answered, and where it left its work.
+fn record(conn: &Connection, session: &str, until: Deadline) -> Result<Answer> {
+    let session = whole_id(conn, session)?;
+    let Some(left) = crate::left_off::begin(conn, &session, None, Depth::WHOLE, until)? else {
         return refuse(format!("no session {session:?} in the record"));
     };
+    let left = left.wait();
     let reply = json!({
         "ok": true,
-        "session": r.session_id,
-        "harness": r.harness,
-        "last_seen_at": r.last_seen_at,
-        "said": r.said,
-        "unattributed": r.unattributed,
-        "did": r.did,
+        "session": left.session_id,
+        "harness": left.harness,
+        "last_seen_at": left.last_seen_at,
+        "said": left.said,
+        "unattributed": left.unattributed,
+        "did": left.did,
+        "left_off": text::left_off(&left, None, text::ANSWER_WHOLE),
     });
     Ok(Answer {
         reply,
         ..Default::default()
     })
+}
+
+/// One thing seen, whole.
+fn moment(conn: &Connection, id: i64) -> Result<Answer> {
+    let Some(moment) = past::whole(conn, id)? else {
+        return refuse(format!("nothing seen has the number -{id}"));
+    };
+    Ok(Answer {
+        reply: json!({ "ok": true, "moment": moment }),
+        ..Default::default()
+    })
+}
+
+/// What was seen in one session about `query`; its record, where nothing of it has
+/// a word of that.
+fn within(
+    conn: &Connection,
+    ask: &Recall,
+    query: &str,
+    session: &str,
+    until: Deadline,
+) -> Result<Answer> {
+    let session = whole_id(conn, session)?;
+    let of_it = past::Ask {
+        asked: query,
+        folder: None,
+        here: &[],
+        but: None,
+        only: Some(&session),
+        seen: ask.limit(),
+        said: 0,
+    };
+    let past = past::find(conn, &of_it);
+    if past.seen.is_empty() {
+        return record(conn, &session, until);
+    }
+    Ok(Answer {
+        reply: json!({ "ok": true, "query": query, "within": session, "seen": past.seen }),
+        ..Default::default()
+    })
+}
+
+/// The most sessions named where the start of an id is that of several.
+const LIKE_IT: usize = 5;
+
+/// The id that `given` is, or is the start of: an agent is shown the first part of
+/// one, and often gives back no more of a whole one.
+fn whole_id(conn: &Connection, given: &str) -> Result<String> {
+    // It may be copied with the marks around it.
+    let given = given.trim().trim_matches(['"', '\'', '`', '.', '…']);
+    if given.is_empty() {
+        return refuse("no session was named");
+    }
+    let mut like = crag_core::observe::sessions_beginning(conn, given, LIKE_IT)?;
+    if like.len() > 1 && !like.iter().any(|id| id == given) {
+        return refuse(format!(
+            "more than one session begins with {given:?}: {}",
+            like.join(", ")
+        ));
+    }
+    match like.pop() {
+        Some(one) if like.is_empty() => Ok(one),
+        // The id itself, or one only the record knows.
+        _ => Ok(given.to_string()),
+    }
 }
 
 /// The most notes one note whole names under it in each direction.

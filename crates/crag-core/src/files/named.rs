@@ -97,6 +97,47 @@ pub fn in_command(
     read.found
 }
 
+/// The folder `command` does its work in: where it is run, or where it goes first
+/// (`cd`, `git -C`). `None` when it does not say where that is.
+pub fn run_in(command: &str, folder: &str, home: Option<&str>) -> Option<String> {
+    let mut disk = Disk::default();
+    let mut read = Reading {
+        here: Some(full(folder, "")),
+        home,
+        set: HashMap::new(),
+        disk: &mut disk,
+        looks: 0,
+        most: 0,
+        found: Vec::new(),
+    };
+    for step in steps(command, false) {
+        let mut words = step.iter().skip_while(|w| assignment(w).is_some());
+        match words.next().map(String::as_str) {
+            Some("git") if words.next().is_some_and(|w| w == "-C") => {
+                let to = words.next().and_then(|to| read.meant(to))?;
+                return read.whole(&to);
+            }
+            Some(program) if !goes(program) => return read.here,
+            _ => read.step(&step),
+        }
+    }
+    read.here
+}
+
+/// Whether `program` is the shell's word for going to another folder.
+fn goes(program: &str) -> bool {
+    ["cd", "pushd", "set-location"].contains(&program.to_ascii_lowercase().as_str())
+}
+
+/// What a call's arguments, kept as JSON, give for `name`: a string, and not an
+/// empty one. They may have been cut short, so it is looked for by its name.
+pub fn argument(json: &str, name: &str) -> Option<String> {
+    let (_, after) = json.split_once(&format!("\"{name}\":"))?;
+    let mut values = serde_json::Deserializer::from_str(after).into_iter::<serde_json::Value>();
+    let value = values.next()?.ok()?;
+    value.as_str().filter(|v| !v.is_empty()).map(str::to_string)
+}
+
 struct Reading<'a> {
     /// The folder a relative path is in; `None` after a `cd` nobody can follow.
     here: Option<String>,
@@ -127,7 +168,7 @@ impl Reading<'_> {
             }
             self.word(value, DEPTH);
         };
-        if ["cd", "pushd", "set-location"].contains(&program.to_ascii_lowercase().as_str()) {
+        if goes(program) {
             let to = words.rfind(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("/d"));
             let to = to.map_or(self.home.map(str::to_string), |w| self.meant(w));
             self.here = to.and_then(|to| self.whole(&to));
