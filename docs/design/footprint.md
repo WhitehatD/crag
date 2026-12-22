@@ -499,6 +499,30 @@ numbered on 42.5% against 53.0%: the list of numbers is gone. This step alone, a
 changes no first note and no reply's notes; it takes 0.4 points off 1/rank and 2.9 off "shown" on LoCoMo, which
 is what the sixth to eighth note were worth.
 
+**A search gives three more notes, a line each** (`MORE` in `calls/recall.rs`): number, day and 80 characters of
+the headline, after the five said in full and before what was seen. A caller that names a `limit` gets that many
+and no more, and so does the prompt hook. Nothing else in a reply changes: 115 of 115 real replies were the same but
+for the three lines.
+
+| | n | Five | Five and three | 95% interval of the change | |
+|---|---|---|---|---|---|
+| Real searches, the open part of the owner's prompts: right note in the reply | 109 | 58.7% | 66.1% | +2.8 to +12.8 | 8 won, 0 lost |
+| locomo-tool | 630 | 79.0% | 82.1% | +1.7 to +4.4 | 19 won, 0 lost |
+| The same questions answered by Haiku 5.5 from the reply alone | 629 | 39.7% | 42.9% | +0.3 to +6.0 | 49 won, 29 lost |
+| Tokens of a real reply's notes | 115 | 720 | 811 | | |
+
+More lines can only add a right note, so the first two rows say how many, not whether. The third looks for harm: a
+lower note did not mislead on balance. Whether agents open the sixth to eighth note is not known.
+
+**The words of the older note that matched are not said in place of the one before the newest.** Tried in the reply
+and at a prompt, where the newest note of a subject stands in for an older one the question found:
+
+- In the reply it won 3 of 109 real searches and lost 1 (-1.8 to +5.5): not more than chance.
+- At a prompt it won 4 of 184, but in three of the four the label is wrong or a note already shown answers as well.
+- On twenty made-up subjects with three values each, asked for today's value in the words of the oldest note, Haiku
+  gave an old value 11 times in 20 from such a reply, and never from today's.
+- It does answer what was decided back then: 20 of 20 against none. The number is still said, and opens it.
+
 **Not known:** whether agents save as well from the shorter tool descriptions. The guard measures what is found,
 not what agents write. A headline is now asked for in twelve words, since a prompt shows 80 characters of it: all
 the headlines of the notes shown to real prompts are longer, 165 on average.

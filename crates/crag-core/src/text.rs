@@ -19,6 +19,9 @@ use serde_json::Value;
 /// The most characters of a found note's own words, around what was asked.
 const PART_CHARS: usize = 200;
 
+/// The most characters of what a note says that is given one line.
+pub const LINE_CHARS: usize = 80;
+
 /// The most characters of the value a note followed or replaced.
 const BEFORE_CHARS: usize = 120;
 
@@ -129,6 +132,7 @@ pub fn part(text: &str, query: &str, n: usize) -> String {
 ///   ...the terms say seven days from the date of the invoice, so before 3 December...
 ///   was #5701 (2026-11-20): The 0.08 has to be paid before 7 December
 ///   git since saved: terms.md changed since, in 2 commits, the latest ab12cd3 (2026-11-26, "new terms").
+/// #5460 2026-11-02: Invoices go out from the shared mailbox, never from...
 /// Seen in sessions:
 /// [2026-11-25 21:58] leyoda, Bash cat terms.txt: pay [before] 7 Dec
 /// ```
@@ -143,6 +147,7 @@ pub fn recall_hits(v: &Value) -> String {
         }
         out.extend(found_note(hit, query));
     }
+    out.extend(list(v, "more").map(|hit| further_note(hit, query)));
     for (k, seen) in list(v, "seen").enumerate() {
         if k == 0 {
             out.push("Seen in sessions:".into());
@@ -184,6 +189,23 @@ fn found_note(hit: &Value, query: &str) -> Vec<String> {
     };
     out.extend(around(hit, FILES).into_iter().map(|l| format!("  {l}")));
     out
+}
+
+/// `#5460 2026-11-02: what it says, cut`: a note that ranks below those said in
+/// full, for the agent to open when it is the one.
+fn further_note(hit: &Value, query: &str) -> String {
+    let mut head = format!("#{}", n(hit, "id").unwrap_or_default());
+    if let Some(day) = said(hit, "saved") {
+        head.push_str(&format!(" {day}"));
+    }
+    if let Some(newer) = n(hit, "superseded_by_newer") {
+        head.push_str(&format!(" (replaced by #{newer})"));
+    }
+    let says = match said(hit, "headline") {
+        Some(line) => cut(&line, LINE_CHARS),
+        None => part(s(hit, "story"), query, LINE_CHARS),
+    };
+    format!("{head}: {says}")
 }
 
 /// `[2026-11-25 21:58] leyoda, Bash cat terms.txt: pay [before] 7 Dec`: one thing
@@ -625,6 +647,30 @@ mod tests {
              git since saved: a.rs changed since, in 3 commits. b.rs no longer exists. 2 more of its files changed.\n\
              #21 2026-10-05: Nothing about it."
         );
+    }
+
+    #[test]
+    fn the_notes_after_the_best_are_a_line_each() {
+        let v = json!({ "query": "which port", "hits": [{ "id": 1, "saved": "2026-11-05", "headline": "port is 9240" }],
+            "more": [
+                { "id": 2, "project": "ops", "saved": "2026-11-02", "subject": "deploy.proxy",
+                  "headline": "The proxy in front of the API ends TLS and passes everything on to the port the deploy script names" },
+                { "id": 3, "saved": "2026-10-05", "headline": null, "superseded_by_newer": 9,
+                  "story": "Logs are kept for a week and then thrown away. The port was 9131 then. Restarts go through the scheduled task." },
+            ],
+            "seen": [{ "seen_at": "2026-11-25T20:58:00+00:00", "folder": "/w", "seen": "message", "snippet": "which port" }]});
+        let out = recall_hits(&v);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[1], "#1 2026-11-05: port is 9240");
+        assert_eq!(
+            lines[2],
+            "#2 2026-11-02: The proxy in front of the API ends TLS and passes everything on to the port..."
+        );
+        assert_eq!(
+            lines[3],
+            "#3 2026-10-05 (replaced by #9): ...The port was 9131 then. Restarts go through the scheduled task."
+        );
+        assert_eq!(lines[4], "Seen in sessions:");
     }
 
     #[test]

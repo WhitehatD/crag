@@ -51,7 +51,7 @@ pub(crate) const MEMORY_NOTES: usize = 5;
 pub(crate) const ELSEWHERE: usize = 3;
 
 /// The most characters of what a note says a prompt shows.
-const NOTE_CHARS: usize = 80;
+const NOTE_CHARS: usize = crag_core::text::LINE_CHARS;
 
 /// The most characters of the one thing said elsewhere that a prompt quotes. On
 /// LoCoMo one quote of this length holds the evidence for 36% of questions,
@@ -950,6 +950,7 @@ mod tests {
         let reply = json!({
             "query": "when does the export run",
             "hits": (6_001..=6_005).map(note).collect::<Vec<_>>(),
+            "more": (6_006..=6_008).map(note).collect::<Vec<_>>(),
             "seen": (1..=5).map(seen).collect::<Vec<_>>(),
         });
         let spent = tokens(&crag_core::text::recall_hits(&reply));

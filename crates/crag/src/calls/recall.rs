@@ -55,7 +55,7 @@ pub(crate) struct Recall {
     /// projects its conversation touched. Takes precedence over `project`.
     #[serde(default)]
     pub(crate) projects: Vec<String>,
-    /// How many notes; 5 when nothing is said.
+    /// How many notes; when nothing is said, 5 and [`MORE`] in a line each.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// How many milliseconds the caller waits for the reply. The reply is
@@ -73,7 +73,18 @@ impl Recall {
     pub(crate) fn limit(&self) -> usize {
         self.limit.unwrap_or(5)
     }
+
+    /// How many notes after those are given a line each: none to a caller that
+    /// says how many it wants.
+    pub(crate) fn more(&self) -> usize {
+        self.limit.map_or(MORE, |_| 0)
+    }
 }
+
+/// How many notes a search gives in a line each after the ones it gives in full.
+/// On 109 real searches the note the agent then used is among the first five for
+/// 59% and among the first eight for 66%, for some 30 tokens a line.
+pub(crate) const MORE: usize = 3;
 
 /// What a recall found.
 #[allow(dead_code, reason = "step 5 reads it")]
@@ -120,19 +131,13 @@ pub(crate) const RELATIONS_PER_HIT: usize = 2;
 /// One recall hit without its words: what it is called, when it was saved, and
 /// its place on its subject. [`detail_hit`] adds what it says.
 pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde_json::Value {
-    let headline: Option<String> = conn
-        .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
-            r.get(0)
-        })
-        .ok()
-        .flatten();
     let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
     let mut hit = serde_json::json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
         "unresolved_on_subject": slot.as_ref().map(|s| s.unresolved.clone()).unwrap_or_default(),
-        "headline": headline,
+        "headline": headline(conn, h.id),
         "id": h.id,
         "project": h.project,
         "type": h.note_type,
@@ -152,6 +157,36 @@ pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
     hit
+}
+
+/// A note given one line: its number, its day and its headline, or, when it has
+/// none, the part of it the query is about.
+pub(crate) fn line_json(
+    h: &crag_core::Hit,
+    conn: &rusqlite::Connection,
+    query: &str,
+) -> serde_json::Value {
+    let mut hit = serde_json::json!({
+        "id": h.id,
+        "project": h.project,
+        "saved": h.created_at.as_deref().map(crag_core::clock::date),
+        "headline": headline(conn, h.id),
+        "superseded_by_newer": h.superseded_by_newer,
+    });
+    if hit["headline"].is_null() {
+        let line = crag_core::text::LINE_CHARS;
+        let story = crag_core::recall::sentences::answering(&h.content, query, line);
+        hit["story"] = serde_json::json!(story);
+    }
+    hit
+}
+
+/// The line the saving agent wrote for note `id`, when it wrote one.
+fn headline(conn: &rusqlite::Connection, id: i64) -> Option<String> {
+    let read = conn.query_row("SELECT headline FROM insights WHERE id = ?1", [id], |r| {
+        r.get(0)
+    });
+    read.ok().flatten()
 }
 
 /// Fill in what a hit shows in full: its fragment, what was declared about

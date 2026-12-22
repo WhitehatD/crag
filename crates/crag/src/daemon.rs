@@ -1537,10 +1537,16 @@ fn search(
         here: &near,
         as_ranked: body.as_ranked,
     };
-    let hits = match crag_core::recall(store.conn(), &ask, body.limit()) {
+    let mut hits = match crag_core::recall(store.conn(), &ask, body.limit() + body.more()) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
+    // Those after the ones said in full: they change nothing else of the reply.
+    let more: Vec<serde_json::Value> = hits
+        .split_off(hits.len().min(body.limit()))
+        .iter()
+        .map(|h| line_json(h, store.conn(), asked))
+        .collect();
     let rank_ms = started.elapsed().as_millis() - embed_ms;
     // Counted for usage: who asked (a hook gives a deadline, an agent does
     // not), and whether meaning was missing from what was said.
@@ -1593,6 +1599,7 @@ fn search(
                         .filter_map(|l| l["id"].as_i64()),
                 )
             })
+            .chain(more.iter().filter_map(|h| h["id"].as_i64()))
             .collect();
         mark_shown(app, headers, &ids);
     }
@@ -1629,6 +1636,8 @@ fn search(
         "degraded": degraded,
         "elapsed_ms": elapsed_ms,
         "hits": out,
+        // The notes that rank after them, a line each.
+        "more": more,
         "seen": past.seen,
     });
     Json(reply).into_response()
@@ -3206,6 +3215,39 @@ refs: none" }),
             "{text}"
         );
         assert!(text.contains(&format!("\n  was #{old} (")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_search_that_names_no_number_gives_three_more_notes_a_line_each() {
+        let Bed { app, .. } = bed("more");
+        for k in 0..10 {
+            let r = post_raw(
+                &app,
+                "/save",
+                serde_json::json!({
+                    "story": format!("The warehouse export number {k} runs before the reports."),
+                    "headline": format!("warehouse export {k}"), "subject": format!("warehouse.export-{k}")
+                }),
+            )
+            .await;
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        let ask = |body: serde_json::Value| post_raw(&app, "/recall", body);
+        let ids = |r: &serde_json::Value, of: &str| -> Vec<i64> {
+            let list = r[of].as_array().unwrap_or_else(|| panic!("{r}"));
+            list.iter().filter_map(|h| h["id"].as_i64()).collect()
+        };
+        let plain = ask(serde_json::json!({ "query": "warehouse export" })).await;
+        let eight = ask(serde_json::json!({ "query": "warehouse export", "limit": 8 })).await;
+        assert_eq!(ids(&plain, "hits"), ids(&eight, "hits")[..5]);
+        assert_eq!(ids(&plain, "more"), ids(&eight, "hits")[5..]);
+        // Who says how many gets that many.
+        assert!(ids(&eight, "more").is_empty(), "{eight}");
+        let text = crag_core::text::recall_hits(&plain);
+        let line = plain["more"][0]["headline"].as_str().unwrap();
+        assert!(text.contains(&format!(": {line}\n")), "{text}");
+        let notes = text.lines().filter(|l| l.starts_with('#')).count();
+        assert_eq!(notes, 8, "{text}");
     }
 
     #[tokio::test]
