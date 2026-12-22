@@ -28,6 +28,8 @@ pub mod ed25519;
 pub mod encoding;
 mod hash;
 mod message;
+#[cfg(feature = "mls")]
+pub mod mls;
 pub mod p256;
 pub mod rsa;
 mod secret;
