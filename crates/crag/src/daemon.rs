@@ -3068,7 +3068,7 @@ refs: builds on #{mine}") }),
         );
         let text = crag_core::text::recall_hits(&hit);
         assert!(
-            text.contains("headline: Operator approved the wide hallway blend"),
+            text.contains(": Operator approved the wide hallway blend"),
             "{text}"
         );
     }
@@ -3202,13 +3202,10 @@ refs: none" }),
         );
         let text = crag_core::text::recall_hits(&hit);
         assert!(
-            text.contains("subject user.wearable_device: current, shown for"),
+            text.contains(" [user.wearable_device]: wears a ring tracker now\n"),
             "{text}"
         );
-        assert!(
-            text.contains(&format!("earlier on this subject: #{old} (")),
-            "{text}"
-        );
+        assert!(text.contains(&format!("\n  was #{old} (")), "{text}");
     }
 
     #[tokio::test]

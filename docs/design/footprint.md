@@ -351,8 +351,6 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
 - One of two runs in the 64 MB container gave 95% (19 of 20) of the answers it gave with room to
   spare; the other gave 100%. Folding is not the cause (40 of 40 recalls and 40 of 40 prompts were the
   same before and after), and neither is the processor. The cause is not known. Step 2 has to find it.
-- The block of five notes and a quote was not built. From measured parts it should come to 140 to 155
-  tokens on average.
 - The chosen build was not timed on Windows. *no-daemon*, which does the same work, had an own p95 of
   7.7 ms for a prompt there.
 - macOS, FreeBSD, Windows ARM64, Termux, Lambda, Cloud Run and real ARM hardware: nothing has run there.
@@ -383,6 +381,62 @@ memory, takes 0.6 ms (p95 1.0).
 
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
+
+## What step 7 settled
+
+What crag puts in front of an agent, counted with `o200k_base` as the scoreboard does.
+
+| Tokens | Limit | Before | After | How the after was counted |
+|---|---|---|---|---|
+| Every session: server text, two tools, instruction file | 300 | 1,441 | **299** (11, 149 and 76, 63) | the scoreboard, on the program |
+| A prompt that speaks, 99 real prompts of 9 sessions | 150 | 834 | **141** | offline, see below |
+| The same, a session's first prompt with nothing shown yet | | | 212 | offline |
+| A reply to a real search, as many notes as asked for (5.8) | 1,700 | 2,594 | **about 1,600** | offline |
+| A prompt, 154 made-up prompts of 14 sessions | | 632 | 113 | the scoreboard, on the program |
+| A prompt / a search, LoCoMo | | 641 / 741 | 181 / 583 | the scoreboard, on the program |
+| A save's reply, made-up notes | | 72 | 46 | the scoreboard, on the program |
+
+"On the program" is one Linux sandbox with 4 vCPU, the commit before this step against this one by turns, both
+without the model. "Before" on real text is crag 1.0.8 with its model on Windows. "Offline" is a copy of the
+wording checked word for word against the program's own test, on the notes the ranking of step 2 gives the
+owner's prompts. Three parts of it are stand-ins until step 3 is joined: which passage a prompt quotes, what of a
+row seen is shown (180 characters, as step 3 sends), and what git says of a file. The same way of counting puts
+today's reply at 2,674, 3% over what was measured. **The scoreboard on the owner's ledger has not run on this.**
+
+**Five notes stay.** The average is under 150 with the fifth, because a note a session was shown is not said again
+and no lower one takes its place: on real sessions two of the five are new. Filling the places up would cost 50
+tokens a prompt for notes that are right 3 times in 100.
+
+**A note no longer steps aside for a later one that names it.** It did so even when the later one was not shown.
+On the real prompts that rule cost 1.1 points of the right note among the first three and 2.0 of it being shown.
+A note that was replaced, or has a newer one on its subject, is still never delivered.
+
+**The old value is named, not dropped.** A prompt has room for its number (`was #5701`); a search says it in its
+own words. A note that is only built on or pointed to goes by its number.
+
+**Quality**, against crag 1.0.8, with the weights fitted without the prompts they are judged on:
+
+| Guarded measure | n | Before | After | 95% interval of the change | |
+|---|---|---|---|---|---|
+| own+LoCoMo, first 3 | 981 | 57.3% | 60.8% | +0.9 to +6.1 | better |
+| own+LoCoMo, 1/rank | 981 | 52.0% | 53.1% | -1.0 to +3.1 | no worse |
+| own, first 3 | 351 | 33.9% | 37.0% | -1.1 to +7.4 | no worse |
+| own, 1/rank | 351 | 28.7% | 28.7% | -3.4 to +3.5 | **cannot tell** |
+| own-tool | 204 | 51.0% | 61.3% | +3.4 to +17.2 | better |
+| LoCoMo, first 3 | 630 | 70.3% | 74.0% | +0.5 to +7.0 | better |
+| LoCoMo, 1/rank | 630 | 65.0% | 66.6% | -1.0 to +4.2 | no worse |
+| locomo-tool | 630 | 76.2% | 79.2% | +0.2 to +6.0 | better |
+| current | 20 | 70.0% | 100% | +10 to +50 | better |
+| stranger | 80 | 2.5% | 0% | -6.2 to 0 | **cannot tell** (2 questions) |
+
+The `own` rows are offline. The right note is shown on 42.5% of real prompts, against 41.9% before, and shown or
+numbered on 42.5% against 53.0%: the list of numbers is gone. This step alone, against the commit before it,
+changes no first note and no reply's notes; it takes 0.4 points off 1/rank and 2.9 off "shown" on LoCoMo, which
+is what the sixth to eighth note were worth.
+
+**Not known:** whether agents save as well from the shorter tool descriptions. The guard measures what is found,
+not what agents write. A headline is now asked for in twelve words, since a prompt shows 80 characters of it: all
+the headlines of the notes shown to real prompts are longer, 165 on average.
 
 ## The steps
 
