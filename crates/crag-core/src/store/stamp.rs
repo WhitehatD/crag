@@ -33,44 +33,75 @@ pub fn now() -> Duration {
         .unwrap_or_default()
 }
 
-/// Microseconds since the epoch of an ISO-8601 UTC instant such as
-/// `2026-11-30T21:31:05.123Z` or `2026-11-30T21:31:05+00:00`.
+/// Microseconds since the epoch of a date as the ledger holds them: an ISO-8601
+/// instant such as `2026-11-30T21:31:05.123Z` or `2026-11-30T22:31:05+01:00`,
+/// the same with a space in place of the `T`, or a day alone, which stands for
+/// its midnight. Without an offset it is UTC. `None` for anything else, for a
+/// day no month has, and for a time before 1970.
 pub fn parse_iso_micros(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (date, rest) = s.split_once('T')?;
-    let mut d = date.split('-');
-    let (y, mo, da): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-    );
-    let time = rest.trim_end_matches('Z');
-    let time = time.split(['+']).next()?;
-    let time = if time.len() > 8 && time[8..].contains('-') {
-        &time[..time[8..].find('-')? + 8]
+    let (date, time) = s.split_once(['T', ' ']).unwrap_or((s, "00:00:00"));
+    let [year, month, day] = numbers(date, '-')?;
+    let zone = time.find(['Z', '+', '-']).unwrap_or(time.len());
+    let (clock, zone) = time.split_at(zone);
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    let [hour, minute, second] = numbers(clock, ':')?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let micros: i64 = format!("{fraction:0<6}")[..6].parse().ok()?;
+
+    let (yy, mm) = if month <= 2 {
+        (year - 1, month + 9)
     } else {
-        time
-    };
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = hms.split(':');
-    let (h, mi, se): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-    );
-    let micros: i64 = format!("{:0<6}", &frac[..frac.len().min(6)]).parse().ok()?;
-    let (yy, mm) = if mo <= 2 {
-        (y - 1, mo + 9)
-    } else {
-        (y, mo - 3)
+        (year, month - 3)
     };
     let era = yy.div_euclid(400);
     let yoe = yy - era * 400;
-    let doy = (153 * mm + 2) / 5 + da - 1;
+    let doy = (153 * mm + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + h * 3600 + mi * 60 + se;
-    u64::try_from(secs * 1_000_000 + micros).ok()
+    let midnight = (era * 146_097 + doe - 719_468) * 86_400;
+    // A day no month has comes back as another one.
+    let (y, m, d, ..) = civil_from_unix(midnight);
+    if (y, i64::from(m), i64::from(d)) != (year, month, day) {
+        return None;
+    }
+    let seconds = midnight + hour * 3600 + minute * 60 + second - offset_seconds(zone)?;
+    u64::try_from(seconds * 1_000_000 + micros).ok()
+}
+
+/// Three whole numbers of at most four digits with `between` between them.
+fn numbers(s: &str, between: char) -> Option<[i64; 3]> {
+    let mut parts = s.split(between).map(|part| {
+        let digits = part.bytes().all(|b| b.is_ascii_digit()) && part.len() <= 4;
+        digits.then(|| part.parse().ok()).flatten()
+    });
+    let three = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(three)
+}
+
+/// How far a time zone is ahead of UTC: `Z` or nothing for UTC itself, else
+/// `+01:00`, `-0530` or `+01`.
+fn offset_seconds(zone: &str) -> Option<i64> {
+    let ahead = match zone.as_bytes().first() {
+        None => return Some(0),
+        Some(b'Z') => return (zone == "Z").then_some(0),
+        Some(b'-') => -1,
+        Some(_) => 1,
+    };
+    let digits = zone[1..].replacen(':', "", 1);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || !matches!(digits.len(), 2 | 4) {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = match &digits[2..] {
+        "" => 0,
+        minutes => minutes.parse().ok()?,
+    };
+    (hours <= 23 && minutes <= 59).then_some(ahead * (hours * 3600 + minutes * 60))
 }
 
 /// Canonical TEXT timestamp: offset-aware UTC, ISO-8601 with a `T` separator.
@@ -155,6 +186,53 @@ mod replay_clock {
         ] {
             assert_eq!(iso_of_micros(micros), text);
             assert_eq!(parse_iso_micros(text), Some(micros));
+        }
+    }
+
+    /// The ledger never checked the dates it was given.
+    #[test]
+    fn every_way_the_ledger_writes_a_date_is_read() {
+        let noon = parse_iso_micros("2026-06-02T12:00:00Z").unwrap();
+        for same in [
+            "2026-06-02T12:00:00",
+            "2026-06-02 12:00:00",
+            " 2026-06-02 12:00:00.000000+00:00 ",
+            "2026-06-02T14:00:00+02:00",
+            "2026-06-02T14:00:00+02",
+            "2026-06-02T06:30:00-0530",
+            "2026-06-01T23:30:00.0-12:30",
+        ] {
+            assert_eq!(parse_iso_micros(same), Some(noon), "{same}");
+        }
+        let day = parse_iso_micros("2026-06-02").unwrap();
+        assert_eq!(noon - day, 12 * 3_600_000_000);
+        let half = parse_iso_micros("2026-06-02T12:00:00.5000009Z");
+        assert_eq!(half, Some(noon + 500_000), "past the microsecond is cut");
+        for not_one in [
+            "",
+            "yesterday",
+            "2026",
+            "2026-06",
+            "2026-02-30",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-06-00",
+            "2026-06-02T",
+            "2026-06-02T12:00",
+            "2026-06-02T24:00:00",
+            "2026-06-02T12:60:00",
+            "2026-06-02T12:00:00.",
+            "2026-06-02T12:00:00.1\u{e9}",
+            "2026-06-02T12:00:00Zulu",
+            "2026-06-02T12:00:00+1",
+            "2026-06-02T12:00:00+0\u{e9}",
+            "2026-06-02T12:00:00+24:00",
+            "-026-06-02",
+            "+2026-06-02",
+            "2026-06-02-03",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(parse_iso_micros(not_one), None, "{not_one}");
         }
     }
 

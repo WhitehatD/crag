@@ -38,12 +38,23 @@ pub enum Taken {
 /// failure of the database; what is wrong with the entry is `Refused`.
 pub fn accept(conn: &Connection, core: i64, e: &Entry, on_server: u8) -> Result<Taken> {
     let id = core_id(conn, core)?.context("the core has no first entry yet")?;
-    let (id, header) = match e.check(&id) {
-        Ok(checked) => checked,
-        Err(why) => return Ok(Taken::Refused(why.to_string())),
-    };
-    if let Some(n) = number(conn, &id)? {
-        known(conn, n, &header, e, on_server)?;
+    match e.check(&id) {
+        Ok((id, header)) => take(conn, core, &id, &header, e, on_server),
+        Err(why) => Ok(Taken::Refused(why.to_string())),
+    }
+}
+
+/// [`accept`] for an entry that passed [`Entry::check`], with what that gave.
+pub(super) fn take(
+    conn: &Connection,
+    core: i64,
+    id: &Id,
+    header: &Header,
+    e: &Entry,
+    on_server: u8,
+) -> Result<Taken> {
+    if let Some(n) = number(conn, id)? {
+        known(conn, n, header, e, on_server)?;
         return Ok(Taken::Known);
     }
     let came = Came {
@@ -51,7 +62,7 @@ pub fn accept(conn: &Connection, core: i64, e: &Entry, on_server: u8) -> Result<
         note: None,
         on_server,
     };
-    let (n, _) = put(conn, core, &id, &header, e, came)?;
+    let (n, _) = put(conn, core, id, header, e, came)?;
     Ok(match state(conn, n)? {
         State::Waits => Taken::Waits,
         _ => Taken::New,
@@ -338,15 +349,15 @@ fn take_effect(conn: &Connection, n: i64) -> Result<()> {
 // --- Rules 1 to 7
 
 /// What rules 1 to 7 say of a stored entry.
-struct Found {
-    id: Id,
+pub(super) struct Found {
+    pub id: Id,
     core: i64,
-    header: Header,
-    state: State,
+    pub header: Header,
+    pub state: State,
     /// The number of the entry that made its seat.
-    seat: Option<i64>,
+    pub seat: Option<i64>,
     /// What a `writer` entry says, when it is understood.
-    let_in: Option<LetIn>,
+    pub let_in: Option<LetIn>,
 }
 
 /// An entry another one links to, with the number of the one that made its seat.
@@ -356,8 +367,8 @@ struct Link {
     linked: Linked,
 }
 
-/// Judges entry `n`, all of whose links are settled.
-fn judged(conn: &Connection, n: i64) -> Result<Found> {
+/// Judges entry `n` from the states of what it links to.
+pub(super) fn judged(conn: &Connection, n: i64) -> Result<Found> {
     let (core, header, stored): (i64, Vec<u8>, Option<Vec<u8>>) = conn
         .prepare_cached(
             "SELECT e.core, e.header,
@@ -490,7 +501,7 @@ pub(super) fn hands_over(conn: &Connection, n: i64) -> Result<bool> {
 }
 
 /// The words of an entry that has them all in `record_entries`.
-fn words(conn: &Connection, n: i64, header: &Header) -> Result<Option<Payload>> {
+pub(super) fn words(conn: &Connection, n: i64, header: &Header) -> Result<Option<Payload>> {
     let payload: Option<Vec<u8>> = conn
         .prepare_cached("SELECT payload FROM record_entries WHERE n = ?1")?
         .query_row([n], |r| r.get(0))?;
@@ -567,9 +578,21 @@ impl Chains for Stored<'_> {
     }
 }
 
-/// Applies the removals of a core again, now that there is another one, and
-/// lets every entry whose state that changes take effect.
-fn remove(conn: &Connection, core: i64) -> Result<()> {
+/// What the removals of a core do to one of its seats.
+pub(super) struct End {
+    /// The entry that made the seat.
+    pub n: i64,
+    pub was_cut: bool,
+    /// A removal names it, or the entry that made it does not count.
+    pub cut: bool,
+    /// The entries it keeps, with all that lead to them.
+    pub last: Vec<i64>,
+}
+
+/// What the removals of a core that rules 1 to 7 let through do, all of them
+/// together: to each seat that is cut or was, and the highest epoch one of them
+/// that applies asks for.
+pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
     let genesis = core_id(conn, core)?.context("the core has no first entry yet")?;
     let removals = removals(conn, core)?;
     let mut chains = Stored(conn);
@@ -584,7 +607,7 @@ fn remove(conn: &Connection, core: i64) -> Result<()> {
         )?
         .query_map([core], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut changed: Vec<i64> = Vec::new();
+    let mut ends = Vec::new();
     for (n, id, was_cut) in seats {
         let id = Id(id);
         // A seat ends with the entry that made it as well.
@@ -592,23 +615,42 @@ fn remove(conn: &Connection, core: i64) -> Result<()> {
         let last = ended.get(&id).copied();
         let cut = last.is_some() || !made;
         if was_cut || cut {
-            conn.execute(
-                "UPDATE record_seats SET cut = ?2 WHERE n = ?1",
-                params![n, cut],
-            )?;
             let last = if made { last.unwrap_or_default() } else { &[] };
-            changed.extend(mark(conn, core, n, cut, last)?);
+            let last = last.iter().map(|id| number(conn, id));
+            ends.push(End {
+                n,
+                was_cut,
+                cut,
+                last: last.filter_map(Result::transpose).collect::<Result<_>>()?,
+            });
         }
     }
-    // What is sealed after a removal is sealed with a key its member never had.
+    let mut floor = 0;
     for (removal, epoch) in &removals {
         if cuts.keeps(&removal.place.id, &mut chains)? {
-            conn.execute(
-                "UPDATE cores SET epoch_floor = MAX(epoch_floor, ?2) WHERE n = ?1",
-                params![core, epoch],
-            )?;
+            floor = floor.max(*epoch);
         }
     }
+    Ok((ends, floor))
+}
+
+/// Applies the removals of a core again, now that there is another one, and
+/// lets every entry whose state that changes take effect.
+fn remove(conn: &Connection, core: i64) -> Result<()> {
+    let (ends, floor) = ends(conn, core)?;
+    let mut changed: Vec<i64> = Vec::new();
+    for end in &ends {
+        conn.execute(
+            "UPDATE record_seats SET cut = ?2 WHERE n = ?1",
+            params![end.n, end.cut],
+        )?;
+        changed.extend(mark(conn, core, end)?);
+    }
+    // What is sealed after a removal is sealed with a key its member never had.
+    conn.execute(
+        "UPDATE cores SET epoch_floor = MAX(epoch_floor, ?2) WHERE n = ?1",
+        params![core, floor],
+    )?;
     for n in changed {
         take_effect(conn, n)?;
     }
@@ -645,35 +687,39 @@ fn removals(conn: &Connection, core: i64) -> Result<Vec<(Removal, u32)>> {
     Ok(removals)
 }
 
-/// Sets which entries of a seat count. When it is cut those do that are one of
-/// `last`, or are reached from one by following `prev`. Returns the entries
-/// whose state changed.
-fn mark(conn: &Connection, core: i64, seat: i64, cut: bool, last: &[Id]) -> Result<Vec<i64>> {
-    let last = last.iter().map(|id| number(conn, id));
-    let last: Vec<i64> = last
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    let changed = conn
-        .prepare(
-            "WITH RECURSIVE kept (n) AS (
-                 SELECT e.n FROM record_entries e JOIN json_each(?4) last ON e.n = last.value
-                  WHERE e.seat = ?2
-                 UNION
-                 SELECT p.n FROM kept JOIN record_entries e ON e.n = kept.n
-                   JOIN record_entries p ON p.id = substr(e.header, 83, 32)
-                  WHERE p.seat = ?2
-             )
-             UPDATE record_entries SET state = 3 - state
-              WHERE core = ?1 AND seat = ?2
-                AND state = CASE WHEN ?3 = 0 OR n IN (SELECT n FROM kept) THEN 3 ELSE 0 END
-             RETURNING n",
-        )?
-        .query_map(
-            params![core, seat, cut, serde_json::to_string(&last)?],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(changed)
+/// The entries a seat keeps, for a query about the one with the number `?2`
+/// whose last ones are `?4`: those, and what is reached from one by following
+/// `prev`.
+const KEPT: &str = "WITH RECURSIVE kept (n) AS (
+         SELECT e.n FROM record_entries e JOIN json_each(?4) last ON e.n = last.value
+          WHERE e.seat = ?2
+         UNION
+         SELECT p.n FROM kept JOIN record_entries e ON e.n = kept.n
+           JOIN record_entries p ON p.id = substr(e.header, 83, 32)
+          WHERE p.seat = ?2
+     )";
+
+/// The entries of the seat whose state says the opposite of what it should. When
+/// the seat is cut those count that it keeps, and otherwise all do.
+const WRONG: &str = "core = ?1 AND seat = ?2
+     AND state = CASE WHEN ?3 = 0 OR n IN (SELECT n FROM kept) THEN 3 ELSE 0 END";
+
+/// Sets which entries of a seat count. Returns those whose state changed.
+fn mark(conn: &Connection, core: i64, end: &End) -> Result<Vec<i64>> {
+    let sql =
+        format!("{KEPT} UPDATE record_entries SET state = 3 - state WHERE {WRONG} RETURNING n");
+    of_seat(conn, &sql, core, end)
+}
+
+/// The entries of a seat that count and should not, or do not and should.
+pub(super) fn wrong(conn: &Connection, core: i64, end: &End) -> Result<Vec<i64>> {
+    let sql = format!("{KEPT} SELECT n FROM record_entries WHERE {WRONG}");
+    of_seat(conn, &sql, core, end)
+}
+
+fn of_seat(conn: &Connection, sql: &str, core: i64, end: &End) -> Result<Vec<i64>> {
+    let last = serde_json::to_string(&end.last)?;
+    let mut stmt = conn.prepare(sql)?;
+    let found = stmt.query_map(params![core, end.n, end.cut, last], |r| r.get(0))?;
+    Ok(found.collect::<rusqlite::Result<_>>()?)
 }

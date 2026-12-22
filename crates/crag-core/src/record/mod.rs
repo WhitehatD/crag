@@ -12,27 +12,47 @@
 //! - `view` sets the notes tables from the entries: which notes are live, which
 //!   are replaced, what they say about each other.
 //! - [`writer`] gives the place this ledger writes at in a core, and is the
-//!   only thing here that signs.
+//!   only thing here that signs. [`declare`] and [`delete`] write what is said
+//!   about notes that are there.
+//! - [`enter`] signs the notes that have no entry, and [`put`] puts one in
+//!   another core. `place` says where a note stands before it is signed.
+//! - [`export`] and [`import`] pass a core on as a file, and [`verify`] checks a
+//!   whole one again.
 //! - [`Install`] is who writes: the ledger's key, the person, the machine.
+//!   [`writers`] and [`about`] say who wrote.
 //!
 //! Everything takes a connection and works in a process that lives for one
 //! call. Nothing here knows the daemon.
 
 mod accept;
+mod enter;
+mod file;
 mod key;
+mod place;
+mod verify;
 mod view;
+mod who;
 mod write;
 
 #[cfg(test)]
 mod tests;
 
 pub use accept::{accept, Taken};
+pub use enter::{enter, put, saved_order, try_again, Entered, Moved, Scope, SESSION_WAIT};
+pub use file::{export, import, Imported, Meant};
 pub use key::{file_of, Install, Seen};
-pub use write::{writer, Next, Writer};
+pub use verify::{verify, verify_file, Verified};
+pub use who::{about, own_keys_used_twice, uncounted, unsigned, writers};
+pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
+pub use write::{declare, delete, label, may_write, started_again, writer, Deleted, Next, Writer};
 
+/// What callers outside this crate read entries by.
+pub use crag_record::{Id, Late, Link, State};
+
+use crate::cores::name_of as core_name;
 use anyhow::{anyhow, Context, Result};
 use crag_record::json::{self, Object, Value};
-use crag_record::{Body, Entry, Header, Id, Kind, Links, Note, Payload, State};
+use crag_record::{Body, Entry, Header, Kind, Links, Note, Payload};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::ops::Deref;
 
@@ -61,6 +81,25 @@ impl Change<'_> {
         view::merge_index(&self.0)?;
         Ok(self.0.commit()?)
     }
+}
+
+/// Runs `f` in the caller's [`Change`], or in one of its own when there is none.
+/// After an error the caller drops its change.
+fn within<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let change = begin(conn)?;
+    let done = f(&change)?;
+    change.commit()?;
+    Ok(done)
+}
+
+/// Holds what is read until it is dropped to one moment, unless the caller's
+/// change does that already.
+fn one_moment(conn: &Connection) -> Result<Option<Transaction<'_>>> {
+    let alone = conn.is_autocommit();
+    Ok(alone.then(|| conn.unchecked_transaction()).transpose()?)
 }
 
 impl Deref for Change<'_> {
@@ -241,7 +280,7 @@ fn note_named(conn: &Connection, id: &Id) -> Result<Option<i64>> {
 
 /// What entry `n` was written over, for the walks of [`crag_record::heads`].
 /// Everything an entry links to is here once it does not wait.
-pub(crate) fn links(conn: &Connection, n: i64) -> Result<Links<i64>> {
+fn links(conn: &Connection, n: i64) -> Result<Links<i64>> {
     let header = header_of(conn, n)?;
     let (over, behind) = header.split();
     let here = |id: Id| number(conn, &id)?.with_context(|| format!("entry {id} is not here"));
@@ -250,6 +289,27 @@ pub(crate) fn links(conn: &Connection, n: i64) -> Result<Links<i64>> {
         over: over.into_iter().map(here).collect::<Result<_>>()?,
         behind: behind.map(here).transpose()?,
     })
+}
+
+/// The heads of a subject in a core, the newest first: see
+/// [`crate::subject::heads`].
+pub(crate) fn heads(
+    conn: &Connection,
+    core: i64,
+    project: Option<&str>,
+    subject: &str,
+) -> Result<Vec<i64>> {
+    let live = place::live(conn, core, project, subject)?;
+    let heads = place::Places::new(conn).heads(&live)?;
+    Ok(heads.iter().rev().map(|note| note.id).collect())
+}
+
+/// The id of entry `n`.
+fn id_of(conn: &Connection, n: i64) -> Result<Id> {
+    let id = conn
+        .prepare_cached("SELECT id FROM record_entries WHERE n = ?1")?
+        .query_row([n], |r| r.get(0))?;
+    Ok(Id(id))
 }
 
 /// The id of core `n`; `None` while its first entry is not signed.

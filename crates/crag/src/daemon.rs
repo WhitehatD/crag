@@ -32,6 +32,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::recall::embed::{self, Semantic};
 use crag_core::recall::engine::{EmbedEngine, Priority};
+use crag_core::record::{self, Install};
 use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
 use serde::Deserialize;
@@ -47,6 +48,8 @@ pub struct Engine {
     /// COPY is a genuinely different device and can never write into the live
     /// device's lanes.
     pub(crate) device: String,
+    /// Who signs in this ledger: its key, the linked account, this machine.
+    install: Install,
     /// One writer. SQLite serialises writes anyway; holding the lock here makes
     /// the sequence allocation and the insert one indivisible step, so two
     /// concurrent reports can never be handed the same `seq` in a lane.
@@ -208,10 +211,17 @@ impl Registry {
             .or_default()
             .clone();
         let (db, embed) = (dir.join(format!("{name}.db")), self.embed.clone());
+        // Its key is its own, beside it. The person and the machine are the same.
+        let install = Install {
+            key_file: Some(crag_core::record::file_of(&db)),
+            given: None,
+            person: self.default.install.person.clone(),
+            machine: self.default.install.machine.clone(),
+        };
         let opened = cell
             .get_or_try_init(|| async move {
                 let app = tokio::task::spawn_blocking(move || -> Result<App> {
-                    let app = engine(db, None)?;
+                    let app = engine(db, None, install)?;
                     if let Some(embed) = embed {
                         attach(&app, embed)?;
                     }
@@ -297,7 +307,19 @@ pub const CALLS: [(&str, &str); 2] = [("/save", "save"), ("/recall", "recall")];
 /// dispatch table the daemon runs rather than a re-declaration of it.
 #[cfg(test)]
 pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
-    Ok(router(Registry::single(engine(db, roots)?)))
+    let install = own_key(&db);
+    Ok(router(Registry::single(engine(db, roots, install)?)))
+}
+
+/// Who signs in a test's ledger, with a key beside it.
+#[cfg(test)]
+fn own_key(db: &std::path::Path) -> Install {
+    Install {
+        key_file: Some(crag_core::record::file_of(db)),
+        given: None,
+        person: None,
+        machine: Some("test".into()),
+    }
 }
 
 /// A daemon serving many ledgers from `dir` on one shared engine running
@@ -308,7 +330,8 @@ pub fn build_many(
     dir: PathBuf,
     embedder: Box<dyn embed::TextEmbedder>,
 ) -> Result<Router> {
-    let engine = engine(db, None)?;
+    let install = own_key(&db);
+    let engine = engine(db, None, install)?;
     let embed = EmbedEngine::new(vec![embedder])?;
     attach(&engine, embed.clone())?;
     std::fs::create_dir_all(&dir)?;
@@ -324,7 +347,8 @@ pub fn build_many(
 /// first request.
 #[cfg(test)]
 pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Result<Router> {
-    let engine = engine(db, roots)?;
+    let install = own_key(&db);
+    let engine = engine(db, roots, install)?;
     {
         let store = Store::open_readonly(&engine.db)?;
         semantic.load(store.conn())?;
@@ -333,7 +357,7 @@ pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Re
     Ok(router(Registry::single(engine)))
 }
 
-fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
+fn engine(db: PathBuf, roots: Option<PathBuf>, install: Install) -> Result<App> {
     crag_core::private_file::new_database(&db)
         .with_context(|| format!("creating the ledger at {}", db.display()))?;
     let conn = rusqlite::Connection::open(&db)?;
@@ -349,6 +373,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         db,
         roots,
         device,
+        install,
         write: Mutex::new(conn),
         maintains: false,
         started: std::time::Instant::now(),
@@ -465,6 +490,7 @@ fn normal_priority() {}
 
 pub fn serve(
     db: PathBuf,
+    install: Install,
     roots: Option<PathBuf>,
     port: u16,
     models: Option<PathBuf>,
@@ -472,7 +498,7 @@ pub fn serve(
 ) -> Result<()> {
     normal_priority();
     raise_open_files();
-    let mut engine = engine(db, roots)?;
+    let mut engine = engine(db, roots, install)?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")
         .maintains = true;
@@ -557,6 +583,11 @@ pub const SESSION_HEADER: &str = "x-crag-session";
 /// repository at this directory, when crag knows one there.
 pub const CWD_HEADER: &str = "x-crag-cwd";
 
+/// The project a call names. A blank one names none.
+fn named(project: Option<&str>) -> Option<&str> {
+    project.filter(|p| !p.trim().is_empty())
+}
+
 /// The project a call names, or — when it names none — the project of the
 /// repository the caller declared it is standing in.
 fn project_or_standing(
@@ -565,11 +596,18 @@ fn project_or_standing(
     store: &Store,
     roots: &DeviceRoots,
 ) -> Option<String> {
-    if let Some(p) = named.filter(|p| !p.trim().is_empty()) {
+    if let Some(p) = self::named(named) {
         return Some(p.to_string());
     }
     let cwd = headers.get(CWD_HEADER)?.to_str().ok()?;
     crate::hook::project_at(std::path::Path::new(cwd), store, roots)
+}
+
+/// The project the core of the caller's repository has for it, when this machine
+/// has that core, else `standing` ([`crag_core::cores::project_for`]).
+fn project_in_core(headers: &HeaderMap, store: &Store, standing: Option<String>) -> Option<String> {
+    let folder = folder_of(headers).map(std::path::Path::new);
+    crag_core::cores::project_for(store.conn(), folder, standing.clone()).unwrap_or(standing)
 }
 
 /// Longest a caller-declared harness or session value is stored at. Anything
@@ -983,11 +1021,10 @@ fn default_type() -> String {
     "decision".into()
 }
 
-/// `save(note, refs)`: declare relations on a note that already exists. The
-/// note's story is never touched; each ref is an edge dated now, and a
-/// `replaces` replaces the named note exactly as at save.
+/// `save(note, refs)`: declare relations on a note that already exists
+/// ([`record::declare`]). The note's story is never touched; each ref is dated
+/// now, and a `replaces` replaces the named note exactly as at save.
 fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
-    use crag_core::refs::Relation;
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
         return fail(
             "note takes refs, headline and subject only: it declares them on a note that exists",
@@ -1008,16 +1045,8 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
         };
         {
             let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(crag_core::source::head(&conn, id), Ok(Some(s)) if s.origin == crag_core::Origin::Ledger)
-            {
-                return fail(format!("there is no note #{id}"));
-            }
-            let set = conn.execute(
-                "UPDATE insights SET headline = COALESCE(?1, headline), subject = COALESCE(?2, subject)
-                  WHERE id = ?3",
-                rusqlite::params![body.headline.as_deref().map(str::trim), subject, id],
-            );
-            if let Err(e) = set {
+            let headline = body.headline.as_deref().map(str::trim);
+            if let Err(e) = record::label(&conn, id, headline, subject.as_deref()) {
                 return fail(e);
             }
             // Its sentences are embedded with the headline: the background
@@ -1051,20 +1080,16 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
     {
         return fail(format!("there is no note #{id}"));
     }
-    if let Some(r) = refs.iter().find(|r| r.id == id) {
-        return fail(format!("#{} cannot relate to itself", r.id));
-    }
     match crag_core::refs::refusal(&conn, &refs) {
         Ok(None) => {}
         Ok(Some(reason)) => return fail(reason),
         Err(e) => return fail(e),
     }
-    for r in refs.iter().filter(|r| r.relation == Relation::Supersedes) {
-        if let Err(e) = crag_core::source::supersede(&conn, id, r.id) {
-            return fail(e);
-        }
+    let declared = record::declare(&conn, &app.install, id, &refs);
+    for line in crate::core_cmd::started_again(&conn) {
+        eprintln!("crag: {line}");
     }
-    if let Err(e) = crag_core::refs::declare_on(&conn, id, &refs) {
+    if let Err(e) = declared {
         return fail(e);
     }
     (
@@ -1151,6 +1176,10 @@ async fn save(
         },
         (None, Some(story)) => {
             let project = project_or_standing(body.project.as_deref(), &headers, &store, &roots);
+            let project = match named(body.project.as_deref()) {
+                Some(_) => project,
+                None => project_in_core(&headers, &store, project),
+            };
             // The agent states how the note relates to the ones it was
             // shown, in the story's refs line; crag records exactly that and
             // infers no relation from words. A story without one is refused,
@@ -1308,13 +1337,14 @@ async fn save(
                     // The repository's `.crag/core` names the core this note
                     // belongs in. No note goes to another core than `personal`
                     // yet, so the name is kept with the note.
-                    if let Some((name, _)) = folder_of(&headers)
+                    if let Some(named) = folder_of(&headers)
                         .and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)))
-                        .filter(|(name, _)| name != crag_core::cores::PERSONAL)
+                        .filter(|named| named.name != crag_core::cores::PERSONAL)
                     {
-                        if let Err(e) = crag_core::cores::want(&conn, id, &name) {
+                        if let Err(e) = crag_core::cores::want(&conn, id, &named) {
                             eprintln!(
-                                "crag: recording that note {id} belongs in {name} failed: {e:#}"
+                                "crag: recording that note {id} belongs in {} failed: {e:#}",
+                                named.name
                             );
                         }
                     }
@@ -1643,7 +1673,13 @@ fn search(
     // Every folder is searched: what one project needs was often learnt in
     // another (30% of real prompts needed a note from another project). The
     // projects the caller stands in only rank, [`NEAR`] times, below.
-    let near = scope.projects().to_vec();
+    let mut near = scope.projects().to_vec();
+    // The notes of a shared core have the name everybody uses for this
+    // repository there, which need not be what its folder is called here.
+    if named(body.project.as_deref()).is_none() {
+        let shared = project_in_core(headers, &store, None);
+        near.extend(shared.filter(|project| !near.contains(project)));
+    }
     let recalled = match embed::ranked_for(store.conn(), meaning, query, &near, pool) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
@@ -3245,7 +3281,7 @@ refs: builds on #{mine}") }),
             lines.map(|l| l.to_string()).join("\n"),
         )
         .unwrap();
-        let engine = engine(db.clone(), None).unwrap();
+        let engine = engine(db.clone(), None, own_key(&db)).unwrap();
         settle_authors(&engine, &home);
         let conn = rusqlite::Connection::open(&db).unwrap();
         let by: Vec<Option<String>> = conn
@@ -3590,6 +3626,51 @@ refs: builds on #{mine}") }),
         }
     }
 
+    /// Two members can have a repository in folders with different names. Its
+    /// `.crag/core` says what both call it, once this machine has that core.
+    #[tokio::test]
+    async fn a_note_is_saved_and_found_under_the_name_its_core_has_for_the_repository() {
+        let Bed { app, db } = bed("core-project");
+        let folder = db.parent().unwrap().join("backend-2");
+        std::fs::create_dir_all(&folder).unwrap();
+        git_in(&folder, &["init", "-q"]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let theirs = crag_core::record::Id([0x70; 32]);
+        crag_core::cores::use_in(&folder, "acme/backend", &theirs, Some("backend")).unwrap();
+        let note = |story: &str| serde_json::json!({ "story": story, "refs": [], "headline": "h" });
+        let project = |saved: &serde_json::Value| saved["project"].as_str().unwrap().to_string();
+        let before = save_in(&app, &folder, note("the port is 9131 here")).await;
+        assert_ne!(project(&before), "backend", "{before}");
+
+        crag_core::cores::arrive(&conn, &theirs, "acme/backend").unwrap();
+        let saved = save_in(&app, &folder, note("the port is 9240 here")).await;
+        assert_eq!(project(&saved), "backend", "{saved}");
+        let mut named = note("the port is 9300 here");
+        named["project"] = "elsewhere".into();
+        let named = save_in(&app, &folder, named).await;
+        assert_eq!(project(&named), "elsewhere", "what the agent says stands");
+
+        // Both names rank as this folder's, and any other after them.
+        let recall = Request::builder()
+            .method("POST")
+            .uri("/recall")
+            .header("content-type", "application/json")
+            .header(CWD_HEADER, folder.to_string_lossy().as_ref())
+            .body(Body::from(r#"{"query": "the port is"}"#))
+            .unwrap();
+        let reply = app.clone().oneshot(recall).await.unwrap();
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let hits: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let hits: Vec<i64> = hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2], named["source_id"].as_i64().unwrap(), "{hits:?}");
+    }
+
     #[test]
     fn a_declared_value_is_trimmed_bounded_and_header_safe() {
         assert_eq!(sanitise_provenance("  codex \t").as_deref(), Some("codex"));
@@ -3866,7 +3947,7 @@ refs: builds on #{mine}") }),
 
     #[tokio::test]
     async fn an_old_note_is_given_a_headline_and_subject_and_answers_by_them() {
-        let Bed { app, .. } = bed("declare-subject");
+        let Bed { app, db } = bed("declare-subject");
         let save = |body: serde_json::Value| post_raw(&app, "/save", body);
         // A note saved before headlines and subjects existed.
         let old = {
@@ -3900,6 +3981,47 @@ refs: none" }),
         .await;
         assert_eq!(hit["hits"][0]["id"], new, "{hit}");
         assert_eq!(hit["hits"][0]["stood_in_for"], old, "{hit}");
+
+        // Once it is signed nobody can put its words under another question, and
+        // what it says about other notes is signed too.
+        let sign = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            record::enter(&conn, &own_key(&db), record::Scope::All, 100).unwrap()
+        };
+        assert_eq!(sign().signed, 2);
+        for edit in [
+            serde_json::json!({ "note": old, "subject": "deploy.host" }),
+            serde_json::json!({ "note": old, "headline": "another", "refs": [] }),
+        ] {
+            let refused = save(edit).await;
+            let text = format!(
+                "#{old} is signed and never edited: save a new note with \
+                 refs [{{\"note\": {old}, \"rel\": \"replaces\"}}]"
+            );
+            assert_eq!(refused["error"], text, "{refused}");
+        }
+        let refs = serde_json::json!([{ "note": old, "rel": "replaces" }]);
+        let r = save(serde_json::json!({ "note": new, "refs": refs })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let stated: (String, bool, String) = conn
+            .query_row(
+                "SELECT r.relation, r.entry IS NOT NULL, i.status
+                   FROM note_refs r JOIN insights i ON i.id = r.ref_id
+                  WHERE r.note_id = ?1 AND r.ref_id = ?2",
+                [new, old],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stated, ("supersedes".into(), true, "superseded".into()));
+        let again =
+            save(serde_json::json!({ "note": new, "refs": [{ "note": new, "rel": "see" }] }));
+        let again = again.await;
+        let text = format!("#{new} cannot relate to itself");
+        assert_eq!(again["error"], text, "{again}");
+        assert_eq!(sign().left, 0);
     }
 
     #[tokio::test]

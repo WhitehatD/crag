@@ -4,21 +4,43 @@
 /// `n` and a noun, the noun plural unless `n` is one: `1 file`, `4 files`,
 /// `2 repositories`. The one way crag counts anything in a sentence.
 pub fn plural(n: usize, singular: &str) -> String {
+    format!("{n} {}", noun(n, singular))
+}
+
+/// [`plural`] for what can be thousands: `5,214 entries`.
+pub fn many(n: usize, singular: &str) -> String {
+    format!("{} {}", grouped(n), noun(n, singular))
+}
+
+/// `n` with a comma before every three digits: `5,214`.
+pub fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The noun for `n` of them.
+fn noun(n: usize, singular: &str) -> String {
     if n == 1 {
-        return format!("1 {singular}");
+        return singular.into();
     }
     let consonant_y = singular.ends_with('y')
         && !singular.ends_with("ay")
         && !singular.ends_with("ey")
         && !singular.ends_with("oy");
-    let word = if consonant_y {
+    if consonant_y {
         format!("{}ies", &singular[..singular.len() - 1])
     } else if ["s", "x", "ch", "sh"].iter().any(|e| singular.ends_with(e)) {
         format!("{singular}es")
     } else {
         format!("{singular}s")
-    };
-    format!("{n} {word}")
+    }
 }
 
 /// `"text"`, with any quote inside it escaped, on one line.
@@ -39,4 +61,24 @@ pub fn clip(text: &str, n: usize) -> String {
     }
     let cut: String = flat.chars().take(n.saturating_sub(3)).collect();
     format!("{}...", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_count_is_read_at_a_glance() {
+        for (n, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(grouped(n), text);
+        }
+        assert_eq!(many(1, "entry"), "1 entry");
+        assert_eq!(many(5214, "entry"), "5,214 entries");
+        assert_eq!(plural(5214, "box"), "5214 boxes");
+    }
 }

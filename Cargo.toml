@@ -72,6 +72,10 @@ panic = "unwind"
 [profile.dev.package.ring]
 opt-level = 3
 
+# Most of what the tests do is SQLite, which is three times slower without it.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 # The app optimised without the release profile's fat LTO, so a look can be
 # judged at real speed in a minute rather than a full release build.
 [profile.preview]

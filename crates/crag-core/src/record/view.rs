@@ -12,7 +12,7 @@
 //! effect.
 
 use super::{accept, header_of, note_named, note_of, rest_of, state_of, Parts, COLUMNS};
-use crate::refs::Relation;
+use crate::refs::{Ref, Relation};
 use crate::store::stamp;
 use anyhow::{ensure, Result};
 use crag_record::{json, Body, Header, Id, Kind, Payload, State};
@@ -131,6 +131,14 @@ fn add_row(
 /// understood, and what it was shown to replace with it.
 fn drop_row(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM note_origin WHERE note_id = ?1", [id])?;
+    unsay(conn, id)?;
+    conn.execute("DELETE FROM note_refs WHERE ref_id = ?1", [id])?;
+    conn.execute("DELETE FROM insights WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Takes back what a note without an entry says about others.
+fn unsay(conn: &Connection, id: i64) -> Result<()> {
     let targets: Vec<i64> = conn
         .prepare("DELETE FROM note_refs WHERE note_id = ?1 RETURNING ref_id")?
         .query_map([id], |r| r.get(0))?
@@ -139,8 +147,6 @@ fn drop_row(conn: &Connection, id: i64) -> Result<()> {
         shown_again(conn, id, target)?;
         follow_down(conn, target)?;
     }
-    conn.execute("DELETE FROM note_refs WHERE ref_id = ?1", [id])?;
-    conn.execute("DELETE FROM insights WHERE id = ?1", [id])?;
     Ok(())
 }
 
@@ -229,6 +235,55 @@ pub(super) fn pair(conn: &Connection, note_id: i64, target: i64) -> Result<()> {
     follow_down(conn, target)
 }
 
+/// Whether the record says just this about a pair already. The row for it is
+/// then set: a released crag replaces that when a relation is declared again.
+pub(super) fn says(conn: &Connection, note: i64, target: i64, relation: Relation) -> Result<bool> {
+    let said = statement(conn, note, target)?;
+    let same = said.is_some_and(|said| said.relation == relation);
+    if same {
+        pair(conn, note, target)?;
+    }
+    Ok(same)
+}
+
+/// Records what this machine declares about a pair that no entry speaks of. It
+/// is shown like any other relation. An entry says it once both notes are
+/// signed, or never when they are in two cores.
+pub(super) fn declared(
+    conn: &Connection,
+    note: i64,
+    target: i64,
+    relation: Relation,
+) -> Result<()> {
+    let replaces = "SELECT 1 FROM note_refs
+                     WHERE note_id = ?1 AND ref_id = ?2 AND relation = 'supersedes'";
+    let replaced = conn.prepare_cached(replaces)?.exists([note, target])?;
+    let id = target;
+    crate::refs::declare_on(conn, note, &[Ref { relation, id }])?;
+    if replaced && relation != Relation::Supersedes {
+        shown_again(conn, note, target)?;
+    }
+    follow_down(conn, target)
+}
+
+/// Makes the relations agree with what the ledger treats as replaced, by note
+/// `by` or by any. Released crags let a later relation between two notes take
+/// the place of the one that said so, and wrote some replacements without one.
+/// What people see is the replacement, so that is what is true.
+pub(super) fn agree(conn: &Connection, by: Option<i64>) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO note_refs (note_id, ref_id, relation, declared_at)
+         SELECT n.id, t.id, 'supersedes', COALESCE(t.superseded_at, n.created_at, ?2)
+           FROM insights t JOIN insights n ON n.id = t.superseded_by
+          WHERE t.origin = 'ledger' AND n.origin = 'ledger' AND n.id != t.id
+            AND (?1 IS NULL OR n.id = ?1)
+         ON CONFLICT (note_id, ref_id) DO UPDATE SET relation = excluded.relation
+          WHERE entry IS NULL AND relation != excluded.relation",
+    )?
+    .execute(params![by, stamp::utcnow_iso()])?;
+    Ok(())
+}
+
 /// Shows `target` as live again if it was shown as replaced by `note`: the
 /// statement that rested on is gone.
 fn shown_again(conn: &Connection, note: i64, target: i64) -> Result<()> {
@@ -306,17 +361,20 @@ pub(super) fn state_pair(conn: &Connection, note: i64, target: i64) -> Result<bo
 }
 
 /// What an entry says about two notes.
-struct Statement {
+pub(super) struct Statement {
     entry: i64,
-    relation: Relation,
+    pub relation: Relation,
     /// In microseconds since the epoch.
     at: u64,
+    /// The entry, when it is a relation: another one that corrects it links to
+    /// it.
+    pub correctable: Option<Id>,
 }
 
 /// The current statement about a pair of signed notes: of those that count,
 /// the one with the highest place. A relation links to the note it speaks for,
 /// so it is always later than what the note says itself.
-fn statement(conn: &Connection, note: i64, target: i64) -> Result<Option<Statement>> {
+pub(super) fn statement(conn: &Connection, note: i64, target: i64) -> Result<Option<Statement>> {
     let signed = |id: i64| {
         conn.prepare_cached(
             "SELECT e.n, e.id, e.state FROM note_origin o JOIN record_entries e ON e.n = o.entry
@@ -331,7 +389,7 @@ fn statement(conn: &Connection, note: i64, target: i64) -> Result<Option<Stateme
         return Ok(None);
     };
     let mut relations = conn.prepare_cached(
-        "SELECT n, header, payload FROM record_entries
+        "SELECT n, header, payload, id FROM record_entries
           WHERE about = ?1 AND kind = 4 AND state = 0 ORDER BY height DESC, id DESC",
     )?;
     let mut rows = relations.query([n])?;
@@ -347,6 +405,7 @@ fn statement(conn: &Connection, note: i64, target: i64) -> Result<Option<Stateme
                 entry: row.get(0)?,
                 relation: rel.into(),
                 at: header.created_at,
+                correctable: Some(Id(row.get(3)?)),
             }));
         }
     }
@@ -361,6 +420,7 @@ fn statement(conn: &Connection, note: i64, target: i64) -> Result<Option<Stateme
         entry: n,
         relation,
         at: saved_at(conn, n)?,
+        correctable: None,
     }))
 }
 
@@ -505,6 +565,30 @@ fn is_signed(conn: &Connection, id: i64) -> Result<bool> {
         .exists([id])?)
 }
 
+pub(super) fn is_live(conn: &Connection, id: i64) -> Result<bool> {
+    let live =
+        "SELECT 1 FROM insights WHERE id = ?1 AND status = 'active' AND superseded_by IS NULL";
+    Ok(conn.prepare_cached(live)?.exists([id])?)
+}
+
+/// The notes that are shown as replaced and that `id` leads to, by itself or
+/// through others.
+pub(super) fn replaced_below(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let below = conn
+        .prepare_cached(
+            "WITH RECURSIVE below (id) AS (
+                 SELECT ref_id FROM note_refs WHERE note_id = ?1 AND relation = 'supersedes'
+                  UNION
+                 SELECT r.ref_id FROM below JOIN note_refs r ON r.note_id = below.id
+                  WHERE r.relation = 'supersedes')
+             SELECT i.id FROM below JOIN insights i ON i.id = below.id
+              WHERE i.superseded_by IS NOT NULL AND i.id != ?1 ORDER BY i.id",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(below)
+}
+
 // --- Erasing
 
 /// Erases the words of entry `n` here: its payload and blinder, and for a note
@@ -529,6 +613,14 @@ pub(super) fn erase(conn: &Connection, n: i64) -> Result<()> {
         erase_row(conn, id)?;
     }
     accept::judge_again(conn, n)
+}
+
+/// Erases the words of a note that has no entry. Nothing is left of it but its
+/// number, and what it said about other notes goes with its words.
+pub(super) fn erase_unsigned(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM note_origin WHERE note_id = ?1", [id])?;
+    erase_row(conn, id)?;
+    unsay(conn, id)
 }
 
 fn erase_row(conn: &Connection, id: i64) -> Result<()> {

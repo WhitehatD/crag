@@ -46,9 +46,11 @@ USAGE:
                                             What a harness runs at each moment
     crag index     [--db <path>]            Index the sentences of every note that
                                             has none, at idle priority
-    crag core      <list|new|use|which> [--db <path>]
-                                            Memory cores: named memories, and
-                                            which one a repository saves to
+    crag core      <command> [--db <path>]
+                                            Memory cores: named memories, which one
+                                            a repository saves to, who wrote what,
+                                            and checking all of it. `crag core -h`
+                                            lists the commands
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
@@ -74,7 +76,8 @@ fn main() -> Result<()> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        print!("{USAGE}");
+        let core = args[0] == "core";
+        print!("{}", if core { core_cmd::USAGE } else { USAGE });
         return Ok(());
     }
     // The two commands that change the machine take only the flags they know,
@@ -122,8 +125,10 @@ fn main() -> Result<()> {
         }
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
+            let install = install(&args.db);
             daemon::serve(
                 args.db,
+                install,
                 args.roots,
                 args.port.unwrap_or(8786),
                 Some(models_dir()),
@@ -151,7 +156,7 @@ fn main() -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
-            core_cmd::command(&rest, &db)
+            std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
         }
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;

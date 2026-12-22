@@ -1,11 +1,13 @@
-//! Writing to a core: the place this ledger writes at, and the one function
-//! that signs.
+//! Writing to a core: the place this ledger writes at, the one function that
+//! signs, and what is said about notes that are there: how they relate, and
+//! that one is deleted.
 
 use super::accept::{hands_over, put, Came};
 use super::key::{Install, Key};
-use super::{core_id, header_of, note_of, number, rest_of};
+use super::{core_id, core_name, header_of, note_of, number, place, rest_of, view, within};
+use crate::refs::{Ref, Relation};
 use crate::store::stamp;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use crag_record::{json, sign, Draft, Genesis, Header, Id, Late, LetIn, Link, Payload, Place};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
@@ -19,12 +21,10 @@ pub struct Writer {
     id: Id,
     key: Key,
     next: Spot,
-    /// This call started the core again, because the key it was made with is
-    /// lost. Whoever asked says so, once.
-    pub started_again: bool,
 }
 
 /// Where a key goes on in a core.
+#[derive(Clone, Copy)]
 struct Spot {
     /// The number of its next entry.
     seq: u32,
@@ -34,6 +34,8 @@ struct Spot {
     cut: bool,
     /// It signed two entries with one number, or one this ledger did not write.
     twice: bool,
+    /// This ledger never wrote with it here, and found that only now.
+    unmarked: bool,
 }
 
 /// What a writer signs next. Its place in the core follows from the writer and
@@ -75,30 +77,18 @@ pub fn writer(conn: &Connection, install: &Install, core: i64) -> Result<Writer>
         "the record is only written in a transaction"
     );
     let mut keys = install.keys(conn)?;
-    let Some(id) = core_id(conn, core)? else {
-        return first(conn, install, core, keys, false);
+    let (id, mut at, next) = match stand(conn, core, &keys)? {
+        Stand::First { again } => return first(conn, install, core, keys, again),
+        Stand::After { id, key, spot } => (id, key, spot),
     };
-    let mut found = None;
-    for (at, key) in keys.iter().enumerate() {
-        if let Some(next) = spot(conn, core, &key.public)? {
-            found = Some((at, next));
-            break;
-        }
+    if next.unmarked {
+        conn.execute(
+            "UPDATE record_writers
+                SET elsewhere = (SELECT MIN(seq) FROM record_entries WHERE writer = w)
+              WHERE core = ?1 AND key = ?2",
+            params![core, keys[at].public],
+        )?;
     }
-    let Some((mut at, next)) = found else {
-        ensure!(
-            is_only_here(conn, core)?,
-            "this ledger may not write to {}: its key is not in it. Ask an owner for an invite \
-             and join again",
-            name(conn, core)?
-        );
-        return first(conn, install, core, keys, true);
-    };
-    ensure!(
-        !next.cut,
-        "this machine was removed from {}: what it saves there would not count",
-        name(conn, core)?
-    );
     if at == 0 && next.twice {
         install.make(&mut keys)?;
         at = 1;
@@ -108,12 +98,58 @@ pub fn writer(conn: &Connection, install: &Install, core: i64) -> Result<Writer>
         id,
         key: keys.remove(at),
         next,
-        started_again: false,
     };
     if at > 0 {
         writer.hand_over(conn, keys.remove(0))?;
     }
     writer.ready(conn, install)
+}
+
+/// Why this ledger can sign nothing in core `core`, as an error. Changes
+/// nothing, so a person can be told before anything is tried.
+pub fn may_write(conn: &Connection, install: &Install, core: i64) -> Result<()> {
+    let keys = install.keys(conn)?;
+    let needs_a_key = match stand(conn, core, &keys)? {
+        Stand::First { .. } => keys.is_empty(),
+        Stand::After { key, spot, .. } => key == 0 && spot.twice,
+    };
+    if needs_a_key {
+        install.can_make()?;
+    }
+    Ok(())
+}
+
+/// Where this ledger stands in a core.
+enum Stand {
+    /// It has no first entry, or has to start `again` with one.
+    First { again: bool },
+    /// The newest of its keys that is in the core, by its number in the list.
+    After { id: Id, key: usize, spot: Spot },
+}
+
+/// Where a ledger with these keys goes on in a core, or why it may not write
+/// there.
+fn stand(conn: &Connection, core: i64, keys: &[Key]) -> Result<Stand> {
+    let Some(id) = core_id(conn, core)? else {
+        return Ok(Stand::First { again: false });
+    };
+    for (key, public) in keys.iter().map(|key| key.public).enumerate() {
+        if let Some(spot) = spot(conn, core, &public)? {
+            ensure!(
+                !spot.cut,
+                "this machine was removed from {}: what it saves there would not count",
+                core_name(conn, core)?
+            );
+            return Ok(Stand::After { id, key, spot });
+        }
+    }
+    ensure!(
+        is_only_here(conn, core)?,
+        "this ledger may not write to {}: its key is not in it. Ask an owner for an invite \
+         and join again",
+        core_name(conn, core)?
+    );
+    Ok(Stand::First { again: true })
 }
 
 /// Signs the first entry of a core, after dropping what the ledger holds of it
@@ -134,7 +170,7 @@ fn first(
     }
     let key = keys.remove(0);
     let payload = Payload::Genesis(Genesis {
-        name: name(conn, core)?,
+        name: core_name(conn, core)?,
         label: install.machine.clone().unwrap_or_else(|| "owner".into()),
     });
     let draft = Draft {
@@ -154,7 +190,6 @@ fn first(
         id,
         key,
         next: Spot::after(0, Place { height: 0, id }),
-        started_again: again,
     };
     writer.ready(conn, install)
 }
@@ -167,11 +202,51 @@ impl Spot {
             prev,
             cut: false,
             twice: false,
+            unmarked: false,
         }
     }
 }
 
+/// Runs `f`, and undoes what it did when it fails. The transaction it is in
+/// goes on either way.
+pub(super) fn attempt<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let run = |sql: &str| conn.prepare_cached(sql)?.execute([]);
+    run("SAVEPOINT attempt")?;
+    let done = f();
+    if done.is_err() {
+        run("ROLLBACK TO attempt")?;
+    }
+    run("RELEASE attempt")?;
+    done
+}
+
+/// Whether something failed because of the database or the machine, and not
+/// because of what was asked.
+pub(super) fn is_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let database = cause.downcast_ref::<rusqlite::Error>();
+        let format = cause.downcast_ref::<crag_record::Error>();
+        matches!(database, Some(rusqlite::Error::SqliteFailure(..)))
+            || matches!(format, Some(crag_record::Error::Crypto(_)))
+            || cause.is::<crag_crypto::Error>()
+    })
+}
+
 impl Writer {
+    /// [`attempt`], after which this writer goes on from where it is then.
+    pub(super) fn attempt<T>(
+        &mut self,
+        conn: &Connection,
+        f: impl FnOnce(&mut Writer) -> Result<T>,
+    ) -> Result<T> {
+        let before = self.next;
+        let done = attempt(conn, || f(self));
+        if done.is_err() {
+            self.next = before;
+        }
+        done
+    }
+
     /// Signs and stores one entry. Returns its number and its id.
     pub fn write(&mut self, conn: &Connection, next: Next) -> Result<(i64, Id)> {
         let mut height = self.next.prev.height;
@@ -317,10 +392,6 @@ fn height_of(conn: &Connection, core: i64, id: &Id) -> Result<u32> {
     .with_context(|| format!("nothing can be written over entry {}", id.short()))
 }
 
-fn name(conn: &Connection, core: i64) -> Result<String> {
-    Ok(conn.query_row("SELECT name FROM cores WHERE n = ?1", [core], |r| r.get(0))?)
-}
-
 /// Where a key goes on in a core. `None` when it was never let in, or has
 /// handed its seat over.
 fn spot(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Option<Spot>> {
@@ -334,11 +405,17 @@ fn spot(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Option<Spot>> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    let Some((w, let_in, mut tip, mut twice)) = row else {
+    let Some((w, let_in, mut tip, twice)) = row else {
         return Ok(None);
     };
-    if tip.is_none() && signed_elsewhere(conn, w)? {
-        twice = true;
+    // Entries of a key of this ledger are here although this ledger never wrote
+    // with it in this core. It was restored from before its first one, or the
+    // key is in use somewhere else.
+    let unmarked = tip.is_none()
+        && conn
+            .prepare_cached("SELECT 1 FROM record_entries WHERE writer = ?1")?
+            .exists([w])?;
+    if unmarked {
         tip = last(conn, w)?;
     }
     let after = match tip {
@@ -369,23 +446,11 @@ fn spot(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Option<Spot>> {
                 seq: if tip.is_some() { seq + 1 } else { 0 },
                 prev: place,
                 cut,
-                twice,
+                twice: twice || unmarked,
+                unmarked,
             })
         })?;
     Ok(Some(spot))
-}
-
-/// Whether entries of a key of this ledger are here although this ledger never
-/// wrote with it in this core. It was restored from before its first one, or
-/// the key is in use somewhere else.
-fn signed_elsewhere(conn: &Connection, w: i64) -> Result<bool> {
-    let marked = conn.execute(
-        "UPDATE record_writers
-            SET elsewhere = (SELECT MIN(seq) FROM record_entries WHERE writer = ?1)
-          WHERE w = ?1 AND EXISTS (SELECT 1 FROM record_entries WHERE writer = ?1)",
-        [w],
-    )?;
-    Ok(marked > 0)
 }
 
 /// The last entry of a key that another one of it can follow.
@@ -417,10 +482,34 @@ fn is_only_here(conn: &Connection, core: i64) -> Result<bool> {
     )?)
 }
 
+/// What `jobs_done` says before the name of a core that was started again,
+/// until somebody was told.
+const STARTED_AGAIN: &str = "core started again: ";
+
+/// The cores that were started again since this was last asked, because the key
+/// they were made with is lost. Each is given once, and whoever asks says so.
+pub fn started_again(conn: &Connection) -> Result<Vec<String>> {
+    let names = conn
+        .prepare_cached(
+            "DELETE FROM jobs_done WHERE substr(name, 1, length(?1)) = ?1
+             RETURNING substr(name, length(?1) + 1)",
+        )?
+        .query_map([STARTED_AGAIN], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
 /// Drops the entries of a core whose key is lost, and leaves its notes unsigned
 /// as they were before: each keeps its number, its words, and the notes it was
 /// saved over.
 fn start_again(conn: &Connection, core: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)",
+        [
+            format!("{STARTED_AGAIN}{}", core_name(conn, core)?),
+            stamp::utcnow_iso(),
+        ],
+    )?;
     let signed: Vec<(i64, i64, Option<Vec<u8>>)> = conn
         .prepare(
             "SELECT o.note_id, o.entry, e.payload
@@ -477,10 +566,10 @@ fn start_again(conn: &Connection, core: i64) -> Result<()> {
 /// The numbers of the notes an entry was written over. One whose words are gone
 /// is not signed again, so the notes that one was written over stand in for it:
 /// whatever led down through it still does.
-fn held(conn: &Connection, header: &Header) -> Result<BTreeSet<i64>> {
+pub(super) fn held(conn: &Connection, header: &Header) -> Result<BTreeSet<i64>> {
     let mut held = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let mut next = header.parents.clone();
+    let mut next = header.split().0;
     while let Some(id) = next.pop() {
         if !seen.insert(id) {
             continue;
@@ -497,4 +586,202 @@ fn held(conn: &Connection, header: &Header) -> Result<BTreeSet<i64>> {
         }
     }
     Ok(held)
+}
+
+// --- How notes relate
+
+/// Declares how note `id` relates to others. Between two signed notes of one
+/// core that is an entry of its own. Otherwise it is kept here until both are
+/// signed, and for good when they are in two cores.
+pub fn declare(conn: &Connection, install: &Install, id: i64, refs: &[Ref]) -> Result<()> {
+    within(conn, |conn| {
+        for Ref { relation, id: to } in refs {
+            ensure!(*to != id, "#{id} cannot relate to itself");
+            if view::says(conn, id, *to, *relation)? {
+                continue;
+            }
+            if let Some(core) = common_core(conn, id, *to)? {
+                let signed = attempt(conn, || {
+                    let mut writer = writer(conn, install, core)?;
+                    relate(conn, &mut writer, id, *to, *relation)
+                });
+                match signed {
+                    Ok(()) => continue,
+                    Err(e) if is_failure(&e) => return Err(e),
+                    // Only an entry can correct what an entry says.
+                    Err(e) if view::statement(conn, id, *to)?.is_some() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            view::declared(conn, id, *to, *relation)?;
+        }
+        Ok(())
+    })
+}
+
+/// The core both notes have an entry in that another one can link to.
+fn common_core(conn: &Connection, one: i64, other: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT a.core FROM note_origin a JOIN record_entries ae ON ae.n = a.entry
+               JOIN note_origin b ON b.core = a.core JOIN record_entries be ON be.n = b.entry
+              WHERE a.note_id = ?1 AND b.note_id = ?2
+                AND ae.state NOT IN (1, 2) AND be.state NOT IN (1, 2)",
+        )?
+        .query_row([one, other], |r| r.get(0))
+        .optional()?)
+}
+
+/// Signs how note `id` relates to `to`, which are both in the writer's core,
+/// unless the record says just that already.
+pub(super) fn relate(
+    conn: &Connection,
+    writer: &mut Writer,
+    id: i64,
+    to: i64,
+    relation: Relation,
+) -> Result<()> {
+    if view::says(conn, id, to, relation)? {
+        return Ok(());
+    }
+    let mut parents = vec![entry_id(conn, id)?, entry_id(conn, to)?];
+    // The current statement about two notes is the one with the highest place.
+    // A correction links to what it corrects, or it could be below it.
+    parents.extend(view::statement(conn, id, to)?.and_then(|said| said.correctable));
+    let payload = Payload::Relation(relation.into());
+    let next = Next {
+        parents,
+        ..Next::now(&payload)
+    };
+    writer.write(conn, next)?;
+    Ok(())
+}
+
+/// The id of the entry a note is signed by.
+fn entry_id(conn: &Connection, note: i64) -> Result<Id> {
+    conn.prepare_cached(
+        "SELECT e.id FROM note_origin o JOIN record_entries e ON e.n = o.entry WHERE o.note_id = ?1",
+    )?
+    .query_row([note], |r| r.get(0))
+    .optional()?
+    .map(Id)
+    .with_context(|| format!("#{note} is not signed"))
+}
+
+/// Gives a note that is not signed yet a headline or a subject. A signed one
+/// keeps what it has: whoever could set its subject later could put old words
+/// under a new question.
+pub fn label(
+    conn: &Connection,
+    id: i64,
+    headline: Option<&str>,
+    subject: Option<&str>,
+) -> Result<()> {
+    within(conn, |conn| {
+        let (entry, was): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT o.entry, i.subject
+                   FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
+                  WHERE i.id = ?1 AND i.origin = 'ledger'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .with_context(|| format!("there is no note #{id}"))?;
+        ensure!(
+            entry.is_none(),
+            "#{id} is signed and never edited: save a new note with \
+             refs [{{\"note\": {id}, \"rel\": \"replaces\"}}]"
+        );
+        if let Some(headline) = headline {
+            let sql = "UPDATE insights SET headline = ?2 WHERE id = ?1";
+            conn.execute(sql, params![id, headline])?;
+        }
+        let Some(subject) = subject.filter(|subject| was.as_deref() != Some(subject)) else {
+            return Ok(());
+        };
+        // It leaves its place on the subject it was on. On the other it was
+        // saved over nothing, and has the place its date gives it.
+        place::pass_on(conn, id)?;
+        let sql = "UPDATE insights SET subject = ?2 WHERE id = ?1";
+        conn.execute(sql, params![id, subject])?;
+        let sql = "UPDATE note_origin SET held = NULL WHERE note_id = ?1";
+        conn.execute(sql, [id])?;
+        Ok(())
+    })
+}
+
+// --- Deleting
+
+/// What came of deleting a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleted {
+    /// The name of its core.
+    pub core: String,
+    /// Whether the note was signed, so that its header stays.
+    pub signed: bool,
+    /// The notes it had replaced, and that nothing replaces now.
+    pub stands_again: Vec<i64>,
+    /// Why the deletion could not be signed yet. Whoever else has the core keeps
+    /// the words until it is.
+    pub owed: Option<String>,
+}
+
+/// Erases the words of note `id` here, at once and whatever else happens: a
+/// secret must be removable on a machine whose key is lost. A signed note gets a
+/// deletion, or owes one until this ledger can sign.
+pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> {
+    within(conn, |conn| {
+        type Row = (Option<i64>, i64, bool, bool);
+        let row: Option<Row> = conn
+            .query_row(
+                "SELECT o.entry, COALESCE(o.core, 1), i.status IS 'deleted',
+                        o.deletion_owed IS NOT NULL
+                   FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
+                  WHERE i.id = ?1 AND i.origin = 'ledger'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((entry, core, is_deleted, is_owed)) = row else {
+            bail!("there is no note #{id}");
+        };
+        ensure!(!is_deleted || is_owed, "#{id} has no words here any more");
+
+        view::agree(conn, Some(id))?;
+        let replaced = view::replaced_below(conn, id)?;
+        match entry {
+            None => {
+                place::pass_on(conn, id)?;
+                view::erase_unsigned(conn, id)?;
+            }
+            Some(n) => {
+                let sql = "UPDATE note_origin SET deletion_owed = 1 WHERE note_id = ?1";
+                conn.execute(sql, [id])?;
+                view::erase(conn, n)?;
+                view::note_entry(conn, n)?;
+            }
+        }
+        let mut stands_again = Vec::new();
+        for id in replaced {
+            if view::is_live(conn, id)? {
+                stands_again.push(id);
+            }
+        }
+
+        // Asking for the place to write at signs what is owed there.
+        let why = match entry.map(|_| attempt(conn, || writer(conn, install, core))) {
+            Some(Err(e)) if is_failure(&e) => return Err(e),
+            Some(Err(e)) => format!("{e:#}"),
+            _ => "its entry does not count here, and nothing can be written over it".into(),
+        };
+        let owes = "SELECT 1 FROM note_origin WHERE note_id = ?1 AND deletion_owed IS NOT NULL";
+        let owed = conn.prepare(owes)?.exists([id])?.then_some(why);
+        Ok(Deleted {
+            core: core_name(conn, core)?,
+            signed: entry.is_some(),
+            stands_again,
+            owed,
+        })
+    })
 }

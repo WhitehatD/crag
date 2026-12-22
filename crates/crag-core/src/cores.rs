@@ -7,14 +7,26 @@
 //! leave the machine. What makes a core a unit is that each note belongs to
 //! exactly one, and that a core is what is exported, imported and synced.
 //!
-//! A repository chooses its core with a committed file, `.crag/core`, whose
-//! first line is the core's name. Every agent working in that repository, on
-//! any machine and for any teammate, saves to that core. Without the file a
-//! note goes to `personal`. So does a note whose core it cannot be put in, and
-//! the ledger keeps the name of the core it is wanted in ([`want`]).
+//! A repository chooses its core with a committed file, `.crag/core`:
+//!
+//! ```text
+//! acme/backend
+//! id 7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3
+//! project backend
+//! ```
+//!
+//! The first line is the core's name. The second is its id, which says which
+//! core of that name is meant: anyone can make one with any name. The third is
+//! what everybody calls this repository in that core, whatever folder each of
+//! them has it in. Every agent working in that repository, on any machine and
+//! for any teammate, saves to that core. Without the file a note goes to
+//! `personal`. So does a note whose core it cannot be put in, and the ledger
+//! keeps the name of the core it is wanted in ([`want`]).
 
-use anyhow::{bail, Result};
-use rusqlite::{params, Connection};
+use crate::record::{self, Install};
+use anyhow::{bail, Context, Result};
+use crag_record::Id;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 /// The core a note goes to when nothing names another.
@@ -46,18 +58,54 @@ pub fn normalise(raw: &str) -> Result<String> {
     Ok(name)
 }
 
-/// The core `dir` works in, and the file that names it: the nearest
-/// `.crag/core` at `dir` or above, looking no higher than the top of the
-/// repository holding `dir`, or than `dir` itself outside any repository.
-/// `None` when no file names one, or the file names no valid core.
-pub fn for_folder(dir: &Path) -> Option<(String, PathBuf)> {
+/// The core a repository names, as its `.crag/core` says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub name: String,
+    /// Which core of that name.
+    pub id: Option<Id>,
+    /// What this repository is called in it.
+    pub project: Option<String>,
+    /// The file that says so.
+    pub file: PathBuf,
+}
+
+impl Named {
+    /// Reads the text of `file`. `None` when it names no valid core. A line that
+    /// starts with another word is one of a later version, and left out.
+    fn read(text: &str, file: PathBuf) -> Option<Named> {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let name = normalise(lines.next()?).ok()?;
+        let mut named = Named {
+            name,
+            id: None,
+            project: None,
+            file,
+        };
+        for line in lines {
+            match line.split_once(char::is_whitespace) {
+                // One nobody can read is no core's. Its name alone must not
+                // stand in for it.
+                Some(("id", id)) => named.id = Some(id.trim().parse().unwrap_or(Id::NONE)),
+                Some(("project", project)) => named.project = Some(project.trim().into()),
+                _ => {}
+            }
+        }
+        Some(named)
+    }
+}
+
+/// The core `dir` works in: what the nearest `.crag/core` at `dir` or above
+/// says, looking no higher than the top of the repository holding `dir`, or than
+/// `dir` itself outside any repository. `None` when no file names one, or the
+/// file names no valid core.
+pub fn for_folder(dir: &Path) -> Option<Named> {
     let top = crate::read::gitdir::discover(dir).map(|r| r.work);
     let mut at = Some(dir);
     while let Some(d) = at {
         let file = d.join(CORE_FILE);
         if let Ok(text) = std::fs::read_to_string(&file) {
-            let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-            return normalise(first).ok().map(|n| (n, file));
+            return Named::read(&text, file);
         }
         match &top {
             Some(t) if same_dir(d, t) => return None,
@@ -68,60 +116,187 @@ pub fn for_folder(dir: &Path) -> Option<(String, PathBuf)> {
     None
 }
 
+/// The core of this machine that a repository names. By its id when the file
+/// has one, and never by the name then. By name only a core that somebody here
+/// made, shared, joined or named by its id: anyone can send a file whose core is
+/// called like this one, and that must not make a repository save to it.
+pub fn resolve(conn: &Connection, named: &Named) -> Result<Option<i64>> {
+    match &named.id {
+        Some(id) => with_id(conn, id),
+        None => Ok(conn
+            .query_row(
+                "SELECT n FROM cores WHERE name = ?1 AND confirmed = 1",
+                [&named.name],
+                |r| r.get(0),
+            )
+            .optional()?),
+    }
+}
+
+/// The project a note saved in `folder` is about: what the core the repository
+/// names calls it there, when this machine has that core, else `standing`, the
+/// name this machine has for the folder. Two members can have a repository in
+/// folders with different names, and without this every subject would be two.
+pub fn project_for(
+    conn: &Connection,
+    folder: Option<&Path>,
+    standing: Option<String>,
+) -> Result<Option<String>> {
+    let Some(named) = folder.and_then(for_folder) else {
+        return Ok(standing);
+    };
+    match &named.project {
+        Some(project) if !project.is_empty() && resolve(conn, &named)?.is_some() => {
+            Ok(Some(project.clone()))
+        }
+        _ => Ok(standing),
+    }
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| crate::paths::slash(p).trim_end_matches('/').to_lowercase();
     norm(a) == norm(b)
 }
 
-/// Write `.crag/core` naming `name` at the top of the repository holding
-/// `dir`, or in `dir` outside any repository. Returns the file written.
-pub fn use_in(dir: &Path, name: &str) -> Result<PathBuf> {
+/// Write `.crag/core` at the top of the repository holding `dir`, or in `dir`
+/// outside any repository: the core's name, its id, and `project`, what the
+/// repository is called here. A project the file has already stays: everybody
+/// else uses it. Returns the file written.
+pub fn use_in(dir: &Path, name: &str, id: &Id, project: Option<&str>) -> Result<PathBuf> {
     let name = normalise(name)?;
     let top = crate::read::gitdir::discover(dir)
         .map(|r| r.work)
         .unwrap_or_else(|| dir.to_path_buf());
     let file = top.join(CORE_FILE);
+    let before = std::fs::read_to_string(&file).ok();
+    let before = before.and_then(|text| Named::read(&text, file.clone()));
+    let kept = before.and_then(|named| named.project);
+    let mut text = format!("{name}\nid {id}\n");
+    if let Some(project) = kept.as_deref().or(project).filter(|p| is_one_line(p)) {
+        text.push_str(&format!("project {project}\n"));
+    }
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&file, format!("{name}\n"))?;
+    std::fs::write(&file, text)?;
     Ok(file)
 }
 
-/// Make core `name` known on this machine. Making one that exists changes
-/// nothing.
-pub fn ensure(conn: &Connection, name: &str) -> Result<String> {
+fn is_one_line(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains(['\n', '\r'])
+}
+
+/// The core this machine calls `name`, made when there is none, with its first
+/// entry signed. Returns its number and its id. An error, and nothing made, when
+/// this ledger can sign nothing.
+pub fn make(conn: &Connection, install: &Install, name: &str) -> Result<(i64, Id)> {
+    let change = record::begin(conn)?;
+    let n = match find(&change, name)? {
+        Some(n) => n,
+        None => add(&change, name)?,
+    };
+    let id = |conn: &Connection| -> Result<Option<Id>> {
+        let id: Option<[u8; 32]> =
+            conn.query_row("SELECT id FROM cores WHERE n = ?1", [n], |r| r.get(0))?;
+        Ok(id.map(Id))
+    };
+    if id(&change)?.is_none() {
+        record::writer(&change, install, n)?;
+    }
+    let id = id(&change)?.context("the core has no first entry")?;
+    change.commit()?;
+    Ok((n, id))
+}
+
+/// Make core `name` known on this machine, without an entry yet. Making one that
+/// exists changes nothing.
+pub(crate) fn add(conn: &Connection, name: &str) -> Result<i64> {
     let name = normalise(name)?;
     conn.execute(
         "INSERT OR IGNORE INTO cores (name, created_at) VALUES (?1, ?2)",
         params![name, crate::store::stamp::utcnow_iso()],
     )?;
-    Ok(name)
+    find(conn, &name)?.context("the core was not made")
+}
+
+/// Says that core `n` is the one a repository means by its name: somebody here
+/// made it, or named it.
+pub fn confirm(conn: &Connection, n: i64) -> Result<()> {
+    conn.execute("UPDATE cores SET confirmed = 1 WHERE n = ?1", [n])?;
+    Ok(())
+}
+
+/// Whether somebody here made core `n`, shared or joined it, or named it.
+pub fn is_confirmed(conn: &Connection, n: i64) -> Result<bool> {
+    let sql = "SELECT confirmed FROM cores WHERE n = ?1";
+    Ok(conn.query_row(sql, [n], |r| r.get(0))?)
+}
+
+/// Adds the core with this id, which came from somewhere else and calls itself
+/// `name`. When this machine already has one of that name, or it is no name,
+/// the start of the id is added: `acme/backend~7040`. A name a person gives has
+/// no `~`, so the two never collide. Nobody here said yet that it is the one a
+/// repository means by its name.
+pub fn arrive(conn: &Connection, id: &Id, name: &str) -> Result<i64> {
+    let name = normalise(name).unwrap_or_else(|_| "core".into());
+    let hex = id.to_string();
+    let others = [4, 8, 16, 32, 64].map(|n| format!("{name}~{}", &hex[..n]));
+    let plain = (name != "core").then_some(name);
+    for name in plain.iter().chain(&others) {
+        if find(conn, name)?.is_none() {
+            conn.execute(
+                "INSERT INTO cores (id, name, confirmed, created_at) VALUES (?1, ?2, 0, ?3)",
+                params![id.0, name, crate::store::stamp::utcnow_iso()],
+            )?;
+            return Ok(conn.last_insert_rowid());
+        }
+    }
+    bail!("no name is left for core {id}")
+}
+
+/// The core this machine calls `name`.
+pub fn find(conn: &Connection, name: &str) -> Result<Option<i64>> {
+    let name = name.trim().to_ascii_lowercase();
+    Ok(conn
+        .query_row("SELECT n FROM cores WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?)
+}
+
+/// What this machine calls core `n`.
+pub fn name_of(conn: &Connection, n: i64) -> Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT name FROM cores WHERE n = ?1")?
+        .query_row([n], |r| r.get(0))?)
+}
+
+/// The core of this machine with this id.
+pub fn with_id(conn: &Connection, id: &Id) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row("SELECT n FROM cores WHERE id = ?1", [id.0], |r| r.get(0))
+        .optional()?)
 }
 
 /// The id of the core this machine calls `name`: that of its first entry in the
 /// record. `None` while that is not signed, and for a core that is not here.
-pub fn id_of(conn: &Connection, name: &str) -> Result<Option<crag_record::Id>> {
-    use rusqlite::OptionalExtension;
+pub fn id_of(conn: &Connection, name: &str) -> Result<Option<Id>> {
     let id: Option<Option<[u8; 32]>> = conn
         .query_row("SELECT id FROM cores WHERE name = ?1", [name], |r| r.get(0))
         .optional()?;
-    Ok(id.flatten().map(crag_record::Id))
+    Ok(id.flatten().map(Id))
 }
 
-/// Record that the repository note `id` was saved in names core `name`, for a
+/// Record which core the repository names that note `id` was saved in, for a
 /// note that stays in `personal` because it could not go there.
-pub fn want(conn: &Connection, id: i64, name: &str) -> Result<()> {
+pub fn want(conn: &Connection, id: i64, named: &Named) -> Result<()> {
     conn.execute(
-        "UPDATE note_origin SET wanted = ?2 WHERE note_id = ?1",
-        params![id, name],
+        "UPDATE note_origin SET wanted = ?2, wanted_id = ?3 WHERE note_id = ?1",
+        params![id, named.name, named.id.map(|id| id.0)],
     )?;
     Ok(())
 }
 
 /// The core note `id` belongs to.
 pub fn of(conn: &Connection, id: i64) -> Result<Option<String>> {
-    use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
             "SELECT c.name FROM note_origin o JOIN cores c ON c.n = o.core WHERE o.note_id = ?1",
@@ -166,10 +341,46 @@ pub fn list(conn: &Connection) -> Result<Vec<Listed>> {
 mod tests {
     use super::*;
 
+    const ID: Id = Id([0x70; 32]);
+
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         crate::store::schema::ensure(&conn).unwrap();
         conn
+    }
+
+    fn install() -> Install {
+        Install {
+            key_file: None,
+            given: Some("01".repeat(32)),
+            person: None,
+            machine: Some("laptop".into()),
+        }
+    }
+
+    /// What a `.crag/core` with this text says.
+    fn named(text: &str, more: &str) -> Named {
+        Named::read(&format!("{text}{more}\n"), PathBuf::from(CORE_FILE)).unwrap()
+    }
+
+    /// An empty repository, removed with it.
+    struct Repository(PathBuf);
+
+    impl Repository {
+        fn new(name: &str) -> Repository {
+            let name = format!("crag-cores-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(path.join(".git")).unwrap();
+            std::fs::write(path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            Repository(path)
+        }
+    }
+
+    impl Drop for Repository {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -188,17 +399,18 @@ mod tests {
             crate::recall::save_note(&conn, story, Some("p"), "decision", None, None).unwrap()
         };
         let (here, there) = (note("one"), note("two"));
-        want(&conn, there, "acme/backend").unwrap();
-        let wanted = |id: i64| -> Option<String> {
+        let named = named("acme/backend\nid ", &ID.to_string());
+        want(&conn, there, &named).unwrap();
+        let wanted = |id: i64| -> (Option<String>, Option<[u8; 32]>) {
             conn.query_row(
-                "SELECT wanted FROM note_origin WHERE note_id = ?1",
+                "SELECT wanted, wanted_id FROM note_origin WHERE note_id = ?1",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap()
         };
-        assert_eq!(wanted(here), None);
-        assert_eq!(wanted(there).as_deref(), Some("acme/backend"));
+        assert_eq!(wanted(here), (None, None));
+        assert_eq!(wanted(there), (Some("acme/backend".into()), Some(ID.0)));
         for id in [here, there] {
             assert_eq!(of(&conn, id).unwrap().as_deref(), Some(PERSONAL));
         }
@@ -208,8 +420,8 @@ mod tests {
     #[test]
     fn cores_are_listed_personal_first_with_their_current_notes() {
         let conn = ledger();
-        assert_eq!(ensure(&conn, "Acme/Backend").unwrap(), "acme/backend");
-        ensure(&conn, "acme/backend").unwrap();
+        let n = add(&conn, "Acme/Backend").unwrap();
+        assert_eq!(add(&conn, "acme/backend").unwrap(), n);
         let id =
             crate::recall::save_note(&conn, "story", Some("p"), "decision", None, None).unwrap();
         crate::recall::save_note(&conn, "newer", Some("p"), "decision", None, Some(id)).unwrap();
@@ -235,20 +447,140 @@ mod tests {
 
     #[test]
     fn a_repository_names_its_core_and_a_subfolder_finds_it() {
-        let tmp = std::env::temp_dir().join(format!("crag-cores-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join(".git")).unwrap();
-        std::fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        let sub = tmp.join("src/deep");
+        let repository = Repository::new("names");
+        let sub = repository.0.join("src/deep");
         std::fs::create_dir_all(&sub).unwrap();
         assert_eq!(for_folder(&sub), None);
-        let file = use_in(&sub, "acme/backend").unwrap();
-        assert!(same_dir(file.parent().unwrap().parent().unwrap(), &tmp));
-        let (name, found) = for_folder(&sub).unwrap();
-        assert_eq!(name, "acme/backend");
-        assert_eq!(found, file);
+        let file = use_in(&sub, "acme/backend", &ID, Some("backend")).unwrap();
+        assert!(same_dir(
+            file.parent().unwrap().parent().unwrap(),
+            &repository.0
+        ));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, format!("acme/backend\nid {ID}\nproject backend\n"));
+        let found = for_folder(&sub).unwrap();
+        assert_eq!(
+            found,
+            Named {
+                name: "acme/backend".into(),
+                id: Some(ID),
+                project: Some("backend".into()),
+                file: file.clone(),
+            }
+        );
+        // What everybody else calls the repository stays, whatever its folder is
+        // called here and whichever core it names.
+        let other = Id([0x71; 32]);
+        use_in(&sub, "acme/other", &other, Some("backend-2")).unwrap();
+        let found = for_folder(&repository.0).unwrap();
+        assert_eq!((found.name.as_str(), found.id), ("acme/other", Some(other)));
+        assert_eq!(found.project.as_deref(), Some("backend"));
         std::fs::write(&file, "not a valid / core / name\n").unwrap();
         assert_eq!(for_folder(&sub), None, "an invalid name names no core");
-        let _ = std::fs::remove_dir_all(&tmp);
+        use_in(&sub, "acme/other", &other, None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, format!("acme/other\nid {other}\n"));
+    }
+
+    #[test]
+    fn a_core_file_is_read_whatever_later_versions_add() {
+        let with = |more: &str| named("Acme/Backend\n", more);
+        assert_eq!(with("").name, "acme/backend");
+        assert_eq!((with("").id, with("").project), (None, None));
+        let found = with(&format!(
+            "\n  id   {ID}  \r\npolicy strict\nid: x\nproject the back end"
+        ));
+        assert_eq!(found.id, Some(ID));
+        assert_eq!(found.project.as_deref(), Some("the back end"));
+        // An id that cannot be read is no core's, and not one that is missing.
+        for bad in ["7040", &"AB".repeat(32)] {
+            assert_eq!(with(&format!("id {bad}")).id, Some(Id::NONE));
+        }
+    }
+
+    #[test]
+    fn a_core_that_only_came_in_a_file_is_not_found_by_its_name() {
+        let conn = ledger();
+        let by_name = named("acme/backend", "");
+        let by_id = named("something/else\nid ", &ID.to_string());
+        assert_eq!(resolve(&conn, &by_name).unwrap(), None);
+        let came = arrive(&conn, &ID, "acme/backend").unwrap();
+        assert_eq!(resolve(&conn, &by_name).unwrap(), None);
+        assert_eq!(resolve(&conn, &by_id).unwrap(), Some(came));
+        confirm(&conn, came).unwrap();
+        assert_eq!(resolve(&conn, &by_name).unwrap(), Some(came));
+        // An id that is another core's, or nobody's, is not made up for by the
+        // name.
+        let other = named("acme/backend\nid ", &Id([1; 32]).to_string());
+        assert_eq!(resolve(&conn, &other).unwrap(), None);
+        let broken = named("acme/backend\nid ", "7040");
+        assert_eq!(resolve(&conn, &broken).unwrap(), None);
+    }
+
+    #[test]
+    fn two_cores_with_one_name_have_two_names_here() {
+        let conn = ledger();
+        let name = |n: i64| -> String {
+            let sql = "SELECT name FROM cores WHERE n = ?1";
+            conn.query_row(sql, [n], |r| r.get(0)).unwrap()
+        };
+        let mut id = ID;
+        for (of, here) in [
+            ("acme/backend", "acme/backend"),
+            ("Acme/Backend", "acme/backend~7070"),
+            ("acme/backend", "acme/backend~70707070"),
+            ("personal", "personal~7070"),
+            ("../../etc", "core~7070"),
+            ("core", "core~70707070"),
+        ] {
+            id.0[31] += 1;
+            assert_eq!(name(arrive(&conn, &id, of).unwrap()), here);
+        }
+        let there = find(&conn, " acme/backend~7070 ").unwrap().unwrap();
+        assert_eq!(name(there), "acme/backend~7070");
+        assert!(normalise("acme/backend~7070").is_err());
+    }
+
+    #[test]
+    fn making_a_core_signs_its_first_entry_once() {
+        let conn = ledger();
+        let (n, id) = make(&conn, &install(), "Acme/Backend").unwrap();
+        assert_eq!(id_of(&conn, "acme/backend").unwrap(), Some(id));
+        assert_eq!(make(&conn, &install(), "acme/backend").unwrap(), (n, id));
+        assert!(is_confirmed(&conn, n).unwrap());
+        assert!(make(&conn, &install(), "a b").is_err());
+        // Without a key nothing is made.
+        let nobody = Install {
+            given: None,
+            ..install()
+        };
+        assert!(make(&ledger(), &nobody, "acme/other").is_err());
+        assert_eq!(find(&conn, "acme/other").unwrap(), None);
+        // Nor is anything signed in a core that came from somewhere else.
+        let came = arrive(&conn, &ID, "acme/theirs").unwrap();
+        assert_eq!(make(&conn, &install(), "acme/theirs").unwrap(), (came, ID));
+        assert!(!is_confirmed(&conn, came).unwrap());
+    }
+
+    #[test]
+    fn a_shared_core_calls_a_repository_the_same_for_everybody() {
+        let conn = ledger();
+        let repository = Repository::new("project");
+        let folder = Some(repository.0.as_path());
+        let here = || Some("backend-2".to_string());
+        let project = || project_for(&conn, folder, here()).unwrap();
+        assert_eq!(project(), here());
+        use_in(&repository.0, "acme/backend", &ID, Some("backend")).unwrap();
+        assert_eq!(project(), here(), "this machine does not have that core");
+        arrive(&conn, &ID, "acme/backend").unwrap();
+        assert_eq!(project().as_deref(), Some("backend"));
+        assert_eq!(project_for(&conn, None, here()).unwrap(), here());
+        assert_eq!(project_for(&conn, folder, None).unwrap(), project());
+        std::fs::write(
+            repository.0.join(CORE_FILE),
+            format!("acme/backend\nid {ID}\nproject \n"),
+        )
+        .unwrap();
+        assert_eq!(project(), here());
     }
 }

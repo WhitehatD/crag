@@ -5,7 +5,7 @@ gives once agents use it, crag_auto what it gives on day one.
 
 Three things are adjusted so a save lands as it did then:
 - Saves made before crag required `headline` and `subject` carry only a story. Those notes were
-  given a headline and subject later by crag's own backfill (bench/backfill); here they get the ones
+  given a headline and subject later, in one pass over the ledger; here they get the ones
   the ledger holds for the same story (AB_LEDGER, read only), as they had them in use.
 - A save names other notes by the ids they had then (`refs`, `note`). The original id of each saved
   note is read from the save's own reply in the transcript, and every id is translated to the id the

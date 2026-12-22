@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use crag_core::private_file::Guard;
-use crag_core::record::Install;
+use crag_core::record::{self, Install};
 use std::path::Path;
 
 /// Print the status of the ledger at `db`, written by `install`, and the daemon
@@ -71,6 +71,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
 
     if version >= latest {
         out.push_str(&key_line(&conn, install));
+        out.push_str(&record_lines(&conn, install));
     }
 
     let notes = n("SELECT COUNT(*) FROM insights
@@ -204,6 +205,24 @@ fn key_line(conn: &rusqlite::Connection, install: &Install) -> String {
     out
 }
 
+/// The notes that are not signed, and the keys of this ledger that were used
+/// twice. Nothing when there are none.
+fn record_lines(conn: &rusqlite::Connection, install: &Install) -> String {
+    let mut lines = match record::unsigned(conn, install, None) {
+        Ok(unsigned) => crate::core_cmd::unsigned_lines(&unsigned),
+        Err(why) => vec![format!("cannot be read: {why:#}")],
+    };
+    for (core, twice) in record::own_keys_used_twice(conn).unwrap_or_default() {
+        let what = crate::core_cmd::twice_text(&twice);
+        lines.push(format!("{core}: {what}"));
+    }
+    let start = |(at, line)| {
+        let name = if at == 0 { "record" } else { "" };
+        format!("{name:<10}{line}\n")
+    };
+    lines.iter().enumerate().map(start).collect()
+}
+
 /// The connected agents and what their own settings say, as a report sends
 /// it: `{agent: {blocked: {code: count}}}`.
 pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
@@ -278,7 +297,55 @@ fn uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crag_core::record;
+
+    #[test]
+    fn the_notes_that_are_not_signed_are_counted_and_the_ones_that_cannot_be_are_named() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        let seed = "01".repeat(32);
+        let given = install(None, Some(&seed));
+        assert_eq!(record_lines(&conn, &given), "");
+        for story in ["one", &"x".repeat(2 << 20), "two"] {
+            crag_core::save_note(&conn, story, Some("p"), "decision", None, None).unwrap();
+        }
+        conn.execute(
+            "UPDATE insights SET content = CAST(x'61ff62' AS TEXT) WHERE id = 3",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            record_lines(&conn, &given),
+            "record    3 notes are not signed yet\n"
+        );
+        let nowhere = install(None, None);
+        assert_eq!(
+            record_lines(&conn, &nowhere),
+            "record    3 notes are not signed yet: this ledger is in the folder crag was \
+             started in, and no key is made there: name a ledger with --db or CRAG_DB\n"
+        );
+        record::enter(&conn, &given, record::Scope::All, 10).unwrap();
+        let lines = record_lines(&conn, &given);
+        let lines: Vec<&str> = lines.lines().collect();
+        let [long, bytes] = lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(long.starts_with("record    #2 cannot be signed: the words are 2097"));
+        assert!(long.ends_with(" bytes; an entry of this kind holds at most 1048576"));
+        assert_eq!(
+            bytes,
+            "          #3 cannot be signed: its story is not valid UTF-8"
+        );
+
+        // A key somebody else used as well.
+        conn.execute("UPDATE record_writers SET elsewhere = 41", [])
+            .unwrap();
+        let lines = record_lines(&conn, &given);
+        let last = lines.lines().last().unwrap();
+        assert!(
+            last.starts_with("          personal: entries from number 41 on were signed with"),
+            "{last}"
+        );
+    }
 
     /// Where a test's own ledger is, with its key.
     fn folder(name: &str) -> std::path::PathBuf {

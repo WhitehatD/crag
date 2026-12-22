@@ -1,12 +1,23 @@
-//! `crag core`: the memory cores on this machine, and which one a repository
-//! uses. See [`crag_core::cores`].
+//! `crag core`: the memory cores on this machine, which one a repository uses,
+//! who wrote what in them, and passing them on as files. See
+//! [`crag_core::cores`] and [`crag_core::record`].
+//!
+//! Each command makes its text before it prints any of it, so the texts are
+//! tested as they are read.
 
-use anyhow::{bail, Context, Result};
-use crag_core::cores;
-use std::path::Path;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use crag_core::clock::local_minute;
+use crag_core::cores::{self, Named};
+use crag_core::record::{self, Install, Meant, Scope, Twice, Verified, Words, WriterSeen};
+use crag_core::store::stamp::iso_of_micros;
+use crag_core::store::{schema, DeviceRoots, Store};
+use crag_core::words::many;
+use rusqlite::{Connection, OpenFlags};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-crag core: named memories, and which one a repository uses
+crag core: named memories, who may write to them, and who wrote what
 
 USAGE:
     crag core list                 Every core on this machine and its notes
@@ -14,80 +25,1422 @@ USAGE:
     crag core use <name>           This repository saves to that core: writes
                                    .crag/core at its top, to commit
     crag core which                The core this folder saves to, and why
+    crag core move <core> <#id>... Put notes in a core, and take them out of
+                                   the one they are in
+    crag core note <#id>           Who wrote a note, and what it was written over
+    crag core delete-note <#id>    Erase a note's words here, and from every copy
+                                   of its core when that gets the deletion
+    crag core writers <name>       Who may write, their keys, and forks
+    crag core export <name> [<file>]
+                                   Every entry of a core as one file
+    crag core import <file> [--core <id>]
+                                   Merge an export into its core; a core this
+                                   machine does not have is added
+    crag core verify [<name>|<file>] [--core <id>] [--complete]
+                                   Check every signature, link and word. Exits 1
+                                   when something does not verify, when the core is
+                                   not the one with this id, and with --complete
+                                   when an entry waits for one that is missing
 
 Without .crag/core a note goes to the core `personal`.
 ";
 
-pub fn command(args: &[String], db: &Path) -> Result<()> {
-    let cwd = std::env::current_dir().context("reading the current folder")?;
-    match args.first().map(String::as_str) {
-        Some("list") | None => {
-            let conn = open(db)?;
-            let here = cores::for_folder(&cwd).map(|(n, _)| n);
-            let here = here.as_deref().unwrap_or(cores::PERSONAL);
-            for c in cores::list(&conn)? {
-                let mark = if c.name == here { "*" } else { " " };
-                let newest = c
-                    .newest
-                    .as_deref()
-                    .map(|t| format!(", newest {}", crag_core::clock::local_minute(t)))
-                    .unwrap_or_default();
-                println!("{mark} {:<32} {} notes{newest}", c.name, c.notes);
-            }
-            println!("\n* the core this folder saves to");
-            Ok(())
-        }
-        Some("new") => {
-            let name = one(args, "new <name>")?;
-            let conn = open(db)?;
-            let name = cores::ensure(&conn, name)?;
-            println!("Core {name} is on this machine. `crag core use {name}` makes a repository save to it.");
-            Ok(())
-        }
-        Some("use") => {
-            let name = one(args, "use <name>")?;
-            let conn = open(db)?;
-            let name = cores::ensure(&conn, name)?;
-            let file = cores::use_in(&cwd, &name)?;
-            println!(
-                "{} names {name}. Commit it: every agent in this repository, on every \
-                 machine, saves to {name}.",
-                crag_core::paths::slash(&file)
-            );
-            Ok(())
-        }
-        Some("which") => {
-            match cores::for_folder(&cwd) {
-                Some((name, file)) => {
-                    println!("{name}, named by {}", crag_core::paths::slash(&file))
-                }
-                None => println!("{}, since no .crag/core names another", cores::PERSONAL),
-            }
-            Ok(())
-        }
-        Some("-h") | Some("--help") => {
-            print!("{USAGE}");
-            Ok(())
-        }
+/// How many notes are signed before other processes get their turn to write.
+const BATCH: usize = 500;
+
+/// Runs one command, and returns the exit code.
+pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
+    let here = Here {
+        folder: std::env::current_dir().context("reading the current folder")?,
+        db,
+        install,
+    };
+    let rest = args.get(1..).unwrap_or_default();
+    let done = match args.first().map(String::as_str) {
+        Some("list") | None => here.list(rest),
+        Some("new") => here.make(rest),
+        Some("use") => here.name_it(rest),
+        Some("which") => here.which(rest),
+        Some("move") => here.move_notes(rest),
+        Some("note") => here.note(rest),
+        Some("delete-note") => here.delete_note(rest),
+        Some("writers") => here.writers(rest),
+        Some("export") => here.export(rest),
+        Some("import") => here.import(rest),
+        Some("verify") => return here.verify(rest).map(|(text, code)| shown(&text, code)),
         Some(other) => bail!("unknown core command {other:?}\n\n{USAGE}"),
+    };
+    done.map(|text| shown(&text, 0))
+}
+
+fn shown(text: &str, code: i32) -> i32 {
+    print!("{text}");
+    code
+}
+
+/// Where a command is given, and what it works on.
+struct Here<'a> {
+    folder: PathBuf,
+    db: &'a Path,
+    install: &'a Install,
+}
+
+/// The words of a command, and the flags it knows.
+#[derive(Debug, Default)]
+struct Given<'a> {
+    words: Vec<&'a str>,
+    core: Option<record::Id>,
+    complete: bool,
+}
+
+impl<'a> Given<'a> {
+    fn read(args: &'a [String], flags: &[&str], shape: &str) -> Result<Given<'a>> {
+        let mut given = Given::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--core" if flags.contains(&"--core") => {
+                    let id = args.next().context("--core needs an id")?;
+                    given.core = Some(id.parse().map_err(|_| {
+                        anyhow!("{id:?} is not the id of a core: that is 64 characters of 0-9 a-f")
+                    })?);
+                }
+                "--complete" if flags.contains(&"--complete") => given.complete = true,
+                flag if flag.starts_with("--") => {
+                    bail!("unknown argument {flag:?}\n\ncrag core {shape}\n\n{USAGE}")
+                }
+                word => given.words.push(word),
+            }
+        }
+        Ok(given)
+    }
+
+    /// The one word of a command that takes no more.
+    fn one(args: &'a [String], shape: &str) -> Result<&'a str> {
+        match Given::read(args, &[], shape)?.words[..] {
+            [word] => Ok(word),
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        }
     }
 }
 
-fn one<'a>(args: &'a [String], shape: &str) -> Result<&'a str> {
-    match args.get(1..) {
-        Some([name]) => Ok(name),
-        _ => bail!("crag core {shape}\n\n{USAGE}"),
+fn number(word: &str) -> Result<i64> {
+    word.trim_start_matches('#')
+        .parse()
+        .with_context(|| format!("{word:?} is not a note number"))
+}
+
+impl Here<'_> {
+    /// The ledger, writable, waiting for the daemon's writer when it holds the
+    /// lock, and brought to the shape this binary reads.
+    fn open(&self) -> Result<Connection> {
+        let db = self.db;
+        crag_core::private_file::new_database(db)
+            .with_context(|| format!("creating the ledger at {}", db.display()))?;
+        let conn = Connection::open(db)
+            .with_context(|| format!("opening the ledger at {}", db.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        schema::ensure(&conn)?;
+        Ok(conn)
+    }
+
+    /// The ledger to look something up in, when there is one this binary can
+    /// read. A file can be checked on a machine that has none, and that makes
+    /// none.
+    fn look(&self) -> Option<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(self.db, flags).ok()?;
+        let version = schema::user_version(&conn).ok()?;
+        (version == schema::latest()).then_some(conn)
+    }
+
+    fn named(&self) -> Option<Named> {
+        cores::for_folder(&self.folder)
+    }
+
+    /// The core this machine calls `name`.
+    fn core(&self, conn: &Connection, name: &str) -> Result<i64> {
+        cores::find(conn, name)?.with_context(|| {
+            format!("no core on this machine is called {name:?}: `crag core list` shows them")
+        })
+    }
+
+    /// Signs what waits in a scope. Returns why something still does, when it is
+    /// not for a reason of its own.
+    fn sign(&self, conn: &Connection, scope: Scope) -> Result<Option<String>> {
+        let mut left = usize::MAX;
+        loop {
+            let entered = record::enter(conn, self.install, scope, BATCH)?;
+            for line in started_again(conn) {
+                eprintln!("{line}");
+            }
+            if entered.left == 0 {
+                return Ok(entered.why);
+            }
+            ensure!(
+                entered.left < left,
+                "{} notes could not be signed",
+                entered.left
+            );
+            if left == usize::MAX {
+                eprintln!("Signing {} first.", many(entered.left, "more note"));
+            }
+            left = entered.left;
+        }
+    }
+
+    // --- Cores and folders
+
+    fn list(&self, args: &[String]) -> Result<String> {
+        Given::read(args, &[], "list")?;
+        let conn = self.open()?;
+        let named = self.named();
+        let here = match &named {
+            Some(named) => cores::resolve(&conn, named)?,
+            None => Some(1),
+        };
+        let mut out = String::new();
+        for core in cores::list(&conn)? {
+            let mark = if cores::find(&conn, &core.name)? == here {
+                "*"
+            } else {
+                " "
+            };
+            let newest = match core.newest.as_deref() {
+                Some(at) => format!(", newest {}", local_minute(at)),
+                None => String::new(),
+            };
+            writeln!(out, "{mark} {:<32} {} notes{newest}", core.name, core.notes)?;
+        }
+        out.push_str("\n* the core this folder saves to\n");
+        if let (Some(named), None) = (&named, here) {
+            writeln!(out, "{}", self.not_here(&conn, named)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Why a folder's notes do not go to the core it names.
+    fn not_here(&self, conn: &Connection, named: &Named) -> Result<String> {
+        let name = &named.name;
+        Ok(
+            if cores::find(conn, name)?.is_some() && named.id.is_none() {
+                format!(
+                    "This folder names {name}. A core of that name came in a file, and .crag/core \
+                 does not say which core it means: run crag core use {name}"
+                )
+            } else {
+                format!("This folder names {name}, which is not on this machine")
+            },
+        )
+    }
+
+    fn make(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "new <name>")?;
+        let conn = self.open()?;
+        if let Some(n) = cores::find(&conn, name)? {
+            ensure!(
+                cores::is_confirmed(&conn, n)?,
+                "a core called {name} came in a file. If that is the one you mean, \
+                 `crag core use {name}` in a repository says so. To make your own, choose \
+                 another name"
+            );
+        }
+        let (_, id) = cores::make(&conn, self.install, name)?;
+        Ok(format!(
+            "Core {name} is on this machine, with the id {id}.\n\
+             `crag core use {name}` makes a repository save to it.\n"
+        ))
+    }
+
+    fn name_it(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "use <name>")?.trim().to_ascii_lowercase();
+        ensure!(
+            name != cores::PERSONAL,
+            "notes go to {name} where no .crag/core names another core. It is yours alone, \
+             and a repository is for everybody who has it"
+        );
+        let conn = self.open()?;
+        // A repository that says which core of this name it means is not turned
+        // to another one because this machine does not have that.
+        let named = self.named().filter(|named| named.name == name);
+        let n = match named.as_ref().and_then(|named| Some((named, named.id?))) {
+            Some((named, id)) => Some(cores::with_id(&conn, &id)?.with_context(|| {
+                format!(
+                    "{} names {name} with the id {id}, and this machine does not have that \
+                     core. Ask its owner for an invite. To make another core and use that \
+                     here, delete the file first",
+                    crag_core::paths::slash(&named.file)
+                )
+            })?),
+            None => cores::find(&conn, &name)?,
+        };
+        let (came, known) = match n {
+            Some(n) => (!cores::is_confirmed(&conn, n)?, cores::name_of(&conn, n)?),
+            None => (false, name.clone()),
+        };
+        let (n, id) = cores::make(&conn, self.install, &known)?;
+        cores::confirm(&conn, n)?;
+        let file = cores::use_in(&self.folder, plain(&name), &id, self.project().as_deref())?;
+        let mut out = format!(
+            "{} names {name}, whose id is {id}. Commit it: every agent in this repository, on \
+             every machine, saves to {name}.\n",
+            crag_core::paths::slash(&file)
+        );
+        if came {
+            out.push_str(
+                "This core came in a file. Compare its id with the one from someone you trust: \
+                 the name proves nothing.\n",
+            );
+        }
+        Ok(out)
+    }
+
+    /// What this machine calls the repository of this folder.
+    fn project(&self) -> Option<String> {
+        let store = Store::open_readonly(self.db).ok()?;
+        crate::hook::project_at(&self.folder, &store, &DeviceRoots::load(None))
+    }
+
+    fn which(&self, args: &[String]) -> Result<String> {
+        Given::read(args, &[], "which")?;
+        let Some(named) = self.named() else {
+            return Ok(format!(
+                "{}, since no .crag/core names another\n",
+                cores::PERSONAL
+            ));
+        };
+        let file = crag_core::paths::slash(&named.file);
+        let mut out = format!("{}, named by {file}\n", named.name);
+        let conn = self.open()?;
+        if cores::resolve(&conn, &named)?.is_none() {
+            writeln!(out, "{}", self.not_here(&conn, &named)?)?;
+        }
+        Ok(out)
+    }
+
+    // --- Notes
+
+    fn move_notes(&self, args: &[String]) -> Result<String> {
+        let shape = "move <core> <#id>...";
+        let given = Given::read(args, &[], shape)?;
+        let [name, ids @ ..] = &given.words[..] else {
+            bail!("crag core {shape}\n\n{USAGE}");
+        };
+        ensure!(
+            !ids.is_empty(),
+            "name the notes to move: crag core move {name} #12 #34"
+        );
+        let ids = ids
+            .iter()
+            .map(|id| number(id))
+            .collect::<Result<Vec<_>>>()?;
+        let conn = self.open()?;
+        let to = self.core(&conn, name)?;
+        self.sign(&conn, Scope::Core(to))?;
+        for id in &ids {
+            if let Some(from) = cores::of(&conn, *id)? {
+                self.sign(&conn, Scope::Core(self.core(&conn, &from)?))?;
+            }
+        }
+        let sorted = record::saved_order(&conn, &ids)?;
+        if let Some(missing) = ids.iter().find(|id| !sorted.contains(id)) {
+            bail!("there is no note #{missing}");
+        }
+        let change = record::begin(&conn)?;
+        let mut moved = Vec::new();
+        for id in sorted {
+            moved.push((id, record::put(&change, self.install, id, to)?));
+        }
+        change.commit()?;
+        for line in started_again(&conn) {
+            eprintln!("{line}");
+        }
+        Ok(moved_text(&moved))
+    }
+
+    fn note(&self, args: &[String]) -> Result<String> {
+        let id = number(Given::one(args, "note <#id>")?)?;
+        let conn = self.open()?;
+        note_text(&conn, self.install, id)
+    }
+
+    fn delete_note(&self, args: &[String]) -> Result<String> {
+        let id = number(Given::one(args, "delete-note <#id>")?)?;
+        let conn = self.open()?;
+        let deleted = record::delete(&conn, self.install, id)?;
+        for line in started_again(&conn) {
+            eprintln!("{line}");
+        }
+        Ok(deleted_text(id, &deleted))
+    }
+
+    // --- Whole cores
+
+    fn writers(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "writers <name>")?;
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        writers_text(&conn, core)
+    }
+
+    fn export(&self, args: &[String]) -> Result<String> {
+        let shape = "export <name> [<file>]";
+        let (name, file) = match Given::read(args, &[], shape)?.words[..] {
+            [name] => (name, None),
+            [name, file] => (name, Some(Path::new(file))),
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        };
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        self.sign(&conn, Scope::Core(core))?;
+        // What is not in the file is said beside it.
+        eprint!("{}", left_out(&conn, self.install, core)?);
+        let Some(file) = file else {
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            record::export(&conn, core, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+            return Ok(String::new());
+        };
+        let written = write_whole(file, |out| record::export(&conn, core, out))?;
+        let id = cores::id_of(&conn, &cores::name_of(&conn, core)?)?;
+        let id = id.map(|id| id.to_string()).unwrap_or_default();
+        Ok(format!(
+            "{} of {name} written to {}.\nWhoever reads it has to know from you that the id of \
+             this core is {id}: the name in the file proves nothing.\n",
+            many(written, "entry"),
+            file.display()
+        ))
+    }
+
+    fn import(&self, args: &[String]) -> Result<String> {
+        let shape = "import <file> [--core <id>]";
+        let given = Given::read(args, &["--core"], shape)?;
+        let [file] = given.words[..] else {
+            bail!("crag core {shape}\n\n{USAGE}");
+        };
+        let conn = self.open()?;
+        let input = std::fs::File::open(file).with_context(|| format!("opening {file}"))?;
+        let named = self.named();
+        let meant = Meant {
+            id: given.core,
+            named: named.as_ref(),
+        };
+        let done = record::import(&conn, std::io::BufReader::new(input), meant)
+            .map_err(|why| anyhow!("{why:#}. Nothing was imported."))?;
+        Ok(imported_text(&done))
+    }
+
+    /// The text, and 1 as the exit code when something does not verify.
+    fn verify(&self, args: &[String]) -> Result<(String, i32)> {
+        let shape = "verify [<name>|<file>] [--core <id>] [--complete]";
+        let given = Given::read(args, &["--core", "--complete"], shape)?;
+        let named = self.named();
+        let meant = Meant {
+            id: given.core,
+            named: named.as_ref(),
+        };
+        let ours = self.look();
+        let mut found: Vec<(Verified, String)> = Vec::new();
+        let mut out = String::new();
+        match given.words[..] {
+            [] => {
+                let conn = self.open()?;
+                let cores = match given.core {
+                    Some(id) => vec![cores::with_id(&conn, &id)?
+                        .with_context(|| format!("this machine does not have core {id}"))?],
+                    None => cores::list(&conn)?
+                        .iter()
+                        .map(|core| self.core(&conn, &core.name))
+                        .collect::<Result<_>>()?,
+                };
+                for core in cores {
+                    found.push(self.check(&conn, core)?);
+                }
+            }
+            [word] => {
+                let known = match &ours {
+                    Some(conn) => cores::find(conn, word)?,
+                    None => None,
+                };
+                if let Some(core) = known {
+                    let conn = self.open()?;
+                    let checked = self.check(&conn, core)?;
+                    if let Some(meant) = given.core {
+                        let id = checked.0.id;
+                        let is =
+                            id.map_or("no core with an id yet".into(), |id| format!("core {id}"));
+                        ensure!(id == Some(meant), "{word} is {is}, not {meant}");
+                    }
+                    found.push(checked);
+                } else {
+                    ensure!(
+                        Path::new(word).is_file(),
+                        "{word:?} is no core on this machine and no file"
+                    );
+                    let (imported, checked) =
+                        record::verify_file(Path::new(word), ours.as_ref(), meant)
+                            .map_err(|why| anyhow!("{why:#}. The file does not verify."))?;
+                    found.push((checked, String::new()));
+                    if !imported.is_vouched {
+                        out = which_core_text(&imported.id);
+                    }
+                }
+            }
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        }
+        let mut code = 0;
+        let mut text = String::new();
+        for (verified, more) in &found {
+            text.push_str(&verified_text(verified));
+            text.push_str(more);
+            if verified.damaged > 0 || given.complete && verified.waiting > 0 {
+                code = 1;
+            }
+        }
+        Ok((text + &out, code))
+    }
+
+    /// Signs what waits in a core, also what could not be signed before, and
+    /// checks all of it. Returns what is still not signed as well.
+    fn check(&self, conn: &Connection, core: i64) -> Result<(Verified, String)> {
+        record::try_again(conn, Some(core))?;
+        self.sign(conn, Scope::Core(core))?;
+        let verified = record::verify(conn, core)?;
+        let unsigned = record::unsigned(conn, self.install, Some(core))?;
+        let lines = unsigned_lines(&unsigned);
+        Ok((
+            verified,
+            lines.iter().map(|line| wrapped(2, line)).collect(),
+        ))
     }
 }
 
-/// The ledger, writable, waiting for the daemon's writer when it holds the
-/// lock, and brought to the shape this binary reads.
-fn open(db: &Path) -> Result<rusqlite::Connection> {
-    crag_core::private_file::new_database(db)
-        .with_context(|| format!("creating the ledger at {}", db.display()))?;
-    let conn = rusqlite::Connection::open(db)
-        .with_context(|| format!("opening the ledger at {}", db.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::store::schema::ensure(&conn)?;
-    Ok(conn)
+/// The name of a core without what this machine added to tell two of one name
+/// apart: what everybody else calls it.
+fn plain(name: &str) -> &str {
+    name.split('~').next().unwrap_or(name)
+}
+
+/// Writes a file under another name beside it, and gives it its own once it is
+/// whole.
+fn write_whole<T>(
+    file: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T>,
+) -> Result<T> {
+    let mut part = file.as_os_str().to_os_string();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = PathBuf::from(part);
+    let made = || -> Result<T> {
+        let file =
+            std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        let done = write(&mut out)?;
+        std::io::Write::flush(&mut out)?;
+        out.get_ref().sync_all()?;
+        Ok(done)
+    };
+    let done = made().and_then(|done| {
+        std::fs::rename(&part, file).with_context(|| format!("writing {}", file.display()))?;
+        Ok(done)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+// --- What the commands say
+
+/// A line about each core that was started again since somebody was last told,
+/// because the key it was made with is lost. The daemon says the same in its log.
+pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
+    let names = record::started_again(conn).unwrap_or_default();
+    let line = |name: String| {
+        let id = cores::id_of(conn, &name).ok().flatten();
+        let id = id.map(|id| id.short()).unwrap_or_default();
+        format!(
+            "The key this ledger made {name} with is lost. Nobody else has that core, so it was \
+             started again with a new key, and its id now begins with {id}. No note changed its \
+             number, its words or its place."
+        )
+    };
+    names.into_iter().map(line).collect()
+}
+
+/// `text` in lines of at most 92 characters, each after `indent` spaces.
+fn wrapped(indent: usize, text: &str) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && indent + line.chars().count() + 1 + word.chars().count() > 92 {
+            out.push_str(&format!("{:indent$}{line}\n", ""));
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    out + &format!("{:indent$}{line}\n", "")
+}
+
+/// A time in microseconds, by this machine's clock.
+fn minute(micros: u64) -> String {
+    local_minute(&iso_of_micros(micros))
+}
+
+fn day(micros: u64) -> String {
+    minute(micros).chars().take(10).collect()
+}
+
+fn numbers(ids: &[i64]) -> String {
+    let names: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    names.join(" ")
+}
+
+/// Which core a file is, for the reader to compare.
+fn which_core_text(id: &record::Id) -> String {
+    format!(
+        "This file's core is {id}.\n\
+         Compare that with the id from someone you trust: the name in the file proves nothing.\n"
+    )
+}
+
+fn imported_text(done: &record::Imported) -> String {
+    let parts = [
+        (done.notes, "new note"),
+        (done.relations, "relation"),
+        (done.deletions, "deletion"),
+        (done.others, "entry about who may write"),
+    ];
+    let parts: Vec<String> = parts
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| match what.split_once(' ') {
+            Some(("entry", rest)) => format!("{} {rest}", many(n, "entry")),
+            _ => many(n, what),
+        })
+        .collect();
+    let new = if parts.is_empty() {
+        "nothing new".into()
+    } else {
+        parts.join(", ")
+    };
+    let known = crag_core::words::grouped(done.known);
+    let mut out = format!("Merged into {}: {new}; {known} already here.\n", done.core);
+    if done.waiting > 0 {
+        let wait = if done.waiting == 1 { "waits" } else { "wait" };
+        out.push_str(&format!(
+            "{} {wait} for entries this file does not have.\n",
+            many(done.waiting, "entry")
+        ));
+    }
+    if !done.is_vouched {
+        out.push_str(&which_core_text(&done.id));
+    }
+    out
+}
+
+/// What an export leaves out, because it is not signed.
+fn left_out(conn: &Connection, install: &Install, core: i64) -> Result<String> {
+    let unsigned = record::unsigned(conn, install, Some(core))?;
+    let lines = unsigned_lines(&unsigned);
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("Not in the file:\n{}\n", lines.join("\n")))
+}
+
+/// The most notes that are named one by one.
+const NAMED: usize = 10;
+
+/// A line about the notes that are not signed yet, and one about each that
+/// cannot be.
+pub(crate) fn unsigned_lines(unsigned: &record::Unsigned) -> Vec<String> {
+    let mut lines = Vec::new();
+    if unsigned.waiting > 0 {
+        let are = if unsigned.waiting == 1 { "is" } else { "are" };
+        let why = unsigned.why.as_ref();
+        lines.push(format!(
+            "{} {are} not signed yet{}",
+            many(unsigned.waiting, "note"),
+            why.map(|why| format!(": {why}")).unwrap_or_default()
+        ));
+    }
+    for (id, why) in unsigned.cannot.iter().take(NAMED) {
+        lines.push(format!("#{id} cannot be signed: {why}"));
+    }
+    if unsigned.cannot.len() > NAMED {
+        let more = unsigned.cannot.len() - NAMED;
+        lines.push(format!(
+            "{} cannot be signed either",
+            many(more, "more note")
+        ));
+    }
+    lines
+}
+
+fn verified_text(v: &Verified) -> String {
+    let Some(id) = &v.id else {
+        return format!("{}: nothing in it is signed yet.\n", v.core);
+    };
+    let head = format!(
+        "{} {}: {} by {}.",
+        v.core,
+        id.short(),
+        many(v.entries, "entry"),
+        many(v.writers, "writer")
+    );
+    let mut out = if v.damaged == 0 {
+        format!("{head} Every signature, link and word verifies.\n")
+    } else {
+        let mut out = format!("{head} It does not verify.\n");
+        for what in &v.damage {
+            out.push_str(&wrapped(2, what));
+        }
+        if v.damaged > v.damage.len() {
+            let more = v.damaged - v.damage.len();
+            out.push_str(&wrapped(2, &format!("and {more} more")));
+        }
+        out
+    };
+    let mut say = |line: String| out.push_str(&wrapped(2, &line));
+    let parts = |parts: &[(usize, &str)]| -> String {
+        let some = parts.iter().filter(|(n, _)| *n > 0);
+        let some = some.map(|(n, what)| format!("{} {what}", crag_core::words::grouped(*n)));
+        some.collect::<Vec<_>>().join(", ")
+    };
+    let was = |n: usize| if n == 1 { "was" } else { "were" };
+
+    let dated = v.migrated + v.moved;
+    if dated > 0 {
+        say(format!(
+            "{} {} signed after they were saved ({}): the signature proves only that the \
+             signing machine held them then, and their order on a subject was worked out from \
+             their dates.",
+            many(dated, "note"),
+            was(dated),
+            parts(&[(v.migrated, "at migration"), (v.moved, "when moved")])
+        ));
+    }
+    if v.late > 0 {
+        say(format!(
+            "{} {} signed more than an hour after they were saved: the signature proves only \
+             that the signing machine held them then.",
+            many(v.late, "note"),
+            was(v.late)
+        ));
+    }
+    let uncounted = v.unadmitted + v.after_removal + v.not_permitted + v.not_understood;
+    if uncounted > 0 {
+        say(format!(
+            "{} {} not count: {}.",
+            many(uncounted, "entry"),
+            if uncounted == 1 { "does" } else { "do" },
+            parts(&[
+                (v.unadmitted, "by a key nobody let in"),
+                (
+                    v.after_removal,
+                    "not held by the owner when their writer was removed"
+                ),
+                (v.not_permitted, "by a writer who may not write that"),
+                (v.not_understood, "that this crag does not understand"),
+            ])
+        ));
+    }
+    if v.waiting > 0 {
+        say(format!(
+            "{} {} for entries this copy does not have.",
+            many(v.waiting, "entry"),
+            if v.waiting == 1 { "waits" } else { "wait" }
+        ));
+    }
+    for label in &v.removals_waiting {
+        say(format!(
+            "A removal of {label} is one of them: until it is complete, {label}'s entries count \
+             here."
+        ));
+    }
+    for (key, label, seq) in &v.forks {
+        say(format!(
+            "{key} ({label}) signed two entries numbered {seq}."
+        ));
+    }
+    if v.wordless > 0 {
+        say(format!(
+            "{} {} no words here, and no deletion that counts says why.",
+            many(v.wordless, "note"),
+            if v.wordless == 1 { "has" } else { "have" }
+        ));
+    }
+    out
+}
+
+fn writers_text(conn: &Connection, core: i64) -> Result<String> {
+    let name = cores::name_of(conn, core)?;
+    let Some(id) = cores::id_of(conn, &name)? else {
+        return Ok(format!("{name}: nothing in it is signed yet.\n"));
+    };
+    let record::Writers { seats, strangers } = record::writers(conn, core)?;
+    let wide = seats.iter().map(|seat| seat.label.chars().count());
+    let wide = wide.max().unwrap_or(0).clamp(9, 32);
+    let mut out = format!("{name} {}\n", id.short());
+    for seat in &seats {
+        out.push_str(&seat_text(&name, seat, wide));
+    }
+    for (key, entries) in strangers {
+        out.push_str(&format!(
+            "  {key}: {}, and nobody let that key in. None of them count.\n",
+            many(entries, "entry")
+        ));
+    }
+    out.push_str(
+        "The names on the left are the owner's. What follows \"says it is\" is the writer's own \
+         word.\n",
+    );
+    Ok(out)
+}
+
+fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
+    let role = if seat.is_owner { "owner" } else { "writer" };
+    let mut out = format!("  {:<wide$} {role:<7} ", seat.label);
+    match (&seat.key, seat.last) {
+        (Some(key), Some(last)) => {
+            let entries = many(seat.entries, "entry");
+            out.push_str(&format!("{key}   {entries}, last {}\n", day(last)));
+        }
+        (Some(key), None) => out.push_str(&format!("{key}   has written nothing\n")),
+        (None, _) if seat.is_removed => out.push_str("invited, and removed before joining\n"),
+        (None, _) => out.push_str("invited, has not joined\n"),
+    }
+    let indent = wide + 3;
+    if !seat.says.is_empty() {
+        out.push_str(&wrapped(
+            indent,
+            &format!("says it is {}", links(&seat.says)),
+        ));
+    }
+    if seat.is_removed && seat.key.is_some() {
+        let mut line = "removed: what it writes now does not count".to_string();
+        if seat.uncounted > 0 {
+            line.push_str(&format!(
+                ", and neither do {} the owner did not hold then",
+                many(seat.uncounted, "entry")
+            ));
+        }
+        out.push_str(&wrapped(indent, &line));
+    }
+    if seat.removal_waits {
+        out.push_str(&wrapped(
+            indent,
+            "a removal waits for entries this copy does not have: until they come, its entries \
+             count here",
+        ));
+    }
+    for twice in &seat.twice {
+        let mut line = twice_text(twice);
+        if !twice.is_elsewhere && !seat.is_owner {
+            line.push_str(&format!(
+                " If nobody restored or copied it: crag core remove-member {core} {} --last \
+                 <the last good entry>",
+                seat.label
+            ));
+        }
+        out.push_str(&wrapped(indent, &line));
+    }
+    out
+}
+
+/// What happened to a key that was used twice. `crag status` says it of the keys
+/// of this ledger.
+pub(crate) fn twice_text(twice: &Twice) -> String {
+    let Twice { key, seq, .. } = twice;
+    if twice.is_elsewhere {
+        let next = match &twice.since {
+            Some(since) => format!("It signs with {since} from now on."),
+            None => "The next thing it writes is signed with a new key.".into(),
+        };
+        return format!(
+            "entries from number {seq} on were signed with this machine's key {key} but not by \
+             this ledger: it was restored from a backup, or the key is in use elsewhere. {next}"
+        );
+    }
+    let since = match &twice.since {
+        Some(since) => format!(" It has signed with {since} since."),
+        None => String::new(),
+    };
+    if twice.is_invite {
+        return format!("this invite was used twice. Both count.{since}");
+    }
+    format!(
+        "signed two different entries numbered {seq} with {key}: the machine was restored from a \
+         backup, its ledger was copied, or its key was taken. Both are kept and count.{since}"
+    )
+}
+
+fn links(links: &[record::Link]) -> String {
+    let names = links
+        .iter()
+        .map(|link| format!("{} {}", link.kind, link.name));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
+    use record::{Late, State};
+    let about = record::about(conn, id)?;
+    let core = &about.core;
+    let mut out = format!("#{id} in {core}\n");
+    let mut say = |key: &str, text: &str| {
+        let text = wrapped(11, text);
+        out.push_str(&format!("  {key:<8} {}", text.trim_start()));
+    };
+    let Some(signed) = about.signed else {
+        let n = cores::find(conn, core)?;
+        let unsigned = record::unsigned(conn, install, n)?;
+        let own = unsigned.cannot.iter().find(|(note, _)| *note == id);
+        let why = own.map(|(_, why)| why.clone()).or(unsigned.why);
+        let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+        say("signed", &format!("not yet{why}"));
+        return Ok(out);
+    };
+    let label = signed
+        .label
+        .clone()
+        .unwrap_or_else(|| "a key nobody let in".into());
+    say("entry", &signed.entry.to_string());
+    if signed.entered.is_some() {
+        let saved = match signed.saved_at {
+            Some(saved) => format!("{}, as this ledger said", minute(saved)),
+            None => "at an unknown time".into(),
+        };
+        say("saved", &saved);
+        say(
+            "signed",
+            &format!(
+                "{}, which proves only that {label} held it then",
+                minute(signed.at)
+            ),
+        );
+    } else {
+        say(
+            "written",
+            &format!("{} by its writer's clock", minute(signed.at)),
+        );
+    }
+    let role = if signed.is_owner {
+        ", owner"
+    } else {
+        ", writer"
+    };
+    let role = if signed.label.is_some() { role } else { "" };
+    say("by", &format!("{label}{role}, key {}", signed.key));
+    if signed.entered == Some(Late::Moved) && !signed.written_by.is_empty() {
+        let wrote = signed.written_by.iter();
+        let wrote = wrote.map(|(kind, name)| format!("{kind} {name}"));
+        let wrote = wrote.collect::<Vec<_>>().join(", ");
+        say("moved", &format!("by {label}, who says {wrote} wrote it"));
+    } else if !signed.says.is_empty() {
+        say("says", &format!("{} (its own word)", links(&signed.says)));
+    }
+    if !signed.over.is_empty() {
+        say("over", &signed.over.join(" "));
+    }
+    if let Some(behind) = &signed.behind {
+        say("behind", &format!("{behind}, which was saved after it"));
+    }
+    match record::uncounted(signed.state, core) {
+        None => say("counts", "yes"),
+        Some(why) => {
+            let not = if signed.state == State::Waits {
+                "not yet"
+            } else {
+                "no"
+            };
+            say("counts", &format!("{not}: {why}"));
+        }
+    }
+    let words = match &signed.words {
+        Words::Here => None,
+        Words::Deleted { by, at } => Some(format!("erased: deleted by {by} on {}", day(*at))),
+        Words::DeletionOwed => Some("erased here, and the deletion is not signed yet".into()),
+        Words::DeletionEnded => {
+            Some("its words were erased by a deletion that no longer counts".into())
+        }
+        Words::NeverCame => Some("it came here without them".into()),
+    };
+    if let Some(words) = words {
+        say("words", &words);
+    }
+    Ok(out)
+}
+
+fn deleted_text(id: i64, deleted: &record::Deleted) -> String {
+    let core = &deleted.core;
+    let mut out = match (&deleted.owed, deleted.signed) {
+        (Some(why), _) if core == cores::PERSONAL => format!(
+            "#{id} is deleted: its words are gone here. The record of {core} says so once this \
+             machine can sign the deletion: {why}.\n"
+        ),
+        (Some(why), _) => format!(
+            "#{id} is deleted: its words are gone here. The others in {core} keep them until \
+             this machine can sign the deletion: {why}.\n"
+        ),
+        (None, false) => format!("#{id} is deleted: its words are gone. It was not signed yet.\n"),
+        (None, true) if core == cores::PERSONAL => format!(
+            "#{id} is deleted: its words are gone. Its signed header stays, so the record still \
+             verifies.\n"
+        ),
+        (None, true) => format!(
+            "#{id} is deleted: its words are gone here, and go from every copy of {core} when it \
+             syncs. Its signed header stays, so the record still verifies.\n"
+        ),
+    };
+    for again in &deleted.stands_again {
+        out.push_str(&format!("#{again} stands again: #{id} had replaced it.\n"));
+    }
+    out.push_str("This machine's session records may still quote it.\n");
+    out
+}
+
+fn moved_text(moved: &[(i64, record::Moved)]) -> String {
+    let Some((_, first)) = moved.first() else {
+        return String::new();
+    };
+    let all: Vec<i64> = moved.iter().map(|(id, _)| *id).collect();
+    let are = |ids: &[i64]| if ids.len() == 1 { "is" } else { "are" };
+    let mut out = format!(
+        "{} {} now in {}.
+",
+        numbers(&all),
+        are(&all),
+        first.to
+    );
+    // One line for the notes that left the same core with the same result.
+    let mut told: Vec<(&str, Option<&str>)> = Vec::new();
+    for (_, one) in moved {
+        let result = (one.from.as_str(), one.left.as_deref());
+        if told.contains(&result) {
+            continue;
+        }
+        told.push(result);
+        let same = moved
+            .iter()
+            .filter(|(_, other)| (other.from.as_str(), other.left.as_deref()) == result);
+        let ids: Vec<i64> = same.map(|(id, _)| *id).collect();
+        match result {
+            (from, Some(why)) => {
+                let stay = if ids.len() == 1 { "stays" } else { "stay" };
+                let ids = numbers(&ids);
+                out.push_str(&format!(
+                    "{ids} {stay} in {from} for everybody else: {why}.
+"
+                ));
+            }
+            // Nobody else has that one.
+            (cores::PERSONAL, None) => {}
+            (from, None) => out.push_str(&format!(
+                "{} {} gone from {from}, for everyone who has it once it syncs.
+",
+                numbers(&ids),
+                are(&ids)
+            )),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder with a ledger of its own and its key, removed with it.
+    struct Bed {
+        dir: PathBuf,
+        db: PathBuf,
+        install: Install,
+    }
+
+    impl Bed {
+        fn new(name: &str, machine: &str) -> Bed {
+            let dir = std::env::temp_dir().join(format!("crag-core-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            let db = dir.join("engine.db");
+            let install = Install {
+                key_file: Some(record::file_of(&db)),
+                given: None,
+                person: Some("ana".into()),
+                machine: Some(machine.into()),
+            };
+            Bed { dir, db, install }
+        }
+
+        fn here(&self) -> Here<'_> {
+            Here {
+                folder: self.dir.clone(),
+                db: &self.db,
+                install: &self.install,
+            }
+        }
+
+        fn conn(&self) -> Connection {
+            self.here().open().unwrap()
+        }
+
+        fn save(&self, subject: &str, story: &str) -> i64 {
+            let conn = self.conn();
+            let id = crag_core::save_note(&conn, story, Some("p"), "decision", None, None).unwrap();
+            let sql = "UPDATE insights SET subject = ?2 WHERE id = ?1";
+            conn.execute(sql, rusqlite::params![id, subject]).unwrap();
+            id
+        }
+
+        fn id(&self, name: &str) -> record::Id {
+            cores::id_of(&self.conn(), name).unwrap().unwrap()
+        }
+    }
+
+    impl Drop for Bed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn args(words: &str) -> Vec<String> {
+        words.split_whitespace().map(String::from).collect()
+    }
+
+    fn why<T>(done: Result<T>) -> String {
+        format!("{:#}", done.err().expect("it worked"))
+    }
+
+    #[test]
+    fn flags_a_command_does_not_know_stop_it() {
+        let id = "ab".repeat(32);
+        let words = args(&format!("a --core {id} b --complete"));
+        let given = Given::read(&words, &["--core", "--complete"], "x").unwrap();
+        assert_eq!(given.words, ["a", "b"]);
+        assert_eq!(given.core.map(|id| id.to_string()), Some(id));
+        assert!(given.complete);
+        for (bad, flags) in [
+            ("a --into b", &["--core"][..]),
+            ("a --complete", &["--core"]),
+            ("a --core 7040a48b", &["--core"]),
+            ("a --core", &["--core"]),
+        ] {
+            assert!(Given::read(&args(bad), flags, "x").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_is_wrapped_between_words() {
+        let text = "word ".repeat(40);
+        let out = wrapped(4, text.trim());
+        assert!(out.lines().count() > 1);
+        for line in out.lines() {
+            assert!(line.chars().count() <= 92 && line.starts_with("    word"));
+        }
+        assert_eq!(out.split_whitespace().count(), 40);
+        assert_eq!(wrapped(2, "short"), "  short\n");
+    }
+
+    #[test]
+    fn a_repository_is_pointed_to_a_core_by_its_id() {
+        let bed = Bed::new("use", "laptop");
+        let here = bed.here();
+        assert!(why(here.name_it(&args("personal"))).contains("yours alone"));
+        assert!(!bed.dir.join(cores::CORE_FILE).exists());
+        let said = here.name_it(&args("Acme/Backend")).unwrap();
+        let id = bed.id("acme/backend");
+        assert!(
+            said.contains(&format!("names acme/backend, whose id is {id}")),
+            "{said}"
+        );
+        let text = std::fs::read_to_string(bed.dir.join(cores::CORE_FILE)).unwrap();
+        assert!(
+            text.starts_with(&format!("acme/backend\nid {id}\nproject ")),
+            "{text}"
+        );
+        assert_eq!(here.name_it(&args("acme/backend")).unwrap(), said);
+        let which = here.which(&[]).unwrap();
+        assert!(which.starts_with("acme/backend, named by ") && which.lines().count() == 1);
+        assert!(here.list(&[]).unwrap().contains("\n* acme/backend"));
+        assert!(here
+            .make(&args("acme/backend"))
+            .unwrap()
+            .contains(&id.to_string()));
+
+        // Somebody else's clone, whose machine does not have that core, is not
+        // turned to another one of the same name.
+        let other = Bed::new("use-other", "desktop");
+        std::fs::create_dir_all(other.dir.join(".crag")).unwrap();
+        std::fs::write(other.dir.join(cores::CORE_FILE), &text).unwrap();
+        let there = other.here();
+        let refused = why(there.name_it(&args("acme/backend")));
+        assert!(refused.contains("does not have that core"), "{refused}");
+        let kept = std::fs::read_to_string(other.dir.join(cores::CORE_FILE)).unwrap();
+        assert_eq!(kept, text);
+        assert_eq!(cores::find(&other.conn(), "acme/backend").unwrap(), None);
+        let listed = there.list(&[]).unwrap();
+        assert!(
+            listed.contains("acme/backend, which is not on this machine"),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn a_core_goes_from_one_machine_to_another_as_a_file() {
+        let ana = Bed::new("export", "laptop");
+        ana.here().make(&args("acme/backend")).unwrap();
+        let ids = [ana.save("s", "the first"), ana.save("s", "the second")];
+        let moved = ana.here().move_notes(&args("acme/backend #2 1")).unwrap();
+        assert_eq!(moved, "#1 #2 are now in acme/backend.\n");
+        assert_eq!(ids, [1, 2]);
+        let file = ana.dir.join("core.jsonl");
+        let path = file.to_string_lossy().into_owned();
+        let export = |name: &str| ana.here().export(&[name.into(), path.clone()]);
+        let id = ana.id("acme/backend");
+        let said = export("acme/backend").unwrap();
+        assert!(
+            said.starts_with("4 entries of acme/backend written to "),
+            "{said}"
+        );
+        assert!(said.contains(&id.to_string()));
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(why(export("acme/other")).contains("no core on this machine"));
+
+        let ben = Bed::new("import", "desktop");
+        let said = ben.here().import(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(
+            said,
+            format!(
+                "Merged into acme/backend: 2 new notes, 2 entries about who may write; 0 already \
+                 here.\nThis file's core is {id}.\nCompare that with the id from someone you \
+                 trust: the name in the file proves nothing.\n"
+            )
+        );
+        // Its name is not enough for a repository to save to it.
+        assert!(why(ben.here().make(&args("acme/backend"))).contains("came in a file"));
+        let with_id = [path.clone(), "--core".into(), id.to_string()];
+        let said = ben.here().import(&with_id).unwrap();
+        assert_eq!(
+            said,
+            "Merged into acme/backend: nothing new; 4 already here.\n"
+        );
+        let again = ben.dir.join("again.jsonl").to_string_lossy().into_owned();
+        ben.here()
+            .export(&["acme/backend".into(), again.clone()])
+            .unwrap();
+        assert_eq!(std::fs::read(&again).unwrap(), bytes, "the same bytes");
+
+        let text = String::from_utf8(bytes).unwrap();
+        std::fs::write(&file, text.replace("the second", "the 2econd")).unwrap();
+        let refused = why(ben.here().import(std::slice::from_ref(&path)));
+        assert_eq!(
+            refused,
+            "line 5: the words are not the ones signed. Nothing was imported."
+        );
+        let left: Vec<_> = std::fs::read_dir(&ana.dir).unwrap().collect();
+        assert_eq!(
+            left.len(),
+            4,
+            "the ledger, its key, the file and .git: {left:?}"
+        );
+    }
+
+    #[test]
+    fn verify_exits_with_1_for_damage_another_core_and_what_is_missing() {
+        let bed = Bed::new("verify", "laptop");
+        bed.save("s", "the first");
+        bed.save("s", "the second");
+        let here = bed.here();
+        let (said, code) = here.verify(&args("personal")).unwrap();
+        let id = bed.id("personal");
+        assert_eq!(
+            said,
+            format!(
+                "personal {}: 4 entries by 1 writer. Every signature, link and word verifies.\n  \
+                 2 notes were signed after they were saved (2 at migration): the signature proves \
+                 only that\n  the signing machine held them then, and their order on a subject was \
+                 worked out from their\n  dates.\n",
+                id.short()
+            )
+        );
+        assert_eq!(code, 0);
+        assert_eq!(here.verify(&[]).unwrap(), (said.clone(), 0));
+        assert_eq!(here.verify(&args(&format!("--core {id}"))).unwrap().1, 0);
+        let other = "07".repeat(32);
+        assert!(why(here.verify(&args(&format!("--core {other}")))).contains("does not have"));
+        let named = args(&format!("personal --core {other}"));
+        assert!(why(here.verify(&named)).ends_with(&format!("not {other}")));
+        assert!(why(here.verify(&args("nothing"))).contains("no core on this machine and no file"));
+
+        here.make(&args("acme/backend")).unwrap();
+        let sql = "UPDATE cores SET id = NULL WHERE name = 'acme/backend'";
+        bed.conn().execute(sql, []).unwrap();
+        let named = args(&format!("acme/backend --core {other}"));
+        assert!(why(here.verify(&named)).contains("no core with an id yet, not"));
+
+        // A file, from a machine that has no ledger, and makes none.
+        let file = bed.dir.join("core.jsonl").to_string_lossy().into_owned();
+        here.export(&["personal".into(), file.clone()]).unwrap();
+        let nobody = Bed::new("verify-nobody", "ci");
+        let there = nobody.here();
+        let check = |more: &str| {
+            let mut all = vec![file.clone()];
+            all.extend(args(more));
+            there.verify(&all)
+        };
+        let (of_file, code) = check("--complete").unwrap();
+        assert!(of_file.starts_with(&said) && of_file.contains("This file's core is"));
+        assert_eq!(code, 0);
+        assert_eq!(check(&format!("--core {id}")).unwrap(), (said, 0));
+        assert!(why(check(&format!("--core {other}"))).contains(&format!("not of {other}")));
+        assert!(!nobody.db.exists());
+
+        // Without the first note the second waits.
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let holed = [&lines[..3], &lines[4..]].concat().join("\n") + "\n";
+        std::fs::write(&file, holed).unwrap();
+        let (of_file, code) = check("").unwrap();
+        assert!(of_file.contains("1 entry waits for entries this copy does not have."));
+        assert_eq!(code, 0);
+        assert_eq!(check("--complete").unwrap().1, 1);
+        std::fs::write(&file, text.replace("the first", "the 1irst")).unwrap();
+        assert!(why(check("")).contains("line 4: the words are not the ones signed"));
+
+        // Damage in the ledger itself.
+        bed.conn()
+            .execute(
+                "UPDATE record_entries SET signature = zeroblob(64) WHERE n = 3",
+                [],
+            )
+            .unwrap();
+        let (said, code) = here.verify(&args("personal")).unwrap();
+        assert!(said.contains("It does not verify.\n  entry "), "{said}");
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn a_note_and_its_writers_are_shown_as_they_are() {
+        let bed = Bed::new("note", "laptop");
+        let here = bed.here();
+        let id = bed.save("s", "the first");
+        assert_eq!(
+            here.note(&args("#1")).unwrap(),
+            "#1 in personal\n  signed   not yet\n"
+        );
+        assert!(why(here.note(&args("#9"))).contains("there is no note #9"));
+        bed.save("s", "the second");
+        here.make(&args("acme/backend")).unwrap();
+        here.verify(&[]).unwrap();
+        let said = here.note(&args("2")).unwrap();
+        let lines: Vec<&str> = said.lines().collect();
+        let starts = [
+            "#2 in personal",
+            "  entry    ",
+            "  saved    ",
+            "  signed   ",
+            "  by       laptop, owner, key ",
+            "  says     person ana, machine laptop (its own word)",
+            "  over     #1",
+            "  counts   yes",
+        ];
+        assert_eq!(lines.len(), starts.len(), "{said}");
+        for (line, start) in lines.iter().zip(starts) {
+            assert!(line.starts_with(start), "{line}");
+        }
+        assert!(lines[3].ends_with("which proves only that laptop held it then"));
+
+        let deleted = here.delete_note(&[format!("#{id}")]).unwrap();
+        assert_eq!(
+            deleted,
+            "#1 is deleted: its words are gone. Its signed header stays, so the record still \
+             verifies.\nThis machine's session records may still quote it.\n"
+        );
+        let said = here.note(&args("#1")).unwrap();
+        assert!(
+            said.contains("\n  words    erased: deleted by laptop on "),
+            "{said}"
+        );
+        assert!(why(here.delete_note(&args("#1"))).contains("no words here any more"));
+
+        let said = here.writers(&args("personal")).unwrap();
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines[0], format!("personal {}", bed.id("personal").short()));
+        assert!(lines[1].starts_with("  laptop    owner   "), "{said}");
+        assert!(lines[1].contains("   5 entries, last "), "{said}");
+        assert_eq!(
+            lines[2],
+            "            says it is person ana, machine laptop"
+        );
+        assert_eq!(lines.len(), 4, "{said}");
+    }
+
+    #[test]
+    fn what_is_deleted_moved_or_used_twice_is_said_as_it_is() {
+        let deleted = |core: &str, owed: Option<&str>| record::Deleted {
+            core: core.into(),
+            signed: true,
+            stands_again: vec![9],
+            owed: owed.map(String::from),
+        };
+        assert_eq!(
+            deleted_text(12, &deleted("acme/backend", None)),
+            "#12 is deleted: its words are gone here, and go from every copy of acme/backend when \
+             it syncs. Its signed header stays, so the record still verifies.\n\
+             #9 stands again: #12 had replaced it.\n\
+             This machine's session records may still quote it.\n"
+        );
+        let text = deleted_text(12, &deleted("acme/backend", Some("the key is lost")));
+        assert!(text.starts_with(
+            "#12 is deleted: its words are gone here. The others in acme/backend keep them until \
+             this machine can sign the deletion: the key is lost.\n"
+        ));
+
+        let moved = |from: &str, left: Option<&str>| record::Moved {
+            from: from.into(),
+            to: "acme/backend".into(),
+            left: left.map(String::from),
+        };
+        let all = [
+            (1, moved("personal", None)),
+            (2, moved("acme/old", None)),
+            (3, moved("acme/theirs", Some("its key is not in it"))),
+            (4, moved("acme/old", None)),
+        ];
+        assert_eq!(
+            moved_text(&all),
+            "#1 #2 #3 #4 are now in acme/backend.\n\
+             #2 #4 are gone from acme/old, for everyone who has it once it syncs.\n\
+             #3 stays in acme/theirs for everybody else: its key is not in it.\n"
+        );
+
+        let twice = |is_elsewhere, is_invite, seq| Twice {
+            key: "9f3e0c11".into(),
+            seq,
+            is_elsewhere,
+            is_invite,
+            since: Some("c02d77ab".into()),
+        };
+        assert_eq!(
+            twice_text(&twice(false, false, 41)),
+            "signed two different entries numbered 41 with 9f3e0c11: the machine was restored from \
+             a backup, its ledger was copied, or its key was taken. Both are kept and count. It \
+             has signed with c02d77ab since."
+        );
+        assert_eq!(
+            twice_text(&twice(true, false, 41)),
+            "entries from number 41 on were signed with this machine's key 9f3e0c11 but not by this \
+             ledger: it was restored from a backup, or the key is in use elsewhere. It signs with \
+             c02d77ab from now on."
+        );
+        let invite = twice_text(&twice(false, true, 0));
+        assert!(
+            invite.starts_with("this invite was used twice."),
+            "{invite}"
+        );
+    }
 }

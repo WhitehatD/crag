@@ -1740,6 +1740,16 @@ CREATE TABLE IF NOT EXISTS harness_sightings (
 );
 "#;
 
+/// An empty ledger as the last crag released before the record makes it, for
+/// every test that starts from one.
+#[cfg(test)]
+pub(crate) fn before_the_record(conn: &Connection) {
+    conn.execute_batch(SCHEMA).unwrap();
+    let shipped: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 56).collect();
+    migrate(conn, &shipped).unwrap();
+    assert_eq!(user_version(conn).unwrap(), 56);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2046,10 +2056,7 @@ mod tests {
     /// file, in a ledger at version 56: the last one released before the
     /// record. Notes 1 to 6 are the ones with words.
     fn released(conn: &Connection) {
-        conn.execute_batch(SCHEMA).unwrap();
-        let shipped: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 56).collect();
-        migrate(conn, &shipped).unwrap();
-        assert_eq!(user_version(conn).unwrap(), 56);
+        before_the_record(conn);
         conn.execute_batch(
             "INSERT INTO insights (id, project, type, content, context, tags, status, superseded_by,
                                    superseded_at, created_at, updated_at, origin, path, headline, subject)

@@ -136,6 +136,16 @@ impl Install {
     /// the ledger's write lock since before it read `keys`, so two processes
     /// never make two. The file is on the disk before anything is signed.
     pub(super) fn make(&self, keys: &mut Vec<Key>) -> Result<()> {
+        let path = self.can_make()?;
+        let made = &utcnow_iso()[..10];
+        keys.insert(0, Key::of(SigningKey::generate()?, false, made));
+        private_file::write(path, &text(keys))
+            .with_context(|| format!("no key can be made in {}", path.display()))?;
+        Ok(())
+    }
+
+    /// The file a new key goes into, or why this ledger cannot have one.
+    pub(super) fn can_make(&self) -> Result<&Path> {
         if self.given.is_some() {
             bail!(
                 "this ledger needs a new key, and signs with CRAG_WRITER_KEY: put a new seed \
@@ -148,11 +158,7 @@ impl Install {
                  name a ledger with --db or CRAG_DB"
             );
         };
-        let made = &utcnow_iso()[..10];
-        keys.insert(0, Key::of(SigningKey::generate()?, false, made));
-        private_file::write(path, &text(keys))
-            .with_context(|| format!("no key can be made in {}", path.display()))?;
-        Ok(())
+        Ok(path)
     }
 
     /// The key this ledger signs with, for a person to see. `None` when it has

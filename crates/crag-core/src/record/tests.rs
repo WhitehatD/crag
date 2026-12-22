@@ -1,18 +1,23 @@
 //! Whole ledgers that write, copy and exchange cores.
 //!
-//! A [`Machine`] does what saving, relating, deleting and removing come down
-//! to: it works out the links and signs through [`writer`]. Entries go from one
-//! to another through [`accept`], as in a sync or an import.
+//! A [`Machine`] saves, relates and deletes through the functions the commands
+//! use, and does what removing comes down to. Entries go from one to another
+//! through [`accept`], as in a sync or an import.
 
 use super::*;
 use crate::refs::{Ref, Relation};
-use crate::store::{schema, stamp};
+use crate::store::schema;
 use crag_crypto::encoding::hex;
 use crag_record::{line, Draft, Late, LetIn, Link, Place, Rel, Removed, Role};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Notes that have no entry: signing, relating, deleting and moving them.
+mod enter;
+/// Cores as files, the full check, and what a person is shown.
+mod files;
 
 // --- A ledger, and what is done in it
 
@@ -87,9 +92,7 @@ impl Machine {
     }
 
     fn over(conn: Connection, install: Install) -> Machine {
-        let name = crate::cores::ensure(&conn, "acme/backend").unwrap();
-        let find = "SELECT n FROM cores WHERE name = ?1";
-        let core = conn.query_row(find, [name], |r| r.get(0)).unwrap();
+        let core = crate::cores::add(&conn, "acme/backend").unwrap();
         Machine {
             conn,
             install,
@@ -147,13 +150,8 @@ impl Machine {
         )
         .unwrap();
         for (relation, to) in refs {
-            let to = note_named(&tx, to).unwrap().unwrap();
-            let refs = [Ref {
-                relation: *relation,
-                id: to,
-            }];
-            crate::refs::declare_on(&tx, id, &refs).unwrap();
-            view::pair(&tx, id, to).unwrap();
+            let id_of = note_named(&tx, to).unwrap().unwrap();
+            view::declared(&tx, id, id_of, *relation).unwrap();
         }
         tx.commit().unwrap();
         id
@@ -161,7 +159,18 @@ impl Machine {
 
     /// Signs a note with the links it was saved with.
     fn sign(&self, id: i64) -> Id {
-        self.write(|conn, writer| sign_note(conn, writer, id))
+        let entered = enter(&self.conn, &self.install, Scope::Note(id), 1).unwrap();
+        assert_eq!((entered.left, entered.why), (0, None), "#{id}");
+        let unsigned = unsigned(&self.conn, &self.install, None).unwrap();
+        assert_eq!(unsigned.cannot, []);
+        self.entry(id)
+    }
+
+    /// Signs everything that waits, and says how many notes that were.
+    fn enter(&self) -> usize {
+        let entered = enter(&self.conn, &self.install, Scope::All, usize::MAX).unwrap();
+        assert_eq!((entered.left, entered.why), (0, None));
+        entered.signed
     }
 
     /// Signs a note behind another one, as if it had been saved before that.
@@ -188,29 +197,36 @@ impl Machine {
     }
 
     fn relate(&self, note: Id, relation: Relation, to: Id) -> Id {
-        self.write(|conn, writer| {
-            let said = "SELECT e.id FROM note_refs r JOIN record_entries e ON e.n = r.entry
-                         WHERE r.note_id = ?1 AND r.ref_id = ?2 AND e.kind = 4";
-            let pair = [note_named(conn, &note)?, note_named(conn, &to)?];
-            let corrected = conn.query_row(said, pair, |r| r.get(0)).optional()?;
-            let payload = Payload::Relation(Rel::from(relation));
-            let next = Next {
-                parents: [note, to].into_iter().chain(corrected.map(Id)).collect(),
-                ..Next::now(&payload)
-            };
-            Ok(writer.write(conn, next)?.1)
-        })
+        let [note, id] = [note, to].map(|id| self.number(id));
+        let refs = [Ref { relation, id }];
+        declare(&self.conn, &self.install, note, &refs).unwrap();
+        let said = "SELECT e.id FROM note_refs r JOIN record_entries e ON e.n = r.entry
+                     WHERE r.note_id = ?1 AND r.ref_id = ?2";
+        let row = self.conn.query_row(said, [note, id], |r| r.get(0));
+        Id(row.unwrap())
     }
 
     fn delete(&self, note: Id) -> Id {
-        self.write(|conn, writer| {
-            view::erase(conn, number(conn, &note)?.unwrap())?;
-            let next = Next {
-                parents: vec![note],
-                ..Next::now(&Payload::Deletion)
-            };
-            Ok(writer.write(conn, next)?.1)
-        })
+        let id = self.number(note);
+        let deleted = delete(&self.conn, &self.install, id).unwrap();
+        assert_eq!(deleted.owed, None);
+        let said = "SELECT d.id FROM record_entries d JOIN record_entries e ON e.n = d.about
+                     WHERE e.id = ?1 AND d.kind = 5 ORDER BY d.n DESC";
+        Id(self.one(said, note.0))
+    }
+
+    /// Deletes an entry that has no row here.
+    fn delete_entry(&self, id: Id) {
+        let deletion = Next {
+            parents: vec![id],
+            ..Next::now(&Payload::Deletion)
+        };
+        self.write(|conn, writer| writer.write(conn, deletion));
+    }
+
+    /// The number of the note an entry stands for.
+    fn number(&self, id: Id) -> i64 {
+        note_named(&self.conn, &id).unwrap().unwrap()
     }
 
     fn let_in(&self, key: [u8; 32], label: &str, role: Role) -> Id {
@@ -292,12 +308,9 @@ impl Machine {
     }
 
     fn export(&self) -> String {
-        let mut out = line::write_head(&self.id()) + "\n";
-        for entry in self.entries() {
-            out += std::str::from_utf8(&line::write(&entry)).unwrap();
-            out.push('\n');
-        }
-        out
+        let mut out = Vec::new();
+        export(&self.conn, self.core, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     fn take(&self, entry: &Entry) -> Taken {
@@ -365,62 +378,6 @@ impl Machine {
     fn snapshot(&self) -> Snapshot {
         Snapshot::of(&self.conn, self.core)
     }
-}
-
-/// Signs note `id` with what its row and `note_origin` say.
-fn sign_note(conn: &Connection, writer: &mut Writer, id: i64) -> Result<Id> {
-    type Row = (String, Option<String>, String, Option<String>, String);
-    let (story, subject, saved, project, held): Row = conn.query_row(
-        "SELECT i.content, i.subject, i.created_at, i.project, o.held
-           FROM insights i JOIN note_origin o ON o.note_id = i.id WHERE i.id = ?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    let entry = |note: i64| -> Result<Id> {
-        let sql = "SELECT e.id FROM record_entries e JOIN note_origin o ON o.entry = e.n
-                    WHERE o.note_id = ?1";
-        Ok(Id(conn.query_row(sql, [note], |r| r.get(0))?))
-    };
-    // A note that is not signed yet cannot be linked to.
-    let refs: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT r.ref_id, r.relation FROM note_refs r JOIN note_origin o ON o.note_id = r.ref_id
-              WHERE r.note_id = ?1 AND o.entry IS NOT NULL ORDER BY r.ref_id",
-        )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let held: Vec<i64> = serde_json::from_str(&held)?;
-    let over = held.iter().chain(refs.iter().map(|(to, _)| to));
-    let parents: BTreeSet<Id> = over.map(|note| entry(*note)).collect::<Result<_>>()?;
-    let parents: Vec<Id> = parents.into_iter().collect();
-    let link = |kind: &str, name: &str| Link {
-        kind: kind.into(),
-        name: name.into(),
-        vouched: None,
-    };
-    let mut note = Note {
-        story,
-        note_type: "decision".into(),
-        subject,
-        project,
-        chain: vec![link("agent", "codex"), link("session", "s1")],
-        ..Note::default()
-    };
-    for (to, relation) in refs {
-        let to = entry(to)?;
-        let at = parents.iter().position(|parent| *parent == to).unwrap();
-        let relation = Relation::ALL.into_iter().find(|r| r.as_str() == relation);
-        note.refs.push((relation.unwrap().into(), at as u8));
-    }
-    let payload = Payload::Note(note);
-    let next = Next {
-        payload: &payload,
-        parents,
-        behind: None,
-        created_at: stamp::parse_iso_micros(&saved).unwrap(),
-        note: Some(id),
-    };
-    Ok(writer.write(conn, next)?.1)
 }
 
 /// What a ledger makes of a core, with every entry named by its id, so that two
@@ -1014,7 +971,8 @@ fn a_key_that_handed_its_seat_over_is_as_good_as_lost() {
     spoil(&m);
     m.save("s", "with the next key", &[]);
     std::fs::write(file_of(&ledger), old).unwrap();
-    assert!(m.write(|_, writer| Ok(writer.started_again)));
+    m.open();
+    assert_eq!(started_again(&m.conn).unwrap(), ["acme/backend"]);
 }
 
 #[test]
@@ -1112,9 +1070,13 @@ fn a_ledger_without_its_key_starts_its_own_core_again_and_changes_no_note() {
     assert_eq!(heads.each_ref().map(Vec::len), [1, 1, 1]);
 
     std::fs::remove_file(file_of(&ledger)).unwrap();
-    let again = m.write(|_, writer| Ok(writer.started_again));
-    assert!(again, "whoever asked is told");
-    assert!(!m.write(|_, writer| Ok(writer.started_again)), "once");
+    m.open();
+    assert_eq!(started_again(&m.conn).unwrap(), ["acme/backend"]);
+    m.open();
+    assert!(
+        started_again(&m.conn).unwrap().is_empty(),
+        "it is told once"
+    );
     assert_ne!(m.id(), core);
     assert_eq!(by_number(&m), notes);
     assert_eq!(said(&m), refs);
@@ -1149,13 +1111,12 @@ fn a_ledger_without_its_key_starts_its_own_core_again_and_changes_no_note() {
     );
 
     // Signed again, every subject has the head it had.
-    for id in [1, 4, 5, 6] {
-        m.sign(id);
-    }
+    let now = || ["s", "t", "u"].map(|subject| heads_by_number(&m, subject));
+    assert_eq!(now(), heads);
+    assert_eq!(m.enter(), 5);
     assert_eq!(by_number(&m), notes);
     assert_eq!(said(&m), refs);
-    assert_eq!(heads_by_number(&m, "s"), heads[0]);
-    assert_eq!(heads_by_number(&m, "t"), heads[1]);
+    assert_eq!(now(), heads);
     assert!(!m.export().contains("a password"));
     assert_the_program_agrees(&m);
 
@@ -1280,11 +1241,7 @@ fn a_ledger_that_can_have_no_key_says_why_and_stays_usable() {
     assert!(m.why_not().contains("name a ledger with --db or CRAG_DB"));
     assert_eq!(core_id(&m.conn, m.core).unwrap(), None);
     let id = m.save_unsigned("s", "a note", &[]);
-    assert_eq!(
-        heads_by_number(&m, "s"),
-        [] as [i64; 0],
-        "it has no place yet"
-    );
+    assert_eq!(heads_by_number(&m, "s"), [id]);
     let status = "SELECT status FROM insights WHERE id = ?1";
     assert_eq!(m.one::<String>(status, id), "active");
 
@@ -1776,7 +1733,7 @@ fn a_strange_note_that_loses_its_words_counts_as_far_as_its_writer_does() {
     ana.remove(seat, Some(kept));
     for (id, state) in [(kept, State::Counts), (cut, State::AfterRemoval)] {
         assert_eq!(ana.state(id), State::NotUnderstood);
-        ana.delete(id);
+        ana.delete_entry(id);
         assert_eq!(ana.state(id), state);
     }
     assert_eq!(ana.heads("s"), [first].into());
@@ -2003,17 +1960,16 @@ fn a_deletion_that_could_not_be_signed_is_signed_before_anything_else() {
     ben.pull(&ana);
 
     let given = ana.install.given.take();
-    let n = number(&ana.conn, &id).unwrap().unwrap();
-    let tx = begin(&ana.conn).unwrap();
-    assert!(writer(&tx, &ana.install, ana.core).is_err());
-    tx.execute(
-        "UPDATE note_origin SET deletion_owed = 1 WHERE entry = ?1",
-        [n],
-    )
-    .unwrap();
-    view::erase(&tx, n).unwrap();
-    view::note_entry(&tx, n).unwrap();
-    tx.commit().unwrap();
+    let deleted = delete(&ana.conn, &ana.install, ana.number(id)).unwrap();
+    assert_eq!(
+        deleted,
+        Deleted {
+            core: "acme/backend".into(),
+            signed: true,
+            stands_again: vec![ana.number(old), ana.number(other)],
+            owed: Some("this ledger signs with CRAG_WRITER_KEY, which is not set here".into()),
+        }
+    );
     assert_eq!(ana.status(id), "deleted");
     assert_eq!(
         ana.heads("s"),
@@ -2280,7 +2236,8 @@ fn play(seed: u64, folder: &Folder) -> Vec<Machine> {
             }
             10 => {
                 if let Some(note) = pick(&mut dice, note) {
-                    m.delete(note);
+                    // It can have been deleted before.
+                    let _ = delete(&m.conn, &m.install, m.number(note));
                 }
             }
             11 => {
