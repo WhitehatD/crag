@@ -188,6 +188,7 @@ dependencies = [
  "anyhow",
  "crag-find",
  "getrandom 0.3.4",
+ "libc",
  "regex",
  "ring",
  "rusqlite",

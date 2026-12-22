@@ -1099,7 +1099,7 @@ fn touch_of(
 /// crag's own MCP calls are not observed: what they return is the ledger
 /// itself, and keeping it would make every recall a new observation of the
 /// memories it delivered.
-fn observation_of(
+pub(crate) fn observation_of(
     harness: Harness,
     event: Event,
     incoming: &Incoming,

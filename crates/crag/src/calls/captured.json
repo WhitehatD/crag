@@ -1,0 +1,637 @@
+{
+ "claude-code": {
+  "opened": {
+   "session_id": "id",
+   "prompt_id": "id",
+   "transcript_path": "@HOME@/.claude/projects/-tmp-ana-code-shop/id.jsonl",
+   "cwd": "@SHOP@",
+   "permission_mode": "default",
+   "hook_event_name": "PostToolUse",
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "@SHOP@/src/refunds.py"
+   },
+   "tool_use_id": "toolu_id",
+   "tool_response": {
+    "type": "text",
+    "file": {
+     "filePath": "@SHOP@/src/refunds.py",
+     "content": "TAX = 0.2\nROUND = 2\n",
+     "numLines": 3,
+     "startLine": 1,
+     "totalLines": 3
+    }
+   },
+   "duration_ms": 9
+  },
+  "edited": [
+   {
+    "session_id": "id",
+    "prompt_id": "id",
+    "transcript_path": "@HOME@/.claude/projects/-tmp-ana-code-shop/id.jsonl",
+    "cwd": "@SHOP@",
+    "permission_mode": "default",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "old_string": "ROUND = 2",
+     "new_string": "ROUND = 2",
+     "replace_all": false
+    },
+    "tool_use_id": "toolu_id",
+    "tool_response": {
+     "filePath": "@SHOP@/src/refunds.py",
+     "oldString": "ROUND = 2",
+     "newString": "ROUND = 2",
+     "originalFile": "TAX = 0.2\nROUND = 2\n",
+     "structuredPatch": [],
+     "userModified": false,
+     "replaceAll": false
+    },
+    "duration_ms": 12
+   }
+  ],
+  "ran": {
+   "session_id": "id",
+   "prompt_id": "id",
+   "transcript_path": "@HOME@/.claude/projects/-tmp-ana-code-shop/id.jsonl",
+   "cwd": "@SHOP@",
+   "permission_mode": "default",
+   "hook_event_name": "PostToolUseFailure",
+   "tool_name": "Bash",
+   "tool_input": {
+    "command": "npm test",
+    "description": "Run the tests"
+   },
+   "tool_use_id": "toolu_id",
+   "error": "Exit code 1\nError: Cannot find module 'express'",
+   "is_interrupt": false,
+   "duration_ms": 4187
+  }
+ },
+ "codex": {
+  "opened": {
+   "session_id": "id",
+   "transcript_path": "@HOME@/.codex/sessions/2026/12/22/rollout-2026-12-22T09-00-00-id.jsonl",
+   "cwd": "@SHOP@",
+   "hook_event_name": "PostToolUse",
+   "model": "gpt-5-codex",
+   "turn_id": "id",
+   "permission_mode": "default",
+   "tool_name": "Bash",
+   "tool_use_id": "call_id",
+   "tool_input": {
+    "command": "cat src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2\nROUND = 2\n"
+  },
+  "edited": [
+   {
+    "session_id": "id",
+    "transcript_path": "@HOME@/.codex/sessions/2026/12/22/rollout-2026-12-22T09-00-00-id.jsonl",
+    "cwd": "@SHOP@",
+    "hook_event_name": "PostToolUse",
+    "model": "gpt-5-codex",
+    "turn_id": "id",
+    "permission_mode": "default",
+    "tool_name": "apply_patch",
+    "tool_use_id": "call_id",
+    "tool_input": {
+     "command": "*** Begin Patch\n*** Update File: src/refunds.py\n@@\n-ROUND = 2\n+ROUND = 2\n*** End Patch\n"
+    },
+    "tool_response": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM src/refunds.py\n"
+   }
+  ],
+  "ran": null
+ },
+ "cursor": {
+  "opened": {
+   "conversation_id": "id",
+   "session_id": "id",
+   "generation_id": "id",
+   "model": "composer-2",
+   "model_id": "composer-2",
+   "model_params": [],
+   "hook_event_name": "postToolUse",
+   "cursor_version": "3.35.11",
+   "workspace_roots": [
+    "@SHOP@"
+   ],
+   "user_email": null,
+   "transcript_path": null,
+   "tool_name": "Read",
+   "tool_input": {
+    "path": "@SHOP@/src/refunds.py"
+   },
+   "tool_use_id": "c02ec96b",
+   "cwd": "@SHOP@",
+   "duration": 12,
+   "tool_output": "{\"contents\": \"TAX = 0.2\\nROUND = 2\\n\"}"
+  },
+  "edited": [
+   {
+    "conversation_id": "id",
+    "session_id": "id",
+    "generation_id": "id",
+    "model": "composer-2",
+    "model_id": "composer-2",
+    "model_params": [],
+    "hook_event_name": "postToolUse",
+    "cursor_version": "3.35.11",
+    "workspace_roots": [
+     "@SHOP@"
+    ],
+    "user_email": null,
+    "transcript_path": null,
+    "tool_name": "Write",
+    "tool_input": {
+     "path": "@SHOP@/src/refunds.py",
+     "contents": "TAX = 0.2\nROUND = 2\n"
+    },
+    "tool_use_id": "6aafddd5",
+    "cwd": "@SHOP@",
+    "duration": 12,
+    "tool_output": "{\"success\": true}"
+   },
+   {
+    "conversation_id": "id",
+    "session_id": "id",
+    "generation_id": "id",
+    "model": "composer-2",
+    "model_id": "composer-2",
+    "model_params": [],
+    "hook_event_name": "afterFileEdit",
+    "cursor_version": "3.35.11",
+    "workspace_roots": [
+     "@SHOP@"
+    ],
+    "user_email": null,
+    "transcript_path": null,
+    "file_path": "@SHOP@/src/refunds.py",
+    "edits": [
+     {
+      "old_string": "ROUND = 2",
+      "new_string": "ROUND = 2"
+     }
+    ]
+   }
+  ],
+  "ran": {
+   "conversation_id": "id",
+   "session_id": "id",
+   "generation_id": "id",
+   "model": "composer-2",
+   "model_id": "composer-2",
+   "model_params": [],
+   "hook_event_name": "postToolUseFailure",
+   "cursor_version": "3.35.11",
+   "workspace_roots": [
+    "@SHOP@"
+   ],
+   "user_email": null,
+   "transcript_path": null,
+   "tool_name": "Shell",
+   "tool_input": {
+    "command": "npm test"
+   },
+   "tool_use_id": "bdd25956",
+   "cwd": "@SHOP@",
+   "duration": 12,
+   "error_message": "exit 1",
+   "failure_type": "error",
+   "is_interrupt": false
+  }
+ },
+ "grok-build": {
+  "opened": {
+   "hookEventName": "post_tool_use",
+   "hook_event_name": "PostToolUse",
+   "sessionId": "id",
+   "session_id": "id",
+   "cwd": "@SHOP@",
+   "workspaceRoot": "@SHOP@",
+   "timestamp": "2026-12-22T09:00:00Z",
+   "promptId": "id",
+   "permissionMode": "default",
+   "permission_mode": "default",
+   "toolName": "read_file",
+   "tool_name": "read_file",
+   "toolUseId": "call_id",
+   "tool_use_id": "call_id",
+   "toolInput": {
+    "target_file": "@SHOP@/src/refunds.py"
+   },
+   "toolResult": {
+    "type": "ReadFile",
+    "FileContent": {
+     "content": "1→TAX = 0.2\nROUND = 2\n",
+     "content_concise": "1→TAX = 0.2\nROUND = 2\n",
+     "absolute_path": "@SHOP@/src/refunds.py",
+     "raw_output": "TAX = 0.2\nROUND = 2\n"
+    }
+   },
+   "toolInputTruncated": false,
+   "toolResultTruncated": false,
+   "durationMs": 12,
+   "duration_ms": 12,
+   "isBackgrounded": false
+  },
+  "edited": [
+   {
+    "hookEventName": "post_tool_use",
+    "hook_event_name": "PostToolUse",
+    "sessionId": "id",
+    "session_id": "id",
+    "cwd": "@SHOP@",
+    "workspaceRoot": "@SHOP@",
+    "timestamp": "2026-12-22T09:00:00Z",
+    "promptId": "id",
+    "permissionMode": "default",
+    "permission_mode": "default",
+    "toolName": "search_replace",
+    "tool_name": "search_replace",
+    "toolUseId": "call_id",
+    "tool_use_id": "call_id",
+    "toolInput": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "old_string": "ROUND = 2",
+     "new_string": "ROUND = 2"
+    },
+    "toolResult": {
+     "type": "SearchReplace",
+     "EditsApplied": {
+      "old_string": "ROUND = 2",
+      "new_string": "ROUND = 2",
+      "tool_output_for_prompt": "The file @SHOP@/src/refunds.py was updated."
+     }
+    },
+    "toolInputTruncated": false,
+    "toolResultTruncated": false,
+    "durationMs": 12,
+    "duration_ms": 12,
+    "isBackgrounded": false
+   }
+  ],
+  "ran": {
+   "hookEventName": "post_tool_use_failure",
+   "hook_event_name": "PostToolUseFailure",
+   "sessionId": "id",
+   "session_id": "id",
+   "cwd": "@SHOP@",
+   "workspaceRoot": "@SHOP@",
+   "timestamp": "2026-12-22T09:00:00Z",
+   "promptId": "id",
+   "permissionMode": "default",
+   "permission_mode": "default",
+   "toolName": "run_terminal_command",
+   "tool_name": "run_terminal_command",
+   "toolUseId": "call_id",
+   "tool_use_id": "call_id",
+   "toolInput": {
+    "command": "npm test",
+    "description": "Run the tests"
+   },
+   "toolResult": null,
+   "error": "exit 1",
+   "toolInputTruncated": false,
+   "toolResultTruncated": false,
+   "durationMs": 12,
+   "duration_ms": 12,
+   "isBackgrounded": false
+  }
+ },
+ "copilot": {
+  "opened": {
+   "sessionId": "id",
+   "timestamp": 1797930000000,
+   "cwd": "@SHOP@",
+   "toolCallId": "call_id",
+   "toolName": "view",
+   "toolArgs": {
+    "path": "@SHOP@/src/refunds.py"
+   },
+   "toolResult": {
+    "resultType": "success",
+    "textResultForLlm": "TAX = 0.2\nROUND = 2\n"
+   }
+  },
+  "edited": [
+   {
+    "sessionId": "id",
+    "timestamp": 1797930000000,
+    "cwd": "@SHOP@",
+    "toolCallId": "call_id",
+    "toolName": "edit",
+    "toolArgs": {
+     "path": "@SHOP@/src/refunds.py",
+     "old_str": "ROUND = 2",
+     "new_str": "ROUND = 2"
+    },
+    "toolResult": {
+     "resultType": "success",
+     "textResultForLlm": "File @SHOP@/src/refunds.py updated"
+    }
+   }
+  ],
+  "ran": {
+   "sessionId": "id",
+   "timestamp": 1797930000000,
+   "cwd": "@SHOP@",
+   "toolCallId": "call_id",
+   "toolName": "bash",
+   "toolArgs": {
+    "command": "npm test"
+   },
+   "error": "exit 1"
+  }
+ },
+ "gemini-cli": {
+  "opened": {
+   "session_id": "id",
+   "transcript_path": "@HOME@/.gemini/tmp/shop/chats/session-6ad60aef.jsonl",
+   "cwd": "@SHOP@",
+   "hook_event_name": "AfterTool",
+   "timestamp": "2026-12-22T09:00:00.000Z",
+   "tool_name": "read_file",
+   "tool_input": {
+    "file_path": "src/refunds.py"
+   },
+   "tool_response": {
+    "llmContent": "TAX = 0.2\nROUND = 2\n",
+    "returnDisplay": ""
+   }
+  },
+  "edited": [
+   {
+    "session_id": "id",
+    "transcript_path": "@HOME@/.gemini/tmp/shop/chats/session-6ad60aef.jsonl",
+    "cwd": "@SHOP@",
+    "hook_event_name": "AfterTool",
+    "timestamp": "2026-12-22T09:00:00.000Z",
+    "tool_name": "replace",
+    "tool_input": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "instruction": "Round half up",
+     "old_string": "ROUND = 2",
+     "new_string": "ROUND = 2"
+    },
+    "tool_response": {
+     "llmContent": "Successfully modified file: @SHOP@/src/refunds.py (1 replacements).",
+     "returnDisplay": ""
+    }
+   }
+  ],
+  "ran": null
+ },
+ "kiro": {
+  "opened": {
+   "hook_event_name": "PostToolUse",
+   "cwd": "@SHOP@",
+   "session_id": "id",
+   "tool_name": "read_file",
+   "tool_input": {
+    "path": "@SHOP@/src/refunds.py"
+   },
+   "tool_response": {
+    "success": true,
+    "result": [
+     "TAX = 0.2\nROUND = 2\n"
+    ]
+   }
+  },
+  "edited": [
+   {
+    "hook_event_name": "PostToolUse",
+    "cwd": "@SHOP@",
+    "session_id": "id",
+    "tool_name": "str_replace",
+    "tool_input": {
+     "path": "@SHOP@/src/refunds.py",
+     "oldStr": "ROUND = 2",
+     "newStr": "ROUND = 2"
+    },
+    "tool_response": {
+     "success": true,
+     "result": [
+      "Replaced text"
+     ]
+    }
+   }
+  ],
+  "ran": null
+ },
+ "devin": {
+  "opened": {
+   "hook_event_name": "PostToolUse",
+   "session_id": "id",
+   "prompt_id": "id",
+   "tool_name": "read",
+   "tool_input": {
+    "file_path": "@SHOP@/src/refunds.py"
+   },
+   "tool_use_id": "id",
+   "tool_response": {
+    "success": true,
+    "output": "TAX = 0.2\nROUND = 2\n",
+    "error": null
+   }
+  },
+  "edited": [
+   {
+    "hook_event_name": "PostToolUse",
+    "session_id": "id",
+    "prompt_id": "id",
+    "tool_name": "edit",
+    "tool_input": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "old_string": "ROUND = 2",
+     "new_string": "ROUND = 2"
+    },
+    "tool_use_id": "id",
+    "tool_response": {
+     "success": true,
+     "output": "Edited",
+     "error": null
+    }
+   }
+  ],
+  "ran": {
+   "hook_event_name": "PostToolUse",
+   "session_id": "id",
+   "prompt_id": "id",
+   "tool_name": "exec",
+   "tool_input": {
+    "command": "npm test",
+    "login": true,
+    "shell_flavor": "bash"
+   },
+   "tool_use_id": "id",
+   "tool_response": {
+    "success": true,
+    "output": "Output from command in shell af3c3c:\nError: Cannot find module 'express'\n\n\nExit code: 1",
+    "error": null
+   }
+  }
+ },
+ "qwen-code": {
+  "opened": {
+   "session_id": "id",
+   "transcript_path": "@HOME@/.qwen/projects/shop/chats/id.jsonl",
+   "cwd": "@SHOP@",
+   "hook_event_name": "PostToolUse",
+   "timestamp": "2026-12-22T09:00:00.000Z",
+   "permission_mode": "default",
+   "prompt_id": "id",
+   "tool_name": "read_file",
+   "tool_input": {
+    "file_path": "@SHOP@/src/refunds.py"
+   },
+   "tool_use_id": "toolu_id",
+   "tool_call_id": "toolu_id",
+   "tool_response": {
+    "llmContent": "TAX = 0.2\nROUND = 2\n",
+    "returnDisplay": ""
+   },
+   "duration_ms": 12
+  },
+  "edited": [
+   {
+    "session_id": "id",
+    "transcript_path": "@HOME@/.qwen/projects/shop/chats/id.jsonl",
+    "cwd": "@SHOP@",
+    "hook_event_name": "PostToolUse",
+    "timestamp": "2026-12-22T09:00:00.000Z",
+    "permission_mode": "default",
+    "prompt_id": "id",
+    "tool_name": "edit",
+    "tool_input": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "old_string": "ROUND = 2",
+     "new_string": "ROUND = 2"
+    },
+    "tool_use_id": "toolu_id",
+    "tool_call_id": "toolu_id",
+    "tool_response": {
+     "llmContent": "The file: @SHOP@/src/refunds.py has been updated.",
+     "returnDisplay": ""
+    },
+    "duration_ms": 12
+   }
+  ],
+  "ran": {
+   "session_id": "id",
+   "transcript_path": "@HOME@/.qwen/projects/shop/chats/id.jsonl",
+   "cwd": "@SHOP@",
+   "hook_event_name": "PostToolUseFailure",
+   "timestamp": "2026-12-22T09:00:00.000Z",
+   "permission_mode": "default",
+   "prompt_id": "id",
+   "tool_name": "run_shell_command",
+   "tool_input": {
+    "command": "npm test"
+   },
+   "tool_use_id": "toolu_id",
+   "tool_call_id": "toolu_id",
+   "error": "Command exited with code 1",
+   "is_interrupt": false
+  }
+ },
+ "factory-droid": {
+  "opened": {
+   "session_id": "id",
+   "transcript_path": "@HOME@/.factory/sessions/shop/id.jsonl",
+   "cwd": "@SHOP@",
+   "permission_mode": "default",
+   "hook_event_name": "PostToolUse",
+   "tool_name": "Read",
+   "tool_input": {
+    "file_path": "@SHOP@/src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2\nROUND = 2\n"
+  },
+  "edited": [
+   {
+    "session_id": "id",
+    "transcript_path": "@HOME@/.factory/sessions/shop/id.jsonl",
+    "cwd": "@SHOP@",
+    "permission_mode": "default",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+     "file_path": "@SHOP@/src/refunds.py",
+     "old_str": "ROUND = 2",
+     "new_str": "ROUND = 2"
+    },
+    "tool_response": "Edited"
+   }
+  ],
+  "ran": null
+ },
+ "opencode 1.x": {
+  "opened": {
+   "session_id": "ses_1",
+   "cwd": "@SHOP@",
+   "tool_name": "read",
+   "tool_input": {
+    "filePath": "@SHOP@/src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2"
+  },
+  "edited": [
+   {
+    "session_id": "ses_1",
+    "cwd": "@SHOP@",
+    "tool_name": "edit",
+    "tool_input": {
+     "filePath": "@SHOP@/src/refunds.py",
+     "oldString": "2",
+     "newString": "3"
+    },
+    "tool_response": "ok"
+   }
+  ],
+  "ran": {
+   "session_id": "ses_1",
+   "cwd": "@SHOP@",
+   "tool_name": "bash",
+   "tool_input": {
+    "command": "cat src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2"
+  }
+ },
+ "opencode 2.x": {
+  "opened": {
+   "session_id": "ses_1",
+   "cwd": "@SHOP@",
+   "tool_name": "read",
+   "tool_input": {
+    "path": "@SHOP@/src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2"
+  },
+  "edited": [
+   {
+    "session_id": "ses_1",
+    "cwd": "@SHOP@",
+    "tool_name": "edit",
+    "tool_input": {
+     "path": "@SHOP@/src/refunds.py",
+     "oldString": "2",
+     "newString": "3"
+    },
+    "tool_response": "ok"
+   }
+  ],
+  "ran": {
+   "session_id": "ses_1",
+   "cwd": "@SHOP@",
+   "tool_name": "shell",
+   "tool_input": {
+    "command": "cat src/refunds.py"
+   },
+   "tool_response": "TAX = 0.2"
+  }
+ }
+}

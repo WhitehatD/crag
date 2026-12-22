@@ -13,6 +13,9 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 
+pub mod disk;
+pub mod named;
+
 /// One declared file as recorded at save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {

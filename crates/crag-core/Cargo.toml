@@ -25,3 +25,7 @@ zstd.workspace = true
 time.workspace = true
 getrandom = "0.3"
 ring = "0.17"
+
+# Which folders are another machine's, on macOS and FreeBSD (`files::disk`).
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+libc = "0.2"
