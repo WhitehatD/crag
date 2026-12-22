@@ -90,6 +90,29 @@ impl SigningKey {
             .map_err(|_| Error::Backend)?;
         signature.as_ref().try_into().map_err(|_| Error::Backend)
     }
+
+    /// The same in DER, the form TLS, MLS and X.509 use (RFC 3279, section
+    /// 2.2.3).
+    pub fn sign_der(&self, message: Message<'_>) -> Result<Vec<u8>, Error> {
+        Ok(to_der(&self.sign(message)?))
+    }
+}
+
+/// `r` then `s` as a SEQUENCE of two INTEGERs. An INTEGER has no more leading
+/// zeros than it takes to keep its first bit clear.
+fn to_der(fixed: &[u8; 64]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(70);
+    for number in fixed.as_chunks::<32>().0 {
+        let zeros = number.iter().take_while(|byte| **byte == 0).count().min(31);
+        let digits = &number[zeros..];
+        let sign = usize::from(digits[0] >= 0x80);
+        body.extend([2, (sign + digits.len()) as u8]);
+        body.extend(&[0][..sign]);
+        body.extend(digits);
+    }
+    let mut der = vec![0x30, body.len() as u8];
+    der.append(&mut body);
+    der
 }
 
 /// A P-256 public key.
@@ -123,5 +146,36 @@ impl VerifyingKey {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.0)
             .verify(&message.to_bytes(), signature)
             .map_err(|_| Error::Rejected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn der_integers_are_minimal() {
+        let mut fixed = [0; 64];
+        fixed[31] = 0x80;
+        fixed[62] = 0x7f;
+        assert_eq!(to_der(&fixed), b"\x30\x08\x02\x02\x00\x80\x02\x02\x7f\x00");
+        assert_eq!(to_der(&[0; 64]), b"\x30\x06\x02\x01\x00\x02\x01\x00");
+        let der = to_der(&[0xff; 64]);
+        assert_eq!(der[..5], *b"\x30\x46\x02\x21\x00");
+        assert_eq!(der.len(), 72);
+    }
+
+    #[test]
+    fn a_der_signature_verifies() {
+        let key = SigningKey::generate().unwrap();
+        let public = key.verifying_key();
+        // Enough signatures to meet numbers with leading zeros.
+        for i in 0..600u32 {
+            let bytes = i.to_be_bytes();
+            let signature = key.sign_der(Message::external(&bytes)).unwrap();
+            let verify = |message| public.verify_der(Message::external(message), &signature);
+            assert_eq!(verify(&bytes), Ok(()));
+            assert_eq!(verify(b"other"), Err(Error::Rejected));
+        }
     }
 }
