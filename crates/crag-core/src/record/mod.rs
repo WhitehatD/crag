@@ -11,9 +11,9 @@
 //!   says what it is worth ([`crag_record::judge`]).
 //! - `view` sets the notes tables from the entries: which notes are live, which
 //!   are replaced, what they say about each other.
-//! - [`writer`] gives the place this ledger writes at in a core, and is the
-//!   only thing here that signs. [`declare`] and [`delete`] write what is said
-//!   about notes that are there.
+//! - [`save`] stores a new note. [`writer`] gives the place this ledger writes at
+//!   in a core, and is the only thing here that signs. [`declare`] and
+//!   [`delete`] write what is said about notes that are there.
 //! - [`enter`] signs the notes that have no entry, and [`put`] puts one in
 //!   another core. `place` says where a note stands before it is signed.
 //! - [`export`] and [`import`] pass a core on as a file, and [`verify`] checks a
@@ -38,13 +38,19 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
-pub use enter::{enter, put, saved_order, try_again, Entered, Moved, Scope, SESSION_WAIT};
+pub use enter::{enter, put, saved_order, try_again, waits_for_a_session};
+pub use enter::{Entered, Moved, Scope, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Verified};
-pub use who::{about, own_keys_used_twice, uncounted, unsigned, writers};
+pub use who::{about, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
-pub use write::{declare, delete, label, may_write, started_again, writer, Deleted, Next, Writer};
+pub use write::{declare, delete, label, may_write, save, started_again, writer};
+pub use write::{Deleted, NewNote, Next, Saved, Writer};
+
+/// What [`crate::subject`] asks where notes stand by.
+pub(crate) use place::{live, Placed, Places};
+pub(crate) use view::is_circle;
 
 /// What callers outside this crate read entries by.
 pub use crag_record::{Id, Late, Link, State};
@@ -97,7 +103,7 @@ fn within<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Res
 
 /// Holds what is read until it is dropped to one moment, unless the caller's
 /// change does that already.
-fn one_moment(conn: &Connection) -> Result<Option<Transaction<'_>>> {
+pub(crate) fn one_moment(conn: &Connection) -> Result<Option<Transaction<'_>>> {
     let alone = conn.is_autocommit();
     Ok(alone.then(|| conn.unchecked_transaction()).transpose()?)
 }
@@ -299,8 +305,8 @@ pub(crate) fn heads(
     project: Option<&str>,
     subject: &str,
 ) -> Result<Vec<i64>> {
-    let live = place::live(conn, core, project, subject)?;
-    let heads = place::Places::new(conn).heads(&live)?;
+    let live = live(conn, core, project, subject)?;
+    let heads = Places::new(conn).heads(&live)?;
     Ok(heads.iter().rev().map(|note| note.id).collect())
 }
 

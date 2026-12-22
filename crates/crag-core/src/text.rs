@@ -232,22 +232,29 @@ pub fn later_lines(hit: &Value) -> Vec<String> {
 }
 
 /// What a hit's subject says around it: the key, the note that is current
-/// on it when the hit is not, and what the earlier notes said.
+/// on it when the hit is not, the other answers when it is open, and what the
+/// earlier notes said.
 pub fn subject_lines(hit: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let Some(key) = hit["subject"].as_str() else {
         return out;
     };
+    let open = open_line(&hit["open_on_subject"]);
+    // Of an open subject no note is the current one, only the newest to follow.
+    let (is, says) = match &open {
+        Some(_) => ("", "newer"),
+        None => ("current, ", "current"),
+    };
     if let Some(stood) = hit["stood_in_for"].as_i64() {
         out.push(format!(
-            "subject {key}: current, shown for #{stood}, which it follows"
+            "subject {key}: {is}shown for #{stood}, which it follows"
         ));
     } else {
         out.push(format!("subject {key}"));
     }
     if let Some(c) = hit.get("current_on_subject").filter(|v| v.is_object()) {
         out.push(format!(
-            "current on this subject: #{} ({}){}",
+            "{says} on this subject: #{} ({}){}",
             c["id"].as_i64().unwrap_or_default(),
             crate::clock::date(c["saved"].as_str().unwrap_or_default()),
             c["headline"]
@@ -256,6 +263,9 @@ pub fn subject_lines(hit: &Value) -> Vec<String> {
                 .unwrap_or_default()
         ));
     }
+    out.extend(open);
+    let shown = n(hit, "id").unwrap_or_default();
+    out.extend(also_open(&hit["open_on_subject"], shown, ALSO_OPEN));
     for e in hit["earlier_on_subject"].as_array().into_iter().flatten() {
         out.push(format!(
             "earlier on this subject: #{} ({}), which said: {}",
@@ -265,6 +275,54 @@ pub fn subject_lines(hit: &Value) -> Vec<String> {
         ));
     }
     out
+}
+
+/// How many other answers of an open subject a recall quotes under a hit.
+const ALSO_OPEN: usize = 2;
+
+/// `open: 2 answers, neither replaces the other (#15, #12)`, from what a hit's
+/// `open_on_subject` holds: every head of its subject, newest first. Nothing for
+/// a subject with one answer.
+pub fn open_line(open: &Value) -> Option<String> {
+    let notes = open["notes"].as_array().filter(|notes| notes.len() > 1)?;
+    let how = match (open["circle"].as_bool().unwrap_or(false), notes.len()) {
+        (false, 2) => "neither replaces the other",
+        (false, _) => "none replaces the others",
+        (true, 2) => "each said to replace the other",
+        (true, _) => "each said to replace another",
+    };
+    let ids = notes.iter().filter_map(|note| n(note, "id"));
+    Some(format!(
+        "open: {} answers, {how} ({})",
+        notes.len(),
+        numbers(ids)
+    ))
+}
+
+/// `also open: #12 (2026-12-21), which says: "the key is in the CI secrets now"`
+/// for each answer of an open subject other than the note `shown`, at most
+/// `limit` of them.
+pub fn also_open(open: &Value, shown: i64, limit: usize) -> Vec<String> {
+    let notes = open["notes"].as_array().into_iter().flatten();
+    notes
+        .filter(|note| n(note, "id") != Some(shown))
+        .take(limit)
+        .map(|note| {
+            format!(
+                "also open: #{} ({}), which says: {}",
+                n(note, "id").unwrap_or_default(),
+                crate::clock::date(s(note, "saved")),
+                quote(s(note, "said"))
+            )
+        })
+        .collect()
+}
+
+/// `#15, #12`.
+fn numbers(ids: impl Iterator<Item = i64>) -> String {
+    ids.map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `git since saved: crates/a.rs changed in 3 commits, the latest ...` for
@@ -351,7 +409,7 @@ pub fn whole_note(v: &Value) -> String {
     let id = n(v, "id").unwrap_or_default();
     let project = v["project"].as_str().unwrap_or("no project");
     let mut header = format!("#{id} {project}");
-    if let Some(t) = v["type"].as_str() {
+    if let Some(t) = v["type"].as_str().filter(|t| !t.is_empty()) {
         header.push_str(&format!(", {t}"));
     }
     if let Some(d) = v["saved"].as_str() {
@@ -373,13 +431,20 @@ pub fn whole_note(v: &Value) -> String {
         .filter(|h| !h.trim().is_empty())
         .map(|h| format!("headline: {}\n\n", crate::words::one_line(h)))
         .unwrap_or_default();
-    let mut out = format!(
-        "{header}\n\n{headline}{fence}\n{}\n{fence}\n",
-        story.trim_end()
-    );
+    // A note that does not count is read by its number like any other, so this
+    // comes before its words.
+    let outside = match v["outside"].as_str() {
+        Some(why) => format!("{why}\n\n"),
+        None => String::new(),
+    };
+    let mut out = format!("{header}\n\n{outside}{headline}");
+    if outside.is_empty() || !story.is_empty() {
+        out.push_str(&format!("{fence}\n{}\n{fence}\n", story.trim_end()));
+    }
     // Only what reads differently now: crag never says whether a note is
     // right, and a source that reads the same needs no line.
     let mut now: Vec<String> = later_lines(v);
+    now.extend(open_line(&v["open_on_subject"]));
     now.extend(files_lines(v));
     if !now.is_empty() {
         out.push_str(&format!("\nSince it was saved:\n  {}\n", now.join("\n  ")));
@@ -415,6 +480,17 @@ pub fn saved(v: &Value) -> String {
     } else {
         format!("Added to #{id} in {project}{core}.")
     }];
+    if let Some(name) = v["wanted"]["core"].as_str() {
+        parts.push(format!("Its core {name} {}.", s(&v["wanted"], "why")));
+    }
+    let closed = v["closed"].as_array().into_iter().flatten();
+    let closed = numbers(closed.filter_map(Value::as_i64));
+    if !closed.is_empty() {
+        parts.push(format!(
+            "{} was open ({closed}). This note now stands for it, so it must say which holds.",
+            s(v, "subject")
+        ));
+    }
     let refs: Vec<String> = v["refs"]
         .as_array()
         .into_iter()
@@ -430,17 +506,11 @@ pub fn saved(v: &Value) -> String {
     if !refs.is_empty() {
         parts.push(format!("Recorded: {}.", refs.join(", ")));
     }
-    let unshown: Vec<String> = v["unshown"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_i64)
-        .map(|i| format!("#{i}"))
-        .collect();
+    let unshown = v["unshown"].as_array().into_iter().flatten();
+    let unshown = numbers(unshown.filter_map(Value::as_i64));
     if !unshown.is_empty() {
         parts.push(format!(
-            "{} not shown to you here in the last {} days: check the number before relying on it.",
-            unshown.join(", "),
+            "{unshown} not shown to you here in the last {} days: check the number before relying on it.",
             crate::refs::SHOWN_DAYS
         ));
     }
@@ -583,6 +653,101 @@ mod tests {
         assert!(
             out.contains("git since saved: src/a.rs changed since"),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn an_open_subject_names_its_answers_the_newest_first() {
+        let open = |circle: bool, ids: &[i64]| {
+            let note = |id: &i64| {
+                json!({ "id": id, "saved": format!("2026-12-{:02}T10:00:00Z", id + 9),
+                        "said": format!("answer {id}") })
+            };
+            let notes: Vec<Value> = ids.iter().map(note).collect();
+            json!({ "circle": circle, "notes": notes })
+        };
+        let line = |circle: bool, ids: &[i64]| open_line(&open(circle, ids)).unwrap();
+        assert_eq!(
+            line(false, &[15, 12]),
+            "open: 2 answers, neither replaces the other (#15, #12)"
+        );
+        assert_eq!(
+            line(false, &[15, 14, 12]),
+            "open: 3 answers, none replaces the others (#15, #14, #12)"
+        );
+        assert_eq!(
+            line(true, &[15, 12]),
+            "open: 2 answers, each said to replace the other (#15, #12)"
+        );
+        assert_eq!(
+            line(true, &[15, 14, 12]),
+            "open: 3 answers, each said to replace another (#15, #14, #12)"
+        );
+        assert_eq!(open_line(&open(false, &[15])), None);
+        assert_eq!(open_line(&Value::Null), None);
+
+        let four = open(false, &[15, 14, 13, 12]);
+        let also = |shown: i64, n: usize| also_open(&four, shown, n);
+        assert_eq!(
+            also(14, 2),
+            [
+                r#"also open: #15 (2026-12-24), which says: "answer 15""#,
+                r#"also open: #13 (2026-12-22), which says: "answer 13""#,
+            ]
+        );
+        assert_eq!(also(15, 0), [""; 0]);
+        assert_eq!(also(15, 9).len(), 3);
+        assert_eq!(also_open(&Value::Null, 15, 2), [""; 0]);
+
+        // Under a hit, at most two of them, before the earlier values.
+        let mut hit = json!({
+            "id": 15, "subject": "deploy.key", "open_on_subject": four,
+            "earlier_on_subject": [{ "id": 9, "saved": "2026-12-01", "said": "before" }],
+        });
+        assert_eq!(
+            subject_lines(&hit),
+            [
+                "subject deploy.key",
+                "open: 4 answers, none replaces the others (#15, #14, #13, #12)",
+                r#"also open: #14 (2026-12-23), which says: "answer 14""#,
+                r#"also open: #13 (2026-12-22), which says: "answer 13""#,
+                r#"earlier on this subject: #9 (2026-12-01), which said: "before""#,
+            ]
+        );
+        // A note that follows another is not the current one while others stand
+        // beside it.
+        hit["stood_in_for"] = 8.into();
+        assert_eq!(
+            subject_lines(&hit)[0],
+            "subject deploy.key: shown for #8, which it follows"
+        );
+        hit["open_on_subject"] = Value::Null;
+        assert_eq!(
+            subject_lines(&hit)[0],
+            "subject deploy.key: current, shown for #8, which it follows"
+        );
+    }
+
+    #[test]
+    fn a_save_over_an_open_subject_and_one_without_its_core_say_so() {
+        let mut v = json!({
+            "source_id": 16, "project": "backend", "core": "personal", "subject": "deploy.key",
+            "closed": [15, 12],
+        });
+        assert_eq!(
+            saved(&v),
+            "Saved #16 in backend. deploy.key was open (#15, #12). This note now stands for it, \
+             so it must say which holds."
+        );
+        v["closed"] = json!([]);
+        v["wanted"] = json!({
+            "core": "acme/backend",
+            "why": "is not on this machine: the note is in personal until crag core join adds it",
+        });
+        assert_eq!(
+            saved(&v),
+            "Saved #16 in backend. Its core acme/backend is not on this machine: the note is in \
+             personal until crag core join adds it."
         );
     }
 

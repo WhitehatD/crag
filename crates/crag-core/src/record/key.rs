@@ -25,7 +25,9 @@ use rusqlite::Connection;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Who writes in this ledger. The binary makes one for each ledger it opens.
+/// Who writes in this ledger. The binary makes one for each ledger it opens. The
+/// default is nobody, who can sign nothing.
+#[derive(Default)]
 pub struct Install {
     /// Where the key is ([`file_of`]). `None` for a ledger in the folder crag
     /// was started in, for want of any other place: that folder may be a

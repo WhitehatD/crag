@@ -124,29 +124,6 @@ pub fn find_or_create_repo(conn: &Connection, project: &str, path: &str) -> Resu
     Ok(conn.last_insert_rowid())
 }
 
-/// Mark `old` replaced by `new`.
-///
-/// The old source stays readable and linked, and stops being delivered on
-/// its own: handing it over beside its replacement would deliver a story
-/// already withdrawn. Its live checks move to the new source with identity
-/// and lane history intact — they are the same questions about the same
-/// world, and a corrected story is no reason to lose what they have
-/// answered. Supersession never retires a check.
-///
-/// Only a `ledger` source can be superseded: a `repo` source's text is the
-/// file, and the file is replaced by editing it. Moving its checks onto a
-/// note would put them where no extraction ever reconciles them.
-pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
-    supersedable(conn, old)?;
-    let now = utcnow_iso();
-    conn.execute(
-        "UPDATE insights SET superseded_by = ?1, superseded_at = ?2, status = 'superseded'
-          WHERE id = ?3",
-        params![new, now, old],
-    )?;
-    retire_checks(conn, new, old)
-}
-
 /// Retire the live checks of `old`, which `new` replaces. A check asks about
 /// its own note's words, as of that note's date. The replacing note says what
 /// it says and earns its own checks; the old note's are retired with it,
@@ -165,9 +142,10 @@ pub fn replaced_reason(new: i64) -> String {
     format!("its note was replaced by #{new}")
 }
 
-/// The precondition [`supersede`] enforces, callable before anything is
-/// written: `save` asks it first so a story that cannot replace its target
-/// is never stored as an orphan beside it.
+/// Refuses to replace anything but a note: a `repo` source's text is the file,
+/// and the file is replaced by editing it. `save` asks this before anything is
+/// written, so a story that cannot replace its target is never stored as an
+/// orphan beside it.
 pub fn supersedable(conn: &Connection, old: i64) -> Result<()> {
     if let Some(src) = head(conn, old)? {
         if src.origin == Origin::Repo {
@@ -185,6 +163,7 @@ pub fn supersedable(conn: &Connection, old: i64) -> Result<()> {
 mod tests {
     use super::*;
     use crate::recall::save_note;
+    use crate::record::NewNote;
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -195,7 +174,16 @@ mod tests {
     #[test]
     fn a_note_is_a_ledger_source_and_a_file_is_a_repo_source() {
         let conn = ledger();
-        let note = save_note(&conn, "a story", Some("crag"), "decision", None, None).unwrap();
+        let note = save_note(
+            &conn,
+            &NewNote {
+                story: "a story",
+                project: Some("crag"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         let file = find_or_create_repo(&conn, "crag", "AGENTS.md").unwrap();
 
         let n = head(&conn, note).unwrap().unwrap();
@@ -259,7 +247,16 @@ mod tests {
     fn a_repo_source_is_never_found_by_a_notes_search_text() {
         // A note whose story happens to be a path is still a note.
         let conn = ledger();
-        save_note(&conn, "AGENTS.md", Some("crag"), "decision", None, None).unwrap();
+        save_note(
+            &conn,
+            &NewNote {
+                story: "AGENTS.md",
+                project: Some("crag"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         assert_eq!(find_repo(&conn, "crag", "AGENTS.md"), None);
     }
 
@@ -280,18 +277,31 @@ mod tests {
     fn only_a_ledger_source_can_be_superseded() {
         let conn = ledger();
         let file = find_or_create_repo(&conn, "p", "AGENTS.md").unwrap();
-        let note = save_note(&conn, "replace it", Some("p"), "decision", None, None).unwrap();
+        let note = save_note(
+            &conn,
+            &NewNote {
+                story: "replace it",
+                project: Some("p"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
 
-        let err = supersede(&conn, note, file).unwrap_err().to_string();
+        let err = supersedable(&conn, file).unwrap_err().to_string();
         assert!(err.contains("AGENTS.md"), "{err}");
-        let status: String = conn
-            .query_row("SELECT status FROM insights WHERE id = ?1", [file], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(status, "active");
+        supersedable(&conn, note).unwrap();
 
-        let other = save_note(&conn, "the old story", Some("p"), "decision", None, None).unwrap();
+        let other = save_note(
+            &conn,
+            &NewNote {
+                story: "the old story",
+                project: Some("p"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO checks (insight_id, label, asks, proposition_fp, reads_json, kind, spec_json,
                                  trust, created_at, updated_at)
@@ -299,7 +309,11 @@ mod tests {
             [other],
         )
         .unwrap();
-        supersede(&conn, note, other).unwrap();
+        let refs = [crate::refs::Ref {
+            relation: crate::refs::Relation::Supersedes,
+            id: other,
+        }];
+        crate::record::declare(&conn, &Default::default(), note, &refs).unwrap();
         let status: String = conn
             .query_row("SELECT status FROM insights WHERE id = ?1", [other], |r| {
                 r.get(0)
@@ -323,7 +337,16 @@ mod tests {
         // `save_note` has no origin argument: whatever type or story it is
         // given, what it writes is a note.
         let conn = ledger();
-        let id = save_note(&conn, "AGENTS.md", Some("crag"), "file", None, None).unwrap();
+        let id = save_note(
+            &conn,
+            &NewNote {
+                story: "AGENTS.md",
+                project: Some("crag"),
+                note_type: "file",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         assert_eq!(head(&conn, id).unwrap().unwrap().origin, Origin::Ledger);
         assert_eq!(find_repo(&conn, "crag", "AGENTS.md"), None);
     }

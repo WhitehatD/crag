@@ -20,8 +20,8 @@
 //! what everybody calls this repository in that core, whatever folder each of
 //! them has it in. Every agent working in that repository, on any machine and
 //! for any teammate, saves to that core. Without the file a note goes to
-//! `personal`. So does a note whose core it cannot be put in, and the ledger
-//! keeps the name of the core it is wanted in ([`want`]).
+//! `personal`. So does a note whose core it cannot be put in ([`open_to`]), and
+//! the ledger keeps the name of the core it is wanted in ([`want`]).
 
 use crate::record::{self, Install};
 use anyhow::{bail, Context, Result};
@@ -131,6 +131,63 @@ pub fn resolve(conn: &Connection, named: &Named) -> Result<Option<i64>> {
             )
             .optional()?),
     }
+}
+
+/// Why no note goes to the core a repository names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shut {
+    /// This machine does not have it.
+    Missing,
+    /// One of that name came in a file, and nothing says that it is the one.
+    Unsure,
+    /// This machine may not write to it any more.
+    Removed,
+    /// This machine never could.
+    NeverOpened,
+}
+
+impl Shut {
+    /// What follows the name of the core, `name`, in a sentence.
+    pub fn why(self, name: &str) -> String {
+        match self {
+            Shut::Missing => "is not on this machine".into(),
+            Shut::Unsure => format!(
+                "came in a file, and {CORE_FILE} does not say which core it means: run crag core \
+                 use {name}"
+            ),
+            Shut::Removed => "has removed this machine".into(),
+            Shut::NeverOpened => {
+                "was never opened to this machine: ask its owner for an invite".into()
+            }
+        }
+    }
+}
+
+/// The core a note goes to that is saved where `.crag/core` names this one, or
+/// why it goes to none but `personal`.
+///
+/// This ledger can write to a core it made and has not signed yet, and to one it
+/// has written to by a seat that was not removed. No key is needed to know that:
+/// a note that cannot be signed today is still in the right core.
+pub fn open_to(conn: &Connection, named: &Named) -> Result<std::result::Result<i64, Shut>> {
+    let Some(n) = resolve(conn, named)? else {
+        let came = named.id.is_none() && find(conn, &named.name)?.is_some();
+        return Ok(Err(if came { Shut::Unsure } else { Shut::Missing }));
+    };
+    let (is_new, removed): (bool, Option<bool>) = conn.query_row(
+        "SELECT id IS NULL,
+                (SELECT MIN(s.cut) FROM record_writers w JOIN record_entries e ON e.n = w.tip
+                   JOIN record_seats s ON s.n = e.seat WHERE w.core = c.n)
+           FROM cores c WHERE n = ?1",
+        [n],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(match removed {
+        _ if is_new => Ok(n),
+        Some(false) => Ok(n),
+        Some(true) => Err(Shut::Removed),
+        None => Err(Shut::NeverOpened),
+    })
 }
 
 /// The project a note saved in `folder` is about: what the core the repository
@@ -340,6 +397,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Listed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::NewNote;
 
     const ID: Id = Id([0x70; 32]);
 
@@ -396,7 +454,16 @@ mod tests {
     fn a_note_is_personal_and_keeps_the_name_of_the_core_it_is_wanted_in() {
         let conn = ledger();
         let note = |story: &str| {
-            crate::recall::save_note(&conn, story, Some("p"), "decision", None, None).unwrap()
+            crate::recall::save_note(
+                &conn,
+                &NewNote {
+                    story,
+                    project: Some("p"),
+                    note_type: "decision",
+                    ..NewNote::default()
+                },
+            )
+            .unwrap()
         };
         let (here, there) = (note("one"), note("two"));
         let named = named("acme/backend\nid ", &ID.to_string());
@@ -422,9 +489,25 @@ mod tests {
         let conn = ledger();
         let n = add(&conn, "Acme/Backend").unwrap();
         assert_eq!(add(&conn, "acme/backend").unwrap(), n);
-        let id =
-            crate::recall::save_note(&conn, "story", Some("p"), "decision", None, None).unwrap();
-        crate::recall::save_note(&conn, "newer", Some("p"), "decision", None, Some(id)).unwrap();
+        let id = crate::recall::save_note(
+            &conn,
+            &NewNote {
+                story: "story",
+                project: Some("p"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
+        let new = NewNote {
+            story: "newer",
+            refs: &[crate::refs::Ref {
+                relation: crate::refs::Relation::Supersedes,
+                id,
+            }],
+            ..NewNote::default()
+        };
+        record::save(&conn, &Install::default(), &new).unwrap();
         let newest: String = conn
             .query_row("SELECT MAX(created_at) FROM insights", [], |r| r.get(0))
             .unwrap();

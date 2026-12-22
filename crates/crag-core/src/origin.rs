@@ -209,6 +209,7 @@ pub fn fill_sessions(conn: &Connection, found: &[SavedIn]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::NewNote;
 
     #[test]
     fn only_a_reply_to_a_crag_save_names_the_session_that_saved_a_note() {
@@ -248,8 +249,16 @@ mod tests {
     fn ledger() -> (Connection, i64) {
         let conn = Connection::open_in_memory().unwrap();
         crate::store::schema::ensure(&conn).unwrap();
-        let id =
-            crate::recall::save_note(&conn, "a story", Some("p"), "decision", None, None).unwrap();
+        let id = crate::recall::save_note(
+            &conn,
+            &NewNote {
+                story: "a story",
+                project: Some("p"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         conn.execute(
             "UPDATE insights SET created_at = '2026-12-21T10:00:00.000000+00:00' WHERE id = ?1",
             [id],

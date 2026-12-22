@@ -1,10 +1,12 @@
 # AGENTS.md
 
-crag is the memory every agent on a machine shares. Notes are dated and
-never overwritten. Each names a subject, and the newest note on a subject is
-its current value; older ones are delivered under it. Relations between notes
-are only what an agent declares; files a note names are compared with git at
-delivery. crag infers nothing from a note's words. It also keeps everything sessions saw
+crag is the memory every agent on a machine shares. Notes are dated and never
+overwritten. Each names a subject, and the newest note on a subject is its
+current value; older ones are delivered under it. Two that were saved without
+seeing each other leave their subject open: both are shown until a later note
+settles it. Relations between notes are only what an agent declares; files a
+note names are compared with git at delivery. crag infers nothing from a note's
+words. It also keeps everything sessions saw
 (`crates/crag-core/src/observe/mod.rs`): every prompt and tool result, by
 folder, never edited. The agent has two tools, `recall` and `save`, and they
 are the daemon's only calls.
@@ -17,21 +19,21 @@ are the daemon's only calls.
 - `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. Every other crate takes its cryptography from here; its README has the rules.
 - `crates/crag-record/`: the format of the signed record: canonical payloads, headers, ids, signatures and export lines; the rules that say whether an entry counts; the heads of a subject; sealing for a server. Bytes in, bytes out: no SQLite, network, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. `tests/vectors/` was made by a separate implementation, and `tests/verify_core.py` checks a core without crag; the tests compare the two. The format changes only with a new version.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
-- `crates/crag-core/src/record/`: the signed record in this ledger. `accept.rs` takes entries in and says what they are worth; `view.rs` sets the notes tables from them: a signed note's status, what replaces it and what it says about others; `write.rs` gives the place this ledger writes at, is the only thing that signs, and declares relations and deletes; `place.rs` says where a note stands on its subject before it is signed, `enter.rs` signs it there and puts notes in another core; `file.rs` exports and imports a core; `verify.rs` is the full check; `who.rs` reads what a person is shown; `key.rs` keeps the ledger's key in `<ledger>.key`. Every write runs in `record::begin`.
+- `crates/crag-core/src/record/`: the signed record in this ledger. `accept.rs` takes entries in and says what they are worth; `view.rs` sets the notes tables from them: a signed note's status, what replaces it and what it says about others; `write.rs` saves a note, gives the place this ledger writes at, is the only thing that signs, and declares relations and deletes; `place.rs` says where a note stands on its subject before it is signed, `enter.rs` signs it there and puts notes in another core; `file.rs` exports and imports a core; `verify.rs` is the full check; `who.rs` reads what a person is shown; `key.rs` keeps the ledger's key in `<ledger>.key`. Every write runs in `record::begin`.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
 - `crates/crag-core/src/files.rs`: the files a note declares, resolved to a repository and a path in it at save and recorded with their hash and commit; what git did to them since is computed at delivery, never stored.
 - `crates/crag-core/src/cores.rs`: the cores on this machine by name and id, and `.crag/core`: which core a repository saves to, and what that core calls it.
 - `crates/crag/src/core_cmd.rs`: `crag core`, and every text it prints.
-- `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names; the newest live note on a (project, subject) is current, and what it follows is said under it.
+- `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names, and its place on it in a core and a project: the note that is current, the earlier values under it, and every answer when nobody has said which holds. One `Slots` keeps what a recall works out.
 - `crates/crag-core/src/recall/sentences.rs`: each note's sentences, embedded with its headline; a hit is delivered by the sentence nearest the query.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag-core/src/private_file.rs`: files only this account can read. Every token and key is written and read through it, and every new ledger is made through it.
-- `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
+- `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger. One task for each ledger signs what no save signed: the notes that were there, once, and those whose session no hook has named after ten seconds.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
-- `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
+- `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it says which session saved a note, which is then signed, and delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.
 - `crates/crag/src/opencode/crag.js`: the plugin `crag init` writes for OpenCode, which has hooks only as plugins; one file for both plugin APIs (1.x `server`, 2.x `setup`). It spawns `crag hook` at each moment and passes on what it prints; it decides nothing.
 - `bench/`: the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, LoCoMo and STALE. Every published number comes from here.

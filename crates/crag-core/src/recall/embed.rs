@@ -847,6 +847,7 @@ mod bge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::NewNote;
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -855,7 +856,23 @@ mod tests {
     }
 
     fn note(conn: &Connection, story: &str, tags: Option<&str>) -> i64 {
-        recall::save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
+        recall::save_note(
+            conn,
+            &NewNote {
+                story,
+                project: Some("crag"),
+                note_type: "decision",
+                tags,
+                ..NewNote::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn replace(conn: &Connection, id: i64, old: i64) {
+        let relation = crate::refs::Relation::Supersedes;
+        let refs = [crate::refs::Ref { relation, id: old }];
+        crate::record::declare(conn, &Default::default(), id, &refs).unwrap();
     }
 
     #[test]
@@ -871,15 +888,7 @@ mod tests {
         let a = note(&conn, "the daemon binds loopback", Some("network"));
         let b = note(&conn, "the ledger is one sqlite file", None);
         let old = note(&conn, "an old story", None);
-        recall::save_note(
-            &conn,
-            "a new story",
-            Some("crag"),
-            "decision",
-            None,
-            Some(old),
-        )
-        .unwrap();
+        replace(&conn, note(&conn, "a new story", None), old);
         let sem = Semantic::new(Box::new(Hashed));
 
         let n = backfill(&conn, &sem).unwrap();
@@ -1071,25 +1080,18 @@ mod tests {
         let conn = ledger();
         let other = recall::save_note(
             &conn,
-            "loopback daemon",
-            Some("elsewhere"),
-            "decision",
-            None,
-            None,
+            &NewNote {
+                story: "loopback daemon",
+                project: Some("elsewhere"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
         )
         .unwrap();
         let old = note(&conn, "loopback daemon old", None);
         let sem = embedded(&conn);
         // Embedded while current; superseded after.
-        let new = recall::save_note(
-            &conn,
-            "bind address",
-            Some("crag"),
-            "decision",
-            None,
-            Some(old),
-        )
-        .unwrap();
+        replace(&conn, note(&conn, "bind address", None), old);
         let qv = sem.embed_query("loopback daemon").unwrap();
         let r = recall(
             &conn,
@@ -1102,7 +1104,6 @@ mod tests {
         let ids: Vec<i64> = r.hits.iter().map(|h| h.id).collect();
         assert!(!ids.contains(&other), "{ids:?}");
         assert!(!ids.contains(&old), "{ids:?}");
-        let _ = new;
     }
 
     /// The measurement behind [`MIN_SIMILARITY`], run by hand against the

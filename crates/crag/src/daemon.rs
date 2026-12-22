@@ -32,9 +32,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use crag_core::recall::embed::{self, Semantic};
 use crag_core::recall::engine::{EmbedEngine, Priority};
-use crag_core::record::{self, Install};
+use crag_core::record::{self, Install, NewNote, Scope};
 use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
+use crag_core::subject::Slots;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -66,7 +67,11 @@ pub struct Engine {
     /// Wakes this ledger's maintenance ([`maintain`]): something was written
     /// that still needs embedding.
     work: tokio::sync::Notify,
-    /// The ledger was closed ([`Registry::close`]): its maintenance stops.
+    /// Wakes this ledger's signing ([`sign_notes`]): a note was saved, and may
+    /// wait for its session.
+    to_sign: tokio::sync::Notify,
+    /// The ledger was closed ([`Registry::close`]): its maintenance and its
+    /// signing stop.
     closed: std::sync::atomic::AtomicBool,
     /// Read-only connections kept open for reuse ([`Engine::reader`]).
     readers: Mutex<Vec<Store>>,
@@ -231,14 +236,16 @@ impl Registry {
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("opening ledger {name}: {e:#}"))?;
                 tokio::spawn(maintain(app.clone()));
+                // Its old notes have no transcripts here to wait for.
+                tokio::spawn(sign_notes(app.clone(), std::future::ready(())));
                 Ok::<App, String>(app)
             })
             .await?;
         Ok(opened.clone())
     }
 
-    /// Stop serving ledger `name`: its maintenance stops and its file is
-    /// released once the calls in flight finish.
+    /// Stop serving ledger `name`: its maintenance and its signing stop, and its
+    /// file is released once the calls in flight finish.
     async fn close(&self, name: &str) -> bool {
         let cell = self
             .open
@@ -249,6 +256,7 @@ impl Registry {
             Some(app) => {
                 app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
                 app.work.notify_one();
+                app.to_sign.notify_one();
                 true
             }
             None => false,
@@ -322,24 +330,28 @@ fn own_key(db: &std::path::Path) -> Install {
     }
 }
 
-/// A daemon serving many ledgers from `dir` on one shared engine running
-/// `embedder`, as `crag daemon --ledgers DIR` does.
+/// A daemon serving many ledgers from `dir`, as `crag daemon --ledgers DIR`
+/// does, on one shared engine running `embedder` when there is one.
 #[cfg(test)]
 pub fn build_many(
     db: PathBuf,
     dir: PathBuf,
-    embedder: Box<dyn embed::TextEmbedder>,
+    embedder: Option<Box<dyn embed::TextEmbedder>>,
 ) -> Result<Router> {
     let install = own_key(&db);
     let engine = engine(db, None, install)?;
-    let embed = EmbedEngine::new(vec![embedder])?;
-    attach(&engine, embed.clone())?;
+    let embed = embedder
+        .map(|one| EmbedEngine::new(vec![one]))
+        .transpose()?;
+    if let Some(embed) = &embed {
+        attach(&engine, embed.clone())?;
+    }
     std::fs::create_dir_all(&dir)?;
     Ok(router(Arc::new(Registry {
         default: engine,
         ledgers: Some(dir),
         open: Default::default(),
-        embed: Some(embed),
+        embed,
     })))
 }
 
@@ -379,6 +391,7 @@ fn engine(db: PathBuf, roots: Option<PathBuf>, install: Install) -> Result<App> 
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         work: tokio::sync::Notify::new(),
+        to_sign: tokio::sync::Notify::new(),
         closed: std::sync::atomic::AtomicBool::new(false),
         readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
@@ -553,16 +566,23 @@ pub fn serve(
     // Messages recorded before crag kept who wrote them are given the
     // author their harness's own records say, once, when the daemon starts:
     // an update fills them in with no step anyone has to take.
+    let (settled, is_settled) = tokio::sync::oneshot::channel::<()>();
     {
         let engine = engine.clone();
         std::thread::spawn(move || {
             settle_authors(&engine, &crate::home_dir());
             settle_sessions(&engine, &crate::home_dir());
+            let _ = settled.send(());
         });
     }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        tokio::spawn(maintain(engine));
+        tokio::spawn(maintain(engine.clone()));
+        // Old notes are given the sessions the transcripts show before they are
+        // signed. Nothing can be added to a note that is.
+        tokio::spawn(sign_notes(engine, async {
+            let _ = is_settled.await;
+        }));
         // Loopback only, and every call checked by [`crate::auth::guard`].
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -767,6 +787,81 @@ async fn maintain(app: App) {
                 tokio::time::sleep(MAINTAIN_RETRY).await;
             }
         }
+    }
+}
+
+/// Sign one ledger's notes for as long as it is served, with an embedding model
+/// or without one: those that waited long enough for the hook that knows their
+/// session, and once everything else, as soon as the ledger is `settled`.
+///
+/// It sleeps while no note waits. A save wakes it ([`Engine::to_sign`]).
+async fn sign_notes(app: App, settled: impl std::future::Future<Output = ()>) {
+    let mut settled = std::pin::pin!(settled);
+    let (mut is_settled, mut all_done) = (false, false);
+    loop {
+        let all = is_settled && !all_done;
+        let scope = if all { Scope::All } else { Scope::Held };
+        let waits = match sign_batches(&app, scope).await {
+            Ok(waits) => {
+                all_done |= all;
+                waits
+            }
+            Err(e) => {
+                eprintln!("crag: signing the notes of {}: {e:#}", app.db.display());
+                true
+            }
+        };
+        if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // A little longer than a note waits, so that it is found the first time.
+        let pause = record::SESSION_WAIT + std::time::Duration::from_millis(500);
+        tokio::select! {
+            () = &mut settled, if !is_settled => is_settled = true,
+            () = app.to_sign.notified() => {}
+            () = tokio::time::sleep(pause), if waits => {}
+        }
+    }
+}
+
+/// Signs the notes of a scope, some at a time, so that saves get their turn
+/// between them. Says whether a note still waits for its session.
+async fn sign_batches(app: &App, scope: Scope<'static>) -> Result<bool> {
+    let (mut signed, mut left) = (0, usize::MAX);
+    loop {
+        let started = std::time::Instant::now();
+        let (entered, waits) = on_ledger(app, move |a| {
+            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
+            let entered = record::enter(&conn, &a.install, scope, crate::core_cmd::BATCH)?;
+            say_started_again(&conn);
+            Ok((entered, record::waits_for_a_session(&conn)?))
+        })
+        .await?;
+        signed += entered.signed;
+        let is_stuck = entered.signed == 0 && entered.left >= left;
+        let closed = app.closed.load(std::sync::atomic::Ordering::SeqCst);
+        if entered.left == 0 || is_stuck || closed {
+            // What a save left was said when it was saved.
+            if matches!(scope, Scope::All) {
+                if signed > 0 {
+                    eprintln!("crag: {} signed", crag_core::words::many(signed, "note"));
+                }
+                if let Some(why) = entered.why {
+                    eprintln!("crag: some notes are not signed yet: {why}");
+                }
+            }
+            return Ok(waits);
+        }
+        left = entered.left;
+        // At most half of the time, like the other work nobody waits for.
+        tokio::time::sleep(started.elapsed()).await;
+    }
+}
+
+/// Says in the log which cores were started again since anybody was told.
+fn say_started_again(conn: &rusqlite::Connection) {
+    for line in crate::core_cmd::started_again(conn) {
+        eprintln!("crag: {line}");
     }
 }
 
@@ -1080,15 +1175,18 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
     {
         return fail(format!("there is no note #{id}"));
     }
+    match record::outside(&conn, id) {
+        Ok(None) => {}
+        Ok(Some(why)) => return fail(format!("#{id} can say nothing about other notes: {why}")),
+        Err(e) => return fail(e),
+    }
     match crag_core::refs::refusal(&conn, &refs) {
         Ok(None) => {}
         Ok(Some(reason)) => return fail(reason),
         Err(e) => return fail(e),
     }
     let declared = record::declare(&conn, &app.install, id, &refs);
-    for line in crate::core_cmd::started_again(&conn) {
-        eprintln!("crag: {line}");
-    }
+    say_started_again(&conn);
     if let Err(e) = declared {
         return fail(e);
     }
@@ -1148,6 +1246,9 @@ async fn save(
     let mut refs: Vec<crag_core::refs::Ref> = Vec::new();
     let mut files: Vec<crag_core::files::Declared> = Vec::new();
     let mut superseded: Vec<i64> = Vec::new();
+    // What a reply says of the note's subject and core, when there is something
+    // to say.
+    let mut told = serde_json::json!({});
     let id = match (body.source_id, body.story.as_deref()) {
         (Some(_), Some(_)) => {
             return fail(
@@ -1315,99 +1416,73 @@ async fn save(
                 .filter(|r| r.relation == Relation::Supersedes)
                 .map(|r| r.id)
                 .collect();
-            match crag_core::save_note(
+            // The files the refs line declares, as they are now: what a later
+            // delivery says changed since is computed from git.
+            let folder = folder_of(&headers);
+            files = match given_files {
+                Some(f) => f,
+                None => crag_core::refs::files(story)
+                    .iter()
+                    .map(|f| crag_core::files::snapshot(f, folder))
+                    .collect(),
+            };
+            let named = folder.and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)));
+            let saved = record::save(
                 &conn,
-                story,
-                project.as_deref(),
-                &body.r#type,
-                body.tags.as_deref(),
-                superseded.first().copied(),
-            ) {
-                Ok(id) => {
-                    if let Some(h) = session.harness.as_deref() {
-                        if let Err(e) = crag_core::origin::record_harness(&conn, id, h) {
-                            eprintln!("crag: recording note {id}'s tool failed: {e:#}");
-                        }
-                    }
-                    if let Some(sid) = session.session_id.as_deref() {
-                        if let Err(e) = crag_core::origin::record_session(&conn, id, sid) {
-                            eprintln!("crag: recording note {id}'s session failed: {e:#}");
-                        }
-                    }
-                    // The repository's `.crag/core` names the core this note
-                    // belongs in. No note goes to another core than `personal`
-                    // yet, so the name is kept with the note.
-                    if let Some(named) = folder_of(&headers)
-                        .and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)))
-                        .filter(|named| named.name != crag_core::cores::PERSONAL)
-                    {
-                        if let Err(e) = crag_core::cores::want(&conn, id, &named) {
-                            eprintln!(
-                                "crag: recording that note {id} belongs in {} failed: {e:#}",
-                                named.name
-                            );
-                        }
-                    }
-                    for old in superseded.iter().skip(1) {
-                        if let Err(e) = crag_core::source::supersede(&conn, id, *old) {
-                            eprintln!("crag: note {id} replacing #{old} failed: {e:#}");
-                        }
-                    }
-                    if let Err(e) = crag_core::refs::record(&conn, id, &declared) {
-                        eprintln!("crag: recording note {id}'s refs failed: {e:#}");
-                    }
-                    refs = declared;
-                    if let Some(folder) = folder_of(&headers) {
-                        if let Err(e) = crag_core::refs::mark_shown(&conn, folder, &[id]) {
-                            eprintln!("crag: recording note {id} as shown failed: {e:#}");
-                        }
-                    }
-                    // The files the refs line declares, as they are now: what
-                    // a later delivery says changed since is computed from git.
-                    let folder = folder_of(&headers);
-                    files = match given_files {
-                        Some(f) => f,
-                        None => crag_core::refs::files(story)
-                            .iter()
-                            .map(|f| crag_core::files::snapshot(f, folder))
-                            .collect(),
-                    };
-                    if let Err(e) = crag_core::files::record(&conn, id, &files) {
-                        eprintln!("crag: recording note {id}'s files failed: {e:#}");
-                    }
-                    if let Some(h) = headline {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET headline = ?1 WHERE id = ?2",
-                            rusqlite::params![h, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s headline failed: {e:#}");
-                        }
-                    }
-                    if let Some(key) = subject.as_deref() {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET subject = ?1 WHERE id = ?2",
-                            rusqlite::params![key, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s subject failed: {e:#}");
-                        }
-                    }
-                    if let Some((spans, vectors)) = sentence_vectors {
-                        if let Err(e) =
-                            crag_core::recall::sentences::store(&conn, id, &spans, &vectors)
-                        {
-                            eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
-                        }
-                    }
-                    if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
-                        match embed::store(&conn, id, sem.model(), &v) {
-                            Ok(()) => sem.put(id, v),
-                            Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
-                        }
-                    }
-                    id
-                }
+                &app.install,
+                &NewNote {
+                    story,
+                    headline,
+                    subject: subject.as_deref(),
+                    project: project.as_deref(),
+                    note_type: &body.r#type,
+                    tags: body.tags.as_deref(),
+                    refs: &declared,
+                    files: &files,
+                    harness: session.harness.as_deref(),
+                    session: session.session_id.as_deref(),
+                    named: named.as_ref(),
+                    session_follows: session
+                        .harness
+                        .as_deref()
+                        .is_some_and(crate::harness::Harness::says_which_session),
+                },
+            );
+            say_started_again(&conn);
+            let saved = match saved {
+                Ok(saved) => saved,
                 Err(e) => return fail(e).into_response(),
+            };
+            let id = saved.id;
+            if let Some(why) = &saved.unsigned {
+                eprintln!("crag: note {id} is not signed yet: {why}");
             }
+            app.to_sign.notify_one();
+            told = serde_json::json!({
+                "subject": subject,
+                "wanted": saved.wanted.map(|(core, why)| {
+                    serde_json::json!({ "core": core, "why": why })
+                }),
+                "closed": saved.closed,
+            });
+            refs = declared;
+            if let Some(folder) = folder {
+                if let Err(e) = crag_core::refs::mark_shown(&conn, folder, &[id]) {
+                    eprintln!("crag: recording note {id} as shown failed: {e:#}");
+                }
+            }
+            if let Some((spans, vectors)) = sentence_vectors {
+                if let Err(e) = crag_core::recall::sentences::store(&conn, id, &spans, &vectors) {
+                    eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
+                }
+            }
+            if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
+                match embed::store(&conn, id, sem.model(), &v) {
+                    Ok(()) => sem.put(id, v),
+                    Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
+                }
+            }
+            id
         }
     };
 
@@ -1461,7 +1536,8 @@ async fn save(
         .and_then(|s| crag_core::cores::of(s.conn(), id).ok().flatten());
     let reply = serde_json::json!({
         "ok": true, "source_id": id, "project": note_project, "created": created,
-        "core": core,
+        "core": core, "subject": told["subject"], "wanted": told["wanted"],
+        "closed": told["closed"],
         "superseded": superseded.first(),
         "refs": refs, "unreferenced": unreferenced, "unshown": unshown,
         "subjects": app.reader()
@@ -1702,9 +1778,13 @@ fn search(
     // not), and whether meaning was missing from the ranking.
     app.recalls.add(body.wait_ms.is_some(), degraded.is_some());
 
+    let mut slots = match Slots::new(store.conn()) {
+        Ok(slots) => slots,
+        Err(e) => return fail(e).into_response(),
+    };
     let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
     for h in hits {
-        let (mut hit, rank) = hit_json(h, query, store.conn(), query_vector.as_deref(), false);
+        let (mut hit, rank) = hit_json(h, store.conn(), &mut slots);
         let here = near.is_empty()
             || h.project
                 .as_deref()
@@ -1733,10 +1813,13 @@ fn search(
     }
     // Best first by what this delivery read, with a note nothing verifies
     // ranked at half again; then cut to what was asked for.
-    // The newest note of a subject speaks for it: an older one is said under
-    // it, never beside it. A hit whose subject has a newer note is replaced
-    // in the reply by that note when it is not a hit already.
-    let mut seen_subjects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The current note of a subject speaks for it: an older one is said under
+    // it, never beside it. A hit that another note was saved over is replaced
+    // in the reply by that note when it is not a hit already. The other answers
+    // of an open subject are named under the one that is shown. A key in
+    // another project, or another core, is another subject.
+    let mut seen_subjects: std::collections::HashSet<crag_core::subject::Key> =
+        std::collections::HashSet::new();
     let mut resolved: Vec<(f64, serde_json::Value)> = Vec::with_capacity(out.len());
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (rank, hit) in out {
@@ -1748,16 +1831,17 @@ fn search(
             resolved.push((rank, hit));
             continue;
         }
-        let key = hit["subject"].as_str().map(str::to_string);
+        // Without its place on its subject a hit stands for no other.
+        let id = hit["id"].as_i64().filter(|_| hit["subject"].is_string());
+        let key = id.and_then(|id| slots.key(id).ok().flatten());
         let current = hit["current_on_subject"]["id"].as_i64();
-        let hit = match (current, &key) {
-            (Some(cur), Some(_)) => {
+        let hit = match current {
+            Some(cur) => {
                 match crag_core::recall::by_id(store.conn(), query, cur)
                     .ok()
                     .flatten()
                     .map(|h| {
-                        let mut j =
-                            hit_json(&h, query, store.conn(), query_vector.as_deref(), false).0;
+                        let mut j = hit_json(&h, store.conn(), &mut slots).0;
                         j["stood_in_for"] = hit["id"].clone();
                         // Shown to this session or not, as the note it is.
                         if session.session_id.as_deref().is_some_and(|sid| {
@@ -1778,18 +1862,17 @@ fn search(
                     None => hit,
                 }
             }
-            _ => hit,
+            None => hit,
         };
-        if let Some(k) = &key {
-            if !seen_subjects.insert(k.clone()) {
-                continue;
-            }
+        if key.is_some_and(|key| !seen_subjects.insert(key)) {
+            continue;
         }
         if resolved.iter().any(|(_, h)| h["id"] == hit["id"]) {
             continue;
         }
         resolved.push((rank, hit));
     }
+    drop(slots);
     let mut out = resolved;
     out.truncate(body.limit);
     // The first `full` hits a caller can still show: one this session was
@@ -1810,19 +1893,16 @@ fn search(
         detailed += 1;
     }
     if !body.reports_shown {
-        // A hit and every note its later line names were put in front of
-        // the agent.
+        // A hit, every note its later line names and every answer of its open
+        // subject were put in front of the agent.
         let ids: Vec<i64> = out
             .iter()
             .flat_map(|(_, h)| {
-                h["id"].as_i64().into_iter().chain(
-                    h["later"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|l| l["id"].as_i64()),
-                )
+                let named = [&h["later"], &h["open_on_subject"]["notes"]];
+                let named = named.into_iter().filter_map(|notes| notes.as_array());
+                std::iter::once(h).chain(named.flatten())
             })
+            .filter_map(|note| note["id"].as_i64())
             .collect();
         mark_shown(app, headers, &ids);
     }
@@ -1963,37 +2043,27 @@ const EARLIER_CHARS: usize = 240;
 /// not buried under its neighbours.
 const RELATIONS_PER_HIT: usize = 2;
 
-/// One recall hit: how many of its statements have each fact, its
-/// statements, and the first of its story, never the whole of it, which
-/// `recall(source_id=N)` returns. The second value is its rank: the hit's
-/// score, halved for being dated or superseded, and again when none of its
-/// statements holds.
+/// One recall hit: its headline and its place on its subject. [`detail_hit`] adds
+/// the first of its story, never the whole of it, which `recall(source_id=N)`
+/// returns. The second value is its rank: the hit's score, halved for being
+/// superseded.
 fn hit_json(
     h: &crag_core::Hit,
-    query: &str,
     conn: &rusqlite::Connection,
-    query_vector: Option<&[f32]>,
-    detail: bool,
+    slots: &mut Slots,
 ) -> (serde_json::Value, f64) {
     let historical = historical_of(h);
     // A note is ranked by how well it answers the query, and lower when it
     // was replaced by a newer one.
     let rank =
         h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
-    // The fragment of the note that carries the query's words, not how it
-    // opens: a long note's decision is rarely in its first sentence.
-    let story = if detail {
-        story_of(conn, h.id, &h.content, query, query_vector)
-    } else {
-        String::new()
-    };
     let headline: Option<String> = conn
         .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
             r.get(0)
         })
         .ok()
         .flatten();
-    let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
+    let slot = slot_of(h.id, 3, slots);
     let mut hit = serde_json::json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
@@ -2003,7 +2073,7 @@ fn hit_json(
         "project": h.project,
         "type": h.note_type,
         "saved": h.created_at.as_deref().map(crag_core::clock::date),
-        "story": story,
+        "story": "",
         "chars": h.content.chars().count(),
         "whole": format!("recall(source_id={})", h.id),
         "relevance": {
@@ -2011,6 +2081,9 @@ fn hit_json(
             "similarity": h.similarity, "rank": rank,
         },
     });
+    if let Some(open) = slot.and_then(|s| s.open) {
+        hit["open_on_subject"] = serde_json::json!(open);
+    }
     if let Some(why) = historical {
         hit["historical"] = serde_json::json!(why);
     }
@@ -2018,6 +2091,16 @@ fn hit_json(
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
     (hit, rank)
+}
+
+/// The place of note `id` on its subject ([`crag_core::subject::slot`]). A ledger
+/// whose links cannot be read still delivers its notes, and the log says why
+/// this one is shown without its subject.
+fn slot_of(id: i64, n: usize, slots: &mut Slots) -> Option<crag_core::subject::Slot> {
+    crag_core::subject::slot(id, n, slots).unwrap_or_else(|e| {
+        eprintln!("crag: the subject of note {id} cannot be read: {e:#}");
+        None
+    })
 }
 
 /// The fragment of note `id` that answers `query`: the sentence nearest it
@@ -2161,6 +2244,19 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
     match source.origin {
         crag_core::Origin::Repo => out["path"] = serde_json::json!(source.path),
         crag_core::Origin::Ledger => {
+            match record::outside(store.conn(), source.id) {
+                Ok(why) => out["outside"] = serde_json::json!(why),
+                Err(e) => return fail(e).into_response(),
+            }
+            let mut slots = match Slots::new(store.conn()) {
+                Ok(slots) => slots,
+                Err(e) => return fail(e).into_response(),
+            };
+            if let Some(open) = slot_of(source.id, 0, &mut slots).and_then(|slot| slot.open) {
+                let named: Vec<i64> = open.notes.iter().map(|note| note.id).collect();
+                mark_shown(app, headers, &named);
+                out["open_on_subject"] = serde_json::json!(open);
+            }
             out["story"] = serde_json::json!(source.text);
             out["headline"] = serde_json::json!(store
                 .conn()
@@ -2568,9 +2664,11 @@ async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoRespo
             else {
                 continue;
             };
-            let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
+            let mut slots = Slots::new(store.conn())?;
+            let current = slot_of(id, 0, &mut slots).and_then(|slot| slot.current);
+            let id = current.map_or(id, |current| current.id);
             if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
-                let mut hit = hit_json(&h, &t.path, store.conn(), None, false).0;
+                let mut hit = hit_json(&h, store.conn(), &mut slots).0;
                 detail_hit(&mut hit, store.conn(), &t.path, None);
                 return Ok(Some(hit));
             }
@@ -2591,15 +2689,26 @@ struct EditedIn {
     note: i64,
 }
 
-/// `/edited`: `session` saved `note`. The files it edited before the save
-/// are recorded as what the note is about ([`crag_core::files::record_edits`]).
+/// `/edited`: `session` saved `note`. That is said in what is signed, so the note
+/// is signed now. The files the session edited before the save are recorded as
+/// what the note is about ([`crag_core::files::record_edits`]).
 async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     // The hook says which session saved the note: the save itself, made
-    // through the MCP bridge, does not know.
+    // through the MCP bridge, does not know. A note that was signed before this
+    // came keeps what it says.
     if let Err(e) = crag_core::origin::record_session(&conn, body.note, &body.session_id) {
         eprintln!("crag: recording note {}'s session failed: {e:#}", body.note);
     }
+    match record::enter(&conn, &app.install, Scope::Note(body.note), 1) {
+        Ok(entered) => {
+            if let Some(why) = entered.why {
+                eprintln!("crag: note {} is not signed yet: {why}", body.note);
+            }
+        }
+        Err(e) => eprintln!("crag: signing note {} failed: {e:#}", body.note),
+    }
+    say_started_again(&conn);
     match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
         Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
         Err(e) => fail(e).into_response(),
@@ -3801,14 +3910,14 @@ refs: builds on #{mine}") }),
             .await;
         assert_eq!(r["ok"], false, "{r}");
         let r =
-            save(serde_json::json!({ "note": 9999, "headline": "h", "subject": "t.s11", "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": 9999, "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert!(
             r["error"].as_str().unwrap().contains("no note #9999"),
             "{r}"
         );
         let r =
-            save(serde_json::json!({ "note": new, "headline": "h", "subject": "t.s12", "refs": [{"note": old, "rel": "replaces"}] }))
+            save(serde_json::json!({ "note": new, "refs": [{"note": old, "rel": "replaces"}] }))
                 .await;
         assert_eq!(r["ok"], true, "{r}");
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -3951,12 +4060,13 @@ refs: builds on #{mine}") }),
         let save = |body: serde_json::Value| post_raw(&app, "/save", body);
         // A note saved before headlines and subjects existed.
         let old = {
-            let r = save(
-                serde_json::json!({ "story": "The API listens on port 9131 behind the proxy.
-refs: none" }),
-            )
-            .await;
-            r["source_id"].as_i64().unwrap_or_else(|| panic!("{r}"))
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let old = NewNote {
+                story: "The API listens on port 9131 behind the proxy.",
+                note_type: "decision",
+                ..NewNote::default()
+            };
+            crag_core::save_note(&conn, &old).unwrap()
         };
         let r = save(serde_json::json!({
             "note": old, "headline": "API port is 9131", "subject": "Deploy.Port"
@@ -3982,15 +4092,15 @@ refs: none" }),
         assert_eq!(hit["hits"][0]["id"], new, "{hit}");
         assert_eq!(hit["hits"][0]["stood_in_for"], old, "{hit}");
 
-        // Once it is signed nobody can put its words under another question, and
-        // what it says about other notes is signed too.
+        // The note saved over it signed it. Nobody can put its words under another
+        // question now, and what it says about other notes is signed too.
         let sign = || {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.busy_timeout(std::time::Duration::from_secs(10))
                 .unwrap();
             record::enter(&conn, &own_key(&db), record::Scope::All, 100).unwrap()
         };
-        assert_eq!(sign().signed, 2);
+        assert_eq!(sign().signed, 0);
         for edit in [
             serde_json::json!({ "note": old, "subject": "deploy.host" }),
             serde_json::json!({ "note": old, "headline": "another", "refs": [] }),
@@ -4077,6 +4187,453 @@ refs: none" }),
             text.contains(&format!("earlier on this subject: #{old} (")),
             "{text}"
         );
+    }
+
+    // --- When a note is signed, and with which session
+
+    /// Call `path` as a harness's own process would, with these headers.
+    async fn post_as(
+        app: &Router,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Codex's MCP client, which does not know which session it serves. Its hook
+    /// does.
+    const CODEX: (&str, &str) = (HARNESS_HEADER, "codex-mcp-client");
+
+    /// Saves a note on a subject of the project `backend`, and gives its number.
+    async fn saved_as(app: &Router, headers: &[(&str, &str)], subject: &str, story: &str) -> i64 {
+        let body = serde_json::json!({
+            "story": story, "headline": "h", "subject": subject, "project": "backend"
+        });
+        let saved = post_as(app, "/save", headers, body).await;
+        saved["source_id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{saved}"))
+    }
+
+    /// Who acted, as a note is signed. `None` while it is not.
+    fn signed_by(db: &Path, id: i64) -> Option<Vec<String>> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let signed = record::about(&conn, id).unwrap().signed?;
+        let link = |link: &record::Link| format!("{} {}", link.kind, link.name);
+        // The machine comes first, from the key's own identity.
+        Some(signed.says.iter().skip(1).map(link).collect())
+    }
+
+    #[tokio::test]
+    async fn a_note_waits_for_the_hook_that_knows_its_session_and_no_other_does() {
+        let Bed { app, db } = bed("session-follows");
+        let waits = saved_as(&app, &[CODEX], "a", "saved through the bridge").await;
+        assert_eq!(signed_by(&db, waits), None);
+        let edited = |note: i64, session: &str| {
+            let body = serde_json::json!({ "session_id": session, "note": note });
+            post_as(&app, "/edited", &[], body)
+        };
+        assert_eq!(edited(waits, "s1").await["ok"], true);
+        let codex = ["agent codex-mcp-client", "session s1"];
+        assert_eq!(signed_by(&db, waits).unwrap(), codex);
+        // What comes after that changes nothing.
+        assert_eq!(edited(waits, "s2").await["ok"], true);
+        assert_eq!(signed_by(&db, waits).unwrap(), codex);
+
+        // Nothing follows a save that says its session, one of a client that has
+        // no hook, or one that says nothing about itself.
+        let session = (SESSION_HEADER, "s3");
+        let known = saved_as(&app, &[CODEX, session], "b", "it said so").await;
+        let codex = ["agent codex-mcp-client", "session s3"];
+        assert_eq!(signed_by(&db, known).unwrap(), codex);
+        let other = (HARNESS_HEADER, "codexter");
+        let other = saved_as(&app, &[other], "c", "of another client").await;
+        assert_eq!(signed_by(&db, other).unwrap(), ["agent codexter"]);
+        let nobody = saved_as(&app, &[], "d", "of nobody").await;
+        assert_eq!(signed_by(&db, nobody).unwrap(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn the_next_save_on_its_subject_signs_a_waiting_note_without_its_session() {
+        let Bed { app, db } = bed("session-next");
+        let first = saved_as(&app, &[CODEX], "deploy.key", "in the vault").await;
+        let other = saved_as(&app, &[CODEX], "region", "eu-west").await;
+        saved_as(&app, &[], "deploy.key", "in the CI secrets").await;
+        assert_eq!(signed_by(&db, first).unwrap(), ["agent codex-mcp-client"]);
+        assert_eq!(signed_by(&db, other), None, "nothing was saved over it");
+    }
+
+    /// The signing task is no part of the embedding, and every ledger has one.
+    #[tokio::test]
+    async fn a_named_ledger_without_a_model_signs_what_waited_and_what_was_there() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-sign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = build_many(dir.join("own.db"), dir.join("ledgers"), None).unwrap();
+        let db = dir.join("ledgers").join("alice.db");
+        // One note is there from before the record.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        let old = NewNote {
+            story: "the oldest",
+            note_type: "decision",
+            ..NewNote::default()
+        };
+        let old = crag_core::save_note(&conn, &old).unwrap();
+        let alice = (LEDGER_HEADER, "alice");
+        let waits = saved_as(&app, &[alice, CODEX], "a", "waits for its hook").await;
+        let signed = |id: i64| {
+            let db = db.clone();
+            async move {
+                for _ in 0..200 {
+                    if let Some(by) = signed_by(&db, id) {
+                        return by;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!("#{id} is not signed");
+            }
+        };
+        assert_eq!(signed(old).await, [""; 0]);
+        // It was saved just now, and its session can still come.
+        assert_eq!(signed_by(&db, waits), None);
+        conn.execute(
+            "UPDATE insights SET created_at = ?2 WHERE id = ?1",
+            rusqlite::params![waits, crag_core::store::stamp::utc_iso_seconds_ago(11)],
+        )
+        .unwrap();
+        // A save on another subject wakes the task, and signs only itself.
+        saved_as(&app, &[alice, CODEX], "b", "wakes it").await;
+        assert_eq!(signed(waits).await, ["agent codex-mcp-client"]);
+        drop(conn);
+        let closed = post_to(&app, "alice", "/close", serde_json::json!({})).await;
+        assert_eq!(closed["closed"], true, "{closed}");
+    }
+
+    #[tokio::test]
+    async fn a_ledger_whose_key_cannot_be_read_saves_and_recalls_as_ever() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-no-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        std::fs::write(record::file_of(&db), "not a key").unwrap();
+        let app = build(db.clone(), None).unwrap();
+        let old = saved_as(&app, &[], "port", "the port is 9131").await;
+        let new = saved_as(&app, &[], "port", "the port is 9240").await;
+        assert_eq!((signed_by(&db, old), signed_by(&db, new)), (None, None));
+        let found = post_raw(&app, "/recall", serde_json::json!({ "query": "9131" })).await;
+        assert_eq!(found["hits"][0]["id"], new, "{found}");
+        assert_eq!(found["hits"][0]["earlier_on_subject"][0]["id"], old);
+        // With a key they are signed at the places they were saved at.
+        std::fs::remove_file(record::file_of(&db)).unwrap();
+        saved_as(&app, &[], "port", "the port is 9300").await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let over = |id: i64| record::about(&conn, id).unwrap().signed.unwrap().over;
+        assert_eq!(over(new), [format!("#{old}")]);
+    }
+
+    // --- What agents are shown of the record
+
+    /// Gives a note the date it is shown with.
+    fn dated(db: &Path, id: i64, date: &str) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let sql = "UPDATE insights SET created_at = ?2, updated_at = ?2 WHERE id = ?1";
+        conn.execute(sql, rusqlite::params![id, format!("{date}T10:00:00Z")])
+            .unwrap();
+    }
+
+    /// Two notes on one subject, each saved without the other: what two machines
+    /// make that have not synced yet.
+    async fn two_answers(app: &Router, db: &Path) -> (i64, i64) {
+        let vault = saved_as(app, &[], "deploy.key", "The key is in the vault.").await;
+        let story = "The key is in the CI secrets now.";
+        let ci = saved_as(app, &[CODEX], "deploy.key", story).await;
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let alone = "UPDATE note_origin SET held = '[]' WHERE note_id = ?1";
+        conn.execute(alone, [ci]).unwrap();
+        let body = serde_json::json!({ "session_id": "s1", "note": ci });
+        post_as(app, "/edited", &[], body).await;
+        assert!(signed_by(db, ci).is_some());
+        dated(db, vault, "2026-12-21");
+        dated(db, ci, "2026-12-22");
+        (vault, ci)
+    }
+
+    /// A recall's text without its first line, which says when it was made.
+    fn block(recalled: &serde_json::Value) -> String {
+        let text = crag_core::text::recall_hits(recalled);
+        text.split_once("\n\n").unwrap().1.to_string()
+    }
+
+    #[tokio::test]
+    async fn an_open_subject_is_shown_with_every_answer_until_a_note_closes_it() {
+        let Bed { app, db } = bed("open");
+        let (vault, ci) = two_answers(&app, &db).await;
+        assert_eq!((vault, ci), (1, 2));
+        let ask = |query: &str| {
+            let body = serde_json::json!({ "query": query, "project": "backend" });
+            from_folder(&app, "/recall", "D:/w/backend", body)
+        };
+        let found = ask("CI secrets").await;
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(
+            block(&found),
+            "#2 backend, 2026-12-22\n  \
+             headline: h\n  \
+             \"The key is in the CI secrets now.\" (33 chars: recall(source_id=2))\n  \
+             subject deploy.key\n  \
+             open: 2 answers, neither replaces the other (#2, #1)\n  \
+             also open: #1 (2026-12-21), which says: \"The key is in the vault.\""
+        );
+        // The older answer is shown when it is the one that was found.
+        let found = block(&ask("vault").await);
+        assert!(found.starts_with("#1 backend, 2026-12-21\n"), "{found}");
+        assert!(found.contains(
+            "\n  open: 2 answers, neither replaces the other (#2, #1)\n  \
+             also open: #2 (2026-12-22), which says: \"The key is in the CI secrets now.\""
+        ));
+        let whole = post_raw(&app, "/recall", serde_json::json!({ "source_id": 1 })).await;
+        assert_eq!(
+            crag_core::text::whole_note(&whole),
+            "#1 backend, decision, saved 2026-12-21\n\n\
+             headline: h\n\n\
+             ```\nThe key is in the vault.\n```\n\n\
+             Since it was saved:\n  \
+             open: 2 answers, neither replaces the other (#2, #1)"
+        );
+
+        // A note saved over one of them stands for that one alone.
+        let story = "The key in the CI secrets is read only.";
+        let after = saved_as(&app, &[CODEX], "deploy.key", story).await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let over = "UPDATE note_origin SET held = '[2]' WHERE note_id = ?1";
+        conn.execute(over, [after]).unwrap();
+        dated(&db, after, "2026-12-22");
+        let found = block(&ask("CI secrets now").await);
+        assert!(
+            found.contains("  subject deploy.key: shown for #2, which it follows\n"),
+            "{found}"
+        );
+        assert!(found.contains("(#3, #1)\n  also open: #1 "), "{found}");
+        assert!(
+            found.contains("\n  earlier on this subject: #2 "),
+            "{found}"
+        );
+
+        // Both answers were put in front of the agent, so it can name both.
+        let body = serde_json::json!({
+            "story": "The vault is gone. CI holds the key.", "headline": "CI holds the key",
+            "subject": "deploy.key", "project": "backend",
+            "refs": [{ "note": 1, "rel": "replaces" }]
+        });
+        let saved = from_folder(&app, "/save", "D:/w/backend", body).await;
+        assert_eq!(
+            crag_core::text::saved(&saved),
+            "Saved #4 in backend. deploy.key was open (#3, #1). This note now stands for it, so \
+             it must say which holds. Recorded: supersedes #1. Subjects in this project: \
+             deploy.key."
+        );
+        let found = block(&ask("CI").await);
+        assert!(found.starts_with("#4 backend"), "{found}");
+        assert!(!found.contains("open"), "{found}");
+    }
+
+    /// Told apart by the key alone, the lower-ranked of the two would be dropped
+    /// without a word, and what is open about it with it.
+    #[tokio::test]
+    async fn one_key_in_two_projects_gives_both_subjects() {
+        let Bed { app, db } = bed("two-projects");
+        let (vault, ci) = two_answers(&app, &db).await;
+        let other = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({
+                "story": "The key is on the build box.", "headline": "h",
+                "subject": "deploy.key", "project": "frontend"
+            }),
+        )
+        .await;
+        let ask = serde_json::json!({ "query": "where is the key" });
+        let found = post_raw(&app, "/recall", ask).await;
+        let hits = found["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{found}");
+        let of = |project: &str| hits.iter().find(|hit| hit["project"] == project).unwrap();
+        assert_eq!(of("frontend")["id"], other["source_id"]);
+        assert!(of("frontend").get("open_on_subject").is_none());
+        let open = &of("backend")["open_on_subject"]["notes"];
+        let open: Vec<_> = open
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| &note["id"])
+            .collect();
+        assert_eq!(open, [ci, vault]);
+    }
+
+    /// The core every implementation is tested with. It has a note of somebody
+    /// who had been removed.
+    const SAMPLE: &str = include_str!("../../crag-record/tests/vectors/sample.jsonl");
+
+    #[tokio::test]
+    async fn a_note_that_does_not_count_says_so_by_its_number_and_cannot_be_named() {
+        let Bed { app, db } = bed("uncounted");
+        let import = |lines: &[&str]| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let meant = record::Meant {
+                id: None,
+                named: None,
+            };
+            let file = lines.join("\n") + "\n";
+            record::import(&conn, std::io::Cursor::new(file), meant).unwrap();
+        };
+        let numbered = |story: &str| -> i64 {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let sql = "SELECT id FROM insights WHERE content LIKE ?1 || '%'";
+            conn.query_row(sql, [story], |r| r.get(0)).unwrap()
+        };
+        let whole = |id: i64| {
+            let app = app.clone();
+            async move {
+                let whole = post_raw(&app, "/recall", serde_json::json!({ "source_id": id }));
+                crag_core::text::whole_note(&whole.await)
+            }
+        };
+        let refused = |id: i64, how: &str| {
+            let body = serde_json::json!({
+                "story": "a note", "headline": "h", "subject": "s",
+                "refs": [{ "note": id, "rel": how }]
+            });
+            let app = app.clone();
+            async move { post_raw(&app, "/save", body).await["error"].clone() }
+        };
+        // Its writer's entry before this one is not in the file.
+        let lines: Vec<&str> = SAMPLE.lines().collect();
+        import(&[lines[0], lines[1], lines[3]]);
+        let waits = numbered("The deploy key is in the vault.");
+        let why = "waits for an entry this copy does not have, and does not count until it comes";
+        assert_eq!(
+            whole(waits).await,
+            format!(
+                "#{waits} backend, decision, saved 2025-12-22\n\n{why}\n\n\
+                 headline: The deploy key is in the vault\n\n\
+                 ```\nThe deploy key is in the vault.\nAsk Ana for \"read\" access \u{2014} not \
+                 \u{e9}crit.\n```"
+            )
+        );
+        let text = format!("#{waits} cannot be in refs: {why}");
+        assert_eq!(refused(waits, "see").await, text);
+        assert_eq!(refused(waits, "replaces").await, text);
+        let found = post_raw(
+            &app,
+            "/recall",
+            serde_json::json!({ "query": "deploy key" }),
+        )
+        .await;
+        assert_eq!(found["hits"], serde_json::json!([]), "{found}");
+
+        import(&lines);
+        assert!(!whole(waits).await.contains("waits for"));
+        let removed = numbered("still here");
+        let why = "not part of the record: its writer had been removed from acme/backend";
+        assert_eq!(
+            whole(removed).await,
+            format!(
+                "#{removed} no project, decision, saved 2025-12-22\n\n{why}\n\n\
+                 ```\nstill here\n```"
+            )
+        );
+        let text = format!("#{removed} cannot be in refs: {why}");
+        assert_eq!(refused(removed, "builds_on").await, text);
+        // It can say nothing about other notes either.
+        let says = serde_json::json!({
+            "note": removed, "refs": [{ "note": waits, "rel": "replaces" }]
+        });
+        let said = post_raw(&app, "/save", says).await;
+        let text = format!("#{removed} can say nothing about other notes: {why}");
+        assert_eq!(said["error"], text);
+
+        // One whose words are gone.
+        let own = saved_as(&app, &[], "s", "a password").await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        record::delete(&conn, &own_key(&db), own).unwrap();
+        let gone = whole(own).await;
+        assert!(gone.ends_with("\n\ndeleted: its words are gone"), "{gone}");
+        let text = format!("#{own} cannot be in refs: deleted: its words are gone");
+        assert_eq!(refused(own, "see").await, text);
+    }
+
+    #[tokio::test]
+    async fn a_save_says_why_its_note_is_not_in_the_core_its_repository_names() {
+        let Bed { app, db } = bed("core-texts");
+        let folder = db.parent().unwrap().join("backend");
+        std::fs::create_dir_all(folder.join(".crag")).unwrap();
+        git_in(&folder, &["init", "-q"]);
+        let core = folder.join(crag_core::cores::CORE_FILE);
+        let save = || {
+            let app = app.clone();
+            let folder = folder.clone();
+            async move {
+                let body = serde_json::json!({
+                    "story": "a note", "headline": "h", "project": "backend"
+                });
+                crag_core::text::saved(&save_in(&app, &folder, body).await)
+            }
+        };
+        std::fs::write(&core, "acme/backend\n").unwrap();
+        assert_eq!(
+            save().await,
+            "Saved #1 in backend. Its core acme/backend is not on this machine: the note is in \
+             personal until crag core join adds it."
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let meant = record::Meant {
+            id: None,
+            named: None,
+        };
+        let came = record::import(&conn, std::io::Cursor::new(SAMPLE), meant).unwrap();
+        let said = save().await;
+        assert!(
+            said.contains(
+                " in backend. Its core acme/backend came in a file, and .crag/core does not say \
+                 which core it means: run crag core use acme/backend."
+            ),
+            "{said}"
+        );
+        crag_core::cores::use_in(&folder, "acme/backend", &came.id, None).unwrap();
+        let said = save().await;
+        assert!(
+            said.contains(
+                " in backend. Its core acme/backend was never opened to this machine: ask its \
+                 owner for an invite."
+            ),
+            "{said}"
+        );
+
+        // One this machine made is where its notes go.
+        let (_, id) = crag_core::cores::make(&conn, &own_key(&db), "acme/own").unwrap();
+        crag_core::cores::use_in(&folder, "acme/own", &id, None).unwrap();
+        let said = save().await;
+        assert!(said.contains(" in backend, core acme/own."), "{said}");
+        // Until its owner ends that.
+        conn.execute("UPDATE record_seats SET cut = 1", []).unwrap();
+        let said = save().await;
+        let removed = " in backend. Its core acme/own has removed this machine.";
+        assert!(said.contains(removed), "{said}");
     }
 
     #[tokio::test]
@@ -4216,7 +4773,7 @@ with the hooks and the daemon",
         let app = build_many(
             dir.join("own.db"),
             dir.join("ledgers"),
-            Box::new(embed::Hashed),
+            Some(Box::new(embed::Hashed)),
         )
         .unwrap();
         let note = |story: &str| {

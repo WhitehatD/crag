@@ -306,7 +306,16 @@ mod tests {
         let given = install(None, Some(&seed));
         assert_eq!(record_lines(&conn, &given), "");
         for story in ["one", &"x".repeat(2 << 20), "two"] {
-            crag_core::save_note(&conn, story, Some("p"), "decision", None, None).unwrap();
+            crag_core::save_note(
+                &conn,
+                &record::NewNote {
+                    story,
+                    project: Some("p"),
+                    note_type: "decision",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         }
         conn.execute(
             "UPDATE insights SET content = CAST(x'61ff62' AS TEXT) WHERE id = 3",

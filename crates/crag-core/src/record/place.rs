@@ -24,7 +24,7 @@ const LIVE: &str = "i.origin = 'ledger' AND i.status = 'active' AND i.superseded
 
 /// A note as [`crag_record::heads`] walks over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum At {
+pub(crate) enum At {
     /// By its entry, whether or not the note has a row here.
     Entry(i64),
     /// By its number, while it has no entry.
@@ -33,7 +33,7 @@ pub(super) enum At {
 
 /// A note of a subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Placed {
+pub(crate) struct Placed {
     pub id: i64,
     pub entry: Option<i64>,
     /// Whether it is known what it was saved over.
@@ -77,7 +77,7 @@ fn placed(r: &rusqlite::Row) -> rusqlite::Result<Placed> {
 /// The live notes of a subject in core `core`, in saved order. An absent project
 /// is the same as an empty one. A note without a `note_origin` row was saved by
 /// an older crag and is in the first core.
-pub(super) fn live(
+pub(crate) fn live(
     conn: &Connection,
     core: i64,
     project: Option<&str>,
@@ -95,7 +95,7 @@ pub(super) fn live(
 
 /// The live notes on the subject of a note. None for one without a subject.
 #[derive(Default)]
-pub(super) struct Around {
+pub(crate) struct Around {
     /// Those saved before it and after it, each in saved order.
     pub before: Vec<Placed>,
     pub after: Vec<Placed>,
@@ -135,7 +135,7 @@ const UNSIGNED: u32 = 1 << 31;
 /// Answers where notes stand. What it worked out about notes without an entry is
 /// kept, so that questions about the same ones read each of them once, and is
 /// true until one is signed or changed ([`Places::forget`]).
-pub(super) struct Places<'c> {
+pub(crate) struct Places<'c> {
     conn: &'c Connection,
     around: HashMap<i64, Rc<Around>>,
     over: HashMap<i64, Vec<i64>>,
@@ -212,6 +212,51 @@ impl<'c> Places<'c> {
             }
         }
         Ok(heads)
+    }
+
+    /// The heads among live notes of one subject given in saved order, in the same
+    /// order, each with the other live notes that are earlier values of it.
+    ///
+    /// Those are the notes it stands over, and any that nothing links to yet: one
+    /// that is placed by date and will be signed behind a note the head stands
+    /// over, or one that cannot be signed.
+    pub fn heads_over(&mut self, live: &[Placed]) -> Result<Vec<(Placed, Vec<Placed>)>> {
+        let heads = self.heads(live)?;
+        if let [head] = heads[..] {
+            let others = live.iter().filter(|note| note.id != head.id);
+            return Ok(vec![(head, others.copied().collect())]);
+        }
+        let mut over = Vec::with_capacity(heads.len());
+        for head in heads {
+            over.push((head, self.under(head.at(), live)?));
+        }
+        for note in live {
+            if over
+                .iter()
+                .any(|(h, under)| h == note || under.contains(note))
+            {
+                continue;
+            }
+            let above = match self.unaware(note.id)? {
+                Some(later) => over
+                    .iter()
+                    .filter(|(head, under)| *head == later || under.contains(&later))
+                    .map(|(head, _)| *head)
+                    .collect(),
+                // It cannot be signed. The next head took its place.
+                None => {
+                    let mut later = live.iter().skip_while(|n| n.id != note.id);
+                    let next = later.find(|n| over.iter().any(|(head, _)| head == *n));
+                    Vec::from_iter(next.copied())
+                }
+            };
+            for (head, under) in &mut over {
+                if above.contains(head) {
+                    under.push(*note);
+                }
+            }
+        }
+        Ok(over)
     }
 
     /// The notes that note `id` stands over directly: those it was saved over,

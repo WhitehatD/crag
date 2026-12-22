@@ -1227,6 +1227,21 @@ impl Harness {
         Self::ALL.into_iter().find(|h| h.name() == name)
     }
 
+    /// The harness an MCP client is, by the name it gives itself, which can say
+    /// more than the harness's own: Codex calls itself `codex-mcp-client`.
+    fn of_client(client: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|h| {
+            let more = client.strip_prefix(h.name());
+            more.is_some_and(|more| more.is_empty() || more.starts_with(['-', '_', ' ']))
+        })
+    }
+
+    /// Whether a save through this MCP client is followed by a hook that says
+    /// which session made it: the client itself cannot.
+    pub fn says_which_session(client: &str) -> bool {
+        Self::of_client(client).is_some_and(|h| Event::PostTool.key_for(h).is_some())
+    }
+
     pub fn config_path(self, home: &Path) -> PathBuf {
         join_rel(home, self.dialect().config)
     }

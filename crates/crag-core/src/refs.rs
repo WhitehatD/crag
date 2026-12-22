@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use crag_record::Rel;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// How a note relates to an earlier one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -255,24 +255,29 @@ fn declared(story: &str) -> std::result::Result<(Vec<Ref>, Vec<String>), String>
     Ok((out, files))
 }
 
-/// Why note `id`'s refs cannot be recorded: a ref to a note that does not
-/// exist, or a replacement of one that cannot be replaced. `None` when
-/// every ref can be.
+/// Why refs cannot be recorded: one names a note that does not exist, one the
+/// record does not count or whose words are gone, or a replacement of one that
+/// cannot be replaced. `None` when every ref can be.
+///
+/// A note that links to one that waits would wait itself, and never be recalled.
 pub fn refusal(conn: &Connection, refs: &[Ref]) -> Result<Option<String>> {
     for r in refs {
-        let row: Option<(Option<i64>, Option<String>)> = conn
+        let row: Option<Option<i64>> = conn
             .query_row(
-                "SELECT superseded_by, origin FROM insights WHERE id = ?1",
+                "SELECT superseded_by FROM insights WHERE id = ?1",
                 [r.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
-            .ok();
-        let Some((replaced_by, _)) = row else {
+            .optional()?;
+        let Some(replaced_by) = row else {
             return Ok(Some(format!(
                 "the refs line names #{}, and there is no note #{}: name only notes you were shown",
                 r.id, r.id
             )));
         };
+        if let Some(why) = crate::record::outside(conn, r.id)? {
+            return Ok(Some(format!("#{} cannot be in refs: {why}", r.id)));
+        }
         if r.relation == Relation::Supersedes {
             if let Some(newer) = replaced_by {
                 return Ok(Some(format!(
@@ -421,22 +426,10 @@ pub fn declare_on(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
     Ok(())
 }
 
-/// Record note `id`'s refs as edges, replacing any recorded before.
-pub fn record(conn: &Connection, id: i64, refs: &[Ref]) -> Result<()> {
-    conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [id])?;
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation, declared_at)
-         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-    )?;
-    for r in refs {
-        stmt.execute(params![id, r.id, r.relation.as_str()])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::NewNote;
 
     fn r(relation: Relation, id: i64) -> Ref {
         Ref { relation, id }
@@ -523,7 +516,17 @@ mod tests {
     #[test]
     fn a_note_shown_in_a_folder_or_one_above_or_below_it_counts_as_shown() {
         let conn = ledger();
-        let note = |t: &str| crate::save_note(&conn, t, None, "decision", None, None).unwrap();
+        let note = |t: &str| {
+            crate::save_note(
+                &conn,
+                &NewNote {
+                    story: t,
+                    note_type: "decision",
+                    ..NewNote::default()
+                },
+            )
+            .unwrap()
+        };
         let (a, b, c) = (note("one"), note("two"), note("three"));
         mark_shown(&conn, "D:\\w\\crag", &[a, b]).unwrap();
         mark_shown(&conn, "D:/w/crag-ops", &[c]).unwrap();
@@ -545,8 +548,24 @@ mod tests {
     #[test]
     fn a_ref_to_no_note_or_to_a_replaced_one_is_refused() {
         let conn = ledger();
-        let old = crate::save_note(&conn, "old", Some("p"), "decision", None, None).unwrap();
-        let new = crate::save_note(&conn, "new", Some("p"), "decision", None, Some(old)).unwrap();
+        let old = crate::save_note(
+            &conn,
+            &NewNote {
+                story: "old",
+                project: Some("p"),
+                note_type: "decision",
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
+        let new = NewNote {
+            story: "new",
+            refs: &[r(Relation::Supersedes, old)],
+            ..NewNote::default()
+        };
+        let new = crate::record::save(&conn, &Default::default(), &new)
+            .unwrap()
+            .id;
         assert_eq!(refusal(&conn, &[r(Relation::See, old)]).unwrap(), None);
         assert!(refusal(&conn, &[r(Relation::See, 999_999)])
             .unwrap()
@@ -556,7 +575,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .contains(&format!("supersede #{new} instead")));
-        record(&conn, new, &[r(Relation::BuildsOn, old)]).unwrap();
+        declare_on(&conn, new, &[r(Relation::BuildsOn, old)]).unwrap();
         let rel: String = conn
             .query_row(
                 "SELECT relation FROM note_refs WHERE note_id = ?1 AND ref_id = ?2",

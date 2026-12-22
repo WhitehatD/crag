@@ -10,34 +10,23 @@ pub mod engine;
 pub mod markup;
 pub mod sentences;
 
+use crate::record::NewNote;
 use crate::store::stamp::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 
-pub struct Saved {
-    pub source_id: i64,
-    pub accepted: Vec<i64>,
-    /// A rejected check is a rejected check, nothing more — it never costs the
-    /// note. A memory that refuses to save because one of its questions was
-    /// malformed is a memory that teaches you not to save.
-    pub rejected: Vec<(String, String)>,
-}
-
+/// Inserts the row of a note, with every text it has, and the row that says where
+/// it came from. Returns its number. [`crate::record::save`] is how a note is
+/// saved: it also gives it its core and its place on its subject.
+///
 /// Only the columns the recall query reads. The table carries thirty more from three
 /// earlier design generations; writing to one of those would be reviving it.
-pub fn save_note(
-    conn: &Connection,
-    story: &str,
-    project: Option<&str>,
-    note_type: &str,
-    tags: Option<&str>,
-    supersedes: Option<i64>,
-) -> Result<i64> {
-    if story.trim().is_empty() {
+pub fn save_note(conn: &Connection, new: &NewNote) -> Result<i64> {
+    if new.story.trim().is_empty() {
         bail!("a note with no story is not a note");
     }
-    if let Some((_, leaked)) = markup::split(story) {
+    if let Some((_, leaked)) = markup::split(new.story) {
         let named: Vec<&str> = [
             leaked.project.as_ref().map(|_| "project"),
             leaked.note_type.as_ref().map(|_| "type"),
@@ -58,22 +47,25 @@ pub fn save_note(
             }
         );
     }
-    if let Some(old) = supersedes {
-        crate::source::supersedable(conn, old)?;
-    }
-    let now = utcnow_iso();
     conn.execute(
-        "INSERT INTO insights (project, type, content, tags, status, created_at, updated_at,
-                               supersedes)
-         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?6)",
-        params![project, note_type, story, tags, now, supersedes],
+        "INSERT INTO insights (project, type, content, tags, headline, subject, status,
+                               created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7)",
+        params![
+            new.project,
+            new.note_type,
+            new.story,
+            new.tags,
+            new.headline,
+            new.subject,
+            utcnow_iso()
+        ],
     )?;
     let id = conn.last_insert_rowid();
-    conn.execute("INSERT INTO note_origin (note_id) VALUES (?1)", [id])?;
-
-    if let Some(old) = supersedes {
-        crate::source::supersede(conn, id, old)?;
-    }
+    conn.execute(
+        "INSERT INTO note_origin (note_id, harness, session_id) VALUES (?1, ?2, ?3)",
+        params![id, new.harness, new.session],
+    )?;
     Ok(id)
 }
 
@@ -793,7 +785,17 @@ mod tests {
     }
 
     fn note(conn: &Connection, story: &str, tags: Option<&str>) -> i64 {
-        save_note(conn, story, Some("crag"), "decision", tags, None).unwrap()
+        save_note(
+            conn,
+            &NewNote {
+                story,
+                project: Some("crag"),
+                note_type: "decision",
+                tags,
+                ..NewNote::default()
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -939,11 +941,11 @@ mod tests {
         crate::store::schema::ensure(&conn).unwrap();
         let err = save_note(
             &conn,
-            "the daemon binds loopback.</story>\n<parameter name=\"project\">crag",
-            None,
-            "decision",
-            None,
-            None,
+            &NewNote {
+                story: "the daemon binds loopback.</story>\n<parameter name=\"project\">crag",
+                note_type: "decision",
+                ..NewNote::default()
+            },
         )
         .unwrap_err()
         .to_string();
@@ -1024,7 +1026,16 @@ mod tests {
     }
 
     fn handoff(conn: &Connection, project: &str, note_type: &str, story: &str, at: &str) -> i64 {
-        let id = save_note(conn, story, Some(project), note_type, None, None).unwrap();
+        let id = save_note(
+            conn,
+            &NewNote {
+                story,
+                project: Some(project),
+                note_type,
+                ..NewNote::default()
+            },
+        )
+        .unwrap();
         conn.execute(
             "UPDATE insights SET created_at = ?1 WHERE id = ?2",
             params![at, id],

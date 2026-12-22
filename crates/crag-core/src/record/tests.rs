@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod enter;
 /// Cores as files, the full check, and what a person is shown.
 mod files;
+/// Saving a note, and the notes that do not count.
+mod save;
 
 // --- A ledger, and what is done in it
 
@@ -65,6 +67,17 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A note of the project every test is about.
+fn note_on<'a>(subject: &'a str, story: &'a str) -> NewNote<'a> {
+    NewNote {
+        story,
+        subject: Some(subject),
+        project: Some("p"),
+        note_type: "decision",
+        ..NewNote::default()
     }
 }
 
@@ -135,26 +148,39 @@ impl Machine {
     /// Saves a note over the heads of its subject, and shows what it replaces
     /// as replaced.
     fn save_unsigned(&self, subject: &str, story: &str, refs: &[(Relation, Id)]) -> i64 {
-        let tx = begin(&self.conn).unwrap();
-        let held = crate::subject::heads(&tx, self.core, Some("p"), subject).unwrap();
-        let id = crate::save_note(&tx, story, Some("p"), "decision", None, None).unwrap();
-        tx.execute(
-            "UPDATE insights SET subject = ?2 WHERE id = ?1",
-            params![id, subject],
-        )
-        .unwrap();
-        tx.execute(
-            "UPDATE note_origin SET core = ?2, held = ?3, harness = 'codex', session_id = 's1'
-              WHERE note_id = ?1",
-            params![id, self.core, serde_json::to_string(&held).unwrap()],
-        )
-        .unwrap();
-        for (relation, to) in refs {
-            let id_of = note_named(&tx, to).unwrap().unwrap();
-            view::declared(&tx, id, id_of, *relation).unwrap();
+        let refs: Vec<Ref> = refs
+            .iter()
+            .map(|(relation, to)| Ref {
+                relation: *relation,
+                id: self.number(*to),
+            })
+            .collect();
+        let named = self.named();
+        let new = NewNote {
+            refs: &refs,
+            harness: Some("codex"),
+            named: Some(&named),
+            session_follows: true,
+            ..note_on(subject, story)
+        };
+        // Joining a core writes to it, and only then do notes go there.
+        if crate::cores::open_to(&self.conn, &named).unwrap().is_err() {
+            self.open();
         }
-        tx.commit().unwrap();
-        id
+        let saved = save(&self.conn, &self.install, &new).unwrap();
+        assert_eq!((saved.wanted, saved.unsigned), (None, None));
+        crate::origin::record_session(&self.conn, saved.id, "s1").unwrap();
+        saved.id
+    }
+
+    /// What `.crag/core` says where this machine works.
+    fn named(&self) -> crate::cores::Named {
+        crate::cores::Named {
+            name: core_name(&self.conn, self.core).unwrap(),
+            id: core_id(&self.conn, self.core).unwrap(),
+            project: None,
+            file: PathBuf::new(),
+        }
     }
 
     /// Signs a note with the links it was saved with.
@@ -2121,7 +2147,9 @@ fn what_a_released_crag_left_untidy_stays_as_it_was() {
             id: b,
         }];
         crate::refs::declare_on(&m.conn, a, &refs).unwrap();
-        crate::source::supersede(&m.conn, a, b).unwrap();
+        let sql = "UPDATE insights SET superseded_by = ?1, superseded_at = 't',
+                          status = 'superseded' WHERE id = ?2";
+        m.conn.execute(sql, [a, b]).unwrap();
     }
     let shown = |id: &i64| state(*id).0.unwrap();
     assert_eq!(pair.each_ref().map(shown), ["superseded", "superseded"]);

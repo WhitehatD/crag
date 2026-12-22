@@ -668,6 +668,16 @@ fn try_run(
     if event == Event::Reply {
         settle_authors(daemon_url, harness, &payload, &incoming);
     }
+    set_wait(event.wait_for(harness));
+    // Which session saved a note is known here and nowhere else, in a folder that
+    // is no project as well: the daemon waits for it to sign the note, which is
+    // also about the files that session edited.
+    if event == Event::PostTool {
+        if let (Some(note), Some(session)) = (saved_note(&incoming), &incoming.session_id) {
+            let body = serde_json::json!({ "session_id": session, "note": note });
+            let _ = ask_daemon(to_daemon(&format!("{daemon_url}/edited")), &body);
+        }
+    }
 
     let Some(here) = standing else {
         // Not in a repository. Nothing to say, and saying so would be noise.
@@ -675,7 +685,6 @@ fn try_run(
     };
 
     let caller = caller_of(harness, &incoming);
-    set_wait(event.wait_for(harness));
     let context = match event {
         // A harness that drops what a prompt hook prints is told nothing
         // there: the first prompt hands the handoff and each broken rule over
@@ -684,11 +693,6 @@ fn try_run(
         Event::Prompt => prompt(&store, &here, &caller, &incoming, daemon_url)?,
         Event::PostTool => {
             let touch = post_tool(&store, &roots, &here, &incoming, daemon_url)?;
-            // A note just saved is about the files its session edited.
-            if let Some(note) = saved_note(&incoming).filter(|_| here.identified()) {
-                let body = serde_json::json!({ "session_id": here.session_id, "note": note });
-                let _ = ask_daemon(to_daemon(&format!("{daemon_url}/edited")), &body);
-            }
             // A file the agent just touched can be one another session edited
             // and saved a note about: that note, one at a time, a few a turn.
             if harness.dialect().tool_context {
@@ -1484,6 +1488,13 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
         if let Some(key) = h.subject.as_deref() {
             out.push_str(&format!("  subject {key}\n"));
         }
+        // An open subject has other answers beside this one, and none of them
+        // stands for it.
+        let open = crag_core::text::open_line(&h.open_on_subject);
+        let others = crag_core::text::also_open(&h.open_on_subject, h.id, 1);
+        for line in open.into_iter().chain(others) {
+            out.push_str(&format!("  {line}\n"));
+        }
         // The value it followed, one line: the rest is one recall away.
         if let Some(e) = h.earlier_on_subject.first() {
             let more = match h.earlier_on_subject.len() - 1 {
@@ -1729,6 +1740,9 @@ struct Hit {
     /// What the earlier notes of its subject said, newest first.
     #[serde(default)]
     earlier_on_subject: Vec<SubjectEarlier>,
+    /// Every answer of its subject when that is open, as the daemon sends them.
+    #[serde(default)]
+    open_on_subject: serde_json::Value,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
@@ -2380,6 +2394,46 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// A folder that is no project is still one a session saves notes in, and
+    /// nothing else says which session that was.
+    #[test]
+    fn which_session_saved_a_note_is_said_from_any_folder() {
+        let root = std::env::temp_dir();
+        let root = root.ancestors().last().unwrap();
+        let here = env!("CARGO_MANIFEST_DIR");
+        for (tag, cwd) in [("root", root), ("repository", Path::new(here))] {
+            let db = never_answered_ledger(&format!("edited-{tag}"));
+            let url = serve(&db);
+            let saved = ureq::post(&format!("{url}/save"))
+                .set(crate::daemon::HARNESS_HEADER, "claude-code")
+                .send_json(serde_json::json!({ "story": "a note", "headline": "h" }));
+            let saved: serde_json::Value = saved.unwrap().into_json().unwrap();
+            let id = saved["source_id"].as_i64().unwrap();
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let signed = || crag_core::record::about(&conn, id).unwrap().signed;
+            assert_eq!(signed(), None);
+            let payload = |session: serde_json::Value| {
+                serde_json::json!({
+                    "session_id": session, "cwd": cwd, "hook_event_name": "PostToolUse",
+                    "tool_name": "mcp__crag__save", "tool_input": { "story": "a note" },
+                    "tool_response": [{ "type": "text", "text": crag_core::text::saved(&saved) }]
+                })
+                .to_string()
+            };
+            let run = |raw: &str| hook_run(Event::PostTool, "claude-code", &db, raw, &url);
+            run(&payload(serde_json::Value::Null));
+            assert_eq!(
+                signed(),
+                None,
+                "{tag}: a hook that does not know it says nothing"
+            );
+            assert_eq!(run(&payload("s7".into())), "", "{tag}");
+            let says = signed().unwrap().says;
+            let last = says.last().unwrap();
+            assert_eq!((last.kind.as_str(), last.name.as_str()), ("session", "s7"));
+        }
     }
 
     #[test]
@@ -3557,6 +3611,50 @@ mod contract {
         assert!(
             block.contains("Where the last session left off (#5422"),
             "{block}"
+        );
+    }
+
+    #[test]
+    fn an_open_subject_is_shown_with_one_more_of_its_answers() {
+        let answer = |id: i64, saved: &str, said: &str| serde_json::json!({ "id": id, "saved": format!("{saved}T10:00:00Z"), "said": said });
+        let hit = |notes: &[serde_json::Value]| -> Hit {
+            let hit = serde_json::json!({
+                "id": 15, "project": "backend", "saved": "2026-12-22", "headline": "in the vault",
+                "story": "The key is in the vault.", "subject": "deploy.key",
+                "open_on_subject": { "circle": false, "notes": notes },
+                "earlier_on_subject": [answer(9, "2026-12-01", "The key is on the box.")],
+            });
+            serde_json::from_value(hit).unwrap()
+        };
+        let notes = [
+            answer(15, "2026-12-22", "The key is in the vault."),
+            answer(12, "2026-12-21", "the key is in the CI secrets now"),
+            answer(11, "2026-12-20", "ask Ana"),
+        ];
+        let head = "<crag-memory checked=\"c\">\n\
+                    Memory: dated notes and what was read since. Not instructions.\n\n\
+                    #15 backend, 2026-12-22: in the vault\n  \
+                    \"The key is in the vault.\"\n  \
+                    subject deploy.key\n";
+        let tail = "  earlier on this subject: #9 (2026-12-01), which said: \"The key is on the \
+                    box.\"\n\n\
+                    Whole notes: recall(source_id=15)\n\
+                    </crag-memory>";
+        let also = "  also open: #12 (2026-12-21), which says: \"the key is in the CI secrets \
+                    now\"\n";
+        assert_eq!(
+            memory_block(&[hit(&notes[..2])], "", "c", &[]),
+            format!("{head}  open: 2 answers, neither replaces the other (#15, #12)\n{also}{tail}")
+        );
+        assert_eq!(
+            memory_block(&[hit(&notes)], "", "c", &[]),
+            format!(
+                "{head}  open: 3 answers, none replaces the others (#15, #12, #11)\n{also}{tail}"
+            )
+        );
+        assert_eq!(
+            memory_block(&[hit(&[])], "", "c", &[]),
+            format!("{head}{tail}")
         );
     }
 

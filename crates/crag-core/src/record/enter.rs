@@ -38,6 +38,7 @@ const PARENTS: usize = 255;
 /// Which notes to sign.
 #[derive(Debug, Clone, Copy)]
 pub enum Scope<'a> {
+    /// All of them, without the ones that still wait for their session.
     All,
     Core(i64),
     /// A core, a project and a subject.
@@ -143,12 +144,29 @@ pub fn try_again(conn: &Connection, core: Option<i64>) -> Result<()> {
 
 // --- What waits
 
+/// Which notes still wait for their session, in a query that is given the moment
+/// [`SESSION_WAIT`] began. Only a note this crag saved does, and only until its
+/// session is known. Its date is one crag wrote.
+const STILL_WAITS: &str = "(o.held IS NOT NULL AND o.session_id IS NULL AND i.created_at >= ?1)";
+
+/// Whether a note still waits for its session. Once it waited long enough
+/// [`Scope::Held`] signs it.
+pub fn waits_for_a_session(conn: &Connection) -> Result<bool> {
+    let since = stamp::utc_iso_seconds_ago(SESSION_WAIT.as_secs());
+    let sql = format!(
+        "SELECT 1 FROM note_origin o JOIN insights i ON i.id = o.note_id
+          WHERE o.entry IS NULL AND o.unsigned_why IS NULL AND {STILL_WAITS}"
+    );
+    Ok(conn.prepare_cached(&sql)?.exists([since])?)
+}
+
 /// The part of a query that says which notes are in a scope, and what it is
 /// given.
 struct Waiting {
-    notes: &'static str,
+    notes: String,
     given: Vec<Value>,
-    /// The core whose relations are in the scope, or every one.
+    /// The core whose relations and owed deletions are in the scope, or every
+    /// one.
     relations: Option<Option<i64>>,
 }
 
@@ -156,10 +174,10 @@ impl Waiting {
     fn of(scope: Scope) -> Waiting {
         let wait = || Value::Text(stamp::utc_iso_seconds_ago(SESSION_WAIT.as_secs()));
         let (notes, given, relations) = match scope {
-            Scope::All => ("1", vec![], Some(None)),
-            Scope::Core(core) => ("o.core = ?1", vec![core.into()], Some(Some(core))),
+            Scope::All => (format!("NOT {STILL_WAITS}"), vec![wait()], Some(None)),
+            Scope::Core(core) => ("o.core = ?1".into(), vec![core.into()], Some(Some(core))),
             Scope::Subject(core, project, subject) => (
-                "o.core = ?1 AND i.subject = ?2 AND COALESCE(i.project, '') = ?3",
+                "o.core = ?1 AND i.subject = ?2 AND COALESCE(i.project, '') = ?3".into(),
                 vec![
                     core.into(),
                     subject.to_string().into(),
@@ -167,18 +185,15 @@ impl Waiting {
                 ],
                 None,
             ),
-            Scope::Note(id) => ("o.note_id = ?1", vec![id.into()], None),
+            Scope::Note(id) => ("o.note_id = ?1".into(), vec![id.into()], None),
             Scope::Held => (
-                "o.held IS NOT NULL AND i.created_at < ?1",
+                "o.held IS NOT NULL AND i.created_at < ?1".into(),
                 vec![wait()],
                 None,
             ),
-            // Only a note this crag saved waits for a session, and only until
-            // that is known. Its date is one crag wrote.
             Scope::Ready(core) => (
-                "o.core = ?1 AND NOT (o.held IS NOT NULL AND o.session_id IS NULL
-                                      AND i.created_at >= ?2)",
-                vec![core.into(), wait()],
+                format!("NOT {STILL_WAITS} AND o.core = ?2"),
+                vec![wait(), core.into()],
                 Some(Some(core)),
             ),
         };
@@ -216,7 +231,8 @@ impl Waiting {
         )
     }
 
-    /// The cores that have something to sign.
+    /// The cores that have something to sign. A deletion that is owed is signed
+    /// when the place to write at is asked for.
     fn cores(&self, conn: &Connection) -> Result<Vec<i64>> {
         let sql = format!("SELECT DISTINCT o.core {}", self.notes_sql(&[]));
         let mut cores: Vec<i64> = conn
@@ -227,6 +243,13 @@ impl Waiting {
         let mut stmt = conn.prepare(&sql)?;
         for core in stmt.query_map([], |r| r.get(0))? {
             cores.push(core?);
+        }
+        if let Some(core) = self.relations {
+            let sql = "SELECT DISTINCT core FROM note_origin
+                        WHERE deletion_owed IS NOT NULL AND (?1 IS NULL OR core = ?1)";
+            for core in conn.prepare(sql)?.query_map([core], |r| r.get(0))? {
+                cores.push(core?);
+            }
         }
         cores.sort_unstable();
         cores.dedup();

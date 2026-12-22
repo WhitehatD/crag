@@ -559,6 +559,30 @@ pub(super) fn note(conn: &Connection, id: i64) -> Result<bool> {
     Ok(was && is)
 }
 
+/// Whether each of these live notes is said to be replaced by another of them, by
+/// itself or through others: then none of the statements holds, and all of them
+/// stay ([`crag_record::replaced`]).
+pub(crate) fn is_circle(conn: &Connection, notes: &[i64]) -> Result<bool> {
+    for &note in notes {
+        let mut next = replacing(conn, note)?;
+        let mut seen = HashSet::from([note]);
+        let mut found = false;
+        while let Some(by) = next.pop() {
+            if seen.insert(by) {
+                found = notes.contains(&by);
+                if found {
+                    break;
+                }
+                next.extend(replacing(conn, by)?);
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(!notes.is_empty())
+}
+
 fn is_signed(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM note_origin WHERE note_id = ?1 AND entry IS NOT NULL")?

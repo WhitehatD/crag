@@ -1,16 +1,130 @@
-//! Writing to a core: the place this ledger writes at, the one function that
-//! signs, and what is said about notes that are there: how they relate, and
-//! that one is deleted.
+//! Writing to a core: saving a note, the place this ledger writes at, the one
+//! function that signs, and what is said about notes that are there: how they
+//! relate, and that one is deleted.
 
 use super::accept::{hands_over, put, Came};
+use super::enter::{enter, Entered, Scope};
 use super::key::{Install, Key};
 use super::{core_id, core_name, header_of, note_of, number, place, rest_of, view, within};
+use crate::cores::{self, Named, Shut};
+use crate::files::Declared;
 use crate::refs::{Ref, Relation};
 use crate::store::stamp;
 use anyhow::{bail, ensure, Context, Result};
 use crag_record::{json, sign, Draft, Genesis, Header, Id, Late, LetIn, Link, Payload, Place};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
+
+// --- Saving
+
+/// A note to save, with everything that is known of it.
+#[derive(Debug, Clone, Default)]
+pub struct NewNote<'a> {
+    pub story: &'a str,
+    pub headline: Option<&'a str>,
+    /// As [`crate::subject::normalise`] gives it.
+    pub subject: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub note_type: &'a str,
+    pub tags: Option<&'a str>,
+    /// Ones that [`crate::refs::refusal`] has nothing against.
+    pub refs: &'a [Ref],
+    pub files: &'a [Declared],
+    pub harness: Option<&'a str>,
+    pub session: Option<&'a str>,
+    /// What `.crag/core` says where the note is saved
+    /// ([`crate::cores::for_folder`]).
+    pub named: Option<&'a Named>,
+    /// The session is not known here, and a hook is about to say which it is.
+    /// The note then waits for that before it is signed.
+    pub session_follows: bool,
+}
+
+/// What came of saving a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub id: i64,
+    /// The name of the core it is in.
+    pub core: String,
+    /// The core its repository names, and why it is not in that one: what
+    /// follows the name in a sentence.
+    pub wanted: Option<(String, String)>,
+    /// The heads of its subject, the newest first, when there were two or more.
+    /// It was saved over all of them, so nothing but this note stands for the
+    /// subject now.
+    pub closed: Vec<i64>,
+    /// Why it could not be signed yet, unless it only waits for its session.
+    pub unsigned: Option<String>,
+}
+
+/// Saves a note, and signs it unless its session is still to come.
+///
+/// A save never fails because of the record. When the note cannot be signed it is
+/// kept with the notes it was saved over, and is signed at that place later. When
+/// not even its place can be read, its date gives it one.
+pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved> {
+    within(conn, |conn| {
+        // `personal` is where a note goes when its file names no other core.
+        let named = new.named.filter(|named| named.name != cores::PERSONAL);
+        let (core, shut) = match named.map(|named| cores::open_to(conn, named)).transpose()? {
+            None => (1, None),
+            Some(Ok(core)) => (core, None),
+            Some(Err(shut)) => (1, Some(shut)),
+        };
+        // The heads are taken before anything is written.
+        let over = match new.subject {
+            Some(subject) => crate::subject::heads(conn, core, new.project, subject),
+            None => Ok(Vec::new()),
+        };
+
+        let id = crate::recall::save_note(conn, new)?;
+        crate::files::record(conn, id, new.files)?;
+        let held = over.as_ref().ok().map(serde_json::to_string).transpose()?;
+        conn.prepare_cached("UPDATE note_origin SET core = ?2, held = ?3 WHERE note_id = ?1")?
+            .execute(params![id, core, held])?;
+        let mut wanted = None;
+        if let (Some(named), Some(shut)) = (named, shut) {
+            cores::want(conn, id, named)?;
+            let mut why = shut.why(&named.name);
+            if shut == Shut::Missing {
+                why.push_str(": the note is in personal until crag core join adds it");
+            }
+            wanted = Some((named.name.clone(), why));
+        }
+        for Ref { relation, id: to } in new.refs {
+            view::declared(conn, id, *to, *relation)?;
+        }
+
+        let waits = new.session.is_none() && new.session_follows;
+        let unsigned = match &over {
+            Err(why) => Some(format!("{why:#}")),
+            Ok(_) if waits => None,
+            Ok(_) => sign_saved(conn, install, id)?,
+        };
+        let closed = over.unwrap_or_default();
+        Ok(Saved {
+            id,
+            core: core_name(conn, core)?,
+            wanted,
+            closed: if closed.len() > 1 { closed } else { Vec::new() },
+            unsigned,
+        })
+    })
+}
+
+/// Signs a note that was just saved. Returns why it could not be; then nothing
+/// that was tried is left.
+fn sign_saved(conn: &Connection, install: &Install, id: i64) -> Result<Option<String>> {
+    match attempt(conn, || enter(conn, install, Scope::Note(id), 1)) {
+        Err(why) => Ok(Some(format!("{why:#}"))),
+        Ok(Entered { why: Some(why), .. }) => Ok(Some(why)),
+        Ok(_) => Ok(conn
+            .prepare_cached("SELECT unsigned_why FROM note_origin WHERE note_id = ?1")?
+            .query_row([id], |r| r.get(0))?),
+    }
+}
+
+// --- The place this ledger writes at
 
 /// The place this ledger writes at in a core, with the key it signs with.
 ///

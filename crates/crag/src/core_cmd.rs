@@ -45,8 +45,8 @@ USAGE:
 Without .crag/core a note goes to the core `personal`.
 ";
 
-/// How many notes are signed before other processes get their turn to write.
-const BATCH: usize = 500;
+/// How many notes are signed before others get their turn to write.
+pub(crate) const BATCH: usize = 500;
 
 /// Runs one command, and returns the exit code.
 pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
@@ -195,13 +195,15 @@ impl Here<'_> {
         Given::read(args, &[], "list")?;
         let conn = self.open()?;
         let named = self.named();
-        let here = match &named {
-            Some(named) => cores::resolve(&conn, named)?,
-            None => Some(1),
+        let open = named.as_ref().map(|named| cores::open_to(&conn, named));
+        // Where the core a folder names is not open, its notes are in the first.
+        let here = match open.transpose()? {
+            Some(Ok(core)) => core,
+            Some(Err(_)) | None => 1,
         };
         let mut out = String::new();
         for core in cores::list(&conn)? {
-            let mark = if cores::find(&conn, &core.name)? == here {
+            let mark = if cores::find(&conn, &core.name)? == Some(here) {
                 "*"
             } else {
                 " "
@@ -213,25 +215,25 @@ impl Here<'_> {
             writeln!(out, "{mark} {:<32} {} notes{newest}", core.name, core.notes)?;
         }
         out.push_str("\n* the core this folder saves to\n");
-        if let (Some(named), None) = (&named, here) {
-            writeln!(out, "{}", self.not_here(&conn, named)?)?;
-        }
+        out.push_str(&self.not_open(&conn, named.as_ref())?);
         Ok(out)
     }
 
-    /// Why a folder's notes do not go to the core it names.
-    fn not_here(&self, conn: &Connection, named: &Named) -> Result<String> {
+    /// A line about why what is saved in a folder does not go to the core it
+    /// names. Empty when it does.
+    fn not_open(&self, conn: &Connection, named: Option<&Named>) -> Result<String> {
+        let Some(named) = named.filter(|named| named.name != cores::PERSONAL) else {
+            return Ok(String::new());
+        };
         let name = &named.name;
-        Ok(
-            if cores::find(conn, name)?.is_some() && named.id.is_none() {
-                format!(
-                    "This folder names {name}. A core of that name came in a file, and .crag/core \
-                 does not say which core it means: run crag core use {name}"
-                )
-            } else {
-                format!("This folder names {name}, which is not on this machine")
-            },
-        )
+        Ok(match cores::open_to(conn, named)? {
+            Ok(_) => String::new(),
+            Err(shut) => format!(
+                "This folder names {name}, which {}. What is saved here goes to {}.\n",
+                shut.why(name),
+                cores::PERSONAL
+            ),
+        })
     }
 
     fn make(&self, args: &[String]) -> Result<String> {
@@ -292,6 +294,7 @@ impl Here<'_> {
                  the name proves nothing.\n",
             );
         }
+        out.push_str(&self.not_open(&conn, self.named().as_ref())?);
         Ok(out)
     }
 
@@ -312,9 +315,7 @@ impl Here<'_> {
         let file = crag_core::paths::slash(&named.file);
         let mut out = format!("{}, named by {file}\n", named.name);
         let conn = self.open()?;
-        if cores::resolve(&conn, &named)?.is_none() {
-            writeln!(out, "{}", self.not_here(&conn, &named)?)?;
-        }
+        out.push_str(&self.not_open(&conn, Some(&named))?);
         Ok(out)
     }
 
@@ -1090,7 +1091,16 @@ mod tests {
 
         fn save(&self, subject: &str, story: &str) -> i64 {
             let conn = self.conn();
-            let id = crag_core::save_note(&conn, story, Some("p"), "decision", None, None).unwrap();
+            let id = crag_core::save_note(
+                &conn,
+                &record::NewNote {
+                    story,
+                    project: Some("p"),
+                    note_type: "decision",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             let sql = "UPDATE insights SET subject = ?2 WHERE id = ?1";
             conn.execute(sql, rusqlite::params![id, subject]).unwrap();
             id
@@ -1228,6 +1238,17 @@ mod tests {
             said,
             "Merged into acme/backend: nothing new; 4 already here.\n"
         );
+        let core = ben.dir.join(cores::CORE_FILE);
+        std::fs::create_dir_all(core.parent().unwrap()).unwrap();
+        std::fs::write(&core, "acme/backend").unwrap();
+        // Since he named its id it is the one, and it was never opened to him.
+        let never = "This folder names acme/backend, which was never opened to this machine: ask \
+                     its owner for an invite. What is saved here goes to personal.";
+        let says = |text: String| assert_eq!(text.lines().last(), Some(never), "{text}");
+        says(ben.here().which(&[]).unwrap());
+        says(ben.here().name_it(&args("acme/backend")).unwrap());
+        says(ben.here().list(&[]).unwrap());
+        assert!(ben.here().list(&[]).unwrap().starts_with("* personal"));
         let again = ben.dir.join("again.jsonl").to_string_lossy().into_owned();
         ben.here()
             .export(&["acme/backend".into(), again.clone()])

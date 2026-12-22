@@ -431,6 +431,39 @@ pub fn uncounted(state: State, core: &str) -> Option<String> {
     })
 }
 
+/// Why note `id` is not part of what this ledger knows, in the words an agent that
+/// names it is told. `None` for a note that is, replaced or not.
+pub fn outside(conn: &Connection, id: i64) -> Result<Option<String>> {
+    type Row = (Option<String>, i64, Option<i64>);
+    let row: Option<Row> = conn
+        .prepare_cached(
+            "SELECT i.status, COALESCE(o.core, 1), e.state
+               FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
+               LEFT JOIN record_entries e ON e.n = o.entry
+              WHERE i.id = ?1 AND i.origin = 'ledger'
+                AND i.status IN ('waiting', 'refused', 'deleted')",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((status, core, state)) = row else {
+        return Ok(None);
+    };
+    if status.as_deref() == Some("deleted") {
+        return Ok(Some("deleted: its words are gone".into()));
+    }
+    let state = state.map(state_of).transpose()?;
+    if state == Some(State::Waits) {
+        return Ok(Some(
+            "waits for an entry this copy does not have, and does not count until it comes".into(),
+        ));
+    }
+    let why = match state {
+        Some(state) => uncounted(state, &core_name(conn, core)?),
+        None => None,
+    };
+    Ok(why.map(|why| format!("not part of the record: {why}")))
+}
+
 // --- What is not signed
 
 /// The notes that are not signed.

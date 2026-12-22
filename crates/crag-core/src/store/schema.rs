@@ -385,7 +385,7 @@ fn usage_counts(conn: &Connection) -> Result<()> {
 }
 
 /// A subject's notes, found by the subject alone. Every delivered note asks
-/// for the rest of its subject ([`crate::subject::live`]), whose project test
+/// for the rest of its subject ([`crate::subject::slot`]), whose project test
 /// (`COALESCE(project, '') = …`) cannot use the (project, subject) index, so
 /// each asked scanned every note: 40 of them cost a prompt about 250 ms.
 fn subject_lookup(conn: &Connection) -> Result<()> {
@@ -696,11 +696,11 @@ fn nothing_read_from_words(conn: &Connection) -> Result<()> {
 }
 
 /// Every check a superseding note inherited goes back to the note it was
-/// written for, retired with it ([`crate::source::supersede`] no longer
-/// moves them). A check older than the note it sits on came from the chain
-/// of notes that note replaced: the oldest replaced note in that chain
-/// created after the check, else the newest one, is where it is returned.
-/// Its readings stay where they are, under the check.
+/// written for, retired with it: replacing a note no longer moves them. A
+/// check older than the note it sits on came from the chain of notes that note
+/// replaced: the oldest replaced note in that chain created after the check,
+/// else the newest one, is where it is returned. Its readings stay where they
+/// are, under the check.
 fn checks_stay_with_their_note(conn: &Connection) -> Result<()> {
     // A ledger from before notes were dated has no chain to walk.
     if !has_column(conn, "insights", "created_at")? || !has_column(conn, "insights", "origin")? {

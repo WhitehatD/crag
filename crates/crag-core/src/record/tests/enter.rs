@@ -109,7 +109,7 @@ fn rows(m: &Machine, sql: &str) -> Vec<Vec<Value>> {
     rows.unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
-fn numbers(m: &Machine, sql: &str) -> Vec<i64> {
+pub(super) fn numbers(m: &Machine, sql: &str) -> Vec<i64> {
     let mut stmt = m.conn.prepare(sql).unwrap();
     let rows = stmt.query_map([], |r| r.get(0)).unwrap();
     rows.collect::<rusqlite::Result<_>>().unwrap()
@@ -163,6 +163,27 @@ fn all_heads(m: &Machine) -> Heads {
     heads.filter(|(_, heads)| !heads.is_empty()).collect()
 }
 
+/// What an agent is shown for each live note of a core: the note that is current
+/// instead of it, or its earlier values.
+fn all_slots(m: &Machine) -> BTreeMap<i64, (Option<i64>, Vec<i64>)> {
+    let sql = "SELECT i.id FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
+                WHERE i.subject IS NOT NULL AND i.status = 'active' AND i.superseded_by IS NULL
+                  AND COALESCE(o.core, 1) = 1";
+    assert_eq!(m.core, 1);
+    let mut slots = crate::subject::Slots::new(&m.conn).unwrap();
+    let slots = numbers(m, sql).into_iter().map(|id| {
+        let slot = crate::subject::slot(id, usize::MAX, &mut slots);
+        let slot = slot.unwrap().unwrap();
+        let current = slot.current.map(|note| note.id);
+        let earlier = slot.earlier.iter().map(|note| note.id);
+        (
+            id,
+            (current, earlier.filter(|_| current.is_none()).collect()),
+        )
+    });
+    slots.collect()
+}
+
 /// How many rows this connection ever wrote.
 fn written(m: &Machine) -> i64 {
     let sql = "SELECT total_changes()";
@@ -176,12 +197,12 @@ pub(super) fn assert_verifies(m: &Machine) -> Verified {
 }
 
 /// The number of the entry a note is signed by.
-fn entry_number(m: &Machine, id: i64) -> i64 {
+pub(super) fn entry_number(m: &Machine, id: i64) -> i64 {
     m.one("SELECT entry FROM note_origin WHERE note_id = ?1", id)
 }
 
 /// The notes `id` is signed over, and the one it is behind.
-fn place_of(m: &Machine, id: i64) -> (Vec<i64>, Option<i64>) {
+pub(super) fn place_of(m: &Machine, id: i64) -> (Vec<i64>, Option<i64>) {
     let header = header_of(&m.conn, entry_number(m, id)).unwrap();
     let (over, behind) = header.split();
     let mut over: Vec<i64> = over.into_iter().map(|id| m.number(id)).collect();
@@ -189,7 +210,7 @@ fn place_of(m: &Machine, id: i64) -> (Vec<i64>, Option<i64>) {
     (over, behind.map(|id| m.number(id)))
 }
 
-fn words_of(m: &Machine, id: i64) -> Note {
+pub(super) fn words_of(m: &Machine, id: i64) -> Note {
     let n = entry_number(m, id);
     let words = json::decode(&payload_of(&m.conn, n).unwrap().unwrap()).unwrap();
     let parents = header_of(&m.conn, n).unwrap().parents.len();
@@ -199,7 +220,7 @@ fn words_of(m: &Machine, id: i64) -> Note {
     }
 }
 
-fn link(kind: &str, name: &str) -> Link {
+pub(super) fn link(kind: &str, name: &str) -> Link {
     Link {
         kind: kind.into(),
         name: name.into(),
@@ -1083,11 +1104,13 @@ fn signing_changes_no_answer(seed: u64) {
     }
     let live = "SELECT id FROM insights WHERE status = 'active' AND superseded_by IS NULL";
     let (heads, notes) = (all_heads(&m), numbers(&m, live));
+    let slots = all_slots(&m);
     loop {
         let limit = 1 + dice.roll(3);
         let entered = enter(&m.conn, &m.install, Scope::All, limit).unwrap();
         assert_eq!(all_heads(&m), heads, "seed {seed}");
         assert_eq!(numbers(&m, live), notes, "seed {seed}");
+        assert_eq!(all_slots(&m), slots, "seed {seed}");
         if entered.left == 0 {
             break;
         }
