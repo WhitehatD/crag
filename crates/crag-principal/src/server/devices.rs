@@ -11,6 +11,7 @@
 //!
 //! To end a device's access, delete it from the store.
 
+use super::policy::Core;
 use super::trust::USUAL_LIFETIME;
 use super::{at, since_1970, Error, Verified, Verifier};
 use crate::{evidence_digest, ChainLink, DeviceLogin, Enrollment, Kind, Method};
@@ -26,6 +27,10 @@ const JOIN: Domain = Domain::new("crag-principal/join-token/v1");
 const PREFIX: &str = "crag-join-";
 
 /// What a device may do. It comes from the join token, never from the device.
+///
+/// The [first rules](super::Policies) know three roles: a `reader` reads, a
+/// `writer` appends too, and an `admin` does everything. One with another name
+/// reads, and what else it does is for the organisation's own rules to say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub organisation: String,
@@ -129,6 +134,17 @@ impl Verifier {
         login: &DeviceLogin,
         now: SystemTime,
     ) -> Result<Verified, Error> {
+        self.verify_device_for(store, login, None, now)
+    }
+
+    /// The same, and refuses a device that is enrolled for another core.
+    pub(super) fn verify_device_for(
+        &self,
+        store: &dyn DeviceStore,
+        login: &DeviceLogin,
+        core: Option<&Core>,
+        now: SystemTime,
+    ) -> Result<Verified, Error> {
         let now = since_1970(now);
         let answered = self.challenges.check(&login.challenge, now)?;
         // Before the store is asked: only the holder of a key learns whether
@@ -141,6 +157,10 @@ impl Verifier {
         let device = device.ok_or(Error::NotEnrolled)?;
         if !device.approved {
             return Err(Error::NotApproved);
+        }
+        let scope = (&device.scope.organisation, &device.scope.core);
+        if core.is_some_and(|core| scope != (&core.organisation, &core.name)) {
+            return Err(Error::Core);
         }
         let chain = device.chain(&self.audience, evidence_digest(&signed))?;
         self.challenges.use_up(answered, now)?;

@@ -1,6 +1,10 @@
 //! Issuers for the tests: keys made here, and a web that is a table.
 #![allow(dead_code)] // each test file uses its own part
 
+pub mod spiffe;
+pub mod store;
+pub mod sts;
+
 use crag_crypto::encoding::{base64url, unbase64url};
 use crag_crypto::{ed25519, p256, p384, Message};
 use crag_principal::server::Fetch;

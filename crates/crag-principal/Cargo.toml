@@ -14,9 +14,12 @@ publish = false
 aws = ["dep:crag-aws"]
 # What only a server needs: checking tokens and proofs, and the trust settings
 # and network access for it. Off by default, so a program for a device gets the
-# chain and its own key alone.
+# chain, its own key and passes alone.
 server = [
     "aws",
+    "dep:biscuit-auth",
+    "dep:cedar-policy",
+    "dep:rand_core",
     "dep:rustls-pki-types",
     "dep:rustls-webpki",
     "dep:time",
@@ -34,6 +37,12 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+# Reads passes and runs their checks. crag-crypto checks the signatures, through
+# the library's traits for keys. One of them names rand_core's.
+biscuit-auth = { version = "7", optional = true, default-features = false }
+rand_core = { version = "0.10", optional = true }
+# The rules: who may do what in a core.
+cedar-policy = { version = "4.16", optional = true, default-features = false, features = ["datetime"] }
 # The path from a certificate to its authority (RFC 5280). Without its own
 # cryptography: crag-crypto checks the signatures. rustls brings both anyway.
 rustls-pki-types = { version = "1.12", optional = true }

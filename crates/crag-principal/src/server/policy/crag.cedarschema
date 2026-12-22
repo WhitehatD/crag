@@ -1,0 +1,59 @@
+namespace Crag {
+  // Who asks: a principal chain. It is `in` every name an issuer vouches for.
+  entity Chain in [
+    Human, Agent, Harness, Session, Workload,
+    CiJob, Repository, Organisation, Device, SubAgent
+  ] = {
+    // The links an issuer vouches for. It is not there when there are none.
+    vouched?: Links,
+    // The links that are their writer's word alone.
+    claimed?: Links,
+  };
+
+  // The name of a link, as `principal in Crag::Repository::"octo-org/app"`.
+  // Another issuer can use the same name for something else.
+  entity Human, Agent, Harness, Session, Workload,
+         CiJob, Repository, Organisation, Device, SubAgent;
+
+  // The links by their kind. Of two of one kind it is the one nearer to who
+  // acts; `principal in` sees both.
+  type Links = {
+    human?: Link,
+    agent?: Link,
+    harness?: Link,
+    session?: Link,
+    workload?: Link,
+    ci_job?: Link,
+    repository?: Link,
+    organisation?: Link,
+    device?: Link,
+    sub_agent?: Link,
+  };
+
+  // Its tags are the link's attributes, such as a job's `ref`.
+  entity Link = {
+    subject: String,
+    // Only a link that is vouched for has these two.
+    issuer?: String,
+    method?: String,
+  } tags String;
+
+  entity Core = {
+    // The owner's name on this server, which no issuer chose.
+    organisation: String,
+    // Whether it belongs to one person and not to a team.
+    personal: Bool,
+  };
+
+  type Context = { now: datetime };
+
+  action read_only;
+
+  action read, check, export in [read_only] appliesTo {
+    principal: Chain, resource: Core, context: Context
+  };
+
+  action append, admin appliesTo {
+    principal: Chain, resource: Core, context: Context
+  };
+}

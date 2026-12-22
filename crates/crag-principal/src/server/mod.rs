@@ -48,6 +48,10 @@
 //! | a SPIFFE certificate | [`CertificateLogin`](crate::CertificateLogin) | [`Verifier::verify_certificate`] |
 //! | a key of its own | [`DeviceLogin`](crate::DeviceLogin) | [`Verifier::verify_device`], after [`Verifier::enroll`] |
 //!
+//! [`Verifier::exchange`] is all of these in one: it takes a
+//! [`TokenRequest`](crate::TokenRequest) with any of them, or with a
+//! [`Pass`](crate::Pass), asks the core's [`Policies`] and returns a [`Grant`].
+//!
 //! The caller passes the time. The only network access is through [`Fetch`],
 //! and only to an issuer the organisation trusts, and through the
 //! [`crag_aws::Transport`] given to `verify_aws`.
@@ -56,20 +60,26 @@ mod act;
 mod aws;
 mod certificate;
 mod devices;
+mod exchange;
 mod fetch;
 mod keys;
 mod once;
+mod pass;
 mod platforms;
+mod policy;
 mod token;
 mod trust;
 mod verify;
 mod x509;
 
 pub use devices::{join_token, Device, DeviceStore, JoinGrant, Scope};
+pub use exchange::{Grant, Target};
 pub use fetch::{Fetch, Https};
+pub use policy::{Core, Decision, Policies};
 pub use trust::Organisation;
 pub use verify::{Verified, Verifier};
 
+use crate::Action;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use token::Algorithm;
@@ -79,7 +89,8 @@ use token::Algorithm;
 ///
 /// [`Keys`](Error::Keys), [`Aws`](Error::Aws), [`Store`](Error::Store),
 /// [`Busy`](Error::Busy) and [`Crypto`](Error::Crypto) are the server's trouble
-/// and may pass; the others are about the token, the login or the settings.
+/// and may pass. [`Settings`](Error::Settings) and [`Policy`](Error::Policy)
+/// are the organisation's to mend; the others are about what was sent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("the trust settings cannot be used: {0}")]
@@ -132,6 +143,22 @@ pub enum Error {
     /// What the [`DeviceStore`] said. It is for the server's log.
     #[error("the store of devices failed: {0}")]
     Store(String),
+    #[error("the request cannot be answered: {0}")]
+    Request(&'static str),
+    #[error("the request, the device or the pass is for another core")]
+    Core,
+    #[error("this pass is not taken: {0}")]
+    Pass(String),
+    /// The policies are those that forbid it, for the audit log. Without one,
+    /// none allowed it.
+    #[error("the rules do not allow {action}")]
+    Denied {
+        action: Action,
+        policies: Vec<String>,
+    },
+    /// The reason is Cedar's, and quotes the policy.
+    #[error("the rules cannot be used: {0}")]
+    Policy(String),
     #[error(transparent)]
     Crypto(#[from] crag_crypto::Error),
     #[error(transparent)]

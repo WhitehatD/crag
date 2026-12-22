@@ -4,18 +4,20 @@ Who acted. An agent's note came through an organisation, a repository, a CI
 job, a program and perhaps another agent; this crate writes that down as a
 chain of links, outermost first, and says for each link who vouches for it. On
 a server it also checks what proves a link: a platform's token, an AWS role, a
-SPIFFE certificate, or a key the device enrolled.
+SPIFFE certificate, a key the device enrolled, or a pass from another agent.
+Then it decides by the organisation's rules what whoever that is may do in a
+core.
 
 It has two sides:
 
 | Side | What | How to get it |
 | --- | --- | --- |
-| Device | `PrincipalChain` and its links; the device's own key (`FileKey`, `KeyStore`) and what it signs (`Enrollment`, `DeviceLogin`, `CertificateLogin`) | the crate as it is |
+| Device | `PrincipalChain` and its links; the device's own key (`FileKey`, `KeyStore`) and what it signs (`Enrollment`, `DeviceLogin`, `CertificateLogin`); `TokenRequest`, which asks for rights in a core; `Pass`, for sub-agents | the crate as it is |
 | Device with an AWS role | `AwsLogin` | `features = ["aws"]` |
-| Server | `server`: `Verifier`, `Organisation`, `DeviceStore`, `Https`, and chains as token claims | `features = ["server"]` |
+| Server | `server`: `Verifier` and its `exchange`, `Organisation`, `Policies`, `DeviceStore`, `Https`, and chains as token claims | `features = ["server"]` |
 
-The server's side brings ureq, rustls, webpki, toml and url. A device must not
-turn it on. This prints nothing when a program is clean:
+The server's side brings Cedar, biscuit-auth, ureq, rustls, webpki, toml and
+url. A device must not turn it on. This prints nothing when a program is clean:
 
 ```text
 cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
@@ -34,7 +36,7 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
 - The kinds are `human`, `agent`, `harness`, `session`, `workload`, `ci_job`,
   `repository`, `organisation`, `device` and `sub_agent`.
 - The methods are `oidc`, `jwt_svid`, `aws_sts`, `x509_svid`, `enrolled_key`
-  and `biscuit`. This crate checks all but the last so far.
+  and `biscuit`.
 - `evidence_digest` is the SHA-256, under a crag domain, of what was signed. It
   finds the evidence in an audit store. The chain never carries it.
 
@@ -43,6 +45,7 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
   | a token | its header and claims: the text before the last dot |
   | an AWS role | the presigned URL that was sent |
   | a certificate, an enrolled key | the message the login signs |
+  | a sub-agent's pass | the Biscuit up to that sub-agent's block, without the secret at its end |
 
 - A chain has 1 to 32 links and at most 16 KiB of text, and none of the text
   has control characters. That is checked when it is made and when it is read.
@@ -215,12 +218,179 @@ For a key in a TPM or the Secure Enclave, implement `KeyStore`: two functions,
 and the server's side takes P-256 keys already. Its documentation says what each
 of them returns. This crate has no such implementation.
 
+## Sub-agents
+
+An agent that starts another gives it a *pass*. The first one is the server's:
+`grant.pass(&key, chain)` makes it from what the agent was granted, for the
+agent's whole chain. The agent narrows it for each sub-agent, offline, and a
+sub-agent can do the same for its own.
+
+```rust,no_run
+use crag_principal::{Action, Pass, PassError};
+use std::time::{Duration, SystemTime};
+
+/// `pass` is what the server sent, read from its JSON.
+fn for_the_reviewer(pass: &Pass) -> Result<Pass, PassError> {
+    let until = SystemTime::now() + Duration::from_secs(15 * 60);
+    pass.narrow("reviewer", &[Action::Append], until)
+}
+```
+
+The sub-agent sends its pass like any other proof. Its chain is the agent's with
+a `sub_agent` link after it, and one more for each time the pass was narrowed.
+A pass is for the grant's one core, ends with the grant at the latest, and
+allows what every block of it allows.
+
+A pass is a [Biscuit](https://www.biscuitsec.org) next to the chain it was made
+for. Any Biscuit library can narrow one. This is what the server's block says,
+and a sub-agent's:
+
+```text
+organisation("acme"); core("acme/notes"); right("read"); right("append");
+chain(hex:1653ffb27e12f1f5ea9639bbe76e4658245fbbcec2582ce8cf3f2dbc35a07913);
+expires(2027-01-15T09:00:00Z);
+check if time($time), $time <= 2027-01-15T09:00:00Z;
+
+expires(2027-01-15T08:15:00Z);
+check if time($time), $time <= 2027-01-15T08:15:00Z;
+check if operation("append");
+```
+
+`chain` is `PrincipalChain::digest`. A sub-agent's name is the `context` of its
+block, and a block without one is refused. So is one that ends the pass earlier
+and does not say so with `expires`, because a grant would outlive it. The server
+tells the checks the `time`, the `operation` and the `resource`, which is the
+core.
+
+## The rules
+
+What someone may do is decided in [Cedar](https://www.cedarpolicy.com). The
+actions are `read`, `append`, `admin`, `check` and `export`. These are the
+rules every core starts with, in `src/server/policy/default.cedar`:
+
+| Who | In a team's core | In a personal core |
+| --- | --- | --- |
+| Someone an issuer vouches for | read, check, export, append | the same |
+| An enrolled device with the role `reader`, or one these rules do not know | read, check, export | read, check, export, append |
+| An enrolled device with the role `admin` | everything | everything |
+| A sub-agent of that device | read, check, export, append | the same |
+| A chain that nobody vouches for | nothing | read, check, export, append |
+
+An organisation adds its own with `Policies::from_cedar`. A `permit` allows
+more, and a `forbid` takes away, whatever else allows it.
+
+```cedar
+// Jobs append from the main branch of one repository.
+@id("jobs-append-from-main")
+forbid (principal, action == Crag::Action::"append", resource)
+when { principal has vouched.ci_job }
+unless {
+  principal in Crag::Repository::"octo-org/app" &&
+  principal.vouched.ci_job.hasTag("ref") &&
+  principal.vouched.ci_job.getTag("ref") == "refs/heads/main"
+};
+
+@id("alice-is-admin")
+permit (principal in Crag::Human::"alice@acme.example",
+        action == Crag::Action::"admin", resource);
+
+// Agents without anyone to vouch for them may append to one core.
+@id("scratch-is-open")
+permit (principal, action == Crag::Action::"append",
+        resource == Crag::Core::"acme/scratch");
+```
+
+- `principal in Crag::Repository::"octo-org/app"` is true when any vouched link
+  has that kind and name. So a rule about a sub-agent holds for those it starts.
+  A name that is only claimed never counts.
+- `principal.vouched` and `principal.claimed` have the links by kind, each with
+  its `subject`, `issuer` and `method`, and its attributes as tags.
+- Names are the issuers'. Where two trusted issuers could use the same one for
+  different things, compare `issuer` as well.
+- `context.now` is the time. The schema is `src/server/policy/crag.cedarschema`.
+
+Each policy needs an `@id`. `from_cedar` refuses one without, one that does not
+fit the schema and one that could never apply, which is what a misspelt name
+looks like. A `Decision` and a `Grant` name the policies that decided, for the
+audit log. A policy that fails while it runs refuses the request.
+
 ## Wiring it in
 
-**crag serve.** Make one `Verifier` when the server starts, with the server's
-own URL as the audience. Use `Https::public_only()` where customers write the
-settings, as on crag.sh, and `Https::any_address()` where the operator does.
-Check settings with `Organisation::from_toml` when they are saved.
+**crag serve.** Every client comes in through one endpoint, a token exchange
+(RFC 8693). It sends a `TokenRequest` as a form or as JSON:
+
+```rust,no_run
+use crag_principal::{Action, Proof, TokenRequest};
+
+fn ask(token_of_this_job: String) -> TokenRequest {
+    let proof = Proof::Token(token_of_this_job);
+    TokenRequest::new("acme/notes", &[Action::Check], &proof, None)
+}
+```
+
+| `subject_token_type`, `actor_token_type` | The token |
+| --- | --- |
+| `urn:ietf:params:oauth:token-type:jwt`, `...:id_token` | an OpenID Connect token or a JWT-SVID |
+| `https://crag.sh/token-type/aws-login` | `AwsLogin` as JSON |
+| `https://crag.sh/token-type/certificate-login` | `CertificateLogin` as JSON |
+| `https://crag.sh/token-type/device-login` | `DeviceLogin` as JSON |
+| `https://crag.sh/token-type/pass` | `Pass` as JSON |
+
+`audience` is the core and `scope` the actions. The subject is whom it is done
+for. With an actor, who does it, the chain is the subject's links and then the
+actor's. `grant_type` is the RFC's, and its other parameters are ignored.
+
+The server looks up the core and what its owner set, and calls `exchange`:
+
+```rust,no_run
+use crag_principal::server::{Error, Grant, Target, Verifier};
+use crag_principal::TokenRequest;
+use std::time::SystemTime;
+
+/// The status, and the `error` and `error_description` of RFC 8693, section
+/// 2.2.2. It can block for a minute: call it inside `spawn_blocking`.
+fn token(
+    verifier: &Verifier,
+    target: &Target,
+    request: &TokenRequest,
+) -> Result<Grant, (u16, &'static str, String)> {
+    let granted = verifier.exchange(target, request, SystemTime::now());
+    granted.map_err(|error| match error {
+        // The reason names addresses or quotes the rules: log it, do not send it.
+        Error::Keys(_) | Error::Aws(_) | Error::Store(_) | Error::Busy | Error::Crypto(_) => {
+            (503, "temporarily_unavailable", "try again later".into())
+        }
+        Error::Policy(_) => (500, "server_error", "the core's rules cannot be used".into()),
+        Error::Core => (400, "invalid_target", error.to_string()),
+        _ => (400, "invalid_request", error.to_string()),
+    })
+}
+```
+
+A `Target` holds the `Core`, its owner's `Organisation` and `Policies`, the
+`DeviceStore`, one `crag_aws::Http` for the server, and the public half of the
+key that signs passes. Give passes a key of their own that signs nothing else,
+the same in every copy of the server. Read the `Organisation` and the `Policies`
+once when they are saved, to refuse bad ones, and keep them in memory.
+
+What comes back is a description. The server signs it with its grant key, or
+keeps it as a session:
+
+| `Grant` | |
+| --- | --- |
+| `organisation`, `core`, `rights` | all that was asked for. If the rules refuse any of it, the answer is an error. |
+| `expires_at` | no later than any proof it was given for, and at most 15 minutes from now when a CI job is in the chain. The token in GitHub's documentation lasts five, so a job that works for longer asks again with a new one. |
+| `chain` | sign its `digest()`, or `to_claims()` when the grant is a JWT |
+| `policies` | for the audit log |
+
+An endpoint that makes passes takes a grant and the chain the agent says it
+has, and returns `grant.pass(&key, chain)?` as JSON. The chain can only add
+self-asserted links to the grant's.
+
+**The parts of it.** Make one `Verifier` when the server starts, with the
+server's own URL as the audience. Use `Https::public_only()` where customers
+write the settings, as on crag.sh, and `Https::any_address()` where the operator
+does. Check settings with `Organisation::from_toml` when they are saved.
 
 ```rust,no_run
 use crag_principal::server::{Error, Organisation, Verified, Verifier};
@@ -245,13 +415,15 @@ fn status(error: Error) -> (u16, String) {
 }
 ```
 
-The other proofs fit the same shape. Everyone may ask for a challenge, so limit
-the rate of that and of the logins: each `verify_aws` with a well-formed proof
-is one request to AWS.
+That is one kind of proof without the rules. The others fit the same shape.
+Everyone may ask for a challenge and send a request, so limit the rate of both,
+and the size of a request to 128 KiB. Each well-formed AWS login is one request
+to AWS.
 
 | The client sends | The server calls |
 | --- | --- |
 | nothing | `verifier.challenge(now)` and returns the text |
+| `TokenRequest` | `verifier.exchange(&target, &request, now)`, which checks any of the proofs below, or a pass, and then asks the rules |
 | a token | `verifier.verify(&organisation, token, now)` |
 | `AwsLogin` | `verifier.verify_aws(&organisation, &login, &crag_aws::Http::new(), now)`, with one `Http` for the server. It waits for AWS up to 30 seconds. |
 | `CertificateLogin` | `verifier.verify_certificate(&organisation, &login, now)` |
@@ -263,9 +435,9 @@ is. A caller that lost the answer asks for a new token or challenge. Where
 several copies of the server run, a login has to reach the copy that gave its
 challenge.
 
-Give the caller a short session for `verified.chain`, until
-`verified.expires_at` at most. If the session is a JWT, its claims are
-`chain.to_claims()` and the server's own `iss`, `aud` and `exp`.
+A caller without `exchange` gives a short session for `verified.chain`, until
+`verified.expires_at` at most, and has to ask the rules itself with
+`policies.evaluate(&chain, action, &core, now)`.
 
 **The store of devices.** Implement `DeviceStore` over the server's database.
 The grant and the device can be kept as JSON:
@@ -281,9 +453,16 @@ because of that. To list, approve and delete devices is the server's own
 business. A deleted device keeps its session until that ends, so end its
 sessions too.
 
-**Sync.** Anyone can write `"issuer"` into a chain. Take an entry only when
-`entry_chain.extends(&session_chain)`: it begins with exactly the links the
-server verified, and all it adds is self-asserted.
+**Sync.** Anyone can write `"issuer"` into a chain. Take an entry only when the
+grant has the right `append`, is for this core, and
+`entry_chain.extends(&grant.chain)`: the entry's chain begins with exactly the
+granted links, and all it adds is self-asserted. Where the rules speak of
+`claimed` links, ask them again with the entry's chain.
+
+A member who has only a bearer token, as crag serve gives out today, has a chain
+nobody vouches for. The first rules let it do nothing in a team's core. Until
+members sign in with a proof, either do not ask the rules about them, or add a
+`permit`.
 
 **The record.** A chain is the same for a whole session. Store its JSON once
 under `chain.digest()` and put those 32 bytes in each entry's signed header. A
@@ -291,9 +470,10 @@ reader hashes the chain it is given and compares.
 
 What a reader may believe: the entry's signature proves which key wrote the
 chain. That an issuer vouched for a link is the word of the server that took
-the entry. A party that wants to check for itself needs the token or the login,
-so a server with that duty keeps them in an audit store under their
-`evidence_digest`. They name people and projects. With AWS even that is not
+the entry. A sub-agent's name is the word of the agent that started it; the
+server vouches that this agent held a pass for the links before. A party that
+wants to check for itself needs the token or the login, so a server with that
+duty keeps them in an audit store under their `evidence_digest`. They name people and projects. With AWS even that is not
 enough: only AWS can check such a signature, and for 15 minutes. After that the
 record is the server's word and, in the account's CloudTrail, AWS's.
 
@@ -325,6 +505,17 @@ What it protects against:
 - **A stolen list of join tokens.** The server has their hashes only.
 - **A device that enrolls someone else's key, or gives itself a role.** It signs
   with the key, and the role comes from the join token.
+- **A sub-agent that takes more than it was given.** Each block of a pass is
+  signed with a key that the holder before threw away. A block can add checks
+  and cannot take any out, and the server listens to its own block alone about
+  who, where and what. A pass for another core, chain or server is refused.
+- **A sub-agent that leaves out who started it, or hides behind one of its
+  own.** Its chain has every agent before it, and the rules see them all. RFC
+  8693 calls earlier actors informational; here a rule about one counts.
+- **A name that nobody vouches for.** The rules keep claimed links apart from
+  vouched ones.
+- **A rule that does not do what it seems to.** See the rules above.
+- **A grant that outlives its proof.** It ends with the first of them.
 - **A server used against others.** Made-up tokens and certificates cause at
   most one fetch per issuer in 30 seconds, and none for an issuer that is not
   trusted.
@@ -337,6 +528,13 @@ What it does not:
 
 - A token that can be used again (Kubernetes, Google Cloud, SPIFFE) works for
   whoever holds it until it expires.
+- A pass, narrowed or not, works for whoever holds it, as often as they like,
+  until it ends. An agent that hands on its own pass hands on its own name.
+- Nothing calls a pass or a grant back. A device that was deleted, an issuer no
+  longer trusted: what was given out works until it ends, for an hour at most
+  unless the settings allow tokens a longer life. A pass is asked about again at
+  each exchange, so a new rule counts from the next one.
+- An agent that starts another may give it any name.
 - Whoever can read the file of a `FileKey` is the device, until it is deleted at
   the server.
 - Whoever has a join token first uses it. Send it like a password, let it expire
@@ -369,30 +567,46 @@ already has serde_json, `crag-crypto` and ureq.
 | Device: its own key, enrolling and signing in | 21 KB |
 | Device: signing in with a SPIFFE certificate, when it is called | 14 KB |
 | Device: signing in with an AWS role (`aws`), with finding the credentials | 153 KB |
-| Server: everything | 0.7 MB more |
+| Device: asking for a grant (`TokenRequest`) | 6 KB |
+| Device: reading, sending and narrowing a pass | 33 KB. With biscuit-auth it would be 0.9 MB, which is why the crate writes a block itself. |
+| Server: checking tokens, logins and certificates | 0.7 MB more |
+| Server: the rules | 6.8 MB more, all of it Cedar |
+| Server: passes and the exchange | 1.1 MB more |
+
+A program that reads chains both from text and from a `serde_json::Value` pays
+45 KB for the second way. Pick one.
 
 | Device | |
 | --- | --- |
 | Memory: a chain | 1.2 KB for a laptop's of 5 links, 2.9 KB for a GitHub job's of 6. No threads, no caches. |
 | Memory: its key | 144 bytes |
+| Memory: a pass | 2 KB |
 | Disk: its key | 51 bytes |
 | Wire: enrolling, once | 248 bytes |
-| Wire: each session | 252 bytes for the login of a device, about 1 KB with one SPIFFE certificate, 2 KB with an AWS role. Before it, a challenge of 75 bytes. |
-| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 470 bytes for the two links of an enrolled device |
+| Wire: each session | 252 bytes for the login of a device, about 1 KB with one SPIFFE certificate, 2 KB with an AWS role, and 0.2 KB for the request around it. Before it, a challenge of 75 bytes. |
+| Wire: a pass | 355 bytes and about 190 for each sub-agent, in base64, with the chain it was made for. For a laptop's agent and its sub-agent that is 1.5 KB. |
+| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 470 bytes for the two links of an enrolled device, 180 for each sub-agent |
 | Wire and disk: each note | 32 bytes, the digest |
 
 | Server | |
 | --- | --- |
 | Memory for each issuer | its keys, a few KB, and the used tokens that have not expired, at most 6 MB |
 | Memory for logins | the challenges used in the last five minutes, at most 6 MB. One that nobody answers takes none. |
+| Memory for the rules | 100 KB for the schema and the first rules, and 27 KB for each organisation's `Policies` that is kept |
 | Disk for each device | 164 bytes of JSON. A join token's grant is as long. |
+| Time | 0.5 ms for the exchange of a device's login, 0.8 ms for that of a pass, 0.15 ms to ask the rules once, 1 ms to read them |
 
 ## FIPS
 
 `--features fips` sends all hashing, signing and signature checks to the AWS-LC
-module, those of certificates and AWS requests too; see `crag-crypto`'s README.
-webpki finds the path to an authority and is built without cryptography of its
-own. TLS is not covered: `Https` and `crag_aws::Http` use rustls over ring. A
+module, those of certificates, AWS requests and passes too; see `crag-crypto`'s
+README. webpki finds the path to an authority and is built without cryptography
+of its own. biscuit-auth has its own, ed25519-dalek with p256 and p384, and
+cannot be built without. None of it runs: `crag-crypto` signs each block and
+checks each signature, and the library only reads what is in them. An auditor
+will find those crates in the server's program. They are not in a device's.
+
+TLS is not covered: `Https` and `crag_aws::Http` use rustls over ring. A
 deployment that needs FIPS TLS brings its own `Fetch` and `Transport`. With the
 feature every test here passes on Linux x86-64 (Debian 12). It was not tried
 elsewhere, and CI does not build it.
@@ -400,17 +614,19 @@ elsewhere, and CI does not build it.
 ## Tests
 
 Tokens, certificates and AWS requests are signed in the tests, with keys made
-there. The RSA key is the one printed in RFC 7515. The STS in `tests/aws.rs`
-signs each request again and compares, as the real one does. No test leaves the
-machine. In `tests/vectors`:
+there. The RSA key is the one printed in RFC 7515. The STS in
+`tests/common/sts.rs` signs each request again and compares, as the real one
+does. The blocks this crate writes are compared, byte for byte, with those
+`biscuit-auth` writes. No test leaves the machine. In `tests/vectors`:
 
 | File | From |
 | --- | --- |
 | `rfc.json` | RFC 7515, appendices A.2, A.3 and A.5, and RFC 8037, appendices A.2 and A.4, taken from the RFC texts by a script |
 | `wycheproof_*.json` | [C2SP/wycheproof](https://github.com/C2SP/wycheproof) at `cb2308fa`, unchanged |
+| `biscuit/*` | the tokens of the [Biscuit specification](https://github.com/eclipse-biscuit/biscuit/tree/main/samples) whose signatures or keys differ, as `biscuit-auth` 7.0.0 has them. Those about Datalog alone are the library's to test. |
 | `go-spiffe/*` | the test certificates and bundles of [spiffe/go-spiffe](https://github.com/spiffe/go-spiffe) at `ebb649b4`, unchanged, without their keys |
 
-The Wycheproof and go-spiffe files are under the Apache License 2.0, in
+The Wycheproof, Biscuit and go-spiffe files are under the Apache License 2.0, in
 `LICENSE-APACHE-2.0`.
 
 The platforms' tokens in `tests/platforms.rs` have the claims that each

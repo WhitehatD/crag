@@ -42,7 +42,9 @@ pub enum Method {
     X509Svid,
     /// A key an administrator enrolled.
     EnrolledKey,
-    /// A Biscuit narrowed for a sub-agent.
+    /// A [`Pass`](crate::Pass) narrowed for a sub-agent. The issuer is the
+    /// server that made it for the links before; the name is the word of the
+    /// agent before.
     Biscuit,
 }
 
@@ -53,8 +55,8 @@ pub enum Vouch {
     /// Someone else does, and a server checked the evidence.
     Issuer {
         /// The issuer: an OIDC issuer's URL, `spiffe://` and a trust domain,
-        /// `https://sts.amazonaws.com`, or for an enrolled key the URL of the
-        /// server it is enrolled at.
+        /// `https://sts.amazonaws.com`, or for an enrolled key and a pass the
+        /// URL of the server.
         iss: String,
         method: Method,
         /// The [`evidence_digest`] of what was checked. It finds the token or
@@ -155,7 +157,8 @@ impl PrincipalChain {
     /// exactly the links of `vouched`, and all after them are self-asserted.
     ///
     /// Anyone can write [`Vouch::Issuer`] into a chain. A server asks this of
-    /// every chain it is sent, with what it verified for the sender.
+    /// every chain it is sent, with the chain it granted the sender. A
+    /// sub-agent's has self-asserted links in it, of the agent before.
     pub fn extends(&self, vouched: &PrincipalChain) -> bool {
         let rest = self.0.strip_prefix(vouched.links());
         rest.is_some_and(|rest| rest.iter().all(|link| link.vouch == Vouch::SelfAsserted))
@@ -189,7 +192,8 @@ fn rewrites_a_line(c: char) -> bool {
 /// for a certificate or an enrolled key the message its login signs. The
 /// signature is left out because anyone can turn an ES256 one into a second
 /// that is also valid. For AWS it is the presigned URL as it is, whose
-/// signature has one form.
+/// signature has one form. For a pass it is the Biscuit up to the sub-agent's
+/// block, without the secret at its end.
 pub fn evidence_digest(evidence: &[u8]) -> [u8; 32] {
     sha256(EVIDENCE.over(&[evidence]))
 }
