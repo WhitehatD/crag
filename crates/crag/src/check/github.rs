@@ -1,5 +1,5 @@
 //! `crag check --github`: gives the pull requests an event is about their answer,
-//! as one comment and one status.
+//! as one comment and one status, and asks whoever decided for a review.
 //!
 //! It runs in a workflow of the default branch, and nothing of a pull request is
 //! checked out or run there. Git fetches the commits into an empty repository, for
@@ -11,20 +11,24 @@
 //! An event only says that somebody has to look. What is true is asked of GitHub
 //! right before it is answered, so that the answer of a slow run is never older than
 //! that of the next one.
+//!
+//! A status belongs to a commit and stays until another one is written. An approval
+//! can be taken back and a pull request can be made to go elsewhere, and GitHub may
+//! tell nobody here. So a scheduled look goes to those that passed as well.
 
 use super::api::{GitHub, Pull, Review};
 use super::print::{self, sentence};
-use super::{unreadable, Asked, Asks, Failed, Merged, Record, Repo, Reviewed};
-use super::{INCOMPLETE, UNSEEN};
+use super::{unreadable, Asked, Asks, Failed, Merged, Record, Repo, Reviewed, UNSEEN};
 use crate::sync::{ReadKey, ASK_AGAIN};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use crag_core::check::Said;
+use crag_core::check::{is_github_name, Said, Settings, Void};
 use crag_core::cores::{Named, CORE_FILE};
 use crag_core::store::{stamp, Store};
 use crag_core::words::{many, one_line};
 use crag_crypto::encoding::base64;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +43,18 @@ const KEY: &str = "CRAG_CHECK_KEY";
 /// saved, so somebody does.
 const BOX: &str = "- [ ] Look again now";
 const TICKED: &str = "- [x] Look again now";
+const REPLACE: &str = "To replace a decision, tell your agent what holds now. Then tick this, and \
+                       crag looks again.";
+
+/// The second line of the comment, which nobody sees: who was asked already.
+const ASKED: &str = "<!-- crag asked ";
+
+/// What stands over a comment that could not be made again.
+const OLD: &str = "crag could not look just now, so what is below may be old.";
+
+/// What the status says while no note is about a file of the repository. That is so in
+/// a new team, and also where the repository is called otherwise than in its notes.
+const NONE_HERE: &str = "crag found no decisions for this repository";
 
 /// Where the default branch is in the repository the commits are fetched into.
 const FROM: &str = "refs/remotes/origin";
@@ -84,6 +100,9 @@ fn println(log: &mut dyn Write, line: &str) {
 /// Which pull requests have to be looked at.
 #[derive(Debug, PartialEq, Eq)]
 enum About {
+    /// One that was opened, changed or closed, and every other one that has one of
+    /// these commits: those share a status.
+    One { number: u64, shas: Vec<String> },
     /// Those that a run of the workflow that wakes this one was for. GitHub does not
     /// say which one that is when it comes from a fork, so they are found by the
     /// commit and by the branch.
@@ -97,8 +116,8 @@ enum About {
     Queued { number: u64, sha: String },
     /// One where somebody ticked the box.
     Ticked { number: u64, by: Value },
-    /// Every one that waits or has no answer.
-    Unanswered,
+    /// Every one. Those that passed are only looked at, unless somebody asked for this.
+    All { by_hand: bool },
     /// None, and why.
     Nothing(&'static str),
 }
@@ -107,6 +126,17 @@ impl About {
     fn read(name: &str, event: &Value) -> Result<About> {
         let text = |value: &Value| value.as_str().map(String::from);
         match name {
+            "pull_request_target" => {
+                let pull = &event["pull_request"];
+                let head = text(&pull["head"]["sha"]).context("the event names no commit")?;
+                let before = text(&event["before"]);
+                Ok(About::One {
+                    number: pull["number"]
+                        .as_u64()
+                        .context("the event names no pull request")?,
+                    shas: [head].into_iter().chain(before).collect(),
+                })
+            }
             "workflow_run" => {
                 let run = &event["workflow_run"];
                 let sha = text(&run["head_sha"]).context("the event names no commit")?;
@@ -141,7 +171,9 @@ impl About {
                     by: event["comment"]["user"].clone(),
                 })
             }
-            "schedule" | "workflow_dispatch" => Ok(About::Unanswered),
+            "schedule" | "workflow_dispatch" => Ok(About::All {
+                by_hand: name == "workflow_dispatch",
+            }),
             other => bail!(
                 "crag does not look at pull requests on the event {other:?}. It runs in a \
                  workflow of the default branch, which check/README.md in the repository of crag \
@@ -154,6 +186,7 @@ impl About {
 impl About {
     fn is_about(&self, pull: &Pull) -> bool {
         match self {
+            About::One { number, shas } => pull.number == *number || shas.contains(&pull.head.sha),
             About::Woken {
                 sha,
                 branch,
@@ -169,15 +202,16 @@ impl About {
                     || numbers.contains(&pull.number)
             }
             About::Queued { number, .. } | About::Ticked { number, .. } => pull.number == *number,
-            About::Unanswered => true,
+            About::All { .. } => true,
             About::Nothing(_) => false,
         }
     }
 
-    /// Whether it may be about a pull request, when it is about none for certain. A
-    /// run can name the commit that GitHub made to try a merge, and the repository
-    /// the pull request goes into. One look too many costs a few seconds, and one too
-    /// few leaves an approval without an answer.
+    /// Whether it may be about a pull request. A run can name the commit that GitHub
+    /// made to try a merge, and the repository the pull request goes into, and then
+    /// only the name of the branch is left, which others can have as well. One look
+    /// too many costs a few seconds, and one too few leaves an approval that was
+    /// taken back.
     fn can_be_about(&self, pull: &Pull) -> bool {
         match self {
             About::Woken {
@@ -203,13 +237,68 @@ struct Answer {
     state: State,
     says: String,
     /// The comment. `None` when it could not look.
-    comment: Option<String>,
+    comment: Option<print::Comment>,
     decisions: usize,
     waiting_for: Vec<String>,
+    /// Who is to be asked for a review.
+    asks: Vec<Ask>,
+    /// Whether everything it waits for was decided after the pull request had passed.
+    waits_for_new: bool,
     /// What else is worth knowing.
     more: Vec<String>,
     /// Why it could not look, as whatever failed says it.
     behind: Vec<String>,
+}
+
+/// Somebody to ask for a review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ask {
+    login: String,
+    /// The version they approved, when that does not count any more. Then they are
+    /// asked once again.
+    seen: Option<String>,
+    /// Whether GitHub did not take them, and the comment calls them instead.
+    is_called: bool,
+}
+
+impl Ask {
+    fn is_same(&self, other: &Ask) -> bool {
+        self.login.eq_ignore_ascii_case(&other.login) && self.seen == other.seen
+    }
+
+    /// Those a comment says were asked.
+    fn read(comment: &str) -> Vec<Ask> {
+        let line = comment.lines().nth(1).unwrap_or_default();
+        let all = line
+            .strip_prefix(ASKED)
+            .and_then(|all| all.strip_suffix(" -->"));
+        let ask = |word: &str| {
+            let (word, is_called) = match word.strip_suffix('!') {
+                Some(word) => (word, true),
+                None => (word, false),
+            };
+            let (login, seen) = match word.split_once('@') {
+                Some((login, seen)) => (login, Some(seen.into())),
+                None => (word, None),
+            };
+            is_github_name(login).then(|| Ask {
+                login: login.into(),
+                seen,
+                is_called,
+            })
+        };
+        all.unwrap_or_default().split(' ').filter_map(ask).collect()
+    }
+
+    fn write(all: &[Ask]) -> String {
+        let word = |ask: &Ask| {
+            let seen = ask.seen.as_ref().map(|seen| format!("@{seen}"));
+            let mark = if ask.is_called { "!" } else { "" };
+            format!("{}{}{mark}", ask.login, seen.unwrap_or_default())
+        };
+        let all: Vec<String> = all.iter().map(word).collect();
+        format!("{ASKED}{} -->", all.join(" "))
+    }
 }
 
 /// From the best to the worst: a commit in two pull requests has one status.
@@ -241,9 +330,17 @@ impl Drop for Folder {
 #[derive(Default)]
 struct Wanted {
     /// The pull requests to look at, those of one commit together.
-    groups: Vec<Vec<Pull>>,
+    groups: Vec<Group>,
     /// The one that waits in the merge queue, and the commit the queue made of it.
     queued: Option<(u64, String)>,
+}
+
+/// The pull requests of one commit.
+struct Group {
+    pulls: Vec<Pull>,
+    /// When the commit passed, in microseconds since the epoch, when nobody did
+    /// anything since that is known here.
+    passed: Option<u64>,
 }
 
 struct Run<'a> {
@@ -260,6 +357,10 @@ struct Run<'a> {
     done: Vec<(Pull, Answer)>,
     /// Whether everything could be read and written so far.
     is_whole: bool,
+    /// Whether anything was said.
+    has_said: bool,
+    /// Who works on the repository, as far as that was asked.
+    works_here: RefCell<HashMap<String, bool>>,
 }
 
 impl<'a> Run<'a> {
@@ -285,10 +386,13 @@ impl<'a> Run<'a> {
             me: None,
             done: Vec::new(),
             is_whole: true,
+            has_said: false,
+            works_here: RefCell::default(),
         })
     }
 
     fn say(&mut self, line: &str) {
+        self.has_said = true;
         println(self.log, line);
     }
 
@@ -300,12 +404,14 @@ impl<'a> Run<'a> {
         let event = serde_json::from_slice(&event).context("the event is not JSON")?;
         let about = About::read(&said(self.env, "GITHUB_EVENT_NAME")?, &event)?;
         let Wanted { groups, queued } = self.wanted(about)?;
-        if !groups.is_empty() {
-            let any = groups[0][0].clone();
+        if let Some(any) = groups.first().map(|group| group.pulls[0].clone()) {
             let source = self.source(&any);
             for group in groups {
                 self.answer_group(&group, &source, queued.as_ref())?;
             }
+        }
+        if !self.has_said {
+            self.say("No open pull request needs an answer.");
         }
         self.write_down()?;
         Ok(self.is_whole)
@@ -329,36 +435,29 @@ impl<'a> Run<'a> {
             let head = heads.entry(pull.head.sha.clone()).or_default();
             head.insert(pull.number, pull);
         }
-        let mut open = heads.values().flat_map(BTreeMap::values);
-        let is_known = open.any(|pull| about.is_about(pull));
-        let is_meant = |pull: &Pull| match is_known {
-            true => about.is_about(pull),
-            false => about.can_be_about(pull),
-        };
+        let is_meant = |pull: &Pull| about.is_about(pull) || about.can_be_about(pull);
         let mut groups = Vec::new();
         for (sha, pulls) in heads {
             if !pulls.values().any(is_meant) {
                 continue;
             }
-            // One that passed is not turned red by nobody having done anything.
-            if about == About::Unanswered {
+            let mut passed = None;
+            if about == (About::All { by_hand: false }) {
                 let status = self.github.status(&sha, NAME)?;
-                if status.is_some_and(|status| status.state == "success") {
-                    continue;
-                }
+                let status = status.filter(|status| status.state == "success");
+                let at = status.and_then(|status| status.created_at);
+                passed = at.and_then(|at| stamp::parse_iso_micros(&at));
             }
-            groups.push(pulls.into_values().collect());
+            let pulls = pulls.into_values().collect();
+            groups.push(Group { pulls, passed });
         }
-        groups.sort_by_key(|pulls: &Vec<Pull>| pulls[0].number);
+        groups.sort_by_key(|group| group.pulls[0].number);
         let queued = match about {
             About::Queued { number, sha } => Some((number, sha)),
             _ => None,
         };
-        if groups.is_empty() {
-            match &queued {
-                Some((number, _)) => bail!("pull request #{number} of the queue is not open"),
-                None => self.say("No open pull request needs an answer."),
-            }
+        if let (true, Some((number, _))) = (groups.is_empty(), &queued) {
+            bail!("pull request #{number} of the queue is not open");
         }
         Ok(Wanted { groups, queued })
     }
@@ -382,7 +481,10 @@ impl<'a> Run<'a> {
         let merged = Merged::read(|path| repo.text(&trusted, path))?;
         let record = self.record(&repo, &trusted, &default, merged.named.as_ref());
         let record = record.map_err(unreadable)?;
-        let own_name = || self.name.split('/').next_back().unwrap_or_default().into();
+        record.must_be_whole().map_err(unreadable)?;
+        // Notes are saved under the name a folder of this name gets.
+        let own_name = self.name.split('/').next_back().unwrap_or_default();
+        let own_name = || crate::hook::slug(own_name).unwrap_or_else(|| own_name.into());
         let project = merged.project().unwrap_or_else(own_name);
         Ok(Source {
             repo,
@@ -472,16 +574,13 @@ impl<'a> Run<'a> {
         for line in crate::core_cmd::trouble(&read.synced).lines() {
             self.say(line);
         }
-        let mut remarks = Vec::new();
-        if read.synced.waiting > 0 {
-            remarks.push(INCOMPLETE.into());
-        }
         Ok(Record {
             store: Store::over(read.conn),
             core: read.core,
             is_ledger: false,
             file: None,
-            remarks,
+            waiting: read.synced.waiting,
+            remarks: Vec::new(),
         })
     }
 
@@ -489,41 +588,62 @@ impl<'a> Run<'a> {
 
     fn answer_group(
         &mut self,
-        group: &[Pull],
+        group: &Group,
         source: &std::result::Result<Source, Failed>,
         queued: Option<&(u64, String)>,
     ) -> Result<()> {
-        let sha = &group[0].head.sha;
-        let mut worst: Option<(State, String, Option<String>)> = None;
-        for listed in group {
-            let looked = match source {
-                Ok(source) => self.look(listed, source),
+        let sha = &group.pulls[0].head.sha;
+        let mut looked = Vec::new();
+        for listed in &group.pulls {
+            let one = match source {
+                Ok(source) => self.look(listed, source, group.passed),
                 Err(Failed { says, why }) => Ok(self.still_open(listed)?.map(|pull| {
                     let answer = Answer::unseen(says, why);
                     (pull, answer)
                 })),
             };
-            let looked = looked.unwrap_or_else(|Failed { says, why }| {
+            let one = one.unwrap_or_else(|Failed { says, why }| {
                 let answer = Answer::unseen(says, &why);
                 Some((listed.clone(), answer))
             });
-            let Some((pull, answer)) = looked else {
-                let number = listed.number;
-                self.say(&format!(
-                    "Pull request #{number} was changed or closed just now. The run for that looks \
-                     at it."
-                ));
+            match one {
+                Some(one) => looked.push(one),
+                None => self.say(&format!(
+                    "Pull request #{} was changed or closed just now. The run for that looks at \
+                     it.",
+                    listed.number
+                )),
+            }
+        }
+        // One that passed is not turned red by nobody having done anything: not by a
+        // decision that was made since, and not by a server that is away.
+        let stays = |(_, answer): &(Pull, Answer)| match answer.state {
+            State::Passed | State::Unreadable => true,
+            State::Waiting => answer.waits_for_new,
+        };
+        let is_left = group.passed.is_some() && looked.iter().all(stays);
+        let mut worst: Option<Written> = None;
+        for (pull, answer) in looked {
+            self.is_whole &= answer.comment.is_some();
+            if is_left && answer.comment.is_some() {
                 continue;
-            };
-            let more: String = answer.more.iter().map(|more| format!(" {more}")).collect();
-            self.say(&format!(
-                "Pull request #{}. {}.{more}",
-                pull.number, answer.says
-            ));
+            }
+            let mut says = format!("{}.", answer.says);
+            let more = answer.more.join(" ");
+            // What more there is to say can begin with the same words.
+            if more.starts_with(&says) {
+                says = more;
+            } else if !more.is_empty() {
+                says = format!("{says} {more}");
+            }
+            self.say(&format!("Pull request #{}. {says}", pull.number));
             for behind in &answer.behind {
                 self.say(behind);
             }
-            self.is_whole &= answer.comment.is_some();
+            if is_left {
+                self.done.push((pull, answer));
+                continue;
+            }
             let comment = match self.write_comment(&pull, &answer) {
                 Ok(comment) => comment,
                 Err(why) => {
@@ -535,6 +655,9 @@ impl<'a> Run<'a> {
                     None
                 }
             };
+            // What a comment says that could not be made again may be old, so the red
+            // line does not lead there.
+            let comment = comment.filter(|_| answer.comment.is_some());
             let status = (answer.state, answer.says.clone(), comment);
             if let Some((_, sha)) = queued.filter(|(number, _)| *number == pull.number) {
                 self.write_status(sha, &status);
@@ -556,10 +679,13 @@ impl<'a> Run<'a> {
         Ok((now.is_open() && now.head.sha == listed.head.sha).then_some(now))
     }
 
+    /// Looks at a pull request. `passed` is when its commit did, when nothing else is
+    /// known to have happened.
     fn look(
         &self,
         listed: &Pull,
         source: &Source,
+        passed: Option<u64>,
     ) -> std::result::Result<Option<(Pull, Answer)>, Failed> {
         let repo = &source.repo;
         let (number, head) = (listed.number, &listed.head.sha);
@@ -582,47 +708,94 @@ impl<'a> Run<'a> {
         if pull.base.branch != listed.base.branch {
             base = take(&pull)?;
         }
-        let reviews = latest(self.github.reviews(number)?);
+        let is_private = pull.base.repo.as_ref().is_some_and(|repo| repo.private);
+        let past = self.github.past(number)?;
+        let mut reviews = latest(self.github.reviews(number)?);
+        self.weigh(
+            &mut reviews,
+            &source.merged.settings,
+            past.retargeted,
+            is_private,
+        )?;
         for review in &reviews {
             let commit = review.commit.as_deref().unwrap_or(NO_COMMIT);
-            if review.said == Said::Approved && commit != NO_COMMIT && repo.find(commit).is_none() {
+            let counts = review.said == Said::Approved && review.void.is_none();
+            if counts && commit != NO_COMMIT && repo.find(commit).is_none() {
                 // One that is gone for good is said to be gone.
                 let _ = repo.fetch(&[commit.into()]);
             }
         }
+        let author = pull.user.as_ref().map(|user| user.login.clone());
         let asks = Asks {
             base,
             head: Some(repo.commit(head)?),
-            author: pull.user.as_ref().map(|user| user.login.clone()),
+            author: author.clone(),
+            helped: past.by,
             opened: stamp::parse_iso_micros(&pull.created_at),
             reviews,
             warn: self.asked.warn,
         };
         let project = Some(source.project.as_str());
         let shown = asks.answer(repo, &source.merged, &source.record, project)?;
-        let is_private = pull.base.repo.as_ref().is_some_and(|repo| repo.private);
         let with_words = is_private || self.asked.show_words;
         let report = &shown.report;
         let is_waiting = report.is_waiting();
-        let mut comment = print::markdown(&shown, with_words);
-        if is_waiting {
-            comment.push_str(&format!("\n{BOX}\n"));
-        }
         let waiting_for = report.waiting_for();
         let waiting_for = waiting_for.iter().filter_map(|who| who.github.clone());
+        let is_old = |at: Option<u64>| at.zip(passed).is_none_or(|(at, passed)| at <= passed);
+        let is_unnamed = shown.is_unnamed && report.decisions.is_empty();
         let answer = Answer {
             state: match is_waiting {
                 true => State::Waiting,
                 false => State::Passed,
             },
-            says: report.says(),
+            says: match is_unnamed {
+                true => NONE_HERE.into(),
+                false => report.says_on_github(),
+            },
             decisions: report.decisions.len(),
             waiting_for: waiting_for.collect(),
-            more: report.remarks.clone(),
+            asks: match pull.draft {
+                true => Vec::new(),
+                false => to_ask(report, &asks.reviews, author.as_deref()),
+            },
+            waits_for_new: !report.waiting().any(|judged| is_old(judged.decision.at)),
+            more: print::remarks_of(&shown).into_iter().cloned().collect(),
             behind: Vec::new(),
-            comment: Some(comment),
+            comment: Some(print::markdown(&shown, with_words)),
         };
         Ok(Some((pull, answer)))
+    }
+
+    /// Says of each review that could count why it does not, as far as GitHub knows.
+    fn weigh(
+        &self,
+        reviews: &mut [Reviewed],
+        settings: &Settings,
+        retargeted: Option<u64>,
+        is_private: bool,
+    ) -> Result<()> {
+        for review in reviews {
+            if review.said == Said::Dismissed || !settings.can_answer(&review.by) {
+                continue;
+            }
+            let login = review.by.to_ascii_lowercase();
+            let known = self.works_here.borrow().get(&login).copied();
+            let works_here = match known {
+                Some(works_here) => works_here,
+                None => self.github.works_here(&review.by, is_private)?,
+            };
+            self.works_here.borrow_mut().insert(login, works_here);
+            let is_before = review
+                .at
+                .zip(retargeted)
+                .is_some_and(|(at, then)| at < then);
+            review.void = match works_here {
+                false => Some(Void::NoAccess),
+                true => is_before.then_some(Void::OtherBranch),
+            };
+        }
+        Ok(())
     }
 
     // --- What is written
@@ -633,9 +806,16 @@ impl<'a> Run<'a> {
         let me = self.me()?;
         let own = |github: &GitHub| github.own_comments(pull.number, &me, print::MARK);
         let mut found = own(&self.github)?;
-        if let (true, Some(body), true) = (found.is_empty(), &answer.comment, answer.decisions > 0)
-        {
-            let new = self.github.comment(pull.number, body)?;
+        let before = found.first().map(|first| first.text()).unwrap_or_default();
+        let asked = self.ask(pull, &answer.asks, &Ask::read(&before));
+        let body = match &answer.comment {
+            Some(comment) => whole(comment, answer, &asked),
+            // It has nothing new to say, and takes the tick away so that the box can be
+            // used again.
+            None => as_old(&before),
+        };
+        if found.is_empty() && answer.comment.is_some() && answer.decisions > 0 {
+            let new = self.github.comment(pull.number, &body)?;
             // Another run can have done the same at the same time.
             found = own(&self.github)?;
             if found.is_empty() {
@@ -649,20 +829,44 @@ impl<'a> Run<'a> {
         for more in found {
             self.github.delete_comment(more.id)?;
         }
-        // One that could not look has nothing new to say, and takes the tick away so
-        // that the box can be used again.
-        let text = first.text();
-        let body = match &answer.comment {
-            Some(body) => body.clone(),
-            None => text.replace(TICKED, BOX),
-        };
-        if text != body.trim_end() {
+        if first.text() != body.trim_end() {
             self.github.change_comment(first.id, &body)?;
         }
         Ok(Some(first.html_url))
     }
 
-    fn write_status(&mut self, sha: &str, status: &(State, String, Option<String>)) {
+    /// Asks each of these for a review once, and says who was asked by now. Without
+    /// that nobody hears that they are waited for.
+    fn ask(&mut self, pull: &Pull, asks: &[Ask], before: &[Ask]) -> Vec<Ask> {
+        let mut asked = Vec::new();
+        for ask in asks {
+            if let Some(known) = before.iter().find(|known| known.is_same(ask)) {
+                asked.push(known.clone());
+                continue;
+            }
+            let is_them = |user: &super::api::User| user.login.eq_ignore_ascii_case(&ask.login);
+            if pull.requested_reviewers.iter().any(is_them) {
+                asked.push(ask.clone());
+                continue;
+            }
+            match self.github.ask_for_review(pull.number, &ask.login) {
+                Ok(is_asked) => {
+                    if is_asked {
+                        self.say(&format!("{} was asked for a review.", ask.login));
+                    }
+                    asked.push(Ask {
+                        is_called: !is_asked,
+                        ..ask.clone()
+                    });
+                }
+                // The next look tries again.
+                Err(why) => self.say(&print::failed_text("crag could not ask for a review", &why)),
+            }
+        }
+        asked
+    }
+
+    fn write_status(&mut self, sha: &str, status: &Written) {
         if let Err(why) = self.have_status(sha, status) {
             self.is_whole = false;
             self.say(&print::failed_text("crag could not write its status", &why));
@@ -671,11 +875,7 @@ impl<'a> Run<'a> {
 
     /// Has the status of a commit say this. One that says it already is left as it
     /// is.
-    fn have_status(
-        &self,
-        sha: &str,
-        (state, says, comment): &(State, String, Option<String>),
-    ) -> Result<()> {
+    fn have_status(&self, sha: &str, (state, says, comment): &Written) -> Result<()> {
         // A check that waits has to be red: GitHub shows one that is pending as if it
         // was still running.
         let state = match state {
@@ -744,12 +944,16 @@ impl<'a> Run<'a> {
             [(pull, answer)] => {
                 let says = print::plain(&answer.says);
                 let mut parts = vec![format!("### Pull request {}\n\n{says}.", link(pull))];
-                if let (Some(comment), true) = (&answer.comment, answer.decisions > 0) {
-                    let shown = comment.strip_prefix(print::MARK).unwrap_or(comment);
-                    parts.push(shown.trim_end().trim_end_matches(BOX).trim().into());
-                } else {
-                    parts.extend(answer.more.iter().map(|more| print::plain(more)));
+                let comment = answer.comment.as_ref().filter(|_| answer.decisions > 0);
+                if let Some(print::Comment { body, .. }) = comment {
+                    let shown = body.strip_prefix(print::MARK).unwrap_or(body);
+                    parts.push(shown.trim().into());
                 }
+                // Those of the pull request itself are in its comment.
+                let more = answer.more.iter().map(|more| print::plain(more));
+                let is_new = |more: &String| !parts.iter().any(|part| part.contains(more));
+                let more: Vec<String> = more.filter(is_new).collect();
+                parts.extend(more);
                 parts.join("\n\n") + "\n"
             }
             all => {
@@ -774,10 +978,89 @@ impl Answer {
             comment: None,
             decisions: 0,
             waiting_for: Vec::new(),
+            asks: Vec::new(),
+            waits_for_new: false,
             more: vec![sentence(why)],
             behind: why.chain().skip(1).map(|why| sentence(&why)).collect(),
         }
     }
+}
+
+/// A state, what it says and the comment it leads to.
+type Written = (State, String, Option<String>);
+
+/// Who is asked to review a pull request that `author` opened. GitHub lets nobody
+/// review their own.
+fn to_ask(
+    report: &crag_core::check::Report,
+    reviews: &[Reviewed],
+    author: Option<&str>,
+) -> Vec<Ask> {
+    let mut found: Vec<Ask> = Vec::new();
+    for (who, has_approved) in report.waiting().flat_map(|judged| judged.to_ask()) {
+        let Some(login) = who.github.clone() else {
+            continue;
+        };
+        let is_them = |name: &str| name.eq_ignore_ascii_case(&login);
+        let is_app = login.ends_with(']');
+        if is_app || author.is_some_and(is_them) || found.iter().any(|ask| is_them(&ask.login)) {
+            continue;
+        }
+        let review = reviews.iter().find(|review| is_them(&review.by));
+        let commit = review
+            .filter(|_| has_approved)
+            .and_then(|r| r.commit.as_ref());
+        found.push(Ask {
+            seen: commit.map(|commit| commit.chars().take(12).collect()),
+            login,
+            is_called: false,
+        });
+    }
+    found
+}
+
+/// The comment as it is written: with who was asked, whoever has to be called, and
+/// while it waits the box.
+fn whole(comment: &print::Comment, answer: &Answer, asked: &[Ask]) -> String {
+    let mut body = comment.body.clone();
+    if !asked.is_empty() {
+        let mark = format!("{}\n", print::MARK);
+        body = body.replacen(&mark, &format!("{mark}{}\n", Ask::write(asked)), 1);
+    }
+    let mut parts = Vec::new();
+    for ask in asked.iter().filter(|ask| ask.is_called) {
+        parts.push(format!(
+            "@{}, this pull request waits for you.\n",
+            ask.login
+        ));
+    }
+    if answer.state == State::Waiting {
+        parts.push(format!("{REPLACE}\n\n{BOX}\n"));
+    }
+    if !comment.fold.is_empty() {
+        parts.push(comment.fold.clone());
+    }
+    for part in parts {
+        body.push('\n');
+        body.push_str(&part);
+    }
+    body
+}
+
+/// A comment that was made before, with a line over it that says so.
+fn as_old(before: &str) -> String {
+    let text = before.replace(TICKED, BOX);
+    if text.lines().any(|line| line == OLD) {
+        return text;
+    }
+    let is_mark = |line: &&str| line.starts_with("<!-- ");
+    let marks = text.lines().take_while(is_mark).count();
+    let (marks, rest): (Vec<_>, Vec<_>) = text.lines().enumerate().partition(|(at, _)| *at < marks);
+    let join = |lines: Vec<(usize, &str)>| {
+        let lines: Vec<&str> = lines.into_iter().map(|(_, line)| line).collect();
+        lines.join("\n")
+    };
+    format!("{}\n{OLD}\n\n{}", join(marks), join(rest))
 }
 
 /// The last thing each person said in a review that is an answer. A remark is none,
@@ -797,6 +1080,11 @@ fn latest(all: Vec<Review>) -> Vec<Reviewed> {
             by: user.login,
             said,
             commit: Some(review.commit_id.unwrap_or_else(|| NO_COMMIT.into())),
+            at: review
+                .submitted_at
+                .as_deref()
+                .and_then(stamp::parse_iso_micros),
+            void: None,
         });
     }
     found
@@ -862,13 +1150,11 @@ mod tests {
         );
         assert!(WORKFLOW.contains(&format!("'{TICKED}'")));
         assert!(WORKFLOW.contains(&format!("secrets.{KEY} ")));
-        for trusted in [
-            "pull_request:",
-            "pull_request_target:",
-            "pull_request_review:",
-        ] {
-            assert!(!WORKFLOW.contains(trusted), "{trusted}");
+        // What a pull request can change wakes the other one, and does nothing else.
+        for own in ["pull_request:", "pull_request_review:", "merge_group:"] {
+            assert!(!WORKFLOW.contains(own), "{own}");
         }
+        assert!(WORKFLOW.contains("\n  pull_request_target:\n"));
         assert!(!ASKS.contains("secrets.") && ASKS.contains("permissions: {}"));
         assert!(ASKS.contains("name: crag asks\n"));
         assert!(WORKFLOW.contains("workflows: [crag asks]\n"));
@@ -916,11 +1202,18 @@ mod tests {
             about("workflow_run", run("push", "main")),
             About::Nothing(_)
         ));
-        for name in ["schedule", "workflow_dispatch"] {
-            assert_eq!(about(name, json!({})), About::Unanswered);
+        for (name, by_hand) in [("schedule", false), ("workflow_dispatch", true)] {
+            assert_eq!(about(name, json!({})), About::All { by_hand });
         }
+        let pull = json!({ "number": 7, "head": { "sha": "abc" } });
+        let pushed = json!({ "action": "synchronize", "before": "old", "pull_request": pull });
+        let one = About::One {
+            number: 7,
+            shas: vec!["abc".into(), "old".into()],
+        };
+        assert_eq!(about("pull_request_target", pushed), one);
         // The workflow of a pull request is one its author can change.
-        for name in ["pull_request", "pull_request_target", "push"] {
+        for name in ["pull_request", "push"] {
             let why = About::read(name, &json!({})).unwrap_err().to_string();
             assert!(why.contains("a workflow of the default branch"), "{why}");
         }
@@ -948,6 +1241,26 @@ mod tests {
         }
         // The same in an issue is about no pull request.
         assert!(!asks(&edited(&ticked, json!({ "number": 7 }))));
+    }
+
+    #[test]
+    fn who_was_asked_is_read_back_from_the_comment() {
+        let ask = |login: &str, seen: Option<&str>, is_called| Ask {
+            login: login.into(),
+            seen: seen.map(String::from),
+            is_called,
+        };
+        let all = [
+            ask("emilycarter", None, false),
+            ask("josh-m", Some("0a1b2c3d4e5f"), true),
+        ];
+        let line = Ask::write(&all);
+        assert_eq!(line, "<!-- crag asked emilycarter josh-m@0a1b2c3d4e5f! -->");
+        let comment = format!("{}\n{line}\nWords", print::MARK);
+        assert_eq!(Ask::read(&comment), all);
+        for odd in ["", "<!-- crag check -->", "a\n<!-- crag asked --x y$ -->"] {
+            assert_eq!(Ask::read(odd), []);
+        }
     }
 
     #[test]

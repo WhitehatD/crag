@@ -5,7 +5,10 @@
 //! its one commit from the 14th, and a change begins on the 20th unless a test
 //! says otherwise. Notes are signed by the keys of three people in one ledger.
 
+mod answers;
 mod hub;
+mod looks;
+mod names;
 mod page_file;
 mod set_up;
 
@@ -30,6 +33,9 @@ writers = ["emily", "emily-desktop"]
 [people.joshmiller]
 name = "Josh Miller"
 writers = ["josh"]
+
+[people.ashleybrown]
+name = "Ashley Brown"
 "#;
 
 /// Noon on a day of December 2026, as git and as the record write it.
@@ -562,7 +568,7 @@ fn the_note_of_whoever_opened_the_change_does_not_clear_it() {
         assert_eq!(standing, ["waiting", "own"]);
         let words = ["--head", "HEAD", "--markdown"];
         let (comment, _) = bed.run(&[&words[..], &asked].concat());
-        let says = "Waiting for Emily Carter. Josh Miller opened this change and saved that \
+        let says = "Waiting for Emily Carter. Josh Miller worked on this change and saved that \
                     something newer holds. Emily Carter is still asked.\n";
         assert!(comment.contains(says), "{comment}");
     };
@@ -578,9 +584,13 @@ fn the_note_of_whoever_opened_the_change_does_not_clear_it() {
     assert_waits();
 
     // By somebody else it is what stands now, and hers is history.
-    let other = ["--author", "sarahjones", "--opened", &noon(22)];
+    let other = ["--author", "ashleybrown", "--opened", &noon(22)];
     let josh = "Waiting for Josh Miller to review 1 decision";
     assert_eq!(bed.says(&other), josh);
+    // Unless nobody knows who opened it: that can be the agent whose note it is.
+    let agent = ["--author", "acme-agent[bot]", "--opened", &noon(22)];
+    let both = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
+    assert_eq!(bed.says(&agent), both);
 }
 
 /// The branch was made days before its first commit, and the note in between.
@@ -757,9 +767,9 @@ fn somebody_who_left_or_is_not_known_is_waited_for_and_that_is_said() {
     assert!(text.contains(says), "{text}");
     let (comment, _) = bed.run(&["--markdown"]);
     let says = "\n\nSarah Jones has left the team. Josh Miller may answer in the place of Sarah \
-                Jones.\n\nThis check passes when Josh Miller approves the change, or a newer note \
-                replaces the decision.\n";
-    assert!(comment.ends_with(says), "{comment}");
+                Jones.\n\nThis check passes when Josh Miller approves the change or replaces the \
+                decision.\n";
+    assert!(comment.contains(says), "{comment}");
     assert_eq!(
         bed.says(&["--approved-by", "joshmiller"]),
         "1 decision reviewed by Josh Miller for Sarah Jones"
@@ -783,7 +793,8 @@ fn a_ledger_and_the_file_it_exports_say_the_same_byte_for_byte() {
     let db = bed.run(&who);
     assert_eq!(bed.run(&[&["--record", &file], &who[..]].concat()), db);
     let value: Value = serde_json::from_str(&db.0).unwrap();
-    assert_eq!(value["decisions"].as_array().unwrap().len(), 3);
+    // Josh's newer note about rounding names no file, and is about the same one.
+    assert_eq!(value["decisions"].as_array().unwrap().len(), 4);
     assert_eq!((&value["core"], db.1), (&"acme/backend".into(), 1));
     let id = bed.id.to_string();
     assert_eq!(value["core_id"], id);
@@ -855,7 +866,8 @@ fn it_says_why_it_could_not_look_and_then_exits_with_2() {
         (
             &["--db", &nowhere][..],
             decisions,
-            "/none.db. Name one with --db, or a file with --record.\n",
+            "/none.db. Name one with --db, or a file with --record. To have the pull requests of a \
+             repository wait, run crag check setup.\n",
         ),
         (&["--record", &nowhere], decisions, "There is no file "),
         (
@@ -1174,11 +1186,15 @@ fn a_program_reads_this() {
           "change": "modified"
         }}
       ],
+      "files_from_earlier_note": false,
       "state": "waiting",
+      "asked_for_changes": false,
       "answered_by": null,
       "stand_in": [],
       "open_with": [],
-      "newer": null
+      "newer": null,
+      "over": null,
+      "deleted": null
     }}
   ],
   "waiting_for": [
@@ -1226,11 +1242,19 @@ fn people_read_this_on_a_pull_request() {
 <!-- crag check -->
 This pull request changes `src/checkout/total.ts`. Your team made a decision about that file.
 ";
+    let fold = "\
+<details><summary>Is this not a decision?</summary>
+
+Agents save other notes too. To show one and hold nothing back for it, add its subject to \
+`only_show` in `.crag/check.toml`. The subject here is `checkout.tax`.
+
+</details>
+";
     assert_eq!(
         comment(&[]),
         format!(
             "{first}\n{note}\nThis check passes when Emily Carter approves the change or replaces \
-             the decision.\n"
+             the decision.\n\n{fold}"
         )
     );
     assert_eq!(
@@ -1339,7 +1363,7 @@ fn many_decisions_fit_in_one_comment() {
     let (text, _) = bed.run(&["--markdown"]);
     assert_no_colons(&text);
     assert!(text.len() < 65_536, "{}", text.len());
-    assert!(!text.contains("<details>"));
+    assert!(!text.contains("Read the whole note"));
     assert_eq!(text.matches("\n> **").count(), 20);
     assert!(
         text.contains(
@@ -1352,5 +1376,9 @@ fn many_decisions_fit_in_one_comment() {
     assert!(text.contains(more), "{text}");
     let last = "This check passes when Josh Miller and Emily Carter approve the change or replace \
                 the decisions.\n";
-    assert!(text.ends_with(last), "{text}");
+    assert!(text.contains(last), "{text}");
+    let subjects =
+        "The subjects here are `rule.0`, `rule.1`, `rule.10`, `rule.11`, `rule.12` and 25 \
+                    more.\n";
+    assert!(text.contains(subjects), "{text}");
 }

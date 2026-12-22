@@ -16,18 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 while it waits and 2 when it could not look; `--warn` holds nothing back.
   `--json` and `--markdown` print the same for a program and for a comment.
   `.crag/check.toml` on the default branch says who is who on GitHub, who may
-  stand in for whom, which paths to leave out and which subjects wait.
+  stand in for whom, which paths to leave out and which subjects wait. Only
+  whoever made a decision answers for it, or somebody the settings name, and an
+  approval counts while the files are as they were then.
 - A GitHub Action, `WhitehatD/crag/check`, that runs the same check on pull
-  requests. It writes one comment, which it changes in place, and one status
-  called `crag / decisions`. It runs from the default branch, also for pull
-  requests from forks, and checks nothing of them out. In a public repository the
+  requests. It asks whoever decided for a review, writes one comment, which it
+  changes in place, and one status called `crag / decisions`. It runs from the
+  default branch, also for pull requests from forks, checks nothing of them out,
+  and looks at every open one again every two hours. In a public repository the
   comment leaves out what was decided, unless `show-words` is on. `check/README.md`
   has the guide and the two workflows to copy.
 - `crag check setup` gets a repository ready for that. It writes the two workflows
   and `.crag/check.toml` with everybody who writes in the core, changes no file that
   is there, and says what is left to do with the addresses of the repository. It
   guesses names on GitHub from the commits and marks each with `guess = true`. A
-  guess counts for nothing until somebody takes that line out.
+  guess counts for nothing until somebody takes that line out. What it writes shows
+  the decisions and holds nothing back until somebody takes `warn: true` out.
 - `crag check --page` writes every decision about the files of a repository as one
   page to open in a browser: who decided, when, whether it is signed, what is still
   open and what stood before. It has no script and loads nothing, and only this
@@ -35,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag check key <owner/name>` makes a key that reads a shared core and can do
   nothing else, for the secret of a repository. `crag core log` shows it, and
   `crag core remove-member` takes it back.
+
+### Changed
+
+- A file in another repository than the one a note is saved in, also one in a
+  submodule, is not signed with the note. What was signed was its path without the
+  repository, and everybody else took it for a file of this one. Your own machine
+  still shows what git did to it.
 
 ## [1.0.8] - 2026-12-21
 

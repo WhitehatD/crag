@@ -128,7 +128,14 @@ class GitHub:
 
     def api(self, method, path, query, body):
         if path == "/graphql":
-            return 200, {"data": {"viewer": {"login": "github-actions[bot]"}}}
+            if "viewer" in body["query"]:
+                return 200, {"data": {"viewer": {"login": "github-actions[bot]"}}}
+            by = {"commit": {"authors": {"nodes": [{"user": {"login": "joshmiller"}}]},
+                             "committer": {"user": None}}}
+            return 200, {"data": {"repository": {"pullRequest": {
+                "timelineItems": {"nodes": []},
+                "commits": {"pageInfo": {"hasNextPage": False, "endCursor": "MQ"}, "nodes": [by]},
+            }}}}
         parts = path.removeprefix(f"/repos/{REPO}/").split("/")
         first = urllib.parse.parse_qs(query).get("page", ["1"]) == ["1"]
         if method != "GET":
@@ -140,6 +147,12 @@ class GitHub:
                 return 200, self.pulls[int(number)]
             case "GET", "pulls", number, "reviews":
                 return 200, self.reviews.get(int(number), [])
+            case "GET", "collaborators", _, "permission":
+                return 200, {"permission": "write", "role_name": "write"}
+            case "POST", "pulls", number, "requested_reviewers":
+                asked = [{"login": login, "type": "User"} for login in body["reviewers"]]
+                self.pulls[int(number)]["requested_reviewers"] += asked
+                return 201, self.pulls[int(number)]
             case "GET", "issues", _, "comments":
                 return 200, self.comments
             case "POST", "issues", number, "comments":
@@ -154,7 +167,8 @@ class GitHub:
             case "GET", "commits", sha, "status":
                 return 200, {"statuses": self.statuses.get(sha, [])[:1]}
             case "POST", "statuses", sha:
-                self.statuses.setdefault(sha, []).insert(0, body)
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self.statuses.setdefault(sha, []).insert(0, {**body, "created_at": now})
                 return 201, body
         fail(f"nobody expected {method} {path}")
 
@@ -193,8 +207,18 @@ class Team:
     def run(self, *args):
         return run([self.crag, *args], self.env, self.shop)
 
-    def git(self, *args):
-        return run(["git", *args], self.env, self.shop).strip()
+    def git(self, *args, cwd=None):
+        return run(["git", *args], self.env, cwd or self.shop).strip()
+
+    def beside(self, folder, path, text):
+        """A repository of its own with one file in it."""
+        file = folder / path
+        file.parent.mkdir(parents=True)
+        self.git("init", "-q", "-b", "main", cwd=folder)
+        file.write_text(text)
+        self.git("add", "-A", cwd=folder)
+        self.git("commit", "-q", "-m", "its own", cwd=folder)
+        return folder
 
     def write(self, path, text):
         file = self.shop / path
@@ -287,14 +311,18 @@ class Runner:
         self.started.unlink()
 
     def woken(self, number, by, **more):
-        head = self.hub.pulls[number]["head"]
+        pull = self.hub.pulls[number]
+        head = pull["head"]
         self.hub.writes.clear()
-        (self.folder / "event.json").write_text(json.dumps({"workflow_run": {
-            "event": by, "head_sha": head["sha"], "head_branch": head["ref"],
-            "head_repository": head["repo"], "pull_requests": []}}))
-        for name in ("summary.md", "output"):
-            (self.folder / name).unlink(missing_ok=True)
-        env = {**self.env, "GITHUB_EVENT_NAME": "workflow_run", **more}
+        name, event = "pull_request_target", {"action": "synchronize", "pull_request": pull}
+        if by == "pull_request_review":
+            name, event = "workflow_run", {"workflow_run": {
+                "event": by, "head_sha": head["sha"], "head_branch": head["ref"],
+                "head_repository": head["repo"], "pull_requests": []}}
+        (self.folder / "event.json").write_text(json.dumps(event))
+        for file in ("summary.md", "output"):
+            (self.folder / file).unlink(missing_ok=True)
+        env = {**self.env, "GITHUB_EVENT_NAME": name, **more}
         done = subprocess.run(["bash", str(ACTION / "run.sh")], env=env, cwd=self.home,
                               capture_output=True, text=True, timeout=120)
         return done.returncode, done.stdout + done.stderr
@@ -348,7 +376,17 @@ def main(crag):
     try:
         check_the_download(version, folder / "get")
         team = Team(crag, folder / "team")
+        # Two more repositories have a file that is called like one here. One is beside
+        # it, and one is inside it as a submodule.
+        website = team.beside(team.shop.parent / "website", TOTAL, "the website's own\n")
+        lib = team.beside(team.shop.parent / "lib", TOTAL, "the library's own\n")
+        team.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "vendor/lib")
+        team.commit()
         team.save([
+            {"headline": "The website adds the tax itself", "subject": "website.tax",
+             "files": [str(website / TOTAL)], "story": "The website adds the tax itself."},
+            {"headline": "The library rounds once", "subject": "lib.rounding",
+             "files": [f"vendor/lib/{TOTAL}"], "story": "The library rounds once."},
             {"headline": TAX, "subject": "checkout.tax", "files": [TOTAL],
              "story": f"{TAX}\nThe total was too high for every customer in Europe."},
             {"headline": OTHER, "subject": "secret.plan", "files": ["src/other.ts"],
@@ -392,6 +430,7 @@ def main(crag):
             "number": 214, "state": "open", "html_url": f"{hub.url}/pull/214",
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "user": {"login": "joshmiller", "type": "User"},
+            "draft": False, "requested_reviewers": [],
             "head": {"ref": "rework", "sha": sha, "repo": {"full_name": "joshmiller/shop"}},
             "base": {"ref": "main", "sha": sha, "repo": repo}}
 
@@ -407,9 +446,12 @@ def main(crag):
         hub.reviews[214] = approved
         code, log = runner.woken(214, "pull_request_review")
         print("".join(f"    {line}\n" for line in log.splitlines()), end="")
-        guess = "crag only guesses that Emilys-MacBook is emilycarter on GitHub."
+        guess = ("crag only guesses that Emilys-MacBook is Emily Carter, who is emilycarter on "
+                 "GitHub.")
         expect("a guess answers for nobody", code == 0 and guess in log and
                hub.statuses[sha][0]["state"] == "failure", log)
+        expect("and nobody is asked by a guess", not any("reviewers" in w for w in hub.writes),
+               hub.writes)
         hub.reviews.clear()
         team.git("checkout", "-q", "main")
         team.write(".crag/check.toml", settings.replace("\nguess = true\n", "\n"))
@@ -420,6 +462,11 @@ def main(crag):
         code, log = runner.woken(214, "pull_request")
         print("".join(f"    {line}\n" for line in log.splitlines()), end="")
         expect("the check looks and says so", code == 0 and WAITS in log, log)
+        expect("a file of another repository is no file of this one", "1 decision" in WAITS and
+               "website" not in hub.comments[0]["body"] and
+               "library" not in hub.comments[0]["body"], hub.comments)
+        expect("she is asked for a review", "POST pulls/214/requested_reviewers" in hub.writes,
+               hub.writes)
         status = hub.statuses[sha][0]
         expect("the status is red", (status["state"], status["description"]) == ("failure", WAITS), status)
         expect("there is one comment", len(hub.comments) == 1, hub.comments)

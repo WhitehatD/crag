@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 /// One declared file as recorded at save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
-    /// As written in the refs line.
+    /// As written in the refs line. One given in the `files` field is from the top of
+    /// the repository the note is saved in, or absolute when it is in another one.
     pub path: String,
     /// The main checkout of its repository, and the path inside it; `None`
     /// for a file in no repository.
@@ -99,12 +100,47 @@ pub fn declare(path: &str, folder: Option<&str>) -> std::result::Result<Declared
         ));
     }
     let d = snapshot(&crate::paths::slash(&abs), None);
-    if d.repo.is_none() {
+    let (Some(repo), Some(rel)) = (&d.repo, &d.rel) else {
         return Err(format!(
             "{given:?} in files is no file of a git repository, now or in its history: give the path from the repository root, as `git status` shows it"
         ));
+    };
+    // Where nobody says where the note is saved, it is about the repository of the
+    // file.
+    let home = folder.and_then(|folder| checkout_of(Path::new(folder)));
+    let is_home = home.is_none_or(|home| is_same_folder(&home, repo));
+    let path = match is_home {
+        true => rel.clone(),
+        false => crate::paths::slash(repo.join(rel)),
+    };
+    Ok(Declared { path, ..d })
+}
+
+/// The main checkout of the repository that holds `folder`, for a worktree the one it
+/// was added from. Read from git's own files: it is asked at every save.
+fn checkout_of(folder: &Path) -> Option<PathBuf> {
+    let found = crate::read::gitdir::discover(folder)?;
+    // As a worktree names it, it can end in `..`.
+    let common = found.common.canonicalize().unwrap_or(found.common);
+    match common.file_name().is_some_and(|name| name == ".git") {
+        true => common.parent().map(Path::to_path_buf),
+        false => Some(found.work),
     }
-    Ok(Declared { path: given, ..d })
+}
+
+fn is_same_folder(one: &Path, other: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = |path: &Path| crate::paths::slash(real(path)).to_lowercase();
+    text(one) == text(other)
+}
+
+impl Declared {
+    /// Whether the file is in another repository than the note, as [`declare`] writes
+    /// it. A submodule is one.
+    pub fn is_elsewhere(&self) -> bool {
+        let path = self.path.replace('\\', "/");
+        path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
+    }
 }
 
 /// Record note `id`'s declared files as they are now.
@@ -566,5 +602,53 @@ mod tests {
         crate::store::schema::ensure(&conn).unwrap();
         record(&conn, 7, std::slice::from_ref(&f)).unwrap();
         assert_eq!(of_note(&conn, 7).unwrap(), vec![f]);
+    }
+
+    /// Two repositories have a file of the same path, and a note in one of them can be
+    /// about that of the other.
+    #[test]
+    fn a_file_of_another_repository_is_told_from_one_of_this() {
+        let shop = repo("home");
+        let away = repo("away");
+        let whole = |path: &Path| crate::paths::slash(path);
+        let folder = whole(&shop);
+        let of = |path: &str| declare(path, Some(&folder)).unwrap();
+        for own in ["src/a.rs", &whole(&shop.join("src/a.rs")), "./src/a.rs"] {
+            let own = of(own);
+            assert_eq!((&*own.path, own.is_elsewhere()), ("src/a.rs", false));
+        }
+        let name = away.file_name().unwrap().to_string_lossy();
+        for other in [
+            &whole(&away.join("src/a.rs")),
+            &format!("../{name}/src/a.rs"),
+        ] {
+            let other = of(other);
+            assert_eq!(other.rel.as_deref(), Some("src/a.rs"));
+            assert!(other.is_elsewhere(), "{}", other.path);
+            assert!(since(&other).is_none(), "git is still asked about it");
+        }
+        // As a submodule is: a repository inside this one.
+        let inner = shop.join("vendor/lib");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        git(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("src/a.rs"), "lib\n").unwrap();
+        git(&inner, &["add", "."]);
+        git(&inner, &["commit", "-q", "-m", "lib"]);
+        assert!(of("vendor/lib/src/a.rs").is_elsewhere());
+        // A worktree is the same repository.
+        let tree = shop.with_extension("tree");
+        let _ = std::fs::remove_dir_all(&tree);
+        git(&shop, &["worktree", "add", "-q", &whole(&tree)]);
+        let from_tree = declare("src/a.rs", Some(&whole(&tree))).unwrap();
+        assert_eq!(
+            (&*from_tree.path, from_tree.is_elsewhere()),
+            ("src/a.rs", false)
+        );
+        // Where nobody says where the note is saved, it is about the file's own.
+        let alone = declare(&whole(&away.join("src/a.rs")), None).unwrap();
+        assert_eq!((&*alone.path, alone.is_elsewhere()), ("src/a.rs", false));
+        for dir in [shop, away, tree] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

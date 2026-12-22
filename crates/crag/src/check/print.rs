@@ -6,7 +6,8 @@
 //! from being markup, from calling anybody and from linking anything.
 
 use crate::core_cmd::wrapped;
-use crag_core::check::{names, How, Judged, Report, Standing, Touched, Who, Why};
+use crag_core::check::SETTINGS;
+use crag_core::check::{each_once, names, How, Judged, Report, Standing, Touched, Who, Why};
 use crag_core::clock::long_date;
 use crag_core::record::{Decision, Id};
 use crag_core::store::stamp::iso_of_micros;
@@ -16,6 +17,11 @@ use serde_json::{json, Value};
 /// What came of a check, with what it looked at.
 pub struct Shown {
     pub report: Report,
+    /// What is worth knowing about the notes themselves and not about this change. A
+    /// pull request does not say it: it would be under every one.
+    pub asides: Vec<String>,
+    /// Whether no note at all is about a file of the repository.
+    pub is_unnamed: bool,
     pub core: String,
     pub core_id: Option<Id>,
     /// The commit the change began at.
@@ -54,6 +60,26 @@ const COMMENT_MAX: usize = 60_000;
 /// How many files are named one by one.
 const FILES: usize = 5;
 
+/// How many remarks a comment has.
+const REMARKS: usize = 5;
+
+/// The comment on a pull request. Between the two there is room for what only its
+/// writer knows.
+pub struct Comment {
+    pub body: String,
+    /// What nobody has to read, folded away. Empty when there is nothing.
+    pub fold: String,
+}
+
+impl Comment {
+    pub fn whole(self) -> String {
+        match self.fold.is_empty() {
+            true => self.body,
+            false => format!("{}\n{}", self.body, self.fold),
+        }
+    }
+}
+
 // --- Said the same everywhere
 
 /// What was decided, on one line.
@@ -70,6 +96,14 @@ pub fn date_of(decision: &Decision) -> Option<u64> {
 
 fn day_of(decision: &Decision) -> String {
     date_of(decision).map_or("No date".into(), long_date)
+}
+
+/// What stands beside the date of a decision.
+fn state_of(judged: &Judged) -> &'static str {
+    match judged.deleted_by {
+        Some(_) => "Deleted",
+        None => signed(&judged.decision),
+    }
 }
 
 pub fn signed(decision: &Decision) -> &'static str {
@@ -143,6 +177,17 @@ fn about_note(judged: &Judged, with_words: bool) -> Vec<String> {
             "{count} answers stand, and nobody has said which holds."
         ));
     }
+    if decision.are_files_earlier {
+        said.push("It names no file. The note before it on the same subject does.".into());
+    }
+    if let Some((who, at)) = &judged.deleted_by {
+        said.push(format!(
+            "{} deleted it on {}, after this change began. crag cannot tell any more what it was \
+             about.",
+            who.name,
+            long_date(*at)
+        ));
+    }
     said
 }
 
@@ -152,7 +197,7 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
     let by = name(judged.by.as_ref());
     let mut said = Vec::new();
     match &judged.standing {
-        Standing::Waiting if is_only => {}
+        Standing::Waiting if is_only || judged.is_refused => {}
         Standing::Waiting => said.push(format!("Waiting for {by}.")),
         Standing::Reviewed(_) if is_only => {}
         Standing::Reviewed(who) => said.push(approved(who, by) + "."),
@@ -161,26 +206,40 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
             let at = at.map(|day| format!(" on {day}")).unwrap_or_default();
             said.push(format!("{} replaced it{at}.", who.name));
         }
-        Standing::Own => said.push(format!("{by} opened this change, so nobody else is asked.")),
+        Standing::Own => {
+            said.push(format!("{by} opened this change, so nobody else is asked."));
+            if let Some((who, at)) = &judged.over {
+                said.push(format!(
+                    "It took the place of what {} decided on {}.",
+                    who.name,
+                    long_date(*at)
+                ));
+            }
+        }
         Standing::Shown(Why::NotSigned) => said
             .push("It is not signed, so crag cannot be sure who wrote it. Nobody is asked.".into()),
         Standing::Shown(Why::Subject) => {
             said.push("This repository only shows decisions like this one. Nobody is asked.".into())
         }
-        Standing::Shown(Why::WarnOnly) => {}
+        Standing::Shown(Why::WarnOnly) if is_only || judged.is_refused => {}
+        Standing::Shown(Why::WarnOnly) => said.push(format!("{by} has not answered.")),
+    }
+    let is_open = [Standing::Waiting, Standing::Shown(Why::WarnOnly)].contains(&judged.standing);
+    if judged.is_refused && is_open {
+        said.push(format!("{by} asked for changes."));
     }
     if judged.standing != Standing::Waiting {
         return said;
     }
     if let Some((who, _)) = &judged.newer {
+        let did = match judged.is_newer_own {
+            true => "worked on this change and saved",
+            false => "saved",
+        };
         said.push(match who {
-            Some(Who { name, github, .. }) if github.is_some() => format!(
-                "{name} opened this change and saved that something newer holds. {by} is still \
-                 asked."
-            ),
-            Some(Who { name, .. }) => format!(
-                "{name} saved that something newer holds, and could be whoever opened this change. \
-                 {by} is still asked."
+            Some(who) => format!(
+                "{} {did} that something newer holds. {by} is still asked.",
+                who.name
             ),
             None => format!("A newer note is here, but it is not signed. {by} is still asked."),
         });
@@ -189,17 +248,15 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
         said.push(format!("{by} has left the team."));
     }
     let others: Vec<&str> = judged.stand_in.iter().map(|who| &*who.name).collect();
-    if !others.is_empty() {
+    if judged.has_left && others.is_empty() {
+        said.push(format!(
+            "Nobody is named to answer instead. Name somebody under stand_in in {SETTINGS}."
+        ));
+    } else if !others.is_empty() && !judged.is_refused {
         said.push(format!(
             "{} may answer in the place of {by}.",
             list(&others, "or")
         ));
-    } else if judged.has_left {
-        said.push(
-            "Nobody is named to answer instead. A newer note from somebody else on the team \
-             replaces this one."
-                .into(),
-        );
     }
     said
 }
@@ -228,13 +285,17 @@ pub fn text(shown: &Shown) -> String {
     for judged in &report.decisions {
         let decision = &judged.decision;
         let mut who = match &judged.by {
-            Some(by) => format!("{}, {}. {}", by.name, day_of(decision), signed(decision)),
-            None => format!("{}. {}", day_of(decision), signed(decision)),
+            Some(by) => format!("{}, {}. {}", by.name, day_of(decision), state_of(judged)),
+            None => format!("{}. {}", day_of(decision), state_of(judged)),
         };
-        if shown.is_numbered {
+        if shown.is_numbered && judged.deleted_by.is_none() {
             who.push_str(&format!(". Note #{}", decision.note));
         }
-        let mut lines = vec![words_of(decision), who];
+        let words = match judged.deleted_by {
+            Some(_) => "A note that was deleted".into(),
+            None => words_of(decision),
+        };
+        let mut lines = vec![words, who];
         for file in judged.files.iter().take(FILES) {
             lines.push(format!("About {}", about(file, &printable)));
         }
@@ -258,11 +319,18 @@ pub fn text(shown: &Shown) -> String {
     }
     out.push_str(&report.says());
     out.push('\n');
-    for remark in &report.remarks {
+    for remark in remarks_of(shown) {
         out.push('\n');
         out.push_str(&wrapped(0, remark));
     }
     out
+}
+
+/// Everything that is said beside the decisions.
+pub fn remarks_of(shown: &Shown) -> Vec<&String> {
+    let report = &shown.report;
+    let all = report.unknown.iter().chain(&report.remarks);
+    all.chain(&shown.asides).collect()
 }
 
 /// Why it could not look: what is wrong, and then each reason for that.
@@ -308,7 +376,7 @@ pub fn json(shown: &Shown) -> String {
         "warn": shown.is_warning,
         "decisions": report.decisions.iter().map(json_of).collect::<Vec<_>>(),
         "waiting_for": waiting_for,
-        "remarks": report.remarks,
+        "remarks": remarks_of(shown),
     }))
 }
 
@@ -361,7 +429,9 @@ fn json_of(judged: &Judged) -> Value {
             _ => "no",
         },
         "files": files.collect::<Vec<_>>(),
+        "files_from_earlier_note": decision.are_files_earlier,
         "state": state,
+        "asked_for_changes": judged.is_refused,
         "answered_by": answered_by.map(json_name),
         "stand_in": judged.stand_in.iter().map(json_name).collect::<Vec<_>>(),
         "open_with": open_with.collect::<Vec<_>>(),
@@ -371,6 +441,8 @@ fn json_of(judged: &Judged) -> Value {
             "by": who.as_ref().map(json_name),
             "date": json_date(newer),
         })),
+        "over": judged.over.as_ref().map(json_then),
+        "deleted": judged.deleted_by.as_ref().map(json_then),
     });
     if let (Value::Object(value), Value::Object(rest)) = (&mut value, rest) {
         value.extend(rest);
@@ -393,9 +465,16 @@ fn json_name(who: &Who) -> Value {
     json!({ "name": who.name, "github": who.github })
 }
 
+fn json_then((who, at): &(Who, u64)) -> Value {
+    json!({ "name": who.name, "github": who.github, "date": json_day(*at) })
+}
+
+fn json_day(at: u64) -> String {
+    crag_core::clock::date(&iso_of_micros(at)).to_string()
+}
+
 fn json_date(decision: &Decision) -> Value {
-    let day = |at| crag_core::clock::date(&iso_of_micros(at)).to_string();
-    json!(date_of(decision).map(day))
+    json!(date_of(decision).map(json_day))
 }
 
 // --- For a pull request
@@ -403,16 +482,51 @@ fn json_date(decision: &Decision) -> Value {
 /// The comment. Without `with_words` it names who decided, when and about which
 /// file, and not what: anybody can open a pull request that changes every file, and
 /// would be handed every decision of the team.
-pub fn markdown(shown: &Shown, with_words: bool) -> String {
-    let mut out = String::new();
+pub fn markdown(shown: &Shown, with_words: bool) -> Comment {
+    let report = &shown.report;
+    let mut body = String::new();
     for (most, words) in ROOM {
         let words = if with_words { words } else { Words::Left };
-        out = comment(&shown.report, most, words);
-        if out.len() <= COMMENT_MAX {
+        body = comment(report, most, words);
+        if body.len() <= COMMENT_MAX {
             break;
         }
     }
-    out
+    if body.len() > COMMENT_MAX {
+        body = format!("{MARK}\n{}.\n", plain(&report.says_on_github()));
+    }
+    let fold = not_a_decision(report, with_words).unwrap_or_default();
+    Comment { body, fold }
+}
+
+/// How to have a note hold nothing back. Agents save many that nobody meant to be a
+/// decision, and nothing about a note says that it is one.
+fn not_a_decision(report: &Report, with_words: bool) -> Option<String> {
+    let subjects = report.waiting().filter_map(|j| j.decision.subject.as_ref());
+    let subjects: std::collections::BTreeSet<&String> = subjects.collect();
+    if subjects.is_empty() {
+        return None;
+    }
+    let mut shown: Vec<String> = subjects.iter().take(FILES).map(|s| code(s)).collect();
+    if subjects.len() > FILES {
+        shown.push(format!("{} more", subjects.len() - FILES));
+    }
+    let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let which = match (with_words, subjects.len()) {
+        (false, _) => "Your agent can tell you the subject.".into(),
+        (true, 1) => format!("The subject here is {}.", list(&shown, "and")),
+        (true, _) => format!("The subjects here are {}.", list(&shown, "and")),
+    };
+    let title = verb(
+        report.waiting().count(),
+        "Is this not a decision?",
+        "Is one of these not a decision?",
+    );
+    Some(format!(
+        "<details><summary>{title}</summary>\n\nAgents save other notes too. To show one and hold \
+         nothing back for it, add its subject to `only_show` in `{SETTINGS}`. {which}\n\n\
+         </details>\n"
+    ))
 }
 
 fn comment(report: &Report, most: usize, words: Words) -> String {
@@ -432,15 +546,33 @@ fn comment(report: &Report, most: usize, words: Words) -> String {
     if files.len() > FILES {
         named.push(&more);
     }
-    let mut parts = vec![format!(
-        "This pull request changes {}. Your team made {} about {}.",
-        list(&named, "and"),
-        match decisions.len() {
-            1 => "a decision".into(),
-            n => many(n, "decision"),
-        },
-        verb(files.len(), "that file", "those files")
-    )];
+    let deleted = decisions
+        .iter()
+        .filter(|judged| judged.deleted_by.is_some());
+    let deleted = deleted.count();
+    let mut first = Vec::new();
+    if deleted < decisions.len() {
+        first.push(format!(
+            "This pull request changes {}. Your team made {} about {}.",
+            list(&named, "and"),
+            match decisions.len() - deleted {
+                1 => "a decision".into(),
+                n => many(n, "decision"),
+            },
+            verb(files.len(), "that file", "those files")
+        ));
+    }
+    if deleted > 0 {
+        first.push(format!(
+            "{} of your team {} deleted since this pull request began.",
+            match deleted {
+                1 => "A note".into(),
+                n => many(n, "note"),
+            },
+            verb(deleted, "was", "were")
+        ));
+    }
+    let mut parts = vec![first.join(" ")];
     let is_only = decisions.len() == 1;
     for judged in decisions.iter().take(most) {
         parts.push(quoted(judged, words));
@@ -464,31 +596,50 @@ fn comment(report: &Report, most: usize, words: Words) -> String {
         let decided = verb(decisions.len(), "the decision says", "the decisions say");
         parts.push(format!(
             "This repository is public, so what {decided} is not shown here. People on the team \
-             can read it with `crag check`."
+             can ask their agent, or read it with `crag check --page`."
         ));
     }
-    parts.extend(last(report).map(|sentence| plain(&sentence)));
-    parts.extend(report.remarks.iter().map(|remark| plain(remark)));
+    let nobody_can = report.is_waiting() && report.waiting().all(|j| j.who_can().is_empty());
+    if nobody_can {
+        // How to answer would be untrue, so it is not said.
+        let mut said = vec!["Nobody can answer yet.".to_string()];
+        said.extend(report.unknown.iter().cloned());
+        parts.push(plain(&said.join(" ")));
+    } else {
+        parts.extend(last(report).map(|sentence| plain(&sentence)));
+        parts.extend(report.unknown.iter().map(|says| plain(says)));
+    }
+    let remarks = report.remarks.iter().map(|remark| plain(remark));
+    parts.extend(remarks.take(REMARKS));
+    if report.remarks.len() > REMARKS {
+        let more = many(report.remarks.len() - REMARKS, "more remark");
+        parts.push(format!("The log has {more}."));
+    }
     format!("{MARK}\n{}\n", parts.join("\n\n"))
 }
 
 /// A decision in a frame, and the one that took its place in another.
 fn quoted(judged: &Judged, shown: Words) -> String {
+    let is_deleted = judged.deleted_by.is_some();
     let frame = |decision: &Decision, by: Option<&Who>, is_gone: bool| {
         let by = by.map(|by| format!("**{}**, ", plain(&by.name)));
         let by = by.unwrap_or_default();
-        let (day, signed) = (day_of(decision), signed(decision));
+        let day = day_of(decision);
         let words = words_of(decision);
-        let state = if is_gone { "Replaced" } else { signed };
+        let state = match is_gone {
+            true => "Replaced",
+            false if is_deleted => "Deleted",
+            false => signed(decision),
+        };
         let mut lines = vec![format!("{by}{day}. {state}")];
-        if shown != Words::Left {
+        if shown != Words::Left && !is_deleted {
             lines.push(String::new());
             lines.push(match is_gone {
                 true => format!("<del>{}</del>", plain(&words)),
                 false => plain(&words),
             });
         }
-        let has_more = !is_gone && one_line(&visible(&decision.story)) != words;
+        let has_more = !is_gone && !is_deleted && one_line(&visible(&decision.story)) != words;
         if shown == Words::Whole && has_more {
             lines.push(String::new());
             lines.push("<details><summary>Read the whole note</summary>".into());
@@ -540,55 +691,60 @@ fn left_out(rest: &[Judged]) -> String {
 
 /// The last sentence: what this check waits for, or why it passes.
 fn last(report: &Report) -> Option<String> {
-    let decisions = &report.decisions;
-    let waiting = |judged: &&Judged| judged.standing == Standing::Waiting;
-    let waiting: Vec<&Judged> = decisions.iter().filter(waiting).collect();
-    if waiting.iter().any(|judged| judged.has_left) {
-        let [only] = waiting[..] else {
-            return Some("This check passes when each of these decisions is answered.".into());
-        };
-        let others: Vec<&str> = only.stand_in.iter().map(|who| &*who.name).collect();
-        return Some(match others[..] {
-            [] => "This check passes when a newer note replaces the decision.".into(),
-            _ => format!(
-                "This check passes when {} approves the change, or a newer note replaces the \
-                 decision.",
-                list(&others, "or")
-            ),
-        });
-    }
-    let who = report.waiting_for();
-    if !who.is_empty() {
+    let waiting: Vec<&Judged> = report.waiting().collect();
+    let of = |who: &[&Who], and: &str, one_is_enough: bool| {
         let names: Vec<&str> = who.iter().map(|who| &*who.name).collect();
-        let (approve, replace) = match who.len() {
-            1 => ("approves", "replaces"),
-            _ => ("approve", "replace"),
+        let (approve, replace) = match one_is_enough || who.len() == 1 {
+            true => ("approves", "replaces"),
+            false => ("approve", "replace"),
         };
         let decision = verb(waiting.len(), "decision", "decisions");
-        return Some(format!(
-            "This check passes when {} {approve} the change or {replace} the {decision}.",
-            list(&names, "and")
-        ));
+        let mut says = format!(
+            "This check passes when {} {approve} the change",
+            list(&names, and)
+        );
+        // One that was deleted is not there to be replaced.
+        if waiting.iter().all(|judged| judged.deleted_by.is_none()) {
+            says.push_str(&format!(" or {replace} the {decision}"));
+        }
+        says + "."
+    };
+    let can_all = |judged: &&Judged| {
+        let first = judged.who_can().first().copied();
+        first.is_some() && first == judged.by.as_ref()
+    };
+    match waiting[..] {
+        [] => {}
+        _ if waiting.iter().all(can_all) => {
+            return Some(of(&report.waiting_for(), "and", false));
+        }
+        [only] => return Some(of(&only.who_can(), "or", true)),
+        _ => {
+            return Some("This check passes when each of these decisions is answered.".into());
+        }
     }
-    let reviewed = decisions
+    let reviewed = report
+        .decisions
         .iter()
         .filter_map(|judged| match &judged.standing {
             Standing::Reviewed(who) => Some((who, name(judged.by.as_ref()))),
             _ => None,
         });
     let reviewed: Vec<(&Who, &str)> = reviewed.collect();
-    match reviewed[..] {
-        [] => None,
-        [(who, by)] => Some(format!("{}, so this check passes.", approved(who, by))),
+    let who = match reviewed[..] {
+        [] => return None,
+        [(who, by)] => approved(who, by),
         _ => {
-            let mut who: Vec<&Who> = reviewed.iter().map(|(who, _)| *who).collect();
-            who.dedup();
-            Some(format!(
-                "{} approved the change, so this check passes.",
-                names(&who)
-            ))
+            let who = each_once(reviewed.iter().map(|(who, _)| *who));
+            format!("{} approved the change", names(&who))
         }
-    }
+    };
+    // Where nothing is held back, an approval is not why it passes.
+    let is_open = |judged: &Judged| judged.standing == Standing::Shown(Why::WarnOnly);
+    Some(match report.decisions.iter().any(is_open) {
+        true => format!("{who}."),
+        false => format!("{who}, so this check passes."),
+    })
 }
 
 /// A path as code, whatever is in it.

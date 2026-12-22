@@ -26,12 +26,12 @@ const WORKFLOWS: [(&str, &str, &str); 2] = [
     (
         ".github/workflows/crag.yml",
         include_str!("../../../../check/workflows/crag.yml"),
-        "answers each pull request",
+        "answers each pull request, and holds nothing back for now",
     ),
     (
         ".github/workflows/crag-asks.yml",
         include_str!("../../../../check/workflows/crag-asks.yml"),
-        "wakes the other one when a pull request changes",
+        "wakes the other one when somebody reviews",
     ),
 ];
 
@@ -95,6 +95,7 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
             ));
         }
     }
+    lines.extend(odd_name(conn, record.core, core, &named)?);
     out.extend(lines.iter().map(|line| wrapped(0, line)));
 
     let steps = Steps {
@@ -122,6 +123,39 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
 fn named_in(repo: &Repo) -> Option<Named> {
     cores::for_folder(&repo.folder).filter(|named| named.name != cores::PERSONAL)
 }
+
+/// What is said when notes about this repository are saved under another name than
+/// the one it says it has, or it says none. Every pull request would pass, and nobody
+/// would know why.
+fn odd_name(conn: &Connection, n: i64, core: &str, named: &Named) -> Result<Option<String>> {
+    let project = named.project.as_deref().filter(|name| !name.is_empty());
+    let Some(project) = project else {
+        return Ok(Some(format!(
+            "{CORE_FILE} does not say what this repository is called in {core}, so its decisions \
+             may not be found. Run crag core use {core}, which writes it there."
+        )));
+    };
+    let mut there = record::projects(conn, n)?;
+    if there.is_empty() || there.iter().any(|name| name == project) {
+        return Ok(None);
+    }
+    let more = there.len().saturating_sub(NAMES);
+    there.truncate(NAMES);
+    let mut there: Vec<String> = there.iter().map(|name| printable(name)).collect();
+    if more > 0 {
+        there.push(format!("{more} more"));
+    }
+    Ok(Some(format!(
+        "No note in {core} is about a file of {}, which is what {CORE_FILE} calls this \
+         repository. The notes there are about {}. If that is this one, put its name after the \
+         word project in {CORE_FILE}. Without that the check finds no decision.",
+        printable(project),
+        listed(&there)
+    )))
+}
+
+/// How many repositories are named one by one.
+const NAMES: usize = 5;
 
 /// Writes a file of the repository. Where there is one it is left alone, and its text
 /// is returned.
@@ -291,7 +325,9 @@ fn settings_text(core: &str, team: &[Member]) -> String {
          \n\
          [decisions]\n\
          # The subjects that wait, for example [\"checkout.*\"]. The others are only shown.\n\
-         wait_for = [\"*\"]\n",
+         wait_for = [\"*\"]\n\
+         # Subjects that are shown and hold nothing back, for example [\"progress.*\"]\n\
+         only_show = []\n",
     );
     out
 }
@@ -379,16 +415,27 @@ impl Steps {
                  {branch}. Nothing is checked before that."
             )),
             say(format!(
-                "To see the decisions first and hold nothing back, take the # before warn away in \
-                 {}.",
+                "In a public repository GitHub does not run the first workflow until you allow it. \
+                 Under Settings, Actions, Policies, allow pull_request_target for {}.",
                 WORKFLOWS[0].0
             )),
         ];
         let start = vec![
             say(page("actions/workflows/crag.yml", "Actions, crag")),
-            say("Press Run workflow. Every pull request that is open gets its answer."),
+            say(
+                "Press Run workflow. Every pull request that is open gets its answer. It shows \
+                 the decisions and holds nothing back.",
+            ),
         ];
         let require = vec![
+            say(format!(
+                "Look at what it shows for some days. Agents save many notes, and one about \
+                 progress is no decision. {SETTINGS} says which subjects wait."
+            )),
+            say(format!(
+                "Then take the line warn: true out of {}, and run it once more.",
+                WORKFLOWS[0].0
+            )),
             say(page("settings/rules", "Settings, Rules, Rulesets")),
             say(format!(
                 "Make a rule for {branch} that requires the status check crag / decisions. Now \
@@ -405,7 +452,7 @@ impl Steps {
             ("Keep the key on GitHub", keep),
             ("Merge the files", merge),
             ("Start it once", start),
-            ("Have the merge button wait", require),
+            ("Have pull requests wait", require),
         ]
     }
 }
@@ -423,7 +470,7 @@ fn who_step(there: Option<&str>, team: &[Member], writers: &[&WriterSeen]) -> Ve
     let mut lines = Vec::new();
     let guesses = writers.iter().filter_map(|writer| {
         let who = settings.who(&writer.label);
-        who.guess.map(|guess| (who.name, guess))
+        who.guess.map(|guess| (who.name, guess.github))
     });
     lines.extend(to_confirm(guesses.collect()));
     let is_missing = |label: &String| !settings.names(label);

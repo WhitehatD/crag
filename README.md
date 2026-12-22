@@ -99,9 +99,10 @@ decision there and waits for the person who made it.
 >
 > Prices include tax. Don't add it at checkout.
 
-It passes once she approves the change or replaces the decision. It never says that
-the change is wrong, and no AI reads your pull request. It is a GitHub Action, and it
-needs a core your team shares.
+crag asks her for a review. It passes once she approves the change or replaces the
+decision. It never says that the change is wrong, and no AI reads your pull request. It
+is a GitHub Action, it needs a core your team shares, and it holds nothing back until
+you say so.
 
 ```bash
 crag check                              # what a pull request from here would wait for

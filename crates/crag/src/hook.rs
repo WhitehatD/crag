@@ -366,7 +366,7 @@ fn new_project(
 
 /// `name` lowercased, each run of characters other than ASCII letters and
 /// digits one `-`, none at either end; `None` when nothing is left.
-fn slug(name: &str) -> Option<String> {
+pub(crate) fn slug(name: &str) -> Option<String> {
     let mut out = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {

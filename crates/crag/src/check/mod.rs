@@ -20,16 +20,17 @@ mod setup;
 mod tests;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use compare::{Moved, Repo};
+use compare::{History, Repo, When};
 use crag_core::check::{
-    judge, Change, Changed, How, Review, Said, Saw, Settings, SETTINGS, UNREADABLE,
+    judge, Change, Changed, How, Review, Said, Saw, Settings, Void, SETTINGS, UNREADABLE,
 };
 use crag_core::cores::{self, Named, CORE_FILE};
-use crag_core::record::{self, Decision, Id, Install, Meant};
+use crag_core::record::{self, Decision, Id, Install, Meant, NamedFile};
 use crag_core::store::{schema, stamp, DeviceRoots, Store};
+use crag_core::words::{many, printable};
 use print::Shown;
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, Seek};
 use std::path::{Path, PathBuf};
 
@@ -54,10 +55,11 @@ Where the decisions are:
 
 Who has answered, by their names on GitHub:
     --author <name>                Who opened the pull request
-    --opened <time>                When, as in 2026-12-21T09:30:00Z. A decision that is
-                                   replaced after that is answered
+    --opened <time>                When, as in 2026-12-21T09:30:00Z. A decision that
+                                   whoever made it replaces after that is answered
     --approved-by <name>[@<commit>]
                                    Who approves it, and the version they looked at.
+                                   It counts while the files are as they were then.
                                    Once for each of them
 
 To read everything that was decided:
@@ -109,6 +111,7 @@ Who is who on GitHub is in .crag/check.toml on the default branch:
 
     [decisions]
     wait_for = [\"*\"]                       # subjects that wait, the others are shown
+    only_show = [\"progress.*\"]            # subjects that hold nothing back
 ";
 
 /// What it exits with while it waits for somebody, and when it could not look.
@@ -247,6 +250,8 @@ struct Record {
     is_ledger: bool,
     /// The file of the repository it was read from.
     file: Option<String>,
+    /// How many of its entries wait for some that are not there.
+    waiting: usize,
     remarks: Vec<String>,
 }
 
@@ -271,6 +276,8 @@ struct Asks {
     /// `None` for the files as they are here.
     head: Option<String>,
     author: Option<String>,
+    /// Who its commits are by.
+    helped: Vec<String>,
     opened: Option<u64>,
     reviews: Vec<Reviewed>,
     warn: bool,
@@ -282,6 +289,8 @@ struct Reviewed {
     said: Said,
     /// The version they looked at, or `None` for the one that is checked.
     commit: Option<String>,
+    at: Option<u64>,
+    void: Option<Void>,
 }
 
 impl Asked {
@@ -393,7 +402,7 @@ impl Asked {
                 let text = match self.form {
                     Form::Text => print::text(&shown),
                     Form::Json => print::json(&shown),
-                    Form::Markdown => print::markdown(&shown, true),
+                    Form::Markdown => print::markdown(&shown, true).whole(),
                 };
                 (text, code)
             }
@@ -436,16 +445,20 @@ impl Asked {
             by: by.clone(),
             said: Said::Approved,
             commit: commit.clone(),
+            at: None,
+            void: None,
         });
         let asks = Asks {
             base,
             head,
             author: self.author.clone(),
+            helped: Vec::new(),
             opened: self.opened,
             reviews: reviews.collect(),
             warn: self.warn,
         };
         let project = basis.project.as_deref();
+        basis.record.must_be_whole().map_err(unreadable)?;
         asks.answer(&repo, &basis.merged, &basis.record, project)
     }
 
@@ -526,20 +539,23 @@ impl Asked {
             let answers = topics.all.iter_mut().flat_map(|topic| &mut topic.answers);
             let answers: Vec<&mut Decision> = answers.collect();
             let names = answers.iter().flat_map(|decision| &decision.files);
-            let names: Vec<String> = names.map(|file| file.path.clone()).collect();
+            let names: Vec<NamedFile> = names.cloned().collect();
             // A copy without the older commits cannot say what became of a file. Then
             // it has the name the note gives it.
-            let moved = repo.moved(base, &names).unwrap_or_default();
-            name_now(&repo, &moved, answers.into_iter());
+            if let Ok(history) = repo.history(base, &names) {
+                name_now(&repo, &history.borrow(), answers.into_iter());
+            }
         }
         let core = cores::name_of(conn, record.core).map_err(unreadable)?;
+        let mut remarks = record.remarks.clone();
+        remarks.extend(record.must_be_whole().err().map(|why| format!("{why}.")));
         let page = page::Page {
             topics: &topics,
             settings: &basis.merged.settings,
             core: crate::core_cmd::plain(&core),
             project: project.unwrap_or("this repository"),
             is_numbered: record.is_ledger,
-            remarks: &record.remarks,
+            remarks: &remarks,
             made: stamp::now_micros(),
         };
         page.write(file, home).map_err(no_page)
@@ -557,7 +573,8 @@ impl Asked {
         let name = crag_core::paths::slash(db);
         ensure!(
             db.is_file(),
-            "There is no ledger at {name}. Name one with --db, or a file with --record"
+            "There is no ledger at {name}. Name one with --db, or a file with --record. To have \
+             the pull requests of a repository wait, run crag check setup"
         );
         let store = Store::open_anywhere(db)?;
         let conn = store.conn();
@@ -578,11 +595,13 @@ impl Asked {
                 .with_context(|| format!("This machine does not have the core {}", named.name))?,
             _ => 1,
         };
+        let waiting = record::server::waiting(conn, core)?;
         Ok(Record {
             store,
             core,
             is_ledger: true,
             file: None,
+            waiting,
             remarks: Vec::new(),
         })
     }
@@ -598,10 +617,20 @@ fn meant(asked: Option<Id>, named: Option<&Named>) -> Result<Option<Id>> {
     Ok(id)
 }
 
-/// What is said when entries of a core wait for some that are not there.
-const INCOMPLETE: &str = "The record is not complete. A newer decision can be missing here.";
-
 impl Record {
+    /// An error when some of it is known to be missing. A decision can be among that,
+    /// and without it the change would pass.
+    fn must_be_whole(&self) -> Result<()> {
+        let wait = if self.waiting == 1 { "waits" } else { "wait" };
+        ensure!(
+            self.waiting == 0,
+            "The record is not complete. {} {wait} for others that are missing, and a decision \
+             can be among them. Have everybody who writes in the core run crag core sync",
+            many(self.waiting, "entry")
+        );
+        Ok(())
+    }
+
     /// A core out of what `crag core export` wrote.
     fn from_export(
         input: impl BufRead + Seek,
@@ -620,14 +649,12 @@ impl Record {
                 taken.id
             ));
         }
-        if taken.waiting > 0 {
-            remarks.push(INCOMPLETE.into());
-        }
         Ok(Record {
             store: Store::over(conn),
             core: taken.n,
             is_ledger: false,
             file: None,
+            waiting: taken.waiting,
             remarks,
         })
     }
@@ -670,23 +697,28 @@ impl Asks {
             Some(head) => head.clone(),
             None => repo.commit("HEAD")?,
         };
-        let fork = repo.fork(base, &last)?;
+        let forks = repo.forks(base, &last)?;
+        let head = self.head.as_deref();
         let mut change = Change {
-            files: repo.changed(&fork, self.head.as_deref(), &settings.ignore)?,
+            files: repo.changed(&forks, base, head, &settings.ignore)?,
             author: self.author.clone(),
+            helped: self.helped.clone(),
             opened: self.opened,
-            reviews: self.reviews(repo, settings)?,
+            reviews: Vec::new(),
         };
         let conn = record.store.conn();
         let core = cores::name_of(conn, record.core).map_err(unreadable)?;
         let named = record::named_files(conn, record.core, project);
         let named = named.map_err(unreadable)?;
         let is_empty = named.is_empty();
-        let names = Names::of(repo, base, named, &mut change)?;
-        let began = repo.began(base, &last, &fork)?;
-        let meets = |path: &str| names.meets(path);
-        let found = record::decisions(conn, record.core, project, began, &meets);
-        let mut found = found.map_err(unreadable)?;
+        let mut sides = self.reviews(repo, settings)?;
+        let names = Names::of(repo, base, named, &forks, &mut change, &mut sides)?;
+        change.reviews = sides.into_iter().map(|(review, _)| review).collect();
+        let began = repo.began(base, &last, &forks, self.opened)?;
+        let look = |meets: &dyn Fn(&str) -> bool| {
+            record::decisions(conn, record.core, project, began, meets).map_err(unreadable)
+        };
+        let mut found = look(&|path| names.meets(path))?;
         names.name_now(repo, &mut found);
         let mut report = judge(&found, &change, settings);
         if self.warn {
@@ -694,13 +726,18 @@ impl Asks {
         }
         report.remarks.extend(record.remarks.iter().cloned());
         let plain = crate::core_cmd::plain(&core);
+        let mut asides = Vec::new();
         if is_empty {
             // A name that is written differently would pass everything for ever.
             let here = project.unwrap_or("this repository");
-            report.remarks.push(format!(
+            asides.push(format!(
                 "No note in {plain} is about a file of {here}. That is what this repository is \
                  called there."
             ));
+        }
+        if !names.lost.is_empty() {
+            let of_these = look(&|path| names.lost.contains(path))?;
+            asides.extend(lost(&of_these.current, &names.lost));
         }
         let read = [SETTINGS, CORE_FILE].into_iter();
         for path in read.chain(record.file.as_deref()) {
@@ -712,101 +749,157 @@ impl Asks {
         }
         Ok(Shown {
             report,
+            asides,
+            is_unnamed: is_empty,
             core_id: cores::id_of(conn, &core).map_err(unreadable)?,
             core: plain.into(),
-            base: fork,
+            base: forks.first().cloned().unwrap_or_default(),
             head: self.head.clone(),
             is_warning: self.warn,
             is_numbered: record.is_ledger,
         })
     }
 
-    fn reviews(&self, repo: &Repo, settings: &Settings) -> Result<Vec<Review>> {
+    /// What everybody said whose word can count here, each with where the version they
+    /// looked at began. Nobody else's is looked at: anybody can review, and what is
+    /// odd about theirs must not stop the check.
+    fn reviews(&self, repo: &Repo, settings: &Settings) -> Result<Vec<(Review, Vec<String>)>> {
         let mut found = Vec::new();
-        for Reviewed { by, said, commit } in &self.reviews {
-            let saw = match commit {
-                None => Saw::This,
-                Some(commit) => match repo.find(commit) {
-                    None => Saw::Unknown,
-                    Some(commit) => {
-                        let fork = repo.fork(&self.base, &commit)?;
-                        Saw::Files(repo.changed(&fork, Some(&commit), &settings.ignore)?)
-                    }
-                },
-            };
-            found.push(Review {
-                by: by.clone(),
-                said: *said,
+        for review in &self.reviews {
+            if !settings.can_answer(&review.by) {
+                continue;
+            }
+            let (mut saw, mut began) = (Saw::This, Vec::new());
+            if let Some(commit) = &review.commit {
+                saw = Saw::Unknown;
+                // One from before the history was written anew has nothing in common
+                // with what is there now.
+                let commit = repo.find(commit);
+                let forks = commit.map(|commit| (repo.forks(&self.base, &commit), commit));
+                if let Some((Ok(forks), commit)) = forks {
+                    let ignore = &settings.ignore;
+                    saw = Saw::Files(repo.changed(&forks, &self.base, Some(&commit), ignore)?);
+                    began = forks;
+                }
+            }
+            let review = Review {
+                by: review.by.clone(),
+                said: review.said,
                 saw,
-            });
+                at: review.at,
+                void: review.void,
+            };
+            found.push((review, began));
         }
         Ok(found)
     }
+}
+
+/// What is said about files decisions name that nobody can find.
+fn lost(decisions: &[Decision], lost: &HashSet<String>) -> Option<String> {
+    let files = decisions.iter().flat_map(|decision| &decision.files);
+    let mut files: Vec<&str> = files.map(|file| file.path.as_str()).collect();
+    files.retain(|path| lost.contains(*path));
+    files.sort_unstable();
+    files.dedup();
+    let first = printable(files.first()?);
+    let (what, one) = match files.len() {
+        1 => (format!("{first}, which a decision names"), "it has"),
+        n => (
+            format!("{} that decisions name, such as {first}", many(n, "file")),
+            "one of them has",
+        ),
+    };
+    Some(format!(
+        "crag cannot tell what became of {what}. If {one} another name by now, save the decision \
+         again with that name."
+    ))
 }
 
 /// What files are called: those a change touches, and those notes name.
 struct Names {
     /// Every name of a file that changed.
     changed: HashSet<String>,
-    /// The names that are no file any more where the change goes.
-    moved: HashMap<String, Moved>,
+    history: std::rc::Rc<std::cell::RefCell<History>>,
+    /// Those notes name and nobody can find.
+    lost: HashSet<String>,
 }
 
 impl Names {
-    /// Finds what every file is called by now in commit `base`, where the change
-    /// goes, and tells the change.
-    fn of(repo: &Repo, base: &str, named: Vec<String>, change: &mut Change) -> Result<Names> {
+    /// Finds what every file is called by now in commit `base`, where the change goes,
+    /// and tells the change that began at `forks`, and every version of it that
+    /// somebody looked at.
+    fn of(
+        repo: &Repo,
+        base: &str,
+        named: Vec<NamedFile>,
+        forks: &[String],
+        change: &mut Change,
+        seen: &mut [(Review, Vec<String>)],
+    ) -> Result<Names> {
         let before = |file: &Changed| match (file.how, &file.was) {
             (How::Added, _) => None,
             (_, Some(was)) => Some(was.clone()),
             (_, None) => Some(file.path.clone()),
         };
         let mut names = named;
-        names.extend(change.files.iter().filter_map(before));
-        names.sort_unstable();
-        names.dedup();
-        let moved = repo.moved(base, &names)?;
-        let seen = change.reviews.iter_mut().filter_map(|review| {
-            let Saw::Files(files) = &mut review.saw else {
-                return None;
-            };
-            Some(files)
-        });
-        for file in seen.chain([&mut change.files]).flatten() {
-            let moved = before(file).and_then(|name| moved.get(&name));
-            file.now = moved.map(|moved| moved.to.clone());
+        let notes = names.len();
+        names.extend(
+            change
+                .files
+                .iter()
+                .filter_map(before)
+                .map(|path| NamedFile {
+                    path,
+                    ..NamedFile::default()
+                }),
+        );
+        let history = repo.history(base, &names)?;
+        let known = history.borrow();
+        let name = |files: &mut [Changed], forks: &[String]| {
+            for file in files {
+                let old = before(file).zip(forks.first());
+                file.now = old.and_then(|(name, fork)| known.now(repo, &name, When::At(fork)));
+            }
+        };
+        name(&mut change.files, forks);
+        for (review, forks) in seen {
+            if let Saw::Files(files) = &mut review.saw {
+                name(files, forks);
+            }
         }
         let changed = change.files.iter().flat_map(Changed::names);
+        let changed: HashSet<String> = changed.map(String::from).collect();
+        let lost = names[..notes].iter().map(|file| &file.path);
+        let lost = lost.filter(|name| known.is_lost(name) && !changed.contains(*name));
+        let lost = lost.cloned().collect();
+        drop(known);
         Ok(Names {
-            changed: changed.map(String::from).collect(),
-            moved,
+            changed,
+            history,
+            lost,
         })
     }
 
     /// Whether a file a note names can be one that changed.
     fn meets(&self, path: &str) -> bool {
-        let now = self.moved.get(path);
-        self.changed.contains(path) || now.is_some_and(|now| self.changed.contains(&now.to))
+        let is_changed = |name: &str| self.changed.contains(name);
+        self.history.borrow().can_be(path, &is_changed)
     }
 
     /// Says what the files of each decision are called now.
     fn name_now(&self, repo: &Repo, found: &mut record::Decisions) {
         let replaced = found.replaced.iter_mut().map(|old| &mut old.decision);
-        name_now(repo, &self.moved, found.current.iter_mut().chain(replaced));
+        let decisions = found.current.iter_mut().chain(replaced);
+        name_now(repo, &self.history.borrow(), decisions);
     }
 }
 
-fn name_now<'d>(
-    repo: &Repo,
-    moved: &HashMap<String, Moved>,
-    decisions: impl Iterator<Item = &'d mut Decision>,
-) {
+fn name_now<'d>(repo: &Repo, history: &History, decisions: impl Iterator<Item = &'d mut Decision>) {
     for decision in decisions {
         let saved_at = decision.saved_at;
         for file in &mut decision.files {
-            let moved = moved.get(&file.path);
-            let moved = moved.filter(|moved| repo.is_after(moved, file, saved_at));
-            file.now = moved.map(|moved| moved.to.clone());
+            file.now = history.now(repo, &file.path, When::Named(file, saved_at));
         }
     }
 }

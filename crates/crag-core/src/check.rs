@@ -5,11 +5,15 @@
 //! check says that a decision applies and who made it. It never says whether the
 //! change fits it: nothing here reads the words of a note.
 //!
+//! Only whoever decided answers, by approving the change or by replacing the
+//! decision, and whoever the settings name to stand in. Nobody else is guessed, and
+//! nobody answers for somebody else's decision with a change they worked on.
+//!
 //! What comes in are the decisions ([`crate::record::decisions`]), the files that
 //! changed and who has approved, and the settings of the repository. Nothing here
 //! opens a file, runs git, uses the network or looks at a clock.
 
-use crate::record::{Decision, Decisions, Newer};
+use crate::record::{Decision, Decisions, Gone, Newer};
 use crate::words::{clip, many, printable, quote};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,6 +30,9 @@ pub struct Changed {
     /// What it is called by now where the change goes, when it was renamed there
     /// since the change began.
     pub now: Option<String>,
+    /// What the change leaves in it, as git names that. `None` for a file here that
+    /// is not committed.
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +61,10 @@ pub struct Review {
     pub by: String,
     pub said: Said,
     pub saw: Saw,
+    /// When, in microseconds since the epoch. `None` when nobody says.
+    pub at: Option<u64>,
+    /// Why it counts for nothing, whatever it says.
+    pub void: Option<Void>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +87,24 @@ pub enum Saw {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Void {
+    /// They have no access to the repository any more. Anybody can review where
+    /// everybody can look, also whoever takes over a name that was given up.
+    NoAccess,
+    /// The change went into another branch when they looked, so that they were shown
+    /// other files.
+    OtherBranch,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Change {
     pub files: Vec<Changed>,
     /// Who opened it, by their name on GitHub.
     pub author: Option<String>,
+    /// Who its commits are by, as their names on GitHub. An agent often opens a pull
+    /// request with a name of its own.
+    pub helped: Vec<String>,
     /// When the pull request was opened, in microseconds since the epoch. `None`
     /// while there is none: then nobody can have answered with a newer note.
     pub opened: Option<u64>,
@@ -106,6 +130,7 @@ pub struct Settings {
     /// Paths that never bring a decision up, as git's path patterns.
     pub ignore: Vec<String>,
     wait_for: Vec<String>,
+    only_show: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +160,7 @@ impl Default for Settings {
             stand_in: Vec::new(),
             ignore: Vec::new(),
             wait_for: vec!["*".into()],
+            only_show: Vec::new(),
         }
     }
 }
@@ -178,6 +204,8 @@ struct WrittenFiles {
 #[serde(deny_unknown_fields)]
 struct WrittenDecisions {
     wait_for: Option<Vec<String>>,
+    #[serde(default)]
+    only_show: Vec<String>,
 }
 
 /// Whether GitHub could call somebody this. One that has another form, such as a
@@ -186,6 +214,10 @@ pub fn is_github_name(name: &str) -> bool {
     let person = name.strip_suffix("[bot]").unwrap_or(name);
     let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     (1..=39).contains(&person.len()) && person.chars().all(is_part) && !person.starts_with('-')
+}
+
+fn has(names: &[String], github: &str) -> bool {
+    names.iter().any(|name| name.eq_ignore_ascii_case(github))
 }
 
 impl Settings {
@@ -247,14 +279,23 @@ impl Settings {
                 "{SETTINGS} ignores a path without a name. That would be every file."
             ));
         }
+        let subjects = |all: Vec<String>| -> Vec<String> {
+            all.iter().map(|s| s.trim().to_lowercase()).collect()
+        };
         if let Some(wait_for) = written.decisions.wait_for {
-            settings.wait_for = wait_for.iter().map(|s| s.trim().to_lowercase()).collect();
+            settings.wait_for = subjects(wait_for);
         }
+        settings.only_show = subjects(written.decisions.only_show);
         let is_odd = |subject: &&String| subject.trim_end_matches('*').contains('*');
-        if let Some(odd) = settings.wait_for.iter().find(is_odd) {
-            return Err(format!(
-                "{SETTINGS} waits for {odd}. A star can only be at the end."
-            ));
+        for (what, subjects) in [
+            ("waits for", &settings.wait_for),
+            ("only shows", &settings.only_show),
+        ] {
+            if let Some(odd) = subjects.iter().find(is_odd) {
+                return Err(format!(
+                    "{SETTINGS} {what} {odd}. A star can only be at the end."
+                ));
+            }
         }
         Ok(settings)
     }
@@ -267,15 +308,22 @@ impl Settings {
         self.people.iter().find(|person| person.wrote_as(writer))
     }
 
+    fn guess_of(&self, writer: &str) -> Option<&Person> {
+        self.guesses.iter().find(|person| person.wrote_as(writer))
+    }
+
     /// Who a writer is, by the name the settings give them or else by the one the
     /// owner of the core gave.
     pub fn who(&self, writer: &str) -> Who {
         if let Some(person) = self.person_of(writer) {
             return person.into();
         }
-        let guess = self.guesses.iter().find(|person| person.wrote_as(writer));
+        let guess = self.guess_of(writer).map(|person| Guess {
+            github: person.github.clone(),
+            name: clip(&printable(&person.name), NAME_CHARS),
+        });
         Who {
-            guess: guess.map(|person| person.github.clone()),
+            guess,
             ..Who::new(writer, None)
         }
     }
@@ -284,6 +332,19 @@ impl Settings {
     pub fn names(&self, writer: &str) -> bool {
         let who = self.who(writer);
         who.github.is_some() || who.guess.is_some()
+    }
+
+    /// Whether what somebody says about a change can count for a decision at all: a
+    /// person in here, or somebody who stands in.
+    pub fn can_answer(&self, github: &str) -> bool {
+        self.person(github).is_some()
+            || has(&self.stand_in, github)
+            || self.people.iter().any(|p| has(&p.stand_in, github))
+    }
+
+    fn is_same_person(&self, one: &str, other: &str) -> bool {
+        let both = self.person_of(one).zip(self.person_of(other));
+        one == other || both.is_some_and(|(one, other)| one == other)
     }
 
     /// Whether nothing is left in the core of whoever a writer is. `members` are the
@@ -298,13 +359,16 @@ impl Settings {
     /// Whether decisions on this subject wait. Those without one do when every
     /// subject does.
     fn waits_for(&self, subject: Option<&str>) -> bool {
-        self.wait_for
-            .iter()
-            .any(|wanted| match wanted.strip_suffix('*') {
-                Some("") => true,
-                Some(start) => subject.is_some_and(|subject| subject.starts_with(start)),
-                None => subject == Some(wanted),
-            })
+        let is_in = |subjects: &[String]| {
+            subjects
+                .iter()
+                .any(|wanted| match wanted.strip_suffix('*') {
+                    Some("") => true,
+                    Some(start) => subject.is_some_and(|subject| subject.starts_with(start)),
+                    None => subject == Some(wanted),
+                })
+        };
+        is_in(&self.wait_for) && !is_in(&self.only_show)
     }
 }
 
@@ -317,8 +381,14 @@ pub struct Who {
     pub name: String,
     /// `None` for a writer [`SETTINGS`] has nobody for.
     pub github: Option<String>,
-    /// Their name on GitHub as far as it is only guessed. It counts for nothing.
-    pub guess: Option<String>,
+    /// Who they are as far as it is only guessed. It counts for nothing.
+    pub guess: Option<Guess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Guess {
+    pub github: String,
+    pub name: String,
 }
 
 /// The longest name that is shown. GitHub cuts the line beside a check at 140
@@ -371,19 +441,48 @@ pub enum Why {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged {
     pub decision: Decision,
+    /// Empty for one that was deleted: what it was about went with its words.
     pub files: Vec<Touched>,
     /// Who decided. `None` for a note that is not signed.
     pub by: Option<Who>,
     /// None of the seats of whoever decided is left in the core.
     pub has_left: bool,
     pub standing: Standing,
+    /// Whoever decided asked for changes, and nobody answers in their place then.
+    pub is_refused: bool,
     /// Who else may answer.
     pub stand_in: Vec<Who>,
     /// The note that stands over it, and who says that it does. While the decision
-    /// still waits, that is whoever opened the change, or somebody nobody knows.
+    /// still waits, that is somebody who does not answer for it.
     pub newer: Option<(Option<Who>, Decision)>,
+    /// Whether whoever said so worked on the change.
+    pub is_newer_own: bool,
+    /// Whose decision it took the place of, and when that was made, for one of
+    /// whoever opened the change. The dates of notes are the word of who wrote them,
+    /// so whoever reads the pull request sees this.
+    pub over: Option<(Who, u64)>,
+    /// Who deleted it, and when.
+    pub deleted_by: Option<(Who, u64)>,
     /// Approvals that do not count for it.
-    unseen: Vec<(Who, bool)>,
+    unseen: Vec<(Who, Unseen)>,
+}
+
+/// Why an approval does not count for a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unseen {
+    /// The version is not to be found.
+    Gone,
+    /// The version did not touch this file yet.
+    Before(String),
+    /// This file was changed again after it.
+    Changed(String),
+    /// The decision was made after it.
+    Older,
+    /// Whoever decided asks for changes.
+    Refused,
+    /// It is of somebody who stands in, and the change is their own work.
+    Own,
+    Void(Void),
 }
 
 /// A file a decision names and a change touches.
@@ -399,6 +498,8 @@ pub struct Touched {
 pub struct Report {
     /// Those that wait come first, and of each kind the newest.
     pub decisions: Vec<Judged>,
+    /// Whoever is waited for and cannot answer on GitHub, a sentence or two each.
+    pub unknown: Vec<String>,
     /// What else is worth knowing, a sentence or two each.
     pub remarks: Vec<String>,
 }
@@ -406,8 +507,36 @@ pub struct Report {
 /// What is said when the record could not be read.
 pub const UNREADABLE: &str = "crag could not read your team's decisions";
 
+impl Judged {
+    /// Who can answer for it on GitHub.
+    pub fn who_can(&self) -> Vec<&Who> {
+        let is_there = |who: &&Who| who.github.is_some() && !self.has_left;
+        let decider = self.by.as_ref().filter(is_there);
+        match self.is_refused {
+            true => decider.into_iter().collect(),
+            false => decider.into_iter().chain(&self.stand_in).collect(),
+        }
+    }
+
+    /// Those of [`Judged::who_can`] to ask: whoever decided, or when they cannot
+    /// answer everybody who may do it for them. Nobody once they asked for changes:
+    /// the next step is somebody else's. Each comes with whether an approval of
+    /// theirs is there that does not count.
+    pub fn to_ask(&self) -> Vec<(&Who, bool)> {
+        let who = match self.who_can()[..] {
+            [first, ..] if Some(first) == self.by.as_ref() => vec![first],
+            ref all => all.to_vec(),
+        };
+        if self.standing != Standing::Waiting || self.is_refused {
+            return Vec::new();
+        }
+        let has_approved = |who: &Who| self.unseen.iter().any(|(unseen, _)| unseen == who);
+        who.into_iter().map(|w| (w, has_approved(w))).collect()
+    }
+}
+
 impl Report {
-    fn waiting(&self) -> impl Iterator<Item = &Judged> {
+    pub fn waiting(&self) -> impl Iterator<Item = &Judged> {
         self.decisions
             .iter()
             .filter(|judged| judged.standing == Standing::Waiting)
@@ -435,12 +564,18 @@ impl Report {
     pub fn says(&self) -> String {
         let waiting = self.waiting().count();
         if waiting > 0 {
-            return format!(
-                "Waiting for {} to review {}",
-                names(&self.waiting_for()),
-                many(waiting, "decision")
-            );
+            let who = names(&self.waiting_for());
+            if self.waiting().all(|judged| judged.is_refused) {
+                return format!("{who} asked for changes");
+            }
+            return format!("Waiting for {who} to review {}", many(waiting, "decision"));
         }
+        let all = self.decisions.len();
+        if all == 0 {
+            return "No decision applies".into();
+        }
+        let applies = if all == 1 { "applies" } else { "apply" };
+        let applies = format!("{} {applies}", many(all, "decision"));
         let (mut reviewed, mut replaced) = (Vec::new(), Vec::new());
         for judged in &self.decisions {
             match &judged.standing {
@@ -454,37 +589,54 @@ impl Report {
             (true, false) => "replaced",
             (false, false) => "answered",
             (true, true) => {
-                let all = self.decisions.len();
-                if all == 0 {
-                    return "No decision applies".into();
-                }
-                let applies = if all == 1 { "applies" } else { "apply" };
                 let by = each_once(self.decisions.iter().filter_map(|j| j.by.as_ref()));
-                let made = match by[..] {
-                    [] => String::new(),
-                    _ => format!(", made by {}", names(&by)),
+                return match by[..] {
+                    [] => applies,
+                    _ => format!("{applies}, made by {}", names(&by)),
                 };
-                return format!("{} {applies}{made}", many(all, "decision"));
             }
         };
         let answered = [&reviewed[..], &replaced[..]].concat();
         let who = each_once(answered.iter().map(|(who, _)| *who));
         let whose = each_once(answered.iter().filter_map(|(_, by)| *by));
-        let mut said = format!(
-            "{} {did} by {}",
-            many(answered.len(), "decision"),
-            names(&who)
-        );
-        if let ("reviewed", [who], [by]) = (did, &who[..], &whose[..]) {
+        // One that is only shown was answered by nobody, and that is not left out.
+        let is_shown = |judged: &Judged| matches!(judged.standing, Standing::Shown(_));
+        let mut said = match self.decisions.iter().any(is_shown) {
+            true => format!("{applies}, {}", answered.len()),
+            false => many(answered.len(), "decision"),
+        };
+        said.push_str(&format!(" {did} by {}", names(&who)));
+        if let ([who], [by]) = (&who[..], &whose[..]) {
             if who != by {
                 said.push_str(&format!(" for {}", by.name));
             }
         }
         said
     }
+
+    /// [`Report::says`] where people answer by their names on GitHub. When nobody can,
+    /// it says why instead of whom it waits for.
+    pub fn says_on_github(&self) -> String {
+        let nobody_can = self.is_waiting() && self.waiting().all(|j| j.who_can().is_empty());
+        if !nobody_can {
+            return self.says();
+        }
+        let who = self.waiting_for();
+        let (are, have) = match who.len() {
+            1 => ("is", "has"),
+            _ => ("are", "have"),
+        };
+        if self.waiting().all(|judged| judged.has_left) {
+            return format!(
+                "{} {have} left, and nobody is named to answer instead",
+                names(&who)
+            );
+        }
+        format!("crag does not know who {} {are} on GitHub", names(&who))
+    }
 }
 
-fn each_once<'a>(all: impl Iterator<Item = &'a Who>) -> Vec<&'a Who> {
+pub fn each_once<'a>(all: impl Iterator<Item = &'a Who>) -> Vec<&'a Who> {
     let mut found: Vec<&Who> = Vec::new();
     for who in all {
         if !found.contains(&who) {
@@ -527,12 +679,16 @@ pub fn judge(found: &Decisions, change: &Change, settings: &Settings) -> Report 
             decisions.extend(rules.current(decision));
         }
     }
+    decisions.extend(found.deleted.iter().filter_map(|gone| rules.deleted(gone)));
     decisions.sort_by_key(|judged| {
         let is_waiting = judged.standing == Standing::Waiting;
         (!is_waiting, judged.decision.newest_first())
     });
-    let remarks = remarks(&decisions);
-    Report { decisions, remarks }
+    Report {
+        unknown: unknown(&decisions),
+        remarks: remarks(&decisions),
+        decisions,
+    }
 }
 
 impl Changed {
@@ -592,9 +748,37 @@ impl Rules<'_> {
         author.is_some_and(|author| author.eq_ignore_ascii_case(github))
     }
 
+    /// Whether the change is this person's own work, whoever opened it. What a commit
+    /// says of who wrote it anybody can make up, so this only ever takes a word away
+    /// from somebody.
+    fn worked_on_it(&self, github: &str) -> bool {
+        self.is_author(github) || has(&self.change.helped, github)
+    }
+
+    fn is_work_of(&self, who: &Who) -> bool {
+        let github = who.github.as_deref();
+        github.is_some_and(|github| self.worked_on_it(github))
+    }
+
     fn is_by_author(&self, writer: Option<&str>) -> bool {
         let person = writer.and_then(|writer| self.settings.person_of(writer));
         person.is_some_and(|person| self.is_author(&person.github))
+    }
+
+    /// Whether a writer is, or may be, somebody whose own work the change is.
+    fn is_own(&self, writer: &str) -> bool {
+        let settings = self.settings;
+        let person = settings.person_of(writer).or(settings.guess_of(writer));
+        person.is_some_and(|person| self.worked_on_it(&person.github))
+    }
+
+    /// Whether what a writer says has nothing to do with the change. A writer the
+    /// settings do not know can be another computer of whoever opened it, and when
+    /// they do not know who opened it, as with an agent, it can be anybody's.
+    fn is_independent(&self, writer: &str) -> bool {
+        let author = self.change.author.as_deref();
+        let is_author_known = author.is_none_or(|author| self.settings.person(author).is_some());
+        is_author_known && self.settings.person_of(writer).is_some() && !self.is_own(writer)
     }
 
     /// A decision that stands. `None` when it is about no file that changed.
@@ -603,27 +787,16 @@ impl Rules<'_> {
         if files.is_empty() {
             return None;
         }
+        let mut judged = self.asked(decision, files);
         let writer = decision.writer.as_deref();
-        let person = writer.and_then(|writer| self.settings.person_of(writer));
-        let members = &self.found.members;
-        let has_left = writer.is_some_and(|writer| self.settings.has_left(writer, members));
-        let mut judged = Judged {
-            decision: decision.clone(),
-            files,
-            by: self.who(writer),
-            has_left,
-            standing: Standing::Waiting,
-            stand_in: self.stand_in(person),
-            newer: None,
-            unseen: Vec::new(),
-        };
         // The first of these that holds.
         judged.standing = if writer.is_none() {
             Standing::Shown(Why::NotSigned)
-        } else if self.is_by_author(writer) {
+        } else if self.is_by_author(writer) && !judged.has_left {
             // Nobody can approve what they opened, so it would wait for ever.
+            judged.over = self.over(decision);
             Standing::Own
-        } else if let Some(who) = self.reviewed(person, &mut judged) {
+        } else if let Some(who) = self.reviewed(&mut judged) {
             Standing::Reviewed(who)
         } else if !self.settings.waits_for(decision.subject.as_deref()) {
             Standing::Shown(Why::Subject)
@@ -633,44 +806,91 @@ impl Rules<'_> {
         Some(judged)
     }
 
+    /// A decision with whom it is asked of, before anybody's answer is looked at.
+    fn asked(&self, decision: &Decision, files: Vec<Touched>) -> Judged {
+        let writer = decision.writer.as_deref();
+        let members = &self.found.members;
+        let mut stand_in = self.named_for(writer);
+        stand_in.retain(|who| !self.is_work_of(who));
+        Judged {
+            decision: decision.clone(),
+            files,
+            by: self.who(writer),
+            has_left: writer.is_some_and(|writer| self.settings.has_left(writer, members)),
+            standing: Standing::Waiting,
+            is_refused: false,
+            stand_in,
+            newer: None,
+            is_newer_own: false,
+            over: None,
+            deleted_by: None,
+            unseen: Vec::new(),
+        }
+    }
+
+    /// Whose decision one of whoever opened the change took the place of.
+    fn over(&self, decision: &Decision) -> Option<(Who, u64)> {
+        let own = decision.writer.as_deref()?;
+        let is_other = |(writer, _): &&(String, u64)| !self.settings.is_same_person(writer, own);
+        let (writer, at) = decision.over.iter().find(is_other)?;
+        Some((self.settings.who(writer), *at))
+    }
+
     /// A decision that was replaced since the change began, and the notes that are
     /// the answer to it. `None` when nobody has to be told: it was gone before the
     /// change was opened, or nobody was ever asked about it.
     ///
-    /// Whoever opened the change settles nothing that somebody else decided. Agents
-    /// save notes by themselves while they work, and the change would answer for
-    /// itself. Nor does a note nobody signed, nor one of a writer the settings do
-    /// not know: that can be another computer of whoever opened it.
+    /// Whoever decided can replace it, and whoever stands in. Agents save notes by
+    /// themselves while they work, and one of anybody else that comes to stand over
+    /// the decision while the change is open was not meant as an answer.
     fn replaced(&self, decision: &Decision, newer: &[Newer]) -> Option<(Judged, Vec<i64>)> {
         let mut judged = self.current(decision)?;
+        let last = newer.first()?;
+        let over = |said: &Newer| Some((self.who(said.said_by.as_deref()), said.note.clone()));
+        // A note nobody signed takes the place of a signed one only on this machine.
+        if newer.iter().all(|newer| newer.said_by.is_none()) {
+            judged.newer = over(last);
+            return Some((judged, Vec::new()));
+        }
         let nobody_asked = [Standing::Own, Standing::Shown(Why::NotSigned)];
         if nobody_asked.contains(&judged.standing) {
             return None;
         }
-        let settles = |newer: &&Newer| {
-            newer.said_by.as_deref().is_some_and(|said_by| {
-                let is_known = self.settings.person_of(said_by).is_some();
-                let is_own = decision.writer.as_deref() == Some(said_by);
-                let could_be_author = self.change.author.is_some() && !is_known && !is_own;
-                !could_be_author && !self.is_by_author(Some(said_by))
-            })
+        let is_decider = |writer: &str| {
+            let decider = decision.writer.as_deref();
+            decider.is_some_and(|decider| self.settings.is_same_person(decider, writer))
         };
-        let settling: Vec<&Newer> = newer.iter().filter(settles).collect();
-        let Some(last) = settling.first() else {
-            let last = newer.first()?;
-            judged.newer = Some((self.who(last.said_by.as_deref()), last.note.clone()));
+        let counts = |newer: &&Newer| {
+            let said_by = newer.said_by.as_deref();
+            said_by.is_some_and(|said_by| is_decider(said_by) || self.is_independent(said_by))
+        };
+        let counting: Vec<&Newer> = newer.iter().filter(counts).collect();
+        let Some(first) = counting.first() else {
+            let said_by = last.said_by.as_deref();
+            judged.is_newer_own = said_by.is_some_and(|said_by| self.is_own(said_by));
+            judged.newer = over(last);
             return Some((judged, Vec::new()));
         };
         let opened = self.change.opened?;
         let stood = decision.at.is_some_and(|at| at <= opened)
-            && settling
+            && counting
                 .iter()
                 .all(|newer| newer.at.is_some_and(|at| at > opened));
         if !stood {
             return None;
         }
+        let may_answer = |newer: &&&Newer| {
+            let said_by = newer.said_by.as_deref().unwrap_or_default();
+            let github = self.settings.who(said_by).github;
+            is_decider(said_by) || judged.stand_in.iter().any(|who| who.github == github)
+        };
+        let settling: Vec<&Newer> = counting.iter().filter(may_answer).copied().collect();
+        let Some(last) = settling.first() else {
+            judged.newer = over(first);
+            return Some((judged, Vec::new()));
+        };
         judged.standing = Standing::Replaced(self.who(last.said_by.as_deref())?);
-        judged.newer = Some((self.who(last.said_by.as_deref()), last.note.clone()));
+        judged.newer = over(last);
         // Whoever wrote a newer note has said what holds. Somebody who only
         // declares that an older one does has not said it for its writer.
         let by_its_writer = |newer: &&&Newer| newer.said_by == newer.note.writer;
@@ -678,9 +898,36 @@ impl Rules<'_> {
         Some((judged, answers.map(|newer| newer.note.note).collect()))
     }
 
-    /// Who may answer in the place of `person`: those named for them, and those
-    /// named for anybody. Nobody else is ever guessed.
-    fn stand_in(&self, person: Option<&Person>) -> Vec<Who> {
+    /// A note that was deleted since the change began, by somebody whose own work the
+    /// change is. Its words are gone, and with them what it was about, so it is asked
+    /// for as if it was about every file here.
+    fn deleted(&self, gone: &Gone) -> Option<Judged> {
+        let by = gone.deleted_by.as_deref()?;
+        let writer = gone.writer.as_deref()?;
+        let is_asked = self.is_own(by) && !self.settings.is_same_person(by, writer);
+        if !is_asked || self.is_by_author(Some(writer)) || !self.settings.waits_for(None) {
+            return None;
+        }
+        let decision = Decision {
+            entry: Some(gone.entry),
+            writer: Some(writer.into()),
+            saved_at: Some(gone.at),
+            at: Some(gone.at),
+            ..Decision::default()
+        };
+        let mut judged = self.asked(&decision, Vec::new());
+        judged.deleted_by = Some((self.settings.who(by), gone.deleted_at));
+        if let Some(who) = self.reviewed(&mut judged) {
+            judged.standing = Standing::Reviewed(who);
+        }
+        Some(judged)
+    }
+
+    /// Who is named to answer in the place of a writer: those named for that person,
+    /// and those named for anybody. Nobody else is ever guessed. One whose own work the
+    /// change is may not do it here.
+    fn named_for(&self, writer: Option<&str>) -> Vec<Who> {
+        let person = writer.and_then(|writer| self.settings.person_of(writer));
         let own = person.map_or(&[][..], |person| &person.stand_in);
         let mut found: Vec<Who> = Vec::new();
         for github in own.iter().chain(&self.settings.stand_in) {
@@ -691,44 +938,92 @@ impl Rules<'_> {
             let is_same = |other: &str| other.eq_ignore_ascii_case(github);
             let is_decider = person.is_some_and(|person| is_same(&person.github));
             let is_named = |known: &Who| known.github.as_deref().is_some_and(is_same);
-            if !is_decider && !self.is_author(github) && !found.iter().any(is_named) {
+            if !is_decider && !found.iter().any(is_named) {
                 found.push(who);
             }
         }
         found
     }
 
-    /// Who approved the change for a decision of `person`. Whoever decided comes
-    /// first, and when they asked for changes nobody answers in their place.
-    fn reviewed(&self, person: Option<&Person>, judged: &mut Judged) -> Option<Who> {
-        let decider = person.map(Who::from);
-        let said_no = decider
-            .as_ref()
-            .and_then(|who| self.last_review(who))
-            .is_some_and(|review| review.said == Said::Refused);
-        if said_no {
-            return None;
-        }
-        for who in decider.iter().chain(&judged.stand_in) {
-            let Some(review) = self.last_review(who) else {
+    /// Who approved the change for a decision. Whoever decided comes first, and when
+    /// they asked for changes nobody answers in their place.
+    fn reviewed(&self, judged: &mut Judged) -> Option<Who> {
+        let is_there = !judged.has_left;
+        let decider = judged.by.clone().filter(|_| is_there);
+        let last = decider.as_ref().and_then(|who| self.last_review(who));
+        judged.is_refused = last.is_some_and(|review| {
+            review.said == Said::Refused && review.void != Some(Void::NoAccess)
+        });
+        let decider = decider.iter().map(|who| (who, false));
+        let others = judged.stand_in.iter().map(|who| (who, true));
+        let mut unseen: Vec<(Who, Unseen)> = Vec::new();
+        let mut found = None;
+        for (who, stands_in) in decider.chain(others) {
+            let review = self.last_review(who);
+            let Some(review) = review.filter(|review| review.said == Said::Approved) else {
                 continue;
             };
-            if review.said != Said::Approved {
-                continue;
+            match self.not_seen(review, judged, stands_in) {
+                Some(why) => unseen.push((who.clone(), why)),
+                None if judged.is_refused => unseen.push((who.clone(), Unseen::Refused)),
+                None => {
+                    found = Some(who.clone());
+                    break;
+                }
             }
-            // Nobody agrees to a change they were not shown.
-            let saw = match &review.saw {
-                Saw::This => true,
-                Saw::Files(files) => !touched(&judged.decision, &by_name(files)).is_empty(),
-                Saw::Unknown => false,
-            };
-            if saw {
-                return Some(who.clone());
-            }
-            let is_lost = review.saw == Saw::Unknown;
-            judged.unseen.push((who.clone(), is_lost));
         }
-        None
+        if found.is_none() {
+            let has_approved = |who: &Who| {
+                let last = self.last_review(who);
+                last.is_some_and(|review| review.said == Said::Approved)
+            };
+            let own = self.named_for(judged.decision.writer.as_deref());
+            let own = own.into_iter().filter(|who| self.is_work_of(who));
+            unseen.extend(own.filter(has_approved).map(|who| (who, Unseen::Own)));
+            judged.unseen = unseen;
+        }
+        found
+    }
+
+    /// Why an approval does not count for a decision. Nobody agrees to a change they
+    /// were not shown, so every file it is about has to be what it was then.
+    fn not_seen(&self, review: &Review, judged: &Judged, stands_in: bool) -> Option<Unseen> {
+        if let Some(void) = review.void {
+            return Some(Unseen::Void(void));
+        }
+        // Whoever decided knows what they decided. Somebody else cannot have answered
+        // for something that was not there yet.
+        let decided = match &judged.deleted_by {
+            Some((_, at)) => Some(*at),
+            None => judged.decision.at,
+        };
+        let is_older = review
+            .at
+            .zip(decided)
+            .is_some_and(|(at, decided)| at < decided);
+        if stands_in && is_older {
+            return Some(Unseen::Older);
+        }
+        let seen = match &review.saw {
+            Saw::This => return None,
+            Saw::Unknown => return Some(Unseen::Gone),
+            Saw::Files(files) => by_name(files),
+        };
+        let is_about = |file: &&Changed| {
+            judged.deleted_by.is_some() || judged.files.iter().any(|t| t.path == file.path)
+        };
+        let about: Vec<&Changed> = self.change.files.iter().filter(is_about).collect();
+        let had = |file: &Changed| file.names().any(|name| seen.contains_key(name));
+        let is_same = |file: &Changed| {
+            let then = seen.get(file.path.as_str()).into_iter().flatten();
+            let is_same = |then: &&Changed| then.path == file.path && then.id == file.id;
+            file.id.is_some() && then.into_iter().any(is_same)
+        };
+        let other = about.iter().find(|file| !is_same(file))?;
+        Some(match about.iter().any(|file| had(file)) {
+            true => Unseen::Changed(other.path.clone()),
+            false => Unseen::Before(other.path.clone()),
+        })
     }
 
     fn last_review(&self, who: &Who) -> Option<&Review> {
@@ -738,48 +1033,98 @@ impl Rules<'_> {
     }
 }
 
-/// What people have to do or know beside the decisions, each once.
-fn remarks(decisions: &[Judged]) -> Vec<String> {
+/// Everybody a decision waits for whom nobody can tell on GitHub, a sentence each.
+fn unknown(decisions: &[Judged]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut say = |remark: String| {
-        if !found.contains(&remark) {
-            found.push(remark);
-        }
-    };
-    for judged in decisions {
-        if judged.standing != Standing::Waiting {
-            continue;
-        }
+    let waiting = |judged: &&Judged| judged.standing == Standing::Waiting;
+    for judged in decisions.iter().filter(waiting) {
         let newer = judged.newer.as_ref().and_then(|(who, _)| who.as_ref());
         for who in [judged.by.as_ref(), newer].into_iter().flatten() {
             let name = &who.name;
-            match (&who.github, &who.guess) {
-                (Some(_), _) => {}
-                (None, Some(guess)) => say(format!(
-                    "crag only guesses that {name} is {guess} on GitHub. If that is right, take \
-                     the line guess = true out of {SETTINGS}."
-                )),
-                (None, None) => say(format!(
-                    "crag does not know who {name} is on GitHub. Add them to {SETTINGS}."
-                )),
+            let says = match (&who.github, &who.guess) {
+                (Some(_), _) => continue,
+                (None, Some(guess)) => {
+                    let whole = guess.name != *name && guess.name != guess.github;
+                    let is = match whole {
+                        true => format!("{}, who is {}", guess.name, guess.github),
+                        false => guess.github.clone(),
+                    };
+                    format!(
+                        "crag only guesses that {name} is {is} on GitHub. If that is right, take \
+                         the line guess = true out of {SETTINGS}."
+                    )
+                }
+                (None, None) => {
+                    format!("crag does not know who {name} is on GitHub. Add them to {SETTINGS}.")
+                }
+            };
+            if !found.contains(&says) {
+                found.push(says);
             }
-        }
-        for (who, is_lost) in &judged.unseen {
-            let name = &who.name;
-            say(if *is_lost {
-                format!(
-                    "{name} approved a version that is gone, and crag cannot see what was in it. \
-                     Ask them to approve again."
-                )
-            } else {
-                format!(
-                    "{name} approved before this change touched {}. Ask them to approve again.",
-                    clip(&printable(&judged.files[0].path), 120)
-                )
-            });
         }
     }
     found
+}
+
+/// Which approvals do not count and why, one for each person and reason. A change can
+/// touch hundreds of decided files, and says so once.
+fn remarks(decisions: &[Judged]) -> Vec<String> {
+    type Reason = (Who, std::mem::Discriminant<Unseen>);
+    let mut found: Vec<(Reason, &Judged, &Unseen, BTreeSet<&str>)> = Vec::new();
+    let waiting = |judged: &&Judged| judged.standing == Standing::Waiting;
+    for judged in decisions.iter().filter(waiting) {
+        for (who, why) in &judged.unseen {
+            let reason = (who.clone(), std::mem::discriminant(why));
+            let at = found.iter().position(|(known, ..)| *known == reason);
+            let at = at.unwrap_or_else(|| {
+                found.push((reason, judged, why, BTreeSet::new()));
+                found.len() - 1
+            });
+            if let Unseen::Before(path) | Unseen::Changed(path) = why {
+                found[at].3.insert(path);
+            }
+        }
+    }
+    let said = found.iter().map(|((who, _), judged, why, paths)| {
+        let name = &who.name;
+        let by = judged.by.as_ref().map_or("somebody", |by| &by.name);
+        let first = paths.first().map(|path| clip(&printable(path), 120));
+        let first = first.unwrap_or_default();
+        let files = match paths.len() {
+            0 | 1 => first,
+            n => format!("{first} and {}", many(n - 1, "more file")),
+        };
+        match why {
+            Unseen::Gone => format!(
+                "{name} approved a version that is gone, and crag cannot see what was in it. Ask \
+                 them to approve again."
+            ),
+            Unseen::Before(_) => format!(
+                "{name} approved before this change touched {files}. Ask them to approve again."
+            ),
+            Unseen::Changed(_) => {
+                format!("{name} approved an earlier version of {files}. Ask them to approve again.")
+            }
+            Unseen::Older => {
+                format!("{name} approved before {by} decided this. Ask them to approve again.")
+            }
+            Unseen::Refused => {
+                format!("{name} approved. That does not count while {by} asks for changes.")
+            }
+            Unseen::Own => format!(
+                "{name} approved, but worked on this change. So that does not answer for anybody \
+                 else."
+            ),
+            Unseen::Void(Void::OtherBranch) => format!(
+                "{name} approved when this change went into another branch. Ask them to approve \
+                 again."
+            ),
+            Unseen::Void(Void::NoAccess) => format!(
+                "{name} approved, but may not write in this repository. So that does not count."
+            ),
+        }
+    });
+    said.collect()
 }
 
 #[cfg(test)]
@@ -798,6 +1143,9 @@ mod tests {
         [people.JoshMiller]
         name = "Josh Miller"
         writers = ["josh"]
+
+        [people.sarahjones]
+        name = "Sarah Jones"
     "#;
 
     fn settings(more: &str) -> Settings {
@@ -865,6 +1213,7 @@ mod tests {
             was: None,
             how: How::Modified,
             now: None,
+            id: Some(format!("what {path} has")),
         }
     }
 
@@ -874,6 +1223,7 @@ mod tests {
             was: Some(was.into()),
             how: How::Renamed,
             now: None,
+            id: Some(format!("what {was} has")),
         }
     }
 
@@ -881,6 +1231,7 @@ mod tests {
         Change {
             files: vec![modified("total.ts")],
             author: Some("sarahjones".into()),
+            helped: Vec::new(),
             opened: Some(OPENED),
             reviews: Vec::new(),
         }
@@ -891,6 +1242,8 @@ mod tests {
             by: by.into(),
             said,
             saw: Saw::This,
+            at: None,
+            void: None,
         }
     }
 
@@ -917,10 +1270,11 @@ mod tests {
         assert_eq!(says(&[("EmilyCarter", Approved)]), passes);
         assert_eq!(says(&[("JoshMiller", Approved)]), waits);
         // Their last word is the one that counts.
-        for last in [Refused, Dismissed] {
+        let refuses = "Emily Carter asked for changes";
+        for (last, now) in [(Refused, refuses), (Dismissed, waits)] {
             assert_eq!(
                 says(&[("emilycarter", Approved), ("emilycarter", last)]),
-                waits
+                now
             );
             assert_eq!(
                 says(&[("emilycarter", last), ("emilycarter", Approved)]),
@@ -957,7 +1311,17 @@ mod tests {
             assert_eq!(says(&one, &reviewed(&[]), &settings), waits);
             // She is here, and has asked for changes.
             let both = [("emilycarter", Refused), ("joshmiller", Approved)];
-            assert_eq!(says(&one, &reviewed(&both), &settings), waits);
+            let report = judge(&one, &reviewed(&both), &settings);
+            assert_eq!(report.says(), "Emily Carter asked for changes");
+            let says_why =
+                "Josh Miller approved. That does not count while Emily Carter asks for changes.";
+            assert_eq!(report.remarks, [says_why]);
+            let can = report.decisions[0].who_can();
+            assert_eq!(
+                can.iter().map(|who| &*who.name).collect::<Vec<_>>(),
+                ["Emily Carter"]
+            );
+            assert_eq!(report.decisions[0].to_ask(), []);
             let back = [("emilycarter", Dismissed), ("joshmiller", Approved)];
             assert_eq!(says(&one, &reviewed(&back), &settings), passes);
             // Whoever opened the change does not approve it for somebody.
@@ -994,8 +1358,18 @@ mod tests {
         assert_eq!(saw(Saw::This), (false, vec![]));
         let had = vec![modified("a.ts"), modified("total.ts")];
         assert_eq!(saw(Saw::Files(had)), (false, vec![]));
+        // It was called otherwise in the version she saw, or had something else in it.
+        let changed = "Emily Carter approved an earlier version of total.ts. Ask them to approve \
+                       again.";
         let moved = vec![renamed("total.ts", "b.ts")];
-        assert_eq!(saw(Saw::Files(moved)), (false, vec![]));
+        assert_eq!(saw(Saw::Files(moved)), (true, vec![changed.into()]));
+        for id in [Some("something else".into()), None] {
+            let other = Changed {
+                id,
+                ..modified("total.ts")
+            };
+            assert_eq!(saw(Saw::Files(vec![other])), (true, vec![changed.into()]));
+        }
         let too_early = "Emily Carter approved before this change touched total.ts. Ask them to \
                          approve again.";
         let without = vec![modified("a.ts")];
@@ -1050,11 +1424,19 @@ mod tests {
             assert_eq!(judged.decision.note, 10);
             assert_eq!(judged.newer.as_ref().unwrap().1.note, after);
         }
-        // By somebody else on the team.
+        // One of somebody else on the team was not meant as an answer: agents save notes
+        // while they work.
         let josh = decision(after, "josh");
         let by_josh = old(vec![josh.clone()], vec![josh.clone()]);
-        let said = says(&by_josh, &change(), &settings);
-        assert_eq!(said, "1 decision replaced by Josh Miller");
+        let report = judge(&by_josh, &change(), &settings);
+        let both = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
+        assert_eq!(report.says(), both);
+        assert_eq!(report.decisions[1].newer.as_ref().unwrap().1.note, after);
+        assert!(!report.decisions[1].is_newer_own);
+        // It is once he may answer for her.
+        let stands_in = Settings::read(&format!("stand_in = ['joshmiller']\n{TOML}")).unwrap();
+        let said = says(&by_josh, &change(), &stands_in);
+        assert_eq!(said, "1 decision replaced by Josh Miller for Emily Carter");
 
         // Before it was opened nobody knew of the change, and the newer note is a
         // decision like any other.
@@ -1096,6 +1478,7 @@ mod tests {
             let waits = "Waiting for Emily Carter to review 1 decision";
             assert_eq!(report.says(), waits, "{at}");
             assert_eq!(report.decisions[0].newer.as_ref().unwrap().1.note, at);
+            assert!(report.decisions[0].is_newer_own);
             assert_eq!(report.decisions[1].standing, Standing::Own);
             let approved = Change {
                 reviews: vec![review("emilycarter", Said::Approved)],
@@ -1186,8 +1569,12 @@ mod tests {
             "Waiting for sarah-laptop to review 1 decision"
         );
         assert_eq!(
-            unknown.remarks,
+            unknown.unknown,
             ["crag does not know who sarah-laptop is on GitHub. Add them to .crag/check.toml."]
+        );
+        assert_eq!(
+            unknown.says_on_github(),
+            "crag does not know who sarah-laptop is on GitHub"
         );
         assert!(!unknown.decisions[0].has_left);
         assert_eq!(unknown.waiting_for()[0].github, None);
@@ -1205,6 +1592,15 @@ mod tests {
         assert_eq!(left.says(), "Waiting for Emily Carter to review 1 decision");
         assert!(left.decisions[0].has_left);
         assert_eq!(left.decisions[0].stand_in[0].name, "Josh Miller");
+        assert_eq!(left.says_on_github(), left.says());
+        let nobody = Settings::read(TOML).unwrap();
+        let mut left = found(vec![decision(1, "emily-desktop")]);
+        left.members.remove("emily");
+        let says = judge(&left, &change(), &nobody).says_on_github();
+        assert_eq!(
+            says,
+            "Emily Carter has left, and nobody is named to answer instead"
+        );
         let gone = judge(&found(vec![decision(1, "ben")]), &change(), &settings(""));
         assert!(gone.decisions[0].has_left && gone.is_waiting());
     }
@@ -1219,10 +1615,10 @@ mod tests {
         let report = judge(&one, &approved, &guessed);
         assert_eq!(report.says(), "Waiting for emily to review 1 decision");
         assert_eq!(
-            report.remarks,
+            report.unknown,
             [
-                "crag only guesses that emily is emily on GitHub. If that is right, take the line \
-              guess = true out of .crag/check.toml."
+                "crag only guesses that emily is Emily Carter, who is emily on GitHub. If that is \
+                 right, take the line guess = true out of .crag/check.toml."
             ]
         );
         assert_eq!(report.waiting_for()[0].github, None);
@@ -1270,9 +1666,9 @@ mod tests {
         let waiting = |wait_for: &str| {
             let settings = settings("").clone();
             let read = Settings::read(&format!("[decisions]\nwait_for = {wait_for}")).unwrap();
-            let wait_for = read.wait_for;
             let settings = Settings {
-                wait_for,
+                wait_for: read.wait_for,
+                only_show: read.only_show,
                 ..settings
             };
             let report = judge(&all, &change(), &settings);
@@ -1286,6 +1682,9 @@ mod tests {
         assert_eq!(waiting("['Checkout.Tax']"), [1]);
         assert_eq!(waiting("['checkout']"), [] as [i64; 0]);
         assert_eq!(waiting("[]"), [] as [i64; 0]);
+        assert_eq!(waiting("['*']\nonly_show = ['checkout.tax']"), [2, 3]);
+        assert_eq!(waiting("['*']\nonly_show = ['Checkout.*']"), [3]);
+        assert_eq!(waiting("['*']\nonly_show = ['*']"), [] as [i64; 0]);
     }
 
     #[test]
@@ -1351,12 +1750,7 @@ mod tests {
         let report = judge(&over(&emily, "josh-work"), &change(), &settings);
         let waits = "Waiting for josh-work and Emily Carter to review 2 decisions";
         assert_eq!(report.says(), waits);
-        assert_eq!(report.remarks.len(), 1, "{:?}", report.remarks);
-        // Nobody said who opened it, so nobody can say that this is them.
-        let author = None;
-        let anybody = Change { author, ..change() };
-        let said = says(&over(&emily, "josh-work"), &anybody, &settings);
-        assert_eq!(said, "1 decision replaced by josh-work");
+        assert_eq!(report.unknown.len(), 1, "{:?}", report.unknown);
         // Whoever it is, they may replace what they decided.
         let own = over(&decision(10, "josh-work"), "josh-work");
         let said = says(&own, &change(), &settings);
@@ -1454,8 +1848,245 @@ mod tests {
         assert!(why("[files]\nignore = ['']").contains("every file"));
         let star = why("[decisions]\nwait_for = ['a*b']");
         assert!(star.ends_with("A star can only be at the end."), "{star}");
+        let star = why("[decisions]\nonly_show = ['*.progress']");
+        assert!(star.contains("only shows *.progress."), "{star}");
         let read = Settings::read("[files]\nignore = ['**/*.lock']").unwrap();
         assert_eq!(read.ignore, ["**/*.lock"]);
         assert!(read.waits_for(None));
+    }
+
+    /// One approval by somebody, with everything that is known about it.
+    fn one(by: &str, about: impl FnOnce(&mut Review)) -> Change {
+        let mut review = review(by, Said::Approved);
+        about(&mut review);
+        Change {
+            reviews: vec![review],
+            ..change()
+        }
+    }
+
+    #[test]
+    fn an_approval_counts_for_every_file_of_the_decision_or_not_at_all() {
+        let mut both = decision(1, "emily");
+        both.files.push(file("other.ts", None));
+        let seen = |files: &[&str]| {
+            let files = files.iter().map(|path| modified(path)).collect();
+            let change = Change {
+                files: vec![modified("total.ts"), modified("other.ts"), modified("c.ts")],
+                ..one("emilycarter", |review| review.saw = Saw::Files(files))
+            };
+            let report = judge(&found(vec![both.clone()]), &change, &settings(""));
+            (report.is_waiting(), report.remarks)
+        };
+        assert_eq!(seen(&["other.ts", "total.ts"]), (false, vec![]));
+        let half = "Emily Carter approved an earlier version of total.ts. Ask them to approve \
+                    again.";
+        assert_eq!(seen(&["other.ts"]), (true, vec![half.into()]));
+        // A file no decision is about may be another one by now.
+        assert!(!seen(&["other.ts", "total.ts", "d.ts"]).0);
+    }
+
+    #[test]
+    fn an_approval_that_does_not_count_says_why() {
+        let one_of = |by: &str, void: Void| {
+            let change = one(by, |review| review.void = Some(void));
+            judge(&found(vec![decision(1, "emily")]), &change, &settings(""))
+        };
+        let gone = one_of("emilycarter", Void::NoAccess);
+        assert_eq!(gone.says(), "Waiting for Emily Carter to review 1 decision");
+        let why = "Emily Carter approved, but may not write in this repository. So that does not \
+                   count.";
+        assert_eq!(gone.remarks, [why]);
+        let elsewhere = one_of("emilycarter", Void::OtherBranch).remarks;
+        assert!(elsewhere[0].contains("when this change went into another branch"));
+        // Asking for changes from outside holds nothing back either.
+        let mut refused = one("emilycarter", |review| review.said = Said::Refused);
+        refused.reviews[0].void = Some(Void::NoAccess);
+        let report = judge(&found(vec![decision(1, "emily")]), &refused, &settings(""));
+        assert!(!report.decisions[0].is_refused);
+    }
+
+    /// Whoever decided knows what they decided. Somebody else answers for what was
+    /// there when they looked.
+    #[test]
+    fn somebody_who_stands_in_has_not_answered_for_what_was_decided_later() {
+        let settings = settings("stand_in = ['joshmiller']");
+        let late = found(vec![decision(50, "emily")]);
+        let at = |by: &str, at: u64| judge(&late, &one(by, |r| r.at = Some(at)), &settings);
+        let early = at("joshmiller", 40);
+        assert!(early.is_waiting());
+        let why =
+            "Josh Miller approved before Emily Carter decided this. Ask them to approve again.";
+        assert_eq!(early.remarks, [why]);
+        assert!(!at("joshmiller", 60).is_waiting());
+        assert!(!at("emilycarter", 40).is_waiting());
+    }
+
+    /// An agent opens the pull request, and what it does is Josh's work.
+    #[test]
+    fn a_change_is_the_work_of_whoever_wrote_it_and_not_only_of_whoever_opened_it() {
+        let settings = settings("stand_in = ['joshmiller']");
+        let after = OPENED as i64 + 1;
+        let by_agent = |helped: &[&str]| Change {
+            author: Some("acme-agent[bot]".into()),
+            helped: helped.iter().map(|name| name.to_string()).collect(),
+            ..change()
+        };
+        let newer = |writer: &str| {
+            let newer = decision(after, writer);
+            Decisions {
+                replaced: vec![replaced(decision(10, "emily"), vec![newer.clone()])],
+                ..found(vec![newer])
+            }
+        };
+        let both = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
+        for helped in [&["JoshMiller"][..], &[]] {
+            assert_eq!(says(&newer("josh"), &by_agent(helped), &settings), both);
+        }
+        // Nobody knows the agent, so her own note is the only one that answers.
+        let hers = says(&newer("emily"), &by_agent(&[]), &settings);
+        assert_eq!(hers, "1 decision replaced by Emily Carter");
+
+        let approved = |helped: &[&str]| Change {
+            reviews: vec![review("joshmiller", Said::Approved)],
+            ..by_agent(helped)
+        };
+        let one = found(vec![decision(1, "emily")]);
+        let waits = "Waiting for Emily Carter to review 1 decision";
+        assert_eq!(says(&one, &approved(&["joshmiller"]), &settings), waits);
+        let why = judge(&one, &approved(&["joshmiller"]), &settings).remarks;
+        let own = "Josh Miller approved, but worked on this change. So that does not answer for \
+                   anybody else.";
+        assert_eq!(why, [own]);
+        let passes = "1 decision reviewed by Josh Miller for Emily Carter";
+        assert_eq!(says(&one, &approved(&["ashleybrown"]), &settings), passes);
+        // A commit can name anybody. That takes nothing from whoever decided, and gives
+        // them nothing.
+        let named = Change {
+            reviews: vec![review("emilycarter", Said::Approved)],
+            ..by_agent(&["emilycarter"])
+        };
+        let hers = "1 decision reviewed by Emily Carter";
+        assert_eq!(says(&one, &named, &settings), hers);
+        assert_eq!(says(&one, &by_agent(&["emilycarter"]), &settings), waits);
+    }
+
+    #[test]
+    fn whoever_left_neither_approves_nor_passes_with_a_change_of_their_own() {
+        let mut left = found(vec![decision(1, "emily")]);
+        left.members.remove("emily");
+        let waits = "Waiting for Emily Carter to review 1 decision";
+        let approved = reviewed(&[("emilycarter", Said::Approved)]);
+        assert_eq!(says(&left, &approved, &settings("")), waits);
+        let own = Change {
+            author: Some("emilycarter".into()),
+            ..change()
+        };
+        assert_eq!(says(&left, &own, &settings("")), waits);
+        // What she asked for is not in the way of whoever stands in.
+        let both = [
+            ("emilycarter", Said::Refused),
+            ("joshmiller", Said::Approved),
+        ];
+        let said = says(
+            &left,
+            &reviewed(&both),
+            &settings("stand_in = ['joshmiller']"),
+        );
+        assert_eq!(said, "1 decision reviewed by Josh Miller for Emily Carter");
+        let report = judge(&left, &change(), &settings("stand_in = ['joshmiller']"));
+        let asked = report.decisions[0].to_ask();
+        assert_eq!(asked[0].0.name, "Josh Miller");
+    }
+
+    #[test]
+    fn a_decision_of_whoever_opened_the_change_says_whose_it_took_the_place_of() {
+        let mut josh = decision(20, "josh");
+        josh.over = vec![("josh".into(), 15), ("emily".into(), 10), ("ben".into(), 5)];
+        let by_josh = Change {
+            author: Some("joshmiller".into()),
+            ..change()
+        };
+        let report = judge(&found(vec![josh.clone()]), &by_josh, &settings(""));
+        assert_eq!(report.decisions[0].standing, Standing::Own);
+        let (who, at) = report.decisions[0].over.clone().unwrap();
+        assert_eq!((&*who.name, at), ("Emily Carter", 10));
+        josh.over = vec![("josh".into(), 15)];
+        let report = judge(&found(vec![josh]), &by_josh, &settings(""));
+        assert_eq!(report.decisions[0].over, None);
+    }
+
+    /// Any writer can delete any note, and what a deleted one was about nobody can say.
+    #[test]
+    fn a_note_deleted_by_whoever_works_on_the_change_is_still_asked_about() {
+        let gone = |writer: &str, by: &str| Decisions {
+            deleted: vec![Gone {
+                entry: Id([7; 32]),
+                writer: Some(writer.into()),
+                at: 10,
+                deleted_by: Some(by.into()),
+                deleted_at: OPENED + 1,
+            }],
+            ..found(Vec::new())
+        };
+        let by_josh = Change {
+            author: Some("joshmiller".into()),
+            ..change()
+        };
+        let report = judge(&gone("emily", "josh"), &by_josh, &settings(""));
+        let waits = "Waiting for Emily Carter to review 1 decision";
+        assert_eq!(report.says(), waits);
+        assert_eq!(report.decisions[0].files, []);
+        let (who, _) = report.decisions[0].deleted_by.as_ref().unwrap();
+        assert_eq!(who.name, "Josh Miller");
+        // An approval of just this change answers for it.
+        let mut approved = by_josh.clone();
+        approved.reviews = vec![review("emilycarter", Said::Approved)];
+        let said = says(&gone("emily", "josh"), &approved, &settings(""));
+        assert_eq!(said, "1 decision reviewed by Emily Carter");
+        approved.reviews[0].saw = Saw::Files(vec![modified("other.ts")]);
+        assert_eq!(
+            says(&gone("emily", "josh"), &approved, &settings("")),
+            waits
+        );
+        // By somebody who has nothing to do with the change, by whoever wrote it, and
+        // where only some subjects wait, nobody is asked.
+        let none = "No decision applies";
+        assert_eq!(says(&gone("emily", "emily"), &by_josh, &settings("")), none);
+        assert_eq!(says(&gone("emily", "josh"), &change(), &settings("")), none);
+        let some = format!("{TOML}\n[decisions]\nwait_for = ['checkout.*']");
+        let some = Settings::read(&some).unwrap();
+        assert_eq!(says(&gone("emily", "josh"), &by_josh, &some), none);
+    }
+
+    #[test]
+    fn what_nobody_answered_is_not_left_out_where_nothing_is_held_back() {
+        let both = found(vec![decision(1, "emily"), decision(2, "josh")]);
+        let approved = reviewed(&[("emilycarter", Said::Approved)]);
+        let mut report = judge(&both, &approved, &settings(""));
+        report.warn_only();
+        assert_eq!(
+            report.says(),
+            "2 decisions apply, 1 reviewed by Emily Carter"
+        );
+    }
+
+    #[test]
+    fn hundreds_of_files_are_one_remark() {
+        let paths: Vec<String> = (0..300).map(|n| format!("{n}.ts")).collect();
+        let decisions = paths.iter().enumerate().map(|(n, path)| Decision {
+            files: vec![file(path, None)],
+            ..decision(n as i64, "emily")
+        });
+        let change = Change {
+            files: paths.iter().map(|path| modified(path)).collect(),
+            ..one("emilycarter", |r| {
+                r.saw = Saw::Files(vec![modified("a.ts")])
+            })
+        };
+        let report = judge(&found(decisions.collect()), &change, &settings(""));
+        let says = "Emily Carter approved before this change touched 0.ts and 299 more files. Ask \
+                    them to approve again.";
+        assert_eq!(report.remarks, [says]);
     }
 }

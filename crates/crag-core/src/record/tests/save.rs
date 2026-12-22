@@ -101,6 +101,46 @@ fn a_note_is_saved_with_all_there_is_to_know_and_signed_at_once() {
     assert_the_program_agrees(&m);
 }
 
+/// Another repository has a file of the same path. What is signed is read by people who
+/// have only this one, and they would take it for theirs.
+#[test]
+fn a_file_of_another_repository_is_not_signed_as_one_of_this() {
+    let m = Machine::new("laptop", 1);
+    let file = |path: &str, repo: &str| Declared {
+        path: path.into(),
+        repo: Some(repo.into()),
+        rel: Some("package.json".into()),
+        sha256: None,
+        commit_at: None,
+    };
+    let of_both = [
+        file("package.json", "C:/w/shop"),
+        file("C:/w/website/package.json", "C:/w/website"),
+    ];
+    let save = |files: &[Declared], subject: &str| {
+        let note = NewNote {
+            files,
+            ..note_on(subject, "stay on version 4")
+        };
+        save_as(&m, note).id
+    };
+    let both = save(&of_both, "both");
+    assert_eq!(words_of(&m, both).files.len(), 1);
+    let other = save(&of_both[1..], "other");
+    assert_eq!(words_of(&m, other).files, []);
+    // This machine knows of both, and says no more of them than anybody else.
+    assert_eq!(crate::files::of_note(&m.conn, other).unwrap().len(), 1);
+    let found = decisions(&m.conn, m.core, Some("p"), 0, &|_| true).unwrap();
+    let about: Vec<(i64, usize)> = found
+        .current
+        .iter()
+        .map(|note| (note.note, note.files.len()))
+        .collect();
+    assert_eq!(about, [(both, 1)]);
+    let topics = topics(&m.conn, m.core, Some("p")).unwrap();
+    assert_eq!((topics.all.len(), topics.without_files), (1, 1));
+}
+
 #[test]
 fn the_next_save_on_its_subject_signs_a_note_that_waits_for_its_session() {
     let m = Machine::new("laptop", 1);

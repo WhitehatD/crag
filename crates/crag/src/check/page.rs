@@ -243,16 +243,11 @@ impl Page<'_> {
                 format!("<div class=\"earlier\">\n<p>What stood before</p>\n{last}{more}</div>\n")
             }
         };
-        let about = topic
-            .answers
-            .iter()
-            .find_map(|answer| answer.subject.as_deref());
-        let title = match (topic.answers.len(), about) {
-            (1, _) | (_, None) => String::new(),
-            (n, Some(about)) => format!(
-                "<p class=\"asked\">{} about <b>{}</b></p>\n",
-                many(n, "answer"),
-                text_of(&printable(about))
+        let title = match topic.answers.len() {
+            1 => String::new(),
+            n => format!(
+                "<p class=\"asked\">{} to one question</p>\n",
+                many(n, "answer")
             ),
         };
         format!("<article class=\"topic\">\n{title}{answers}{earlier}</article>\n")
@@ -285,6 +280,9 @@ impl Page<'_> {
             parts.push(files_of(&decision.files));
         }
         let mut said: Vec<String> = put_here(decision, who.as_ref()).into_iter().collect();
+        if is_now && decision.are_files_earlier {
+            said.push("It names no file. The note before it does.".into());
+        }
         let members = &self.topics.members;
         let writer = decision.writer.as_ref();
         let has_left = writer.is_some_and(|writer| self.settings.has_left(writer, members));
@@ -297,15 +295,11 @@ impl Page<'_> {
                 text_of(&said.join(" "))
             ));
         }
-        let mut foot = Vec::new();
-        if let (true, Some(subject)) = (is_now, &decision.subject) {
-            foot.push(format!("<span>{}</span>", text_of(&printable(subject))));
-        }
         if self.is_numbered {
-            foot.push(format!("<span>Note #{}</span>", decision.note));
-        }
-        if !foot.is_empty() {
-            parts.push(format!("<p class=\"foot\">{}</p>", foot.concat()));
+            parts.push(format!(
+                "<p class=\"foot\"><span>Note #{}</span></p>",
+                decision.note
+            ));
         }
         let class = if is_now { "note now" } else { "note" };
         let parts = parts.iter().filter(|part| !part.is_empty());

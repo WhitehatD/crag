@@ -1,11 +1,14 @@
 //! The calls to GitHub that `crag check --github` makes: they read pull requests
-//! and who said what about them, and write one comment and one status.
+//! and who said what about them, write one comment and one status, and ask whoever
+//! decided for a review.
 //!
 //! Everything read here was written by somebody else, and stays data. A name is
 //! compared and never made into an address, and an id of a commit goes into one
 //! only once it looks like that.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use crag_core::check::is_github_name;
+use crag_core::store::stamp::parse_iso_micros;
 use crag_core::words::printable;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -17,6 +20,8 @@ use std::time::Duration;
 pub struct GitHub {
     /// As in `https://api.github.com/repos/acme/shop`.
     repo: String,
+    owner: String,
+    name: String,
     graphql: String,
     token: String,
     agent: ureq::Agent,
@@ -41,6 +46,23 @@ pub struct Pull {
     pub created_at: String,
     pub head: Side,
     pub base: Side,
+    /// Whoever opened it is not done yet, and nobody is asked to look.
+    #[serde(default)]
+    pub draft: bool,
+    /// Who was asked for a review and has given none since.
+    #[serde(default)]
+    pub requested_reviewers: Vec<User>,
+}
+
+/// What GitHub knows of how a pull request came to be.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Past {
+    /// When it was last made to go into another branch, in microseconds since the
+    /// epoch.
+    pub retargeted: Option<u64>,
+    /// Who its commits are by. A commit says that of itself, and anybody can say
+    /// anything.
+    pub by: Vec<String>,
 }
 
 /// One of the two branches of a pull request.
@@ -67,6 +89,7 @@ pub struct Review {
     pub user: Option<User>,
     pub state: String,
     pub commit_id: Option<String>,
+    pub submitted_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,6 +106,7 @@ pub struct Status {
     pub state: String,
     pub description: Option<String>,
     pub target_url: Option<String>,
+    pub created_at: Option<String>,
 }
 
 impl Pull {
@@ -122,6 +146,29 @@ const REPLY_MAX: u64 = 64 << 20;
 /// How many of something one reply has.
 const PAGE: usize = 100;
 
+const VIEWER: &str = "query { viewer { login } }";
+
+/// Those who wrote a commit with somebody else are only told here.
+const PAST: &str = "\
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
+        nodes { ... on BaseRefChangedEvent { createdAt } }
+      }
+      commits(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          commit {
+            authors(first: 20) { nodes { user { login } } }
+            committer { user { login } }
+          }
+        }
+      }
+    }
+  }
+}";
+
 impl GitHub {
     pub fn new(
         api: &str,
@@ -135,8 +182,10 @@ impl GitHub {
             let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
             !part.is_empty() && part.chars().all(is_plain)
         };
-        let is_repo = repo.split('/').count() == 2 && repo.split('/').all(is_name);
-        ensure!(is_repo, "{repo:?} is no repository. That is owner/name");
+        let parts = repo.split_once('/');
+        let parts = parts.filter(|(owner, name)| is_name(owner) && is_name(name));
+        let (owner, name) =
+            parts.with_context(|| format!("{repo:?} is no repository. That is owner/name"))?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(60))
@@ -147,6 +196,8 @@ impl GitHub {
             .build();
         Ok(GitHub {
             repo: format!("{api}/repos/{repo}"),
+            owner: owner.into(),
+            name: name.into(),
             graphql: graphql.unwrap_or_else(|| format!("{api}/graphql")),
             token,
             agent,
@@ -189,17 +240,30 @@ impl GitHub {
         }
     }
 
-    /// Reads something, and once more when GitHub did not answer or failed.
     fn get(&self, url: &str) -> Result<Value> {
+        self.patiently(|| self.call("GET", url, None))
+    }
+
+    /// Reads something, and once more when GitHub did not answer or failed.
+    fn patiently(&self, read: impl Fn() -> Result<Value>) -> Result<Value> {
         for wait in &self.ask_again {
-            match self.call("GET", url, None) {
+            match read() {
                 Err(why) if why.downcast_ref().is_none_or(|r: &Refused| r.status >= 500) => {
                     std::thread::sleep(*wait);
                 }
                 done => return done,
             }
         }
-        self.call("GET", url, None)
+        read()
+    }
+
+    fn query(&self, query: &str, variables: Value) -> Result<Value> {
+        let asks = json!({ "query": query, "variables": variables });
+        let mut reply = self.patiently(|| self.call("POST", &self.graphql, Some(&asks)))?;
+        if let Some(why) = reply["errors"][0]["message"].as_str() {
+            bail!("GitHub did not answer the question: {}", printable(why));
+        }
+        Ok(reply["data"].take())
     }
 
     /// Every page of a list. `within` is where the list is in the reply, when it is
@@ -243,12 +307,62 @@ impl GitHub {
 
     /// Who the token belongs to, as GitHub names them under what they write.
     pub fn me(&self) -> Result<String> {
-        let asks = json!({ "query": "query { viewer { login } }" });
-        let reply = self.call("POST", &self.graphql, Some(&asks))?;
-        let login = reply["data"]["viewer"]["login"].as_str();
+        let reply = self.query(VIEWER, json!({}))?;
+        let login = reply["viewer"]["login"].as_str();
         Ok(login
             .context("GitHub did not say whose token this is")?
             .into())
+    }
+
+    /// How a pull request came to be.
+    pub fn past(&self, number: u64) -> Result<Past> {
+        let mut past = Past::default();
+        let mut after = Value::Null;
+        loop {
+            let variables = json!({
+                "owner": self.owner, "name": self.name, "number": number, "after": after,
+            });
+            let mut reply = self.query(PAST, variables)?;
+            let pull = reply["repository"]["pullRequest"].take();
+            ensure!(pull.is_object(), "GitHub's reply is not one crag reads");
+            let changed = pull["timelineItems"]["nodes"][0]["createdAt"].as_str();
+            past.retargeted = changed.and_then(parse_iso_micros);
+            let commits = &pull["commits"];
+            for node in commits["nodes"].as_array().into_iter().flatten() {
+                let commit = &node["commit"];
+                let authors = commit["authors"]["nodes"].as_array().into_iter().flatten();
+                for who in authors.chain([&commit["committer"]]) {
+                    let login = who["user"]["login"].as_str().map(String::from);
+                    past.by
+                        .extend(login.filter(|login| !past.by.contains(login)));
+                }
+            }
+            let page = &commits["pageInfo"];
+            if page["hasNextPage"] != true || !page["endCursor"].is_string() {
+                return Ok(past);
+            }
+            after = page["endCursor"].clone();
+        }
+    }
+
+    /// Whether somebody is one of those who work on the repository: whoever may write
+    /// in it, and in one that is not public whoever can see it.
+    pub fn works_here(&self, login: &str, is_private: bool) -> Result<bool> {
+        if !is_github_name(login) || login.ends_with(']') {
+            // An app has no permission of its own to ask about. It can only review
+            // where somebody let it in.
+            return Ok(login.ends_with("[bot]"));
+        }
+        let url = format!("{}/collaborators/{login}/permission", self.repo);
+        let reply = match self.get(&url) {
+            Err(why) if status_of(&why) == Some(404) => return Ok(false),
+            reply => reply.context("GitHub did not say who works on this repository")?,
+        };
+        Ok(match reply["permission"].as_str() {
+            Some("admin" | "write") => true,
+            Some("read") => is_private || reply["role_name"] == "triage",
+            _ => false,
+        })
     }
 
     /// The comments on a pull request that `me` wrote and that start with this line,
@@ -294,6 +408,17 @@ impl GitHub {
         needs(self.call("DELETE", &url, None), "pull-requests").map(drop)
     }
 
+    /// Asks somebody to review a pull request, as anybody who works on it can on the
+    /// website. Whether GitHub did: it takes nobody who does not work here.
+    pub fn ask_for_review(&self, number: u64, login: &str) -> Result<bool> {
+        let url = format!("{}/pulls/{number}/requested_reviewers", self.repo);
+        let done = self.call("POST", &url, Some(&json!({ "reviewers": [login] })));
+        match done {
+            Err(why) if matches!(status_of(&why), Some(403 | 404 | 422)) => Ok(false),
+            done => done.map(|_| true),
+        }
+    }
+
     pub fn set_status(
         &self,
         sha: &str,
@@ -316,6 +441,10 @@ impl User {
         let plain = self.login.strip_suffix("[bot]");
         self.login == me || (self.kind == "Bot" && plain == Some(me))
     }
+}
+
+fn status_of(why: &anyhow::Error) -> Option<u16> {
+    why.downcast_ref().map(|refused: &Refused| refused.status)
 }
 
 /// Says which permission is missing when GitHub refuses to write something.

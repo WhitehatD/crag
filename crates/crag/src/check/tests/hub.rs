@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 
 const TOKEN: &str = "ghs_theTokenOfTheWorkflow";
 const ME: &str = "github-actions[bot]";
-const REPO: &str = "acme/shop";
+pub const REPO: &str = "acme/shop";
 const NAME: &str = "crag / decisions";
 
-const NOTE: &str = "\
+pub const NOTE: &str = "\
 > **Emily Carter**, December 18, 2026. Signed
 >
 > Prices include tax. Don't add it at checkout.
@@ -30,21 +30,40 @@ const NOTE: &str = "\
 >
 > </details>
 ";
+const MARK: &str = "<!-- crag check -->\n";
+const ASKED: &str = "<!-- crag asked emilycarter -->\n";
 const FIRST: &str = "\
-<!-- crag check -->
 This pull request changes `src/checkout/total.ts`. Your team made a decision about that file.
 ";
 const LAST: &str = "\
 This check passes when Emily Carter approves the change or replaces the decision.
+";
+const BOX: &str = "
+To replace a decision, tell your agent what holds now. Then tick this, and crag looks again.
 
 - [ ] Look again now
 ";
+const FOLD: &str = "
+<details><summary>Is this not a decision?</summary>
+
+Agents save other notes too. To show one and hold nothing back for it, add its subject to \
+`only_show` in `.crag/check.toml`. The subject here is `checkout.tax`.
+
+</details>
+";
+
+/// The comment while it waits for Emily.
+fn waits() -> String {
+    format!("{MARK}{ASKED}{FIRST}\n{NOTE}\n{LAST}{BOX}{FOLD}")
+}
 
 // --- Something that answers like GitHub
 
 #[derive(Default)]
-struct State {
-    pulls: BTreeMap<u64, Value>,
+pub struct State {
+    /// As in `acme/shop`.
+    name: String,
+    pub pulls: BTreeMap<u64, Value>,
     /// What a pull request is by the time it is asked for alone.
     since: BTreeMap<u64, Value>,
     reviews: BTreeMap<u64, Vec<Value>>,
@@ -55,7 +74,15 @@ struct State {
     /// Every call that changed something.
     writes: Vec<String>,
     /// Calls that are refused, by how they start, with the status and how often.
-    refuses: Vec<(&'static str, u16, usize)>,
+    pub refuses: Vec<(&'static str, u16, usize)>,
+    /// Who may only look, and who has nothing to do with the repository.
+    pub readers: Vec<&'static str>,
+    pub strangers: Vec<&'static str>,
+    /// Who wrote the commits of a pull request, and when it was made to go elsewhere.
+    pub wrote: BTreeMap<u64, Vec<&'static str>>,
+    pub retargeted: BTreeMap<u64, String>,
+    /// The day it is, in December 2026.
+    pub today: u32,
     /// Another run that writes a comment right before this one does.
     is_raced: bool,
     last_id: u64,
@@ -68,7 +95,7 @@ impl State {
         let kind = if by.ends_with("[bot]") { "Bot" } else { "User" };
         let comment = json!({
             "id": id, "body": body, "user": { "login": by, "type": kind },
-            "html_url": format!("https://github.com/{REPO}/pull/{on}#issuecomment-{id}"),
+            "html_url": format!("https://github.com/{}/pull/{on}#issuecomment-{id}", self.name),
         });
         self.comments.push((on, comment.clone()));
         comment
@@ -84,10 +111,17 @@ impl State {
             return (*status, json!({ "message": why }));
         }
         if path == "/graphql" {
-            assert!(body["query"].as_str().unwrap().contains("viewer"));
-            return (200, json!({ "data": { "viewer": { "login": ME } } }));
+            if body["query"].as_str().unwrap().contains("viewer") {
+                return (200, json!({ "data": { "viewer": { "login": ME } } }));
+            }
+            return (
+                200,
+                json!({ "data": { "repository": self.past(&body["variables"]) } }),
+            );
         }
-        let rest = path.strip_prefix(&format!("/repos/{REPO}")).unwrap_or("");
+        let rest = path
+            .strip_prefix(&format!("/repos/{}", self.name))
+            .unwrap_or("");
         let parts: Vec<&str> = rest.split('/').skip(1).collect();
         let number = |at: usize| parts[at].parse::<u64>().unwrap();
         let paged = |all: Vec<Value>| {
@@ -122,6 +156,37 @@ impl State {
             ("GET", ["pulls", _, "reviews"]) => {
                 let all = self.reviews.get(&number(1)).cloned();
                 (200, json!(paged(all.unwrap_or_default())))
+            }
+            ("GET", ["collaborators", name, "permission"]) => {
+                if self.strangers.contains(name) {
+                    // Where everybody can look, GitHub says that they can.
+                    return match self
+                        .pulls
+                        .values()
+                        .all(|p| p["base"]["repo"]["private"] == true)
+                    {
+                        true => (404, json!({ "message": "Not Found" })),
+                        false => (200, json!({ "permission": "read", "role_name": "read" })),
+                    };
+                }
+                let role = if self.readers.contains(name) {
+                    "read"
+                } else {
+                    "write"
+                };
+                (200, json!({ "permission": role, "role_name": role }))
+            }
+            ("POST", ["pulls", n, "requested_reviewers"]) => {
+                let who = body["reviewers"][0].as_str().unwrap();
+                let pull = self.pulls.get_mut(&n.parse().unwrap()).unwrap();
+                assert_ne!(pull["user"]["login"], who, "nobody reviews their own");
+                if self.strangers.contains(&who) || self.readers.contains(&who) {
+                    let why = "Reviews may only be requested from collaborators.";
+                    return (422, json!({ "message": why }));
+                }
+                let asked = pull["requested_reviewers"].as_array_mut().unwrap();
+                asked.push(json!({ "login": who, "type": "User" }));
+                (201, pull.clone())
             }
             ("GET", ["issues", _, "comments"]) => {
                 let on = number(1);
@@ -158,12 +223,41 @@ impl State {
             }
             ("POST", ["statuses", sha]) => {
                 assert!(body["description"].as_str().unwrap().chars().count() <= 140);
+                let mut status = body.clone();
+                status["created_at"] = noon(self.today).into();
                 let all = self.statuses.entry(sha.to_string()).or_default();
-                all.insert(0, body.clone());
+                all.insert(0, status);
                 (201, body.clone())
             }
             _ => panic!("{method} {path}"),
         }
+    }
+
+    /// Two commits on a page, so that there is more than one.
+    fn past(&self, asks: &Value) -> Value {
+        let number = asks["number"].as_u64().unwrap();
+        let at = self.retargeted.get(&number);
+        let changed: Vec<Value> = at.iter().map(|at| json!({ "createdAt": at })).collect();
+        let wrote = self.wrote.get(&number).cloned().unwrap_or_default();
+        let start = asks["after"]
+            .as_str()
+            .map_or(0, |at| at.parse::<usize>().unwrap());
+        let commit = |who: &&str| {
+            json!({ "commit": {
+                "authors": { "nodes": [{ "user": null }, { "user": { "login": who } }] },
+                "committer": { "user": { "login": "web-flow" } },
+            }})
+        };
+        let some: Vec<Value> = wrote.iter().skip(start).take(2).map(commit).collect();
+        json!({ "pullRequest": {
+            "timelineItems": { "nodes": changed },
+            "commits": {
+                "pageInfo": {
+                    "hasNextPage": start + 2 < wrote.len(), "endCursor": (start + 2).to_string(),
+                },
+                "nodes": some,
+            },
+        }})
     }
 }
 
@@ -226,12 +320,14 @@ fn answer_one(mut client: TcpStream, state: &Mutex<State>) -> Option<()> {
 /// A team whose record is on a server, and its repository.
 pub struct Hub {
     pub bed: Bed,
+    /// What the repository is called on GitHub.
+    name: String,
     api: String,
-    github: Arc<Mutex<State>>,
+    pub github: Arc<Mutex<State>>,
     /// The line that reads the record.
-    key: String,
+    pub key: String,
     /// What the workflow says to the program besides `--github`.
-    flags: Vec<String>,
+    pub flags: Vec<String>,
 }
 
 /// What one run did.
@@ -239,18 +335,22 @@ pub struct Hub {
 pub struct Ran {
     pub log: String,
     pub code: i32,
-    summary: String,
-    outputs: String,
-    writes: Vec<String>,
+    pub summary: String,
+    pub outputs: String,
+    pub writes: Vec<String>,
 }
 
 impl Hub {
     pub fn new(bed: Bed) -> Hub {
+        Hub::called(bed, REPO)
+    }
+
+    pub fn called(bed: Bed, name: &str) -> Hub {
         let url = serve::for_test(&bed.dir.join("cores.db"));
         let grant = Grant::Admin(serve::ADMIN.into());
         sync::share(&bed.conn, &installed(EMILY), bed.core, &url, &grant).unwrap();
         let key = sync::read_key(&bed.conn, bed.core, "github").unwrap();
-        let there = bed.dir.join("git").join(format!("{REPO}.git"));
+        let there = bed.dir.join("git").join(format!("{name}.git"));
         std::fs::create_dir_all(&there).unwrap();
         std::fs::create_dir_all(bed.dir.join("temp")).unwrap();
         bed.git_in(&there, 1, &["init", "-q", "--bare"]);
@@ -259,7 +359,10 @@ impl Hub {
             bed.git_in(&there, 1, &["config", &name, "true"]);
         }
         let github: Arc<Mutex<State>> = Default::default();
+        github.lock().unwrap().today = 22;
+        github.lock().unwrap().name = name.into();
         let hub = Hub {
+            name: name.into(),
             api: serve_github(github.clone()),
             bed,
             github,
@@ -271,12 +374,13 @@ impl Hub {
     }
 
     /// One with Emily's decision about the total, where Josh works on a branch.
-    fn decided(name: &str) -> Hub {
+    pub fn decided(name: &str) -> Hub {
         Hub::new(Bed::decided(name))
     }
 
-    fn push(&self, from: &str, to: &str) {
-        let there = crag_core::paths::slash(self.bed.dir.join("git").join(format!("{REPO}.git")));
+    pub fn push(&self, from: &str, to: &str) {
+        let there = self.bed.dir.join("git").join(format!("{}.git", self.name));
+        let there = crag_core::paths::slash(there);
         let what = format!("+{from}:{to}");
         self.bed.git(1, &["push", "-q", &there, &what]);
     }
@@ -292,12 +396,12 @@ impl Hub {
     }
 
     /// Says a note at the server as well.
-    fn decide(&self, key: u8, day: u32, note: Note) {
+    pub fn decide(&self, key: u8, day: u32, note: Note) {
         self.bed.decide(key, day, note);
         self.sync();
     }
 
-    fn sync(&self) {
+    pub fn sync(&self) {
         sync::sync(&self.bed.conn, &installed(EMILY), self.bed.core).unwrap();
     }
 
@@ -311,7 +415,8 @@ impl Hub {
         let pull = json!({
             "number": number, "state": "open", "created_at": noon(22),
             "html_url": format!("https://github.com/{REPO}/pull/{number}"),
-            "user": { "login": by, "type": "User" },
+            "user": { "login": by, "type": "User" }, "draft": false,
+            "requested_reviewers": [],
             "head": { "ref": "rework", "sha": sha, "repo": repo(from) },
             "base": { "ref": "main", "sha": "x", "repo": repo(REPO) },
         });
@@ -319,21 +424,30 @@ impl Hub {
         sha
     }
 
-    fn change_pull(&self, number: u64, change: impl FnOnce(&mut Value)) {
+    pub fn change_pull(&self, number: u64, change: impl FnOnce(&mut Value)) {
         let mut github = self.github.lock().unwrap();
         change(github.pulls.get_mut(&number).unwrap());
     }
 
     pub fn review(&self, number: u64, by: &str, state: &str, sha: &str) {
+        let mut github = self.github.lock().unwrap();
         let review = json!({
             "user": { "login": by, "type": "User" }, "state": state, "commit_id": sha,
+            "submitted_at": noon(github.today),
         });
-        let mut github = self.github.lock().unwrap();
         github.reviews.entry(number).or_default().push(review);
+        // Whoever reviewed is not one of those that were asked any more.
+        let asked = github.pulls.get_mut(&number).unwrap()["requested_reviewers"].as_array_mut();
+        asked.unwrap().retain(|user| user["login"] != by);
+    }
+
+    /// It is another day from now on.
+    pub fn today(&self, day: u32) {
+        self.github.lock().unwrap().today = day;
     }
 
     /// What GitHub sends once the workflow that wakes this one is done.
-    fn woken(&self, number: u64, by: &str) -> Ran {
+    pub fn woken(&self, number: u64, by: &str) -> Ran {
         let pull = self.github.lock().unwrap().pulls[&number].clone();
         let from = &pull["head"]["repo"];
         let is_fork = from["full_name"] != REPO;
@@ -353,8 +467,15 @@ impl Hub {
         )
     }
 
-    fn opened(&self, number: u64) -> Ran {
-        self.woken(number, "pull_request")
+    /// What GitHub sends when a pull request was opened, changed or closed.
+    pub fn told(&self, number: u64, action: &str) -> Ran {
+        let pull = self.github.lock().unwrap().pulls[&number].clone();
+        let event = json!({ "action": action, "number": number, "pull_request": pull });
+        self.run("pull_request_target", event)
+    }
+
+    pub fn opened(&self, number: u64) -> Ran {
+        self.told(number, "opened")
     }
 
     pub fn reviewed(&self, number: u64) -> Ran {
@@ -362,7 +483,7 @@ impl Hub {
     }
 
     /// Somebody ticks the box in a comment.
-    fn ticked(&self, id: u64) -> Ran {
+    pub fn ticked(&self, id: u64) -> Ran {
         let (on, comment) = {
             let mut github = self.github.lock().unwrap();
             let is = |(_, comment): &&mut (u64, Value)| comment["id"] == id;
@@ -376,11 +497,11 @@ impl Hub {
         self.run("issue_comment", event)
     }
 
-    fn scheduled(&self) -> Ran {
-        self.run("schedule", json!({ "schedule": "17 6-20/2 * * 1-5" }))
+    pub fn scheduled(&self) -> Ran {
+        self.run("schedule", json!({ "schedule": "17 */2 * * *" }))
     }
 
-    fn run(&self, name: &str, event: Value) -> Ran {
+    pub fn run(&self, name: &str, event: Value) -> Ran {
         let at = |file: &str| crag_core::paths::slash(self.bed.dir.join(file));
         for file in ["summary.md", "outputs"] {
             let _ = std::fs::remove_file(at(file));
@@ -391,7 +512,7 @@ impl Hub {
             Some(match asked {
                 "GITHUB_EVENT_NAME" => name.into(),
                 "GITHUB_EVENT_PATH" => at("event.json"),
-                "GITHUB_REPOSITORY" => REPO.into(),
+                "GITHUB_REPOSITORY" => self.name.clone(),
                 "GITHUB_TOKEN" => TOKEN.into(),
                 "GITHUB_API_URL" => self.api.clone(),
                 "GITHUB_SERVER_URL" => format!("file:///{}", git.trim_start_matches('/')),
@@ -425,7 +546,7 @@ impl Hub {
     }
 
     /// The state of a commit, what it says and where it leads.
-    fn status(&self, sha: &str) -> (String, String, String) {
+    pub fn status(&self, sha: &str) -> (String, String, String) {
         let github = self.github.lock().unwrap();
         let Some(status) = github.statuses.get(sha).and_then(|all| all.first()) else {
             return Default::default();
@@ -442,7 +563,7 @@ impl Hub {
     }
 
     /// What this program wrote under a pull request.
-    fn comments(&self, number: u64) -> Vec<(u64, String)> {
+    pub fn comments(&self, number: u64) -> Vec<(u64, String)> {
         let github = self.github.lock().unwrap();
         let own = github
             .comments
@@ -465,11 +586,11 @@ impl Hub {
     }
 }
 
-fn red(says: &str) -> (String, String) {
+pub fn red(says: &str) -> (String, String) {
     ("failure".into(), says.into())
 }
 
-fn green(says: &str) -> (String, String) {
+pub fn green(says: &str) -> (String, String) {
     ("success".into(), says.into())
 }
 
@@ -482,23 +603,24 @@ fn a_pull_request_waits_until_the_decider_approves_and_again_when_that_is_taken_
     hub.pull(214, "joshmiller", REPO);
     let ran = hub.opened(214);
     assert_eq!(ran.code, 0, "{}", ran.log);
-    assert_eq!(ran.log, format!("Pull request #214. {WAITS_FOR_EMILY}.\n"));
+    let asked = "emilycarter was asked for a review.\n";
+    assert_eq!(
+        ran.log,
+        format!("Pull request #214. {WAITS_FOR_EMILY}.\n{asked}")
+    );
     assert_eq!(hub.says(&first), red(WAITS_FOR_EMILY));
-    let comment = hub.comment(214);
-    assert_eq!(comment, format!("{FIRST}\n{NOTE}\n{LAST}"));
+    assert_eq!(hub.comment(214), waits());
     let leads_to = format!("https://github.com/{REPO}/pull/214#issuecomment-1");
     assert_eq!(hub.status(&first).2, leads_to);
     assert_eq!(
         ran.outputs,
         "state=waiting\ndecisions=1\nwaiting-for=emilycarter\n"
     );
-    let shown = FIRST.split_once('\n').unwrap().1;
-    let last = LAST.split_once('\n').unwrap().0;
     assert_eq!(
         ran.summary,
         format!(
             "### Pull request [#214](https://github.com/{REPO}/pull/214)\n\n{WAITS_FOR_EMILY}.\n\n\
-             {shown}\n{NOTE}\n{last}\n"
+             {FIRST}\n{NOTE}\n{LAST}"
         )
     );
     // With nothing new it writes nothing.
@@ -522,7 +644,10 @@ fn a_pull_request_waits_until_the_decider_approves_and_again_when_that_is_taken_
     assert_eq!(ran.writes.len(), 2, "{:?}", ran.writes);
     assert_eq!(ran.outputs, "state=passed\ndecisions=1\nwaiting-for=\n");
     let approved = "Emily Carter approved the change, so this check passes.\n";
-    assert_eq!(hub.comment(214), format!("{FIRST}\n{NOTE}\n{approved}"));
+    assert_eq!(
+        hub.comment(214),
+        format!("{MARK}{FIRST}\n{NOTE}\n{approved}")
+    );
 
     // A run for a review can name the commit GitHub made to try the merge, and the
     // repository the pull request goes into.
@@ -548,9 +673,10 @@ fn a_pull_request_waits_until_the_decider_approves_and_again_when_that_is_taken_
     drop(github);
     hub.reviewed(214);
     assert_eq!(hub.says(&second), red(WAITS_FOR_EMILY));
-    assert_eq!(hub.comment(214), format!("{FIRST}\n{NOTE}\n{LAST}"));
+    assert_eq!(hub.comment(214), waits());
     hub.review(214, "emilycarter", "CHANGES_REQUESTED", &second);
-    assert_eq!(hub.reviewed(214).writes, [] as [&str; 0]);
+    hub.reviewed(214);
+    assert_eq!(hub.says(&second), red("Emily Carter asked for changes"));
 
     // What brought the decision up is taken out again.
     hub.bed.git(23, &["checkout", "-q", "main", "--", TOTAL]);
@@ -622,7 +748,7 @@ fn a_ticked_box_finds_the_note_that_replaced_the_decision() {
     // Nothing is new, and the tick is gone.
     let ran = hub.ticked(1);
     assert_eq!(ran.writes, ["PATCH /issues/comments/1"]);
-    assert_eq!(hub.comment(214), format!("{FIRST}\n{NOTE}\n{LAST}"));
+    assert_eq!(hub.comment(214), waits());
 
     let mut newer = hub
         .bed
@@ -635,7 +761,7 @@ fn a_ticked_box_finds_the_note_that_replaced_the_decision() {
     assert_eq!(
         hub.comment(214),
         format!(
-            "{FIRST}\n\
+            "{MARK}{FIRST}\n\
              > **Emily Carter**, December 18, 2026. Replaced\n\
              >\n\
              > <del>Prices include tax. Don't add it at checkout.</del>\n\
@@ -649,7 +775,7 @@ fn a_ticked_box_finds_the_note_that_replaced_the_decision() {
     );
 
     // Somebody who ticks a box of their own making asks nobody anything.
-    let forged = format!("{FIRST}\n{LAST}");
+    let forged = format!("{MARK}{FIRST}\n{LAST}{BOX}");
     let id = {
         let mut github = hub.github.lock().unwrap();
         github.comment(214, "mallory", &forged)["id"]
@@ -681,6 +807,7 @@ fn a_scheduled_look_goes_to_those_that_wait_or_have_no_answer() {
     let new = hub.bed.commit(22);
     hub.pull(3, "sarahjones", REPO);
     let ran = hub.scheduled();
+    // Those that passed are looked at, and nothing is said of them.
     assert_eq!(ran.writes, [format!("POST /statuses/{new}")]);
     assert_eq!(
         ran.log,
@@ -820,12 +947,16 @@ fn a_public_repository_is_not_told_what_was_decided() {
     assert_eq!(
         hub.comment(3),
         format!(
-            "{FIRST}\n\
+            "{MARK}{ASKED}{FIRST}\n\
              > **Emily Carter**, December 18, 2026. Signed\n\
              \n\
              This repository is public, so what the decision says is not shown here. People on the \
-             team can read it with `crag check`.\n\
-             \n{LAST}"
+             team can ask their agent, or read it with `crag check --page`.\n\
+             \n{LAST}{BOX}{}",
+            FOLD.replace(
+                "The subject here is `checkout.tax`",
+                "Your agent can tell you the subject"
+            )
         )
     );
     for text in [&ran.log, &ran.summary, &hub.comment(3)] {
@@ -871,8 +1002,8 @@ fn there_is_one_comment_of_crag_and_those_of_others_are_left_alone() {
     };
     {
         let mut github = hub.github.lock().unwrap();
-        github.comment(3, "mallory", FIRST);
-        github.comment(3, "other-app[bot]", FIRST);
+        github.comment(3, "mallory", &waits());
+        github.comment(3, "other-app[bot]", &waits());
         // One that quotes crag, in the name of the same workflow token.
         github.comment(3, ME, "The build is done.\n<!-- crag check -->");
         github.is_raced = true;
@@ -888,8 +1019,12 @@ fn there_is_one_comment_of_crag_and_those_of_others_are_left_alone() {
         panic!("{:?}", of_crag(&hub))
     };
     assert_eq!(first, 4, "the older one stays");
-    let writes = ["POST /issues/3/comments", "DELETE /issues/comments/5"];
-    assert_eq!(ran.writes[..2], writes);
+    let writes = [
+        "POST /pulls/3/requested_reviewers",
+        "POST /issues/3/comments",
+        "DELETE /issues/comments/5",
+    ];
+    assert_eq!(ran.writes[..3], writes);
     assert_eq!(theirs(&hub), before);
     assert_eq!(hub.comments(3).len(), 2);
     assert_eq!(hub.opened(3).writes, [] as [&str; 0]);
@@ -1002,16 +1137,20 @@ fn a_record_it_cannot_read_gives_a_sentence_and_no_green_check() {
         assert!(summary.contains(&why[..40]), "{summary}");
         assert_eq!(hub.says(&sha), ("error".into(), cannot.into()));
         assert!(ran.outputs.starts_with("state=unreadable\ndecisions=0\n"));
-        // What the comment says stays, and what it leads to is still there.
-        assert!(hub.comment(3).contains(TAX));
-        assert!(hub.status(&sha).2.ends_with("#issuecomment-1"));
+        // What the comment says stays, and says that it may be old. Whoever follows the
+        // red line comes to the reason.
+        let old = "crag could not look just now, so what is below may be old.\n\n";
+        let kept = format!("{MARK}{ASKED}{old}{FIRST}\n{NOTE}");
+        assert!(hub.comment(3).starts_with(&kept), "{}", hub.comment(3));
+        assert!(hub.status(&sha).2.ends_with("/actions/runs/77"));
         // Nothing is held back in warn-only mode, not even by that.
         hub.flags = vec!["--warn".into()];
         let ran = hub.opened(3);
         assert_eq!((ran.code, hub.says(&sha)), (0, green(cannot)));
         // The box can be ticked again later.
         hub.ticked(1);
-        assert!(hub.comment(3).ends_with("\n- [ ] Look again now"));
+        assert!(hub.comment(3).contains("\n- [ ] Look again now\n"));
+        assert_eq!(hub.comment(3).matches("may be old").count(), 1);
     }
 
     // And then it is there again.
@@ -1019,6 +1158,7 @@ fn a_record_it_cannot_read_gives_a_sentence_and_no_green_check() {
     hub.flags.clear();
     hub.opened(3);
     assert_eq!(hub.says(&sha), red(WAITS_FOR_EMILY));
+    assert_eq!(hub.comment(3), waits());
 }
 
 /// What is in a file is fetched when it is read. When that fails, it must not look as
@@ -1085,7 +1225,7 @@ fn warn_only_mode_says_the_same_and_is_green() {
     let ran = hub.opened(3);
     let says = "1 decision applies, made by Emily Carter";
     assert_eq!((ran.code, hub.says(&sha)), (0, green(says)));
-    assert_eq!(hub.comment(3), format!("{FIRST}\n{NOTE}"));
+    assert_eq!(hub.comment(3), format!("{MARK}{FIRST}\n{NOTE}"));
 }
 
 #[test]

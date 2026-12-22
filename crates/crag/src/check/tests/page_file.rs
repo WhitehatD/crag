@@ -79,7 +79,6 @@ Read the whole note
 Prices include tax. Don't add it at checkout.
 Emily said so when the total was wrong.
 src/checkout/total.ts
-checkout.tax
 ";
     assert!(text.contains(first), "{text}");
     let before = "\
@@ -109,7 +108,7 @@ fn what_nobody_has_settled_comes_first() {
     let both = "1 decision and 1 open question about files of backend are in ";
     assert!(said.starts_with(both), "{said}");
     let text = shown(&page);
-    assert!(text.contains("\n2 answers about\ncheckout.tax\n"), "{text}");
+    assert!(text.contains("\n2 answers to one question\n"), "{text}");
     assert!(
         text.contains("\n1 decision stands. 1 question is still open.\n"),
         "{text}"
@@ -125,6 +124,23 @@ fn what_nobody_has_settled_comes_first() {
     assert!(
         decided.contains("Round at the end") && !decided.contains(TAX),
         "{decided}"
+    );
+}
+
+/// Somebody added a detail to a decision and named no file.
+#[test]
+fn a_decision_whose_newest_note_names_no_file_is_still_on_it() {
+    let bed = Bed::decided("page-detail");
+    let more = "Prices include tax, and shipping too";
+    bed.decide(EMILY, 19, bed.note(more, &[]));
+    let text = shown(&bed.page(&[]).1);
+    let says = format!("\n{more}\nRead the whole note\n");
+    assert!(text.contains(&says), "{text}");
+    let says = format!("{TOTAL}\nIt names no file. The note before it does.\n");
+    assert!(text.contains(&says), "{text}");
+    assert!(
+        !text.contains("names no file, so no pull request"),
+        "{text}"
     );
 }
 
@@ -185,7 +201,6 @@ fn a_note_with_markup_in_it_is_shown_as_text() {
     let evil = "</style></h3><script>alert(\"1\")</script><img src=x onerror='alert(2)'>";
     let file = "src/<b onclick=x>.ts";
     let mut note = bed.note(evil, &[file]);
-    note.subject = Some("<i>\"subject\"</i>".into());
     note.story = format!("{evil}\n<!-- --><meta http-equiv=refresh content='0;url=//x.example'>");
     note.entered = Some(Late::Moved);
     note.written_by = vec![("person".into(), "<u>Ashley</u>".into())];
@@ -197,13 +212,7 @@ fn a_note_with_markup_in_it_is_shown_as_text() {
     bed.commit(19);
     let (_, page) = bed.page(&[]);
     let text = shown(&page);
-    for words in [
-        evil,
-        file,
-        "<i>\"subject\"</i>",
-        "<s>Emily</s> \" x",
-        "<u>Ashley</u>",
-    ] {
+    for words in [evil, file, "<s>Emily</s> \" x", "<u>Ashley</u>"] {
         assert!(text.contains(words), "{words}\n{text}");
     }
     // Every tag in it is one of its own.

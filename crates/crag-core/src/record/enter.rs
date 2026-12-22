@@ -669,7 +669,7 @@ fn sign(
         project,
         tags,
         chain: said.by.chain,
-        files: files_of(conn, id)?,
+        files: files_of(conn, id, said.entered == Some(Late::Migration))?,
         refs,
         entered: said.entered,
         saved_at: said.saved_at,
@@ -718,11 +718,16 @@ fn texts_of(conn: &Connection, id: i64) -> Result<[Option<String>; 6]> {
     Ok(texts)
 }
 
-/// The files a note declares, as far as they are in a repository: a path outside
-/// one means nothing on another machine.
-fn files_of(conn: &Connection, id: i64) -> Result<Vec<FileSeen>> {
+/// The files a note declares, as far as they are in its repository. What is signed is
+/// a path from the top of that one. A path outside means nothing on another machine,
+/// and one inside another repository would be taken for a file of this one that is
+/// called the same. A note from before the record does not say which its files are in.
+fn files_of(conn: &Connection, id: i64, is_old: bool) -> Result<Vec<FileSeen>> {
     let mut files: Vec<FileSeen> = Vec::new();
     for file in crate::files::of_note(conn, id)? {
+        if !is_old && file.is_elsewhere() {
+            continue;
+        }
         let Some(path) = file.rel else { continue };
         if files.iter().any(|seen| seen.path == path) {
             continue;

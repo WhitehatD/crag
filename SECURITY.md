@@ -67,13 +67,20 @@ crag runs on a developer's machine, as the user who installed it.
     `crag logout` stops both and revokes the machine's token.
 - **`crag check --github`** runs in a workflow of the default branch and talks
   to GitHub and to the server the team's core is shared through. It sends that
-  server nothing but its key. To GitHub it sends the comment and the status: who
-  decided about the files that changed, when, and what, which in a public
-  repository is left out unless `show-words` is on. No code of a pull request is
-  checked out or run, and what a pull request changes in `.crag/` counts once it
-  is merged. The key reads every note of the core: keep it in a GitHub environment
-  that only the default branch can use. Whoever may push to the repository can set
-  a status of the same name by hand.
+  server nothing but its key. To GitHub it sends the comment, the status and a
+  request for a review: who decided about the files that changed, when, and what,
+  which in a public repository is left out unless `show-words` is on. No code of a
+  pull request is checked out or run, and what a pull request changes in `.crag/`
+  counts once it is merged. The key reads every note of the core: keep it in a GitHub
+  environment that only the default branch can use.
+
+  What it does not stop: anybody who opens a pull request can add a job with the
+  name of the check, which counts beside crag's own and is alone until crag has
+  answered, and whoever may push can set a status of that name by hand. Requiring the
+  check from a GitHub App of your own rules out both. A pull request can keep crag
+  from hearing at once that an approval was taken back. crag then finds it within two
+  hours. Whoever may write in the core can delete any note in it and gives each note
+  its date.
 - **`crag check setup`** guesses who is who on GitHub from the commits and from what
   each writer says of itself, and anybody can make up both. A guess is written with
   `guess = true` and lets nobody answer until a person takes that line out.

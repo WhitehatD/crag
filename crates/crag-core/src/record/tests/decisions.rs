@@ -138,7 +138,9 @@ fn a_note_is_found_by_its_file_in_its_own_core_and_project() {
     assert_eq!(Vec::from_iter(&found.members), ["emily", "josh", "sarah"]);
 
     let named = named_files(&m.conn, m.core, Some("p")).unwrap();
+    let named: Vec<&str> = named.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(named, ["a.rs", "b.rs"]);
+    assert_eq!(projects(&m.conn, m.core).unwrap(), ["p", "q"]);
 }
 
 #[test]
@@ -277,8 +279,101 @@ fn a_note_holds_since_others_can_know_of_it() {
     let found = m.found(0, "a.rs").current.remove(0);
     assert_eq!((found.saved_at, found.at), (Some(day(6)), Some(day(20))));
     assert_eq!(found.entered, Some(Late::Moved));
+    // Whatever a note says of itself, what it stands over was there before it.
+    let by = |who: &[&str]| who.iter().map(|who| who.to_string()).collect::<Vec<_>>();
     m.put(SARAH, day(21), late(Late::Migration), &[moved]);
+    assert_eq!(
+        m.replaced(day(10)),
+        [(moved, by(&["sarah"])), (first, by(&["sarah", "josh"]))]
+    );
+
+    let m = team();
+    let first = m.decide(EMILY, day(5), on("tax", "a.rs"));
+    m.put(SARAH, day(21), late(Late::Migration), &[first]);
     assert_eq!(m.replaced(day(10)), []);
+}
+
+/// The dates are the word of whoever signed, and a clock can be wrong.
+#[test]
+fn a_note_counts_from_no_earlier_than_what_it_stands_over() {
+    let m = team();
+    let first = m.decide(EMILY, day(18), on("tax", "a.rs"));
+    let early = m.put(JOSH, day(3), on("tax", "a.rs"), &[first]);
+    let found = m.found(day(10), "a.rs");
+    assert_eq!(found.current[0].at, Some(day(18)));
+    assert_eq!(found.current[0].saved_at, Some(day(3)));
+    assert_eq!(found.current[0].over, [("emily".into(), day(18))]);
+    assert_eq!(m.replaced(day(10)), [(first, vec!["josh".into()])]);
+    // Through everything it was written over, and not only the note right under it.
+    let next = m.put(SARAH, day(4), on("tax", "a.rs"), &[early]);
+    let found = m.found(day(10), "a.rs");
+    assert_eq!(found.current[0].entry, Some(next));
+    assert_eq!(found.current[0].at, Some(day(18)));
+    let over = [("emily".into(), day(18)), ("josh".into(), day(3))];
+    assert_eq!(found.current[0].over, over);
+    // One that is dated years ahead says nothing about what comes after it.
+    let ahead = m.put(EMILY, day(18) * 2, on("price", "a.rs"), &[]);
+    m.put(JOSH, day(19), on("price", "a.rs"), &[ahead]);
+    let price = m.found(0, "a.rs").current;
+    let price = price.iter().find(|note| note.story.starts_with("price"));
+    assert_eq!(price.unwrap().at, Some(day(19)));
+}
+
+#[test]
+fn a_note_that_names_no_file_is_about_those_of_the_note_before_it() {
+    let m = team();
+    let first = m.decide(EMILY, day(1), on("tax", "a.rs"));
+    let without = |subject: &str| {
+        let mut note = on(subject, "a.rs");
+        note.files.clear();
+        note
+    };
+    m.decide(EMILY, day(2), without("tax"));
+    let detail = m.decide(JOSH, day(3), without("tax"));
+    let found = m.found(0, "a.rs");
+    assert_eq!(found.current[0].entry, Some(detail));
+    assert_eq!(found.current[0].files[0].path, "a.rs");
+    assert!(found.current[0].are_files_earlier);
+    assert_eq!(m.found(0, "b.rs").current, []);
+    let topic = topics(&m.conn, m.core, Some("p")).unwrap();
+    assert_eq!((topic.all.len(), topic.without_files), (1, 0));
+    assert_eq!(topic.all[0].answers[0].files[0].path, "a.rs");
+    // Those of the nearest note that has any, and of every one that is as near.
+    let two = m.put(SARAH, day(4), on("tax", "b.rs"), &[first]);
+    m.put(EMILY, day(5), without("tax"), &[detail, two]);
+    let found = m.found(0, "b.rs");
+    let files = found.current[0].files.iter().map(|file| &*file.path);
+    assert_eq!(files.collect::<Vec<_>>(), ["b.rs"]);
+    // Nothing is taken over from another subject, and nothing where none has any.
+    m.decide(EMILY, day(6), without("names"));
+    assert_eq!(topics(&m.conn, m.core, Some("p")).unwrap().without_files, 1);
+}
+
+/// What it was about is gone. Who wrote it and who deleted it is not.
+#[test]
+fn a_note_that_was_deleted_since_then_is_named_with_who_did_it() {
+    let m = team();
+    let gone = m.decide(EMILY, day(1), on("tax", "a.rs"));
+    let own = m.decide(JOSH, day(1), on("own", "a.rs"));
+    let old = m.decide(EMILY, day(1), on("price", "a.rs"));
+    m.decide(EMILY, day(2), on("price", "a.rs"));
+    let delete = |key: u8, id: Id| {
+        let install = install("any", Some(seed(key)), None);
+        crate::record::delete(&m.conn, &install, m.number(id)).unwrap();
+    };
+    for id in [gone, own, old] {
+        delete(JOSH, id);
+    }
+    let found = m.found(day(10), "a.rs").deleted;
+    // His own is his to delete, and one that was replaced long before held nothing.
+    let [gone_now] = &found[..] else {
+        panic!("{found:?}")
+    };
+    assert_eq!(gone_now.entry, gone);
+    assert_eq!(gone_now.at, day(1));
+    let who = (gone_now.writer.as_deref(), gone_now.deleted_by.as_deref());
+    assert_eq!(who, (Some("emily"), Some("josh")));
+    assert_eq!(m.found(u64::MAX, "a.rs").deleted, []);
 }
 
 #[test]
@@ -290,7 +385,7 @@ fn a_note_that_is_not_signed_has_no_writer_and_stands_all_the_same() {
         &m.conn,
         id,
         &[Declared {
-            path: "/home/emily/backend/a.rs".into(),
+            path: "a.rs".into(),
             repo: Some("/home/emily/backend".into()),
             rel: Some("a.rs".into()),
             sha256: None,

@@ -7,8 +7,9 @@ decision and waits for the person who made it. It never says that the change is 
 >
 > Prices include tax. Don't add it at checkout.
 
-The check is called `crag / decisions`. It is red while it waits, and it turns green
-when that person approves the pull request or replaces the decision with a newer one.
+The check is called `crag / decisions`. It asks that person for a review, is red while it
+waits, and turns green when they approve the pull request or replace the decision with a
+newer one.
 
 ## Turn it on
 
@@ -41,6 +42,7 @@ stays as it is. Run it again when somebody joins, and it shows the part to add f
 
    [decisions]
    wait_for = ["*"]                       # subjects that wait, the others are shown
+   only_show = ["progress.*"]             # subjects that hold nothing back
    ```
 
    A guess counts for nothing. Anybody on GitHub could have that name, and would answer
@@ -66,14 +68,38 @@ stays as it is. Run it again when somebody joins, and it shows the part to add f
    [`crag-asks.yml`](workflows/crag-asks.yml) and [`crag.yml`](workflows/crag.yml) to
    `.github/workflows/`.
 
+   In a public repository GitHub does not run `crag.yml` for a pull request until you
+   allow it. Under Settings, Actions, Policies, allow `pull_request_target` for this one
+   file.
+
 5. **Start it once.** Under Actions, run the workflow `crag` by hand. Every open pull
-   request gets its answer.
+   request gets its answer. It shows the decisions and holds nothing back.
 
-6. **Make it required.** In the rules for your default branch, require the status check
-   `crag / decisions`. Now the merge button waits too.
+6. **Have pull requests wait.** Look at what it shows for some days first. Your agents
+   save many notes, and one about progress is no decision. Say which subjects wait under
+   `wait_for`, or which do not under `only_show`. Then take the line `warn: true` out of
+   `crag.yml`, run the workflow by hand once more, and in the rules for your default
+   branch require the status check `crag / decisions`. Now the merge button waits too.
 
-To try it first, set `warn: true` in `crag.yml`. It shows the decisions and holds nothing
-back.
+## What counts as an answer
+
+- **An approval of whoever decided.** It counts while the files the decision is about are
+  as they were when that person approved. When one of them is changed again, or the pull
+  request goes into another branch, crag asks again. What else changes in the pull request
+  does not matter, and neither does bringing the branch up to date.
+- **A newer note of whoever decided**, on the same subject, saved while the pull request
+  is open. A newer note that names no file is about the files of the one before it.
+- **The same of somebody who stands in**, when `.crag/check.toml` names them. Nobody else
+  is ever asked, and nobody stands in for a pull request with their own commits in it.
+
+A newer note of anybody else is shown, and does not answer. Agents save notes while they
+work, and one that says "tests pass" was not meant as an answer.
+
+An approval counts only from somebody who may write in the repository. In a private one it
+is enough that they can see it. Somebody who has left the core answers for nothing.
+
+Nobody is asked about a decision of their own. When it took the place of somebody else's,
+the comment says whose.
 
 ## Read everything that was decided
 
@@ -91,16 +117,20 @@ where it is written. Whoever you give it to can read everything in it.
 
 ## When it waits for too long
 
-- **The person is away.** Nobody else is asked unless `.crag/check.toml` names somebody
-  under `stand_in`. An administrator of the repository can merge past a required check,
-  unless you have turned that off.
+- **The person is away, or has left.** Nobody else is asked unless `.crag/check.toml`
+  names somebody under `stand_in`. An administrator of the repository can merge past a
+  required check, unless you have turned that off.
 - **The decision was replaced.** GitHub is not told of that. Tick "Look again now" in the
-  comment, or wait: it looks again by itself every two hours on weekdays.
-- **The approval does not count.** An approval counts when the version it was for
-  already changed the file.
-- **A newer note of whoever opened the pull request** does not answer for somebody
-  else's decision. Agents save notes while they work, and the pull request would answer
-  for itself.
+  comment, or wait. It looks at every open pull request by itself every two hours.
+- **It is no decision.** Add its subject to `only_show`. The comment says what the subject
+  is.
+- **Another pull request has the same commit.** The two share one status, and it is the
+  worse one. Close the other one, or add a commit to yours.
+- **crag could not look.** The red line then leads to the reason. A required check stops
+  every merge while the server of your core is away. A pull request that has passed stays
+  green.
+
+A decision that is made after a pull request passed is asked about at its next push.
 
 ## Settings of the action
 
@@ -115,12 +145,15 @@ where it is written. Whoever you give it to can read everything in it.
 It gives `state` (`passed`, `waiting` or `unreadable`), `decisions` (how many) and
 `waiting-for` (names on GitHub). It runs on Linux x64 runners.
 
+Each look takes about a minute of GitHub Actions, the ones every two hours as well. To use
+less, change the line under `schedule` in `crag.yml`.
+
 ## Who can read what
 
-- **Everybody who can see the pull request** reads the decisions about its files. In a
-  public repository that is everybody on the internet, and anybody can open a pull
-  request that touches every file. So there the comment names the person, the date and the
-  file, and leaves out what was decided until you set `show-words`.
+- **Everybody who can see the pull request** reads the decisions about its files, each with
+  the whole note. In a public repository that is everybody on the internet, and anybody can
+  open a pull request that touches every file. So there the comment names the person, the
+  date and the file, and leaves out what was decided until you set `show-words`.
 - **The key** reads every note of the core. The check opens them in memory on the machine
   that runs the workflow, checks every signature, and keeps nothing: no file, no cache,
   nothing in the log. `crag core remove-member acme/backend github` takes the key back.
@@ -133,6 +166,25 @@ It gives `state` (`passed`, `waiting` or `unreadable`), `decisions` (how many) a
   of the files.
 - Who is who, which core is meant and the record file are read from the default branch. A
   pull request that changes them changes nothing until it is merged.
-- The workflow that has the key runs as it is on the default branch.
-- Somebody who can push to the repository can set a status of the same name by hand. Only
-  a check that a GitHub App owns stops that.
+- The workflow that has the key runs as it is on the default branch, and GitHub wakes it
+  when a pull request is opened, changed, closed or goes into another branch.
+- **An approval that is taken back** GitHub tells only to workflows the pull request itself
+  can change. One that keeps `crag-asks.yml` from running can stay green for up to two
+  hours after that.
+- **Anybody who opens a pull request can add a job called `crag / decisions`** and have it
+  pass. GitHub then wants both to pass, so the red one of crag holds. Until crag has
+  answered, about a minute, theirs is the only one. Somebody who can push to the repository
+  can also set a status of that name by hand. To rule both out, give the action the `token`
+  of a GitHub App of yours, and require the check from that app.
+
+## What it cannot know
+
+- **Whoever writes in the core is trusted.** They can delete any note, and the date of a
+  note is their own word. crag asks all the same when whoever works on a pull request
+  deleted somebody else's note while it was open, and never takes a note for older than what
+  it replaces.
+- **A server that holds back the newest notes** cannot be noticed. One that lost some of
+  the others can, and then the check is red.
+- **Files in another repository**, also in a submodule, are not part of a decision here.
+- **What became of a file** crag works out from your history. When it cannot tell, the log
+  says which file, so that somebody can save the decision again.

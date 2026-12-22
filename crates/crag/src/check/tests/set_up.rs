@@ -63,9 +63,9 @@ fn a_repository_that_has_nothing_gets_everything_the_check_needs() {
     let said = bed.set_up();
     assert_judges_nothing(&said);
     let expected = "\
-.github/workflows/crag.yml is written. It answers each pull request.
-.github/workflows/crag-asks.yml is written. It wakes the other one when a pull request
-changes.
+.github/workflows/crag.yml is written. It answers each pull request, and holds nothing back
+for now.
+.github/workflows/crag-asks.yml is written. It wakes the other one when somebody reviews.
 .crag/check.toml is written. It says who is who on GitHub.
 
 What is left to do
@@ -131,8 +131,8 @@ guess = true
     assert_eq!(value["says"], "Waiting for emily to review 1 decision");
     assert_eq!(
         value["remarks"][0],
-        "crag only guesses that emily is emilycarter on GitHub. If that is right, take the line \
-         guess = true out of .crag/check.toml."
+        "crag only guesses that emily is Emily Carter, who is emilycarter on GitHub. If that is \
+         right, take the line guess = true out of .crag/check.toml."
     );
     assert_eq!(value["decisions"][0]["by"]["github"], Value::Null);
     bed.git(22, &["checkout", "-q", "main"]);
@@ -170,7 +170,7 @@ fn a_second_time_nothing_changes() {
     let own = "# ours\nstand_in = [\"joshmiller\"]\n\n[people.emilycarter]\nwriters = \
                [\"emily\"]\n\n[people.josh-m]\nwriters = [\"josh\"]\nguess = true\n";
     bed.write(SETTINGS, own);
-    bed.write(CRAG, &bed.read(CRAG).replace("# warn: true", "warn: true"));
+    bed.write(CRAG, &bed.read(CRAG).replace("warn: true", "warn: false"));
     // As git hands it out on Windows.
     bed.write(ASKS, &bed.read(ASKS).replace('\n', "\r\n"));
     let before = files.map(|path| bed.read(path));
@@ -272,6 +272,48 @@ fn the_step_about_the_key_is_for_whoever_reads_it() {
     assert!(other.starts_with(asks), "{other}");
 }
 
+/// Otherwise every pull request would pass for ever, and nobody would know why.
+#[test]
+fn a_name_the_notes_do_not_have_is_said_before_anything_is_merged() {
+    let bed = Bed::new_here("setup-name");
+    let line = |said: String| said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!line(bed.set_up()).contains("No note in"));
+    let core = bed.read(CORE_FILE);
+    bed.write(
+        CORE_FILE,
+        &core.replace("project backend", "project back-end"),
+    );
+    let said = line(bed.set_up());
+    let says = "No note in acme/backend is about a file of back-end, which is what .crag/core calls \
+                this repository. The notes there are about backend. If that is this one, put its \
+                name after the word project in .crag/core. Without that the check finds no decision.";
+    assert!(said.contains(says), "{said}");
+    bed.write(CORE_FILE, &core.replace("project backend\n", ""));
+    let said = line(bed.set_up());
+    let says = ".crag/core does not say what this repository is called in acme/backend, so its \
+                decisions may not be found. Run crag core use acme/backend, which writes it there.";
+    assert!(said.contains(says), "{said}");
+}
+
+/// It starts by showing what would wait. A team looks at that before anything does.
+#[test]
+fn what_setup_writes_holds_nothing_back_at_first() {
+    let bed = Bed::new_here("setup-warn");
+    let said = bed.set_up();
+    let crag = bed.read(CRAG);
+    assert!(crag.contains("\n          warn: true\n"), "{crag}");
+    let last = step(&said, 6);
+    assert!(
+        last.starts_with("6. Have pull requests wait Look at"),
+        "{last}"
+    );
+    let out = "take the line warn: true out of .github/workflows/crag.yml, and run it once more.";
+    assert!(last.contains(out), "{last}");
+    let text = bed.read(SETTINGS);
+    assert!(text.ends_with("\nonly_show = []\n"), "{text}");
+    assert!(step(&said, 4).contains("allow pull_request_target for .github/workflows/crag.yml"));
+}
+
 /// Git leaves out what it is told to, and the check would never see the file.
 #[test]
 fn a_file_git_leaves_out_is_named() {
@@ -316,12 +358,14 @@ fn a_run_on_github_takes_the_files_as_they_are() {
     hub.review(214, "emilycarter", "APPROVED", &sha);
     let ran = hub.reviewed(214);
     assert_eq!(ran.code, 0, "{}", ran.log);
-    let waits = "Waiting for emily to review 1 decision";
+    let waits = "crag does not know who emily is on GitHub";
     assert_eq!(hub.says(&sha), ("failure".into(), waits.into()));
     let comment = hub.comment(214);
-    let guess = "crag only guesses that emily is emilycarter on GitHub. If that is right, take \
-                 the line guess = true out of .crag/check.toml.";
+    let guess = "\n\nNobody can answer yet. crag only guesses that emily is Emily Carter, who is \
+                 emilycarter on GitHub. If that is right, take the line guess = true out of \
+                 .crag/check.toml.\n";
     assert!(comment.contains(guess), "{comment}");
+    assert!(!comment.contains("This check passes when"), "{comment}");
 
     hub.on_main(23, Bed::confirm);
     hub.reviewed(214);
