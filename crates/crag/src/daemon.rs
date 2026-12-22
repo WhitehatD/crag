@@ -2742,9 +2742,10 @@ async fn import_list(Ledger(app): Ledger) -> impl IntoResponse {
     .await
 }
 
-/// Rows one `/import/undo` takes back: a fraction of a second under the
-/// writer, so hooks get their turn between two.
-const UNDO_ROWS: usize = 500;
+/// Rows one `/import/undo` takes back. Each is taken out of the word index
+/// too, and 500 at once held the writer for over a second at worst: hooks
+/// get their turn between two of these.
+const UNDO_ROWS: usize = 100;
 
 /// `/import/undo`: one step of taking an import back, asked again until it
 /// says it is done.

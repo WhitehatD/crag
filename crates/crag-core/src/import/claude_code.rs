@@ -152,15 +152,16 @@ impl Reader for ClaudeCode {
                     "the prompts of {} whose transcript is gone",
                     crate::words::plural(older.len(), "session")
                 ));
-                found.sources.push(Source {
-                    id: crate::paths::slash(&log),
-                    stamp: stamp(&[&log]),
-                    session: None,
-                    counted: false,
-                    from,
-                    folder: None,
-                });
             }
+            // Read even so: a transcript can be there and hold nothing said.
+            found.sources.push(Source {
+                id: crate::paths::slash(&log),
+                stamp: stamp(&[&log]),
+                session: None,
+                counted: false,
+                from,
+                folder: None,
+            });
         }
         found
     }

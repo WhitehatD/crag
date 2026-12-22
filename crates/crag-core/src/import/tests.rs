@@ -208,12 +208,7 @@ fn bring(
             sent += 1;
         }
         if !readout.unknown_format() {
-            let mark = Done {
-                agent: agent.into(),
-                source: s.id.clone(),
-                stamp: s.stamp.clone(),
-                session: s.session.clone(),
-            };
+            let mark = Done::of(agent, &s, entries.len());
             ledger::add(conn, id, &s.id, &[], Some(&mark), &|_| None).unwrap();
         }
     }
@@ -583,6 +578,39 @@ fn kiro() {
         got.one("red\nblue").seen.subject.as_deref(),
         Some("ls boats")
     );
+}
+
+#[test]
+fn a_session_file_with_nothing_said_does_not_hide_the_prompts_the_log_has_of_it() {
+    let dir = std::env::temp_dir().join(format!("crag-history-empty-{}", std::process::id()));
+    let id = "33333333-3333-4333-8333-333333333333";
+    let config = dir.join(".claude");
+    std::fs::create_dir_all(config.join("projects/p")).unwrap();
+    std::fs::write(
+        config.join(format!("projects/p/{id}.jsonl")),
+        format!(
+            "{{\"type\":\"mode\",\"mode\":\"normal\",\"sessionId\":\"{id}\"}}
+"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("history.jsonl"),
+        format!("{{\"display\":\"typed and lost\",\"timestamp\":1790388290000,\"project\":\"/w\",\"sessionId\":\"{id}\"}}
+"),
+    )
+    .unwrap();
+    let conn = ledger();
+    let got = bring(
+        &conn,
+        "claude-code",
+        &Places::new(&dir, Os::Linux, []),
+        64,
+        None,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got.added, 1);
+    assert!(stream(&conn)[0].contains("typed and lost"));
 }
 
 /// Every text file of a fixture home changed by `f`.

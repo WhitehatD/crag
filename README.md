@@ -61,6 +61,8 @@ Build.
 - Each prompt, reply and tool result goes in at the time it happened, with the
   same replacing of passwords and keys as live recording.
 - It only reads your agents' files. Nothing is sent anywhere.
+- What came in is found by its words at once, and by meaning over the next
+  hours: that part runs slowly on purpose, to keep your machine cool.
 - You can work while it runs, and stop it: `crag import` carries on where it
   stopped, and running it again adds only what is new.
 - `crag import --undo` takes the whole import back. `crag import --dry-run`

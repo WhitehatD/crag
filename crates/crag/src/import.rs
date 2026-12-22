@@ -301,7 +301,7 @@ fn bring(url: &str, places: &Places, agents: &[Harness]) -> Result<()> {
         return Ok(());
     }
     println!(
-        "Brought in {} entries in {}. They are found by their words now, and by meaning as\nthe daemon gets to them. `crag import --undo` takes them back.",
+        "Brought in {} entries in {}. They are found by their words now. Finding them by\nmeaning comes over the next hours: the daemon works through them slowly, to keep\nthis machine cool. `crag import --undo` takes them back.",
         grouped(total.added),
         seconds(started.elapsed())
     );
@@ -320,6 +320,7 @@ fn one(
 ) -> Result<()> {
     let mut held: Vec<Entry> = Vec::new();
     let mut chars = 0;
+    let mut given = 0;
     // An error of the daemon's ends the import; one of the source, only it.
     let mut lost: Option<anyhow::Error> = None;
     let mut send = |held: &mut Vec<Entry>, done: Option<Done>| -> Result<()> {
@@ -334,6 +335,7 @@ fn one(
         Ok(())
     };
     let read = reader.read(places, stores, source, &mut |e| {
+        given += 1;
         chars += e.seen.text.len();
         held.push(e);
         if held.len() >= BATCH || chars >= BATCH_CHARS {
@@ -358,12 +360,7 @@ fn one(
             tally.unknown.1.get_or_insert_with(|| source.id.clone());
         }
         Ok(r) => {
-            let done = Done {
-                agent: reader.agent().into(),
-                source: source.id.clone(),
-                stamp: source.stamp.clone(),
-                session: source.session.clone(),
-            };
+            let done = Done::of(reader.agent(), source, given);
             send(&mut held, Some(done))?;
             tally.broken += r.broken;
         }

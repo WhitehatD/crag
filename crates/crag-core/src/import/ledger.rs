@@ -44,6 +44,20 @@ pub struct Done {
     pub session: Option<String>,
 }
 
+impl Done {
+    /// The mark of `source`, which gave `entries`. One that gave none (a
+    /// session opened and closed) is no record of its session: the prompts
+    /// a second record has of it still count.
+    pub fn of(agent: &str, source: &super::Source, entries: usize) -> Self {
+        Done {
+            agent: agent.into(),
+            source: source.id.clone(),
+            stamp: source.stamp.clone(),
+            session: source.session.clone().filter(|_| entries > 0),
+        }
+    }
+}
+
 /// What one batch came to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Added {
