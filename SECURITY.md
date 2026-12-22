@@ -49,32 +49,52 @@ crag runs on a developer's machine, as the user who installed it.
   - *A folder*, from a list on this computer (`crag keep-out add`) or by a file in
     it that a repository can carry (`.crag/keep-out`). It holds for everything
     below the folder, in any letter case, by either slash, through links, and for
-    the worktrees of a repository. A call from a session elsewhere that names
-    something in it is not recorded, and neither is anything after it until you
-    type again. crag reads the words of a command for that. It cannot see a folder
-    that a command reaches only through a variable, a script or an alias, or by
-    searching the folder above it without printing names. A session that stands in
-    the folder is always covered.
+    the worktrees of a repository. crag also knows the folder by the number the disk
+    has for it, so it still holds after the folder was moved or renamed on the same
+    disk.
+  - *What a session elsewhere reads there.* A call that names something in the
+    folder is not recorded, and neither is anything after it until you type again:
+    the answer can repeat it. The same holds for a subagent and the session it works
+    for, in both directions, and for the result of a task that ran in the background.
+    crag reads the words of a command for that, its patterns (`cat clients/*/key`)
+    and the names it printed, as git writes them too. A command that names more
+    places than crag looks up (8,000) is treated as one that was in the folder.
+  - *What it cannot see:* a folder that a command reaches only through a variable, a
+    script or an alias, or by a search of a folder above it that prints no names. A
+    session that stands in the folder is always covered.
+  - *What the agent saves.* A session that is left alone cannot save or search:
+    in Claude Code, Codex, Devin and OpenCode the call is refused before it runs. In
+    the others the hook that runs after it erases the note again right away. Cursor
+    has no hook for such a call, and none that says what its agent read, so a note
+    it saves by itself after it read the folder from somewhere else stays.
   - *A pause* (`crag pause`), for a time or until `crag resume`. Nothing is sent or
-    synced by itself in it either.
-  - The rules are in `~/.crag/privacy.toml`. If crag cannot read that file, it
-    records nothing.
-  - An agent that starts crag's MCP bridge in another folder than it works in, and
-    does not tell its folders when it is asked, can still save a note from there
-    by itself. Its hooks stay silent.
+    synced by itself in it either. What was asked in a pause is not recorded when its
+    answer comes after it. A clock that is set back does not open a pause that is over.
+  - The rules are in `~/.crag/privacy.toml`. If that file cannot be read, was cut off
+    or is gone, crag records nothing and `crag status` says why. `crag keep-out
+    reset` starts over, and keeps the old file beside it.
+  - A note that was saved for a shared core before you kept its folder out, and had
+    not gone out yet, goes without its words: later entries name it, so the entry
+    itself is still sent. The words follow if you let crag into the folder again.
 - **What you forget leaves the file.** `crag forget` erases a session or everything
   about a folder: the rows in every table, the search indexes, and what beside the
   ledger can hold some of it. SQLite would keep deleted words in unused parts of the
   file. So the change overwrites them, the indexes are made anew, the whole ledger is
   written anew, and its log is emptied. That took 5 seconds for a ledger of 168 MB and
   28 seconds for one of 819 MB, with up to three times its size of disk space for that
-  time. Whatever else is recorded waits and is not lost. If it is cut off, `crag status` says so and
-  the next `crag forget`, or the daemon when it starts, finishes it. A session that
-  was forgotten records nothing more, and its id is kept only as a hash. Notes stay
-  unless you add `--notes`; the words of a signed one then go from every computer that
-  has its core, when that syncs. crag cannot reach the agent's own history, backups,
-  what a disk keeps of blocks that were written over, or what the agent sent to its
-  AI company.
+  time. What agents do meanwhile waits and is not lost. If it is cut off, `crag status`
+  says so and the next `crag forget`, or the daemon when it starts, finishes it.
+  - A session goes with its subagents. It records nothing more, also when it is still
+    open, and its id is kept only as a hash. Of sessions that an earlier version
+    recorded nothing says whom they worked for: `crag forget` shows those it could be.
+  - Of a folder goes what `crag keep-out` would have left out: also what a session
+    elsewhere read there, and the answer that followed.
+  - Notes stay unless you add `--notes`, and crag names each one that stays.
+    `crag forget note <number>` erases one. The words of a signed note go from every
+    computer that has its core, when that syncs.
+  - crag cannot reach the agent's own history, backups, what a disk keeps of blocks
+    that were written over, what the system's own log kept of an earlier version, or
+    what the agent sent to its AI company.
 - **`crag uninstall` stops at once**, also for an agent that is still open and a
   daemon that still runs. The ledger stays.
 - **crag runs nothing it reads.** It never executes a command, a note, or
@@ -88,7 +108,8 @@ crag runs on a developer's machine, as the user who installed it.
 - **The hooks are bounded.** Each hook answers within the time its harness
   gives it; with the daemon down they return at once and say nothing.
 - **The daemon's log has no words.** It says how long a search was and how it went,
-  never what was asked.
+  never what was asked. It is `~/.crag/logs/daemon.log`, on Linux too, where an earlier
+  version wrote to the system's journal.
 - **What leaves the machine.** Nothing from the ledger: no note, prompt,
   file, command or path. Three things use the network:
   - the first start downloads the embedding model
@@ -99,7 +120,7 @@ crag runs on a developer's machine, as the user who installed it.
     asks, with no default answer. With nobody at the terminal it asks nobody,
     and nothing is sent until somebody answers. One report a day at most goes to
     `api.crag.sh`: of a day that is over, never of one before the yes, under a
-    random number. A yes after a no gets a new one. `crag telemetry status`
+    random number. A day ends at midnight UTC. A yes after a no gets a new one. `crag telemetry status`
     prints your answer and the next report as it will be sent;
     `crag telemetry off`, `--telemetry off` or `CRAG_TELEMETRY=off` at
     `crag init`, and `DO_NOT_TRACK` turn all of it off, on a machine with an

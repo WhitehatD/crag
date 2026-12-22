@@ -25,11 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A linked machine sends its report to the account and no longer a second one
   without a name. It needs a yes that names the account. The hourly heartbeat is
   gone, and so is the exact number of projects it held.
-
 - The daemon's log no longer has the first words of every search and prompt. `crag
-  forget` empties the log an earlier version left.
+  forget` empties the log an earlier version left. On Linux the daemon writes to
+  `~/.crag/logs/daemon.log` and no longer to the system's journal.
 - `crag uninstall` ends recording at once, also in agents that are still open. Until
-  now they went on until they were closed.
+  now they went on until they were closed. `crag init` leaves out an agent that you
+  removed crag from; `crag init --agent <name>` connects it again.
+- What an agent does while the ledger is busy waits for it, in order. Until now it was
+  given up after some seconds, and lost.
 
 ### Fixed
 
@@ -43,12 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Nothing there is recorded, no agent gets notes there, and saving and searching are
   refused. `crag keep-out add --repo` writes `.crag/keep-out`, which a repository can
   carry for everybody who has it. It holds for all eleven agents, through links and in
-  any letter case, and for what a session elsewhere reads in the folder.
+  any letter case, after the folder was moved on the same disk, and for what a session
+  elsewhere reads in the folder, or its subagents. When crag cannot read its list it
+  records nothing, and `crag keep-out reset` starts over.
 - `crag pause [30m|2h|1d]` and `crag resume`. A pause with a time ends by itself.
 - `crag forget last`, `crag forget session <number>` and `crag forget folder <folder>`
   erase what was recorded, from the tables, the search index and the file itself, and
-  no import brings it back. It shows what it found and asks first. With `--notes` the
-  notes saved there go too.
+  no import brings it back. It shows what it found and asks first. A session goes with
+  its subagents. With `--notes` the notes saved there go too, and `crag forget note
+  <number>` erases one.
 - `crag status` says whether crag records and what it leaves alone.
 - `crag telemetry status` prints your answer, when you gave it, and the next
   report as it will be sent. `crag status` says in one line what becomes of the
