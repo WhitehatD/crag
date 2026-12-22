@@ -1,0 +1,359 @@
+# crag with almost no footprint
+
+The design that replaces the daemon and the neural model, the measurements that decided it, and how
+it is built. Status: decided on 22 December 2026, not built yet. Everything measured here comes from
+throwaway prototypes.
+
+## The decision
+
+- **No process stays alive.** Each hook opens the ledger, answers, records what it saw and exits.
+  `crag mcp` lives as long as its agent session.
+- **No model runs when a question is asked.** A 2.5 MB encoder inside the program reads each note
+  once, when it is saved, and adds the word pieces a question about it would use. A question is
+  looked up in lists of words and pieces, and the matches are added up.
+- **One SQLite file, with its own compact index.** Old text is packed. Nothing is deleted.
+- ONNX Runtime, the 128 MB model download, the background service and port 8786 all go.
+
+This joins two of the three prototypes: the runtime, index and packed store of *no-daemon*, and the
+encoder of *save-time*. The combination was built and measured for this decision, because neither
+prototype alone was the best at both speed and quality.
+
+## The numbers that decided it
+
+"Linux" is a Daytona sandbox with 4 vCPU and a synthetic ledger of public text (5,590 notes, 38,892
+things seen). "Laptop" is Windows 11. Compare numbers within one row only. Own time is time above
+starting the same program with nothing to do.
+
+### Quality: which signals find the right note
+
+All of these use the same ranker, run offline. Its weights were fitted without the questions they are
+judged on. The verdicts are the scoreboard's, against today's crag with its model.
+
+| Signals | real prompts, first 3 (n=351) | agent's own search (n=204) | LoCoMo, first 3 (n=630) | LoCoMo, 1/rank | LoCoMo, recall tool | Verdict |
+|---|---|---|---|---|---|---|
+| **today's crag** | 33.9% | 51.0% | 70.3% | 65.0% | 76.2% | |
+| words | 36.5% | 58.8% | 68.6% | 61.3% | 73.7% | **worse** on 1/rank |
+| words + word vectors (*no-daemon*) | 35.6% | 61.3% | 71.4% | 63.9% | 75.7% | cannot tell |
+| learned terms (close to *save-time*) | 32.8% | 60.8% | 73.3% | 66.0% | 78.3% | cannot tell |
+| **words + learned terms (chosen)** | **36.8%** | **61.8%** | **73.3%** | **66.2%** | **78.3%** | see below |
+| words + vectors + learned terms | 36.8% | 60.8% | 73.2% | 65.3% | 77.6% | cannot tell |
+
+Learned terms beat the word vectors on LoCoMo 1/rank (+2.4 points, interval +1.0 to +3.8) and in the
+recall tool (+2.5, +0.5 to +4.4). With learned terms present the vectors add nothing, so their 3.9 MB
+table is dropped.
+
+The chosen design against today, measure by measure:
+
+| Guarded measure | n | Today | Chosen | 95% interval | Verdict |
+|---|---|---|---|---|---|
+| own+LoCoMo, first 3 | 981 | 57.3% | 60.2% | +0.4 to +5.5 | better |
+| own+LoCoMo, 1/rank | 981 | 52.0% | 52.9% | -1.2 to +2.9 | no worse |
+| own, first 3 | 351 | 33.9% | 36.8% | -1.7 to +7.4 | no worse |
+| own, 1/rank | 351 | 28.7% | 28.9% | -3.5 to +3.8 | **cannot tell** |
+| own-tool | 204 | 51.0% | 61.8% | +3.9 to +17.6 | better |
+| LoCoMo, first 3 | 630 | 70.3% | 73.3% | 0.0 to +6.0 | no worse |
+| LoCoMo, 1/rank | 630 | 65.0% | 66.2% | -1.5 to +3.8 | no worse |
+| locomo-tool | 630 | 76.2% | 78.1% | -1.1 to +4.8 | no worse |
+| current | 20 | 70.0% | 100% | +10 to +50 | better |
+| stranger | 80 | 2.5% | 0% | -6.2 to 0 | **cannot tell** (2 questions) |
+| offtopic, silent | 40 | 0% | 0% | | no worse |
+
+- The LoCoMo, `current` and `stranger` rows went through the real hooks and tools on Linux. The `own`
+  rows come from an offline copy of the ranking, because those prompts may not leave the owner's
+  machine. Checked against a real run of *no-daemon*, that copy gave the same five notes in the same
+  order on all 204 agent searches, and scored 1.7 points lower than the real hooks on prompts.
+- `seen` was not measured for this combination on the real ledger. *no-daemon*, whose code for it is
+  kept, scored 97.3% against 92.0%.
+- **No guarded measure is worse. Two are too close to call at this sample size, so the guard is not
+  yet passed.** The steps below may not end with either of them worse.
+- LoCoMo is licensed CC BY-NC, so it may judge the ranking but not shape it. Fitted on real prompts
+  alone, the ranking still gives 36.2 / 60.8 / 72.7 / 66.0 / 78.3% on the five columns above, with the
+  same two measures undecided. That is how the shipped weights are fitted.
+
+### What was only said
+
+Today a prompt also quotes up to three passages of what was said in other sessions, found by meaning.
+Both daemonless prototypes dropped this, and the guard does not measure it. It matters: the note in
+`crates/crag/src/hook.rs` credits these quotes with raising LoCoMo answers from 74.4% to 84.3%.
+
+LoCoMo's dialogues were lived through the hooks and 759 questions asked. Does the ranking find a turn
+that holds the evidence?
+
+| | first 1 | 3 | 5 | 10 | 20 |
+|---|---|---|---|---|---|
+| today, with its model | 50.1% | 72.7% | 80.6% | 86.8% | 92.0% |
+| words | 52.7% | 72.9% | 80.1% | 85.2% | 89.5% |
+| **words + learned terms** | **53.9%** | **75.6%** | **81.6%** | **86.8%** | **91.7%** |
+
+| What a prompt quotes | holds the evidence | tokens |
+|---|---|---|
+| today: up to 3 above a similarity floor, 320 characters each | 31.4% | 129 |
+| 1 of 160 characters | 25.4% (worse) | 40 |
+| **1 of 200 characters, no floor** | **36.4%** (+0.7 to +9.1) | **49** |
+| 1 of 320 characters | 45.5% | 78 |
+
+Holding the evidence means at least half the words of the evidence turn. Today's row leaves out one
+more filter the hook applies, so it is if anything too kind to today. The passages' ranking was fitted
+on other LoCoMo conversations; the shipped one may not be (see above), and step 3 measures it again.
+
+So the feature stays, needs no model, costs less, and loses the one similarity cutoff crag still had.
+
+### Cost
+
+| | Limit | *on-demand* | *save-time* | *no-daemon* | Chosen |
+|---|---|---|---|---|---|
+| Program, Linux x64 | 8 MB | 7.9 + 17.6 model | 7.9 | 7.9 | 6.9 (slice, see below) |
+| When nobody uses it | nothing | nothing after 20 s | nothing | nothing | nothing |
+| Peak memory of a call | 40 MB | 91 MB resident | 18 MB | 11 MB | 11 MB |
+| Prompt hook own p95, Linux | 10 ms | 33 ms | 7.8 ms | 7.2 ms | 8.1 ms |
+| Prompt hook, processor time | | about 50 ms | 4.9 ms | 2.8 ms | 2.6 ms |
+| Prompt hook p95, a tenth of a core, 64 MB | 100 ms | 507-600 ms | 16-99 ms | 5 ms | 7-11 ms |
+| Ledger, of the original | 25% | 116% | 24% | 17% | about 18% (estimate) |
+
+MB here is 2^20 bytes, as the scoreboard prints it. For *save-time*, *no-daemon* and the chosen build,
+the own p95 and the processor time of the prompt hook come from one sandbox, by turns, 120 calls each.
+The other cells are each prototype's own report, except the chosen build's, which were measured here.
+
+*on-demand* is ruled out by its own numbers: a transformer at question time cannot meet the hook
+limit, and it does not find more (LoCoMo first 3: 71.4%).
+
+More on the chosen build, on Linux. The timings by turns, the crowd and the kills were run just before the
+small fix that rule 4 below describes, and were not repeated after it:
+
+- Other hooks, own p50 / p95: after a tool 0.8 / 4.9 ms, before a tool 0.7 / 0.9, turn end 0.9 / 5.5.
+- 200 hooks at once, 1,200 in all: none failed, the slowest took 87 ms, all 960 things seen were kept.
+- 15,564 processes started in 60 s and 7,741 of them killed: none of 7,439 answered saves was lost, and
+  the ledger passed its integrity check.
+- An index of 200 notes built on ARM64 (emulated), encoder included, is byte for byte the one built on
+  x64. So were 20 of 20 recalls and 20 of 20 prompts.
+- The encoder takes about 50 ms of processor a note. A whole old ledger took 276 s of processor.
+
+## How it works
+
+### Tables
+
+All are derived from `insights` and `observations` except `seen_block` and `attic`, which hold rows
+moved out of older tables.
+
+| Table | Holds |
+|---|---|
+| `note_part` | up to 8,192 notes: number, time, project, lengths |
+| `note_list` | for each part and term, the notes it is in, with a weight. A term is the hash of a stemmed word (top bit set) or a word piece of the encoder (top bit clear) |
+| `note_new` | notes not yet folded into a part, each with its terms and whether the encoder has read it |
+| `note_changed` | numbers of notes added, changed or deleted, written by triggers on `insights` |
+| `seen_block` | rows of `observations`, packed 128 KB at a time |
+| `seen_part`, `seen_list` | the word index of those rows, and the learned terms of what was said |
+| `session_now` | one row a session: files touched, last reply, searches, notes already shown |
+| `attic` | rows of tables only the retired engine read, packed whole |
+
+`insights`, `note_refs`, `note_files`, `note_origin` and the other tables notes live in do not change.
+
+### The calls
+
+- **Prompt.** One read transaction: the session's row, the lists for the words and pieces of the
+  prompt, the last reply and the session's record, then the ledger is asked, best first, which notes
+  still stand. The answer is printed. Then one short write transaction records the prompt.
+- **After a tool, turn end.** Answer first, then one write transaction.
+- **Before a tool.** Reads only.
+- **Save.** Git is asked about the files first. Then one transaction, synced to disk before the reply:
+  the note, its relations, and its own words in `note_new`. After the reply the bridge has the
+  encoder read the note. The next call on the same bridge waits for that to end.
+- **Recall.** As a prompt, plus the search over what was seen. A deadline of 10 s covers git too.
+- **`crag tidy`.** Folds, packs, has the encoder read what waits, and runs the jobs that are due. A
+  hook or a bridge starts it, detached and at low priority, when enough has gathered. A file lock lets
+  one run at a time, and the system releases the lock when a process dies.
+
+Where a second process cannot be started, the turn-end hook does one bounded piece of the same work.
+
+### Rules the prototypes paid for
+
+1. **The write-ahead log is emptied, not just copied back.** With no process holding the ledger, SQLite
+   forgets how far it had copied, and every open reads the whole log again: 30 to 47 ms a hook. Once
+   the log passes 512 KB, whoever just wrote copies it back and truncates it, without waiting for
+   others.
+2. **The ledger is put into write-ahead mode whenever it is not.** In the old journal mode one hook
+   waited 96 s behind others.
+3. **Static Linux builds bring their own allocator.** musl's makes about a thousand system calls a hook
+   and keeps what SQLite frees.
+4. **Folding takes only notes the encoder has read.** The first build of this design folded notes too
+   early, and they never got their learned terms. That cost about a point on every LoCoMo measure and
+   showed only through the real hooks.
+5. **Which note stands is asked of `crag_core::subject`,** never worked out a second time in the index.
+
+### Several writers at once
+
+SQLite allows one writer at a time and any number of readers beside it. Writes are kept under a few
+milliseconds: everything slow (reading, git, the encoder, packing) happens before the lock is asked
+for, and `BEGIN IMMEDIATE` takes it at once, so no transaction can fail half way for want of it. Waits
+are short, random and bounded: 3 s for a hook, 10 s for a save. Past that a hook still prints its
+answer, says that the moment was not kept, and `crag status` counts it; a save is refused with the
+reason. There is no shared process whose silence can stop everybody, which was the live failure.
+
+Write-ahead mode needs memory shared between processes, so it does not work over a network file
+system. There crag falls back to the rollback journal: correct, and slower with several at once.
+
+### Killed at any moment
+
+A commit is whole or absent. A killed hook loses at most the moment it was recording. A killed save
+that had answered is on disk. Folding and packing build new rows beside the old ones and swap them in
+one transaction, so a killed `tidy` leaves work to do again and nothing half done. After a power cut,
+saves are kept because they are synced; the last seconds of things seen may be missing.
+
+### Where nothing is as usual
+
+- No home folder: the ledger is made in the temp folder.
+- A folder that cannot be written, or a full disk: answers still come, read from the file as it is. A
+  save says why it is refused.
+- A wrong clock: age only ever lowers a note's place and is never negative. A save is never dated
+  before the note it follows on its subject, so the newest value stays the current one.
+
+## Moving an existing installation
+
+Nobody has to do anything. The new program starts the move the first time anything runs it: a hook, a
+bridge, or the old service at the next login.
+
+1. **Add, change nothing.** The new tables and triggers are made and every note is indexed by its own
+   words (seconds). From here hooks and tools work without the daemon. An older daemon that is still
+   running can go on using the same ledger: what it writes is marked by the triggers and indexed by
+   whoever looks next.
+2. **End the old service.** Its registration (Task Scheduler, launchd, systemd) is stopped and removed.
+   `crag daemon`, which that registration starts, now only does this and exits with success. On macOS
+   the registration has to go first, since launchd restarts whatever exits. A daemon somebody started
+   another way is left alone: steps 3 to 5 wait until it is gone, and `crag status` says so.
+3. **Read.** The encoder reads the notes, newest first, then what was said. The largest
+   ledger we have took 7 minutes for its notes on three low-priority threads of a laptop, and what was
+   said in it is about as much text again. It may be interrupted at any point. Until it reaches a note,
+   that note is found by its own words.
+4. **Pack.** Old rows move into blocks a few hundred at a time. Each batch is unpacked again and
+   compared before the originals are deleted, in the same transaction. Until this ends, the old
+   full-text index answers for the rows it still covers. Then the retired tables are packed into
+   `attic` the same way.
+5. **Give the space back.** The file is rebuilt once when nobody is using it and there is room. If not,
+   it stays larger and its free pages are used first.
+6. **The model folder** `models--Xenova--bge-small-en-v1.5` is deleted from crag's own home. A folder
+   named by `CRAG_MODELS` is left alone, since others may use it.
+
+Hook and tool entries written by an older `crag init` keep working: `--url` is accepted and ignored.
+
+**The way back.** An older crag cannot read a packed ledger. `crag unpack <new file>` writes a copy in
+the old format. The same command is the proof that nothing is lost: a test packs a ledger, unpacks it
+and compares every row of every table.
+
+## What becomes of each part
+
+| Today | Then |
+|---|---|
+| the daemon, its HTTP routes, token and port | gone from devices. The functions behind the routes stay and are called directly |
+| `crag serve` | unchanged, behind the build feature `server`: its own image and download, not in the device program. It keeps axum and tokio |
+| the hooks | the same commands and moments, now doing the work themselves |
+| ONNX Runtime, fastembed, hf-hub, the `embed` feature | removed |
+| core sync every 5 minutes | the bridge syncs at its start, 2 s after a save to a shared core, and on a recall when the last sync is over 5 minutes old, without making the answer wait. No shared core, no network |
+| usage reports and the account heartbeat | done by `tidy` when they are due. Same consent, same contents |
+| who wrote a message, which session saved a note | after the turn-end hook has answered, from the end of the transcript; older ones once, by `tidy` |
+| `crag index` | does what `tidy` does, and waits for it |
+| `--ledgers` and `/close` | gone. Benchmarks name a ledger with `--db` |
+
+## Crates
+
+`crates/crag-find` is new: words, word pieces, encoder, list format and ranking. It takes bytes and
+gives bytes, with no database, files, clock or threads, and builds for `wasm32-unknown-unknown`, like
+`crag-record`. A browser can then search a core with the same code and get the same order.
+
+For the same order everywhere it uses no system mathematics and no fused multiply-add, and its sums
+are made in one fixed order.
+
+## Where it runs, and how that is checked
+
+| Target | Built | Tested |
+|---|---|---|
+| Linux x64, ARM64, ARMv7, RISC-V 64, one static file each | one Linux runner, `cargo-zigbuild`, musl | x64 and ARM64 on real runners; ARMv7 and RISC-V emulated |
+| Windows x64, ARM64 | Windows runners | the same runners |
+| macOS Intel, Apple | macOS runners | the same runners |
+| FreeBSD x64 | the Linux runner | a virtual machine; released only when that passes |
+
+Checks on every change:
+
+- **Size**: no device program over 8,388,608 bytes. The measured slice is 7,262,104 bytes on Linux x64,
+  7,191,552 on Windows x64 and 6,891,136 on ARM64. It lacks `init`, cores, sync and TLS, which
+  *save-time* had in 8,259,984 bytes with axum and tokio still inside. The room is real but small.
+- **Same answers**: one public ledger built and asked on every target must give the same bytes.
+- **Almost nothing**: an empty image, 64 MB, a tenth of a core, read-only root, no network, an unknown
+  user, no home. Also Alpine, Debian 10, Amazon Linux and the AWS Lambda base image.
+- **Crowd and kill**: 200 hooks at once, then a minute of random kills. Nothing failed, lost or left
+  running.
+
+Before a release, by hand: the scoreboard on the owner's ledger, and one run each on Lambda, Cloud Run,
+E2B, Daytona and Termux. The Linux download also keeps its old `-gnu` name, for installers already out
+there.
+
+## The seam for the signed record
+
+The record (branch `feat/record`: `crag-record`, `crag-crypto` and `crag-core/src/record`) merges later.
+It already works in processes that live for one call and does not know the daemon. It writes
+`insights` itself, as a view of the signed entries. This design meets it in four places:
+
+1. **Triggers, not calls.** Anything that writes `insights`, whether a save, an entry taken in, a sync
+   or an import, marks the note in `note_changed`. The record needs no knowledge of the index.
+2. **`Change::commit`** calls `view::merge_index` today, to clear erased words out of the old full-text
+   index. That becomes `index::settle(conn)`: in the same transaction it indexes what changed and
+   rewrites every list that held a deleted note. Hashes of an erased note's words must not outlive it.
+3. **Which note answers a subject** is asked through `crag_core::subject`. When the record gives a
+   subject two answers, search shows both with no change here.
+4. **Signing happens inside the save's transaction**; the encoder stays outside it. Learned terms are
+   never signed: any copy can make them again, byte for byte.
+
+`ring`, which the record uses, builds for every target above. Its FIPS option (AWS-LC) is for the
+server and is not part of the size limit. Migrations 63 (record) and 64 (history import) are taken on
+other branches; this work starts at 65 and is renumbered at the merge.
+
+## What is given up
+
+- **Fewer notes a prompt.** Five and a quote, not eight and a list of numbers. On LoCoMo the right note
+  is shown 78% of the time against 82%; on real prompts 43.9% against 41.9%. Shown *or numbered* on
+  real prompts falls from 53% to about 44%. Six notes would give 47.6% and 79.8%, eight 51.9% and
+  82.2%; each more note costs roughly 17 tokens a prompt (an estimate).
+- **Meaning at question time.** A question in words that neither the note nor the encoder thought of is
+  not found. The full model's advantage there did not show in any measure we have.
+- **One daemon for several containers over HTTP.** They mount the ledger's folder or share a core.
+- **An older crag reading a packed ledger.** See the way back.
+
+## Limits it does not meet
+
+- **Silence when nothing is useful.** It speaks on all 40 off-topic prompts, as today. Silence needs a
+  cutoff on similarity, which AGENTS.md rules out, and the score could not carry one: silencing 80% of
+  off-topic prompts would cost 8% of the right answers with one prototype's score, and silencing 95%
+  would silence 80% of real prompts with the other's.
+- **Ten prompts at once on a tenth of a core**: 400 to 450 ms against 100. They need about 30 ms of
+  processor and get 10 ms in every 100.
+- **Peak memory while moving a ledger**: 65 MB against 40. It finished inside a 64 MB container.
+  Smaller batches should fix it; step 6 has to show that.
+
+## Not settled
+
+- One of two runs in the 64 MB container gave 95% (19 of 20) of the answers it gave with room to
+  spare; the other gave 100%. Folding is not the cause (40 of 40 recalls and 40 of 40 prompts were the
+  same before and after), and neither is the processor. The cause is not known. Step 2 has to find it.
+- The block of five notes and a quote was not built. From measured parts it should come to 140 to 155
+  tokens on average.
+- The chosen build was not timed on Windows. *no-daemon*, which does the same work, had an own p95 of
+  7.7 ms for a prompt there.
+- **What the encoder was trained on.** 460,000 public texts: Natural Questions, GooAQ, Stack Exchange,
+  CodeSearchNet, ELI5, NLI pairs, Simple Wikipedia and news sentences, taught by an OpenSearch model.
+  The licence of each has to be checked before release. ELI5 is Reddit text with unclear terms and
+  should be left out. Training again takes a few hours in the cloud.
+- macOS, FreeBSD, Windows ARM64, Termux, Lambda, Cloud Run and real ARM hardware: nothing has run there.
+
+## The steps
+
+Each leaves crag working with every gate green, and is one engineer's work. Quality is judged by
+`bench/perf/perf.py` after steps 2, 3, 5 and 7.
+
+1. **`crag-find`**: the finder as a crate of its own, with the encoder's training tools. Nothing uses it.
+2. **Notes by the new index**, inside today's daemon.
+3. **What was seen and said by the new index**, inside today's daemon. ONNX and the model go.
+4. **The calls as plain functions.** The daemon becomes a thin shell around them; `serve` moves behind
+   its feature.
+5. **No daemon.** Hooks and bridge call the functions themselves; `tidy` takes over the daemon's jobs.
+6. **Moving over**: the old service ended, retired tables packed, space given back, `unpack`.
+7. **Tokens**: the prompt block, the recall reply and the fixed text.
+8. **Everywhere**: targets, CI, installers, benchmarks and documentation.
