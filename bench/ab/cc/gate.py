@@ -54,6 +54,18 @@ def git_ok(command, root, cwd):
     return all(inside(w, root, cwd) for w in words[1:] if re.match(r"^(/|~|[A-Za-z]:|\.\.)", w))
 
 
+def put(tmp, to):
+    """Put a finished file in its place. Windows refuses that while the harness reads the old one, or while the hook of a second call that
+    ended at the same moment does the same: it voided one of the pilot's 91 sessions."""
+    for left in range(40, -1, -1):
+        try:
+            return os.replace(tmp, to)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.025)
+
+
 def note(marks, **what):
     """One file a line: two hooks at once cannot spoil each other's."""
     os.makedirs(os.path.join(marks, "calls"), exist_ok=True)
@@ -89,7 +101,7 @@ def main():
     tmp = os.path.join(marks, f"{event}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"at": time.time(), **p}, f, ensure_ascii=False)
-    os.replace(tmp, os.path.join(marks, event))
+    put(tmp, os.path.join(marks, event))
     if event == "Status":
         print("test")
     if event in ("PostToolUse", "PostToolUseFailure"):

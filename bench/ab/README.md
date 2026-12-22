@@ -54,8 +54,8 @@ proportion to it; `replay.py --budget` stops a run at a dollar cap.
 
 [`cc/`](./cc) asks the same question in the normal, interactive Claude Code: each memory installed as
 its documentation says, the agent free to use its tools, the project's files as they were at that
-moment, and every token counted. The method is the second half of [`DESIGN.md`](./DESIGN.md). It has
-not been run yet, so it has no numbers here.
+moment, and every token counted. The method is the second half of [`DESIGN.md`](./DESIGN.md). A pilot of
+30 returns was run on 22 December 2026 to check the harness. A pilot is never published, so it has no numbers here.
 
 ```sh
 pip install pyte psutil pywinpty        # ptyprocess instead of pywinpty on Linux and macOS

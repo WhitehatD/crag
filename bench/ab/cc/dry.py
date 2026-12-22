@@ -4,7 +4,7 @@
   python -I cc/dry.py            all of it, about a minute: also an invented memory (its hooks and server are this file) taken through
                                  install, proof, history and set-up, and the terminal driver against a stand-in for Claude Code that in
                                  turn finishes, hangs, asks a question, crashes, changes the prompt, or leaves a process behind"""
-import json, os, shutil, sqlite3, subprocess, sys, time
+import json, os, shutil, sqlite3, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import base_env, lines, read_json, settings, slash, write
@@ -169,7 +169,7 @@ def an_intake(out):
 
 def words(out):
     """Paths, the guard, the notes, the blinding, the dates."""
-    from gate import git_ok, inside
+    from gate import git_ok, inside, put
     from intake import note_of
     from judge import blind, scale
     from records import days, later_dates, outside, replay_dates
@@ -182,6 +182,12 @@ def words(out):
     for c, ok in (("git log -5", 1), ("git stash", 0), ("git stash list", 1), ("git branch -v new", 0), ("git branch -a", 1), ("git log; rm x", 0), ("git log --output=x", 0), ("git push", 0), ("ls", 0), ("git -C .. log", 0),
                   ("git cat-file --batch-all-objects --batch-check", 0), ("git cat-file -p HEAD", 1)):
         yield f"guard {c}", git_ok(c, HERE, HERE) == bool(ok), "", ""
+    for n in ("new", "held"):
+        write(f"{out}/guard/{n}", n)
+    reader = open(f"{out}/guard/held", encoding="utf-8")
+    threading.Timer(0.3, reader.close).start()
+    put(f"{out}/guard/new", f"{out}/guard/held")
+    yield "guard, a mark that is being read is replaced a moment later", open(f"{out}/guard/held", encoding="utf-8").read() == "new", "", ""
     yield "guard, outside", not inside("../ab.py", HERE, HERE) and inside("gate.py", HERE, HERE), "", ""
     n = note_of({"i": 7, "output": "Saved #41"}, {"story": "First line.\nMore."})
     yield "a note without labels", (n["headline"], n["subject"], n["old_id"]) == ("First line.", "note-7", 41), n, ""
