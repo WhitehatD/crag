@@ -7,7 +7,9 @@ async.
 - `Signer::sign` puts the signature in the headers, `Signer::presign` in the
   URL.
 - `Chain` finds credentials and keeps temporary ones until shortly before
-  they expire.
+  they expire. When it fails, every thread that waited gets that one error, and
+  so does whoever asks in the next 5 seconds. `Kept` is that rule by itself, for
+  other tokens.
 - `sts::caller_identity` makes a proof of who the caller is, for a server that
   forwards it to AWS. `sts::caller_identity_url` makes the same proof as a URL.
 - `sts::check_caller_identity` and `sts::read_caller_identity` are that
@@ -17,8 +19,8 @@ async.
   an organisation's own authority.
 - `endpoint` is the URL of a service in a region.
 
-The crate's front page has a whole example. The caller passes the time;
-nothing here reads the clock.
+The crate's front page has a whole example, and says how long a call can take.
+The caller passes the time of day; nothing here reads it.
 
 ## Where credentials come from
 

@@ -23,20 +23,28 @@
 //! # let _ = response; Ok(()) }
 //! ```
 //!
-//! Nothing here reads the clock: the caller passes the time, so what it signs
-//! and when it asks for new credentials can be tested. All cryptography is
+//! Nothing here reads the time of day: the caller passes it, so what is signed
+//! and when new credentials are asked for can be tested. All cryptography is
 //! `crag-crypto`'s.
+//!
+//! [`Http`] waits 30 seconds for an answer, and 5 for one from the machine's own
+//! services. [`Chain::credentials`] asks once at most when it asks STS, and three
+//! times when it asks EC2's metadata service, so it takes 30 seconds at the
+//! longest, also with many threads. Looking up a host's name comes on top, and
+//! nothing here can cut that short.
 
 #![forbid(unsafe_code)]
 
 mod chain;
 mod http;
+mod kept;
 mod profile;
 mod sigv4;
 pub mod sts;
 
 pub use chain::Chain;
 pub use http::{endpoint, Http, Request, Response, Transport};
+pub use kept::Kept;
 pub use sigv4::Signer;
 
 use std::fmt;

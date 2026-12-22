@@ -1,12 +1,13 @@
 //! Where credentials come from: the first of five sources that is set up.
 
 use crate::http::{AGENTS, METADATA};
+use crate::kept::Kept;
 use crate::profile::{self, Settings};
 use crate::{sts, Credentials, Error, Request, Response, Transport};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 type Env = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -31,7 +32,7 @@ type Found = Result<Option<Credentials>, Error>;
 pub struct Chain {
     transport: Arc<dyn Transport>,
     env: Env,
-    kept: Mutex<Option<Credentials>>,
+    kept: Kept<Credentials, Error>,
 }
 
 /// How long before they expire credentials are asked for again.
@@ -61,7 +62,7 @@ impl Chain {
         Chain {
             transport,
             env: Box::new(env),
-            kept: Mutex::new(None),
+            kept: Kept::default(),
         }
     }
 
@@ -70,23 +71,18 @@ impl Chain {
     /// Temporary ones are kept and asked for again 5 minutes before they
     /// expire; when that fails, the ones in hand serve until they do expire.
     /// Long-lived keys are read again each time, so a rotated key is picked
-    /// up. Threads that ask together wait for one answer.
+    /// up. Threads that ask together wait for one answer, and an error stands
+    /// for 5 seconds: see [`Kept`].
     pub fn credentials(&self, now: SystemTime) -> Result<Credentials, Error> {
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let good_at = |time: SystemTime| {
-            let kept = kept.as_ref();
-            kept.filter(|c| c.expires_at.is_some_and(|expiry| expiry > time))
-        };
-        if let Some(credentials) = good_at(now + EARLY) {
-            return Ok(credentials.clone());
-        }
-        match self.find(now) {
-            Ok(found) => {
-                *kept = found.expires_at.map(|_| found.clone());
-                Ok(found)
-            }
-            Err(e) => good_at(now).cloned().ok_or(e),
-        }
+        self.credentials_at(now, Instant::now())
+    }
+
+    fn credentials_at(&self, now: SystemTime, asked: Instant) -> Result<Credentials, Error> {
+        self.kept.get(now, asked, EARLY, || {
+            let found = self.find(now)?;
+            let until = found.expires_at;
+            Ok((found, until))
+        })
     }
 
     /// The region from `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile.
@@ -417,6 +413,7 @@ fn read_json(from: &'static str, response: &Response) -> Result<Credentials, Err
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     /// Answers from a script and remembers what it was asked.
     #[derive(Default)]
@@ -811,8 +808,11 @@ mod tests {
                 silence(),
             ],
         );
+        let start = Instant::now();
         let id_at = |text: &str| {
-            let found = ecs.credentials(time(text));
+            let now = time(text);
+            let asked = start + now.duration_since(time(NOON)).unwrap();
+            let found = ecs.credentials_at(now, asked);
             found.map(|c| c.access_key_id().to_string())
         };
         let asked = || script.asked.lock().unwrap().len();
@@ -826,5 +826,16 @@ mod tests {
         assert_eq!(asked(), 3);
         // Down again, after the second ones expired.
         assert!(id_at("2026-01-01T19:00:00Z").is_err());
+    }
+
+    /// Or every thread that waited would ask the dead service in its turn.
+    #[test]
+    fn a_service_that_does_not_answer_is_not_asked_again_at_once() {
+        let env = [("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/id")];
+        let (ecs, script) = chain(&env, vec![silence()]);
+        for _ in 0..20 {
+            assert!(why(ecs.credentials(time(NOON))).contains("nobody answered"));
+        }
+        assert_eq!(script.asked.lock().unwrap().len(), 1);
     }
 }
