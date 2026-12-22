@@ -28,10 +28,17 @@ pkg-fmt = "tgz"
 pkg-fmt = "zip"
 
 [features]
-default = ["embed"]
+default = ["embed", "daemon"]
 # Passed through to crag-core: `--no-default-features` builds a crag whose
 # recall is full-text only.
 embed = ["crag-core/embed"]
+# The process that answers the hooks and the bridge over HTTP until they open
+# the ledger themselves (docs/design/footprint.md, step 5). Nothing else in a
+# device's program needs what it brings.
+daemon = ["dep:axum", "dep:tokio", "dep:futures-util"]
+# `crag serve`, the server shared cores sync through: its own image
+# (deploy/serve), not part of a device's program.
+server = ["dep:axum", "dep:tokio"]
 
 [dependencies]
 crag-core = { path = "../crag-core", default-features = false }
@@ -43,18 +50,23 @@ base64 = "0.22"
 ring = "0.17"
 ureq.workspace = true
 rusqlite.workspace = true
-axum.workspace = true
+axum = { workspace = true, optional = true }
 # Already built for axum; named here for `FutureExt::catch_unwind`, which the
 # daemon's panic-catching layer awaits a request through.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+tokio = { workspace = true, optional = true }
 serde.workspace = true
 toml.workspace = true
 time.workspace = true
 toml_edit.workspace = true
 regex.workspace = true
 
+# The tests hold the daemon and the server whatever is built: hooks, the bridge
+# and core sync are tried against them.
 [dev-dependencies]
+axum.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

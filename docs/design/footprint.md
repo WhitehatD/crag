@@ -384,6 +384,41 @@ memory, takes 0.6 ms (p95 1.0).
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
 
+## What step 4 settled
+
+`crag/src/calls/` does all that stood behind the daemon's routes, and the daemon is a shell over it: 954
+lines of handlers became 200. Numbers are from Daytona sandboxes (Linux, 4 vCPU), the commit before and this
+one built the same way, without the model.
+
+| | n | Before | After |
+|---|---|---|---|
+| LoCoMo, first 3 | 630 | 74.0% | 74.0% |
+| LoCoMo, 1/rank | 630 | 67.1% | 67.1% |
+| LoCoMo, recall tool | 630 | 79.2% | 79.2% |
+| current / stranger | 20 / 80 | 100% / 0% | 100% / 0% |
+| questions whose score moved | 1,360 | | 0 |
+| slowest `/health` while 64 clients save, observe and recall, three runs of 10 s | | 402 to 623 ms | 19 to 54 ms |
+| program of the server image | | 12.7 MB | 11.5 MB |
+
+- **The same calls, the same answers.** 697 made-up calls on every route, sent to the old daemon and the new
+  one, are answered alike but for five refusals, reworded because they named what crag no longer has. What the
+  two wrote is the same in all 65 tables, but for random keys and when the encoder ran, which also differ
+  between two runs of the old one.
+- **Writes left the async workers.** A handler used to wait for the ledger on a worker, so a few waiting
+  writers kept everything else from being answered, `/health` too. That was the shape of the live failure.
+- **A save is all or nothing.** The note, its relations, its files, its place in the index and the record that
+  it was tried are one transaction. Before, a relation that could not be written was only logged, and a headline
+  was kept beside relations that were refused. What git, folders and the system are asked comes before it.
+- **Nothing under `calls/` can name an HTTP type**: crag builds with neither feature, and then holds no axum,
+  tokio or hyper. CI checks both. The tests hold the daemon and the server whatever is built, so no test
+  depends on a feature.
+- **What the bridge and the hooks say to a daemon** (header names, the token) is in `crag/src/wire.rs`. It goes
+  with `daemon.rs`, `auth.rs`, the feature `daemon` and the one `cfg_attr` in `main.rs`, all at once, in step 5.
+- **Until step 3 is merged a build with the model does not use it to answer**: what was said is found by its
+  words. That is why 3 comes before 4.
+- **Git itself has no time limit.** A deadline is looked at between two questions to git, never during one, and
+  `past::find` is not given one. A git that hangs still holds up the call that asked it.
+
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
@@ -434,8 +469,8 @@ than the arm of a command of theirs.
 | every row seen, packed or not | `index::seen::each(conn, after, f)` | 3; built while nothing is packed |
 | bytes packed | `store::pack::{pack, unpack}` | 3, built |
 | the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
-| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4 |
-| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4 |
+| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4, built |
+| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4, built |
 | the past beside a recall's notes | `calls::past::find(conn, &Ask, meaning)` | 3; built on today's index |
 | a moment read or recorded | `calls::moments::{first_prompt, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
 | the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
@@ -467,9 +502,9 @@ than the arm of a command of theirs.
 6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
    `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
    its own tables, in place: no ledger outside a temp folder has them.
-7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. Step 4 adds the feature
-   `server` with `axum`, `tokio` and `futures-util`; step 5 takes the last use of them out of the device's
-   program. A conflict in `Cargo.lock` is settled by building again, never by hand.
+7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. Step 4 put `axum` and
+   `tokio` behind two features: `server`, for `crag serve`, and `daemon`, on by default, for `crag daemon`
+   until step 5 takes that feature out of the device's program, and `futures-util` with it. A conflict in `Cargo.lock` is settled by building again, never by hand.
 8. **Documents.** Only step 8 edits `README.md`, `AGENTS.md` and `CHANGELOG.md`. The others put the lines
    they want there in their result, and report their numbers here, under a heading of their own.
 9. An `#[allow(dead_code)]` with a reason goes with the call it waits for.

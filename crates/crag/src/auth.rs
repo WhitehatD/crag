@@ -21,15 +21,10 @@ use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// The header a caller names itself with.
-const BEARER: &str = "Bearer ";
-
-/// Where the daemon on `port` keeps its token, under `home`.
-pub fn token_path(home: &Path, port: u16) -> PathBuf {
-    home.join(".crag").join(format!("daemon-{port}.token"))
-}
+pub use crate::wire::signed;
+use crate::wire::{token_path, BEARER};
 
 /// A fresh token for the daemon on `port`, written where its callers read it
 /// and readable by this account alone. A new one at every start: a token
@@ -67,29 +62,6 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     std::fs::write(path, text)?;
     Ok(())
-}
-
-/// The token of the daemon at `url`, read now: a daemon that restarted has a
-/// new one. `None` when no daemon on that port has written one.
-pub fn token_for(home: &Path, url: &str) -> Option<String> {
-    let port = url
-        .trim_end_matches('/')
-        .rsplit(':')
-        .next()?
-        .split('/')
-        .next()?
-        .parse()
-        .ok()?;
-    let token = std::fs::read_to_string(token_path(home, port)).ok()?;
-    Some(token.trim().to_string()).filter(|t| !t.is_empty())
-}
-
-/// `req` with the token of the daemon at `url`, when there is one.
-pub fn signed(req: ureq::Request, url: &str) -> ureq::Request {
-    match token_for(&crate::home_dir(), url) {
-        Some(token) => req.set("authorization", &format!("{BEARER}{token}")),
-        None => req,
-    }
 }
 
 /// What the daemon on `port` with `token` lets through.
@@ -167,6 +139,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::token_for;
     use axum::http::{HeaderMap, HeaderValue};
 
     fn refused_(g: &Gate, h: &HeaderMap) -> Option<(StatusCode, &'static str)> {

@@ -1,11 +1,13 @@
 //! `recall`: what is known about a question, one note whole, or one session's
 //! record.
 
-use super::{Caller, Ledger};
+use super::{past, refuse, Caller, Ledger};
 use anyhow::Result;
-use crag_core::Deadline;
+use crag_core::{clock, files, later, source, Deadline, Hit, Origin, Scope};
+use rusqlite::{params, Connection};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::time::Instant;
 
 /// What `recall` is given: one of `query`, `source_id` and `session`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -58,9 +60,8 @@ pub(crate) struct Recall {
     /// How many notes; 5 when nothing is said.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
-    /// How many milliseconds the caller waits for the reply. The reply is
-    /// sent within it: a check not read again in time is delivered with its
-    /// last reading, dated. Absent, or more than [`RECALL_WAIT`], that.
+    /// How many milliseconds the caller waits for the reply. Absent, or more
+    /// than [`RECALL_WAIT`], that.
     #[serde(default)]
     pub(crate) wait_ms: Option<u64>,
     /// The caller shows only some hits and says which through `/delivered`
@@ -76,7 +77,7 @@ impl Recall {
 }
 
 /// What a recall found.
-#[allow(dead_code, reason = "step 5 reads it")]
+#[derive(Debug, Default)]
 pub(crate) struct Answer {
     /// What the route `/recall` answers: [`crag_core::text`] puts it in words
     /// for an agent, and [`crate::say::Hit`] and [`crate::say::Said`] read it.
@@ -88,38 +89,236 @@ pub(crate) struct Answer {
 
 /// Answer `ask`. Reads. What git did to the files a note declares is asked until
 /// `until`; a note whose turn did not come is given without it.
-#[allow(dead_code, reason = "step 5 calls it")]
-pub(crate) fn recall(_on: Ledger, _by: &Caller, _ask: &Recall, _until: Deadline) -> Result<Answer> {
-    Err(crag_core::not_built(4, "recall without a daemon"))
+pub(crate) fn recall(on: Ledger, by: &Caller, ask: &Recall, until: Deadline) -> Result<Answer> {
+    let mut answer = match (ask.query.as_deref(), ask.source_id, ask.session.as_deref()) {
+        (Some(query), None, None) => search(on, by, ask, query, until)?,
+        (None, Some(id), None) => whole(on.conn, id, until)?,
+        (None, None, Some(session)) => record(on.conn, session)?,
+        (None, None, None) => {
+            return refuse(
+                "a search needs a query; or give a source_id for one note whole, or a session \
+                 for one session's record",
+            )
+        }
+        _ => return refuse("give one of query, source_id or session, not several"),
+    };
+    if ask.reports_shown {
+        answer.shown.clear();
+    }
+    Ok(answer)
 }
 
-/// The longest a recall takes to reply, embedding, ranking and re-reading
-/// together; a caller may ask for less.
+/// The longest a recall takes to reply; a caller may ask for less.
 pub(crate) const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Why a note is historical, whatever its checks say: it names a tool that
-/// no longer exists, or a newer handoff of its project replaced it.
-pub(crate) fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
+/// The notes that answer `query`, and what was seen and said about it.
+///
+/// Every folder is searched: what one project needs was often learnt in another
+/// (30% of real prompts needed a note from another project). The projects the
+/// caller stands in only rank higher. An older note of a subject is answered by
+/// the newest, in its place, and said under it.
+fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -> Result<Answer> {
+    let started = Instant::now();
+    let conn = on.conn;
+    let scope = match ask.projects.is_empty() {
+        true => Scope::project(on.project(ask.project.as_deref(), by).as_deref()),
+        false => Scope::within(&ask.projects),
+    };
+    let here = scope.projects();
+    let question = crag_core::Ask {
+        prompt: query,
+        with_reply: ask.with_reply.as_deref(),
+        record: ask.record.as_deref(),
+        here,
+        as_ranked: ask.as_ranked,
+    };
+    let found = crag_core::recall(conn, &question, ask.limit())?;
+
+    // What the notes and the past are read for: the query, and the reply it
+    // answers.
+    let asked = ask.with_reply.as_deref().unwrap_or(query);
+    let mut hits: Vec<Value> = found.iter().map(|h| hit_json(h, conn)).collect();
+    if let Some(session) = by.session.as_deref() {
+        let mut before = conn
+            .prepare_cached("SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2")?;
+        for (hit, found) in hits.iter_mut().zip(&found) {
+            if before.exists(params![session, found.id])? {
+                hit["shown"] = json!(true);
+            }
+        }
+    }
+    // The first `full` hits a caller can still show: one this session was
+    // shown, or that a newer note replaced, is passed over and not counted.
+    let showable = |hit: &&mut Value| {
+        hit["shown"] != true && hit["historical"].is_null() && hit["superseded_by_newer"].is_null()
+    };
+    let full = ask.full.unwrap_or(ask.limit());
+    for hit in hits.iter_mut().filter(showable).take(full) {
+        detail_hit(hit, conn, asked, until);
+    }
+
+    // A caller asking for notes only gets what was said when it names how much.
+    let said = match ask.said {
+        None if ask.notes_only => 0,
+        n => n.unwrap_or(past::PASSAGES).min(past::PASSAGES_MAX),
+    };
+    let of_the_past = past::Ask {
+        asked,
+        folder: by.folder.as_deref(),
+        here,
+        hits: &found,
+        seen: if ask.notes_only { 0 } else { ask.limit() },
+        said,
+    };
+    let past = past::find(conn, &of_the_past, None);
+
+    // A hit and every note its later line names are put in front of the agent.
+    let named = |hit: &Value| -> Vec<i64> {
+        let later = hit["later"].as_array().into_iter().flatten();
+        let ids = std::iter::once(hit).chain(later);
+        ids.filter_map(|n| n["id"].as_i64()).collect()
+    };
+    let shown = hits.iter().flat_map(named).collect();
+    let project = match here {
+        [one] => Some(one),
+        _ => None,
+    };
+    let reply = json!({
+        "ok": true,
+        "query": query,
+        "project": project,
+        "said": past.said,
+        "projects": here,
+        "checked": clock::now_minute(),
+        "ranking": "words",
+        "degraded": null,
+        "elapsed_ms": started.elapsed().as_millis(),
+        "hits": hits,
+        "seen": past.seen,
+    });
+    Ok(Answer { reply, shown })
+}
+
+/// One session's record ([`crag_core::observe::session`]): what was said in it,
+/// by whom, and what it last did.
+fn record(conn: &Connection, session: &str) -> Result<Answer> {
+    let Some(r) = crag_core::observe::session(conn, session)? else {
+        return refuse(format!("no session {session:?} in the record"));
+    };
+    let reply = json!({
+        "ok": true,
+        "session": r.session_id,
+        "harness": r.harness,
+        "last_seen_at": r.last_seen_at,
+        "said": r.said,
+        "unattributed": r.unattributed,
+        "did": r.did,
+    });
+    Ok(Answer {
+        reply,
+        ..Default::default()
+    })
+}
+
+/// The most notes one note whole names under it in each direction.
+const RELATIONS_WHOLE: usize = 5;
+
+/// One note whole: its story, what it stands as, and what was declared about it;
+/// or, for an instruction file, its path and never the file.
+fn whole(conn: &Connection, id: i64, until: Deadline) -> Result<Answer> {
+    let Some(source) = source::head(conn, id)? else {
+        return refuse(format!("no note or file with id {id}"));
+    };
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+    let (tags, created, updated, replaced_by, headline): Row = conn.query_row(
+        "SELECT tags, created_at, updated_at, superseded_by, headline FROM insights WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut reply = json!({
+        "ok": true,
+        "id": source.id,
+        "origin": source.origin.as_str(),
+        "project": source.project,
+        "type": source.note_type,
+        "saved": created.as_deref().map(clock::date),
+        "updated": updated.as_deref().map(clock::date),
+        "checked": clock::now_minute(),
+    });
+    if source.origin == Origin::Repo {
+        reply["path"] = json!(source.path);
+        return Ok(Answer {
+            reply,
+            ..Default::default()
+        });
+    }
+
+    let mut shown = vec![id];
+    reply["story"] = json!(source.text);
+    reply["headline"] = json!(headline);
+    let since = files_since(conn, id, until);
+    if !since.is_empty() {
+        reply["files_since"] = json!(since);
+    }
+    let later = later::later(conn, id, RELATIONS_WHOLE).unwrap_or_default();
+    if !later.is_empty() {
+        shown.extend(later.iter().map(|l| l.id));
+        reply["later"] = json!(later);
+    }
+    let earlier =
+        later::earlier(conn, id, RELATIONS_WHOLE, EARLIER_CHARS, None).unwrap_or_default();
+    if !earlier.is_empty() {
+        shown.extend(earlier.iter().map(|e| e.id));
+        reply["earlier"] = json!(earlier);
+    }
+    reply["tags"] = json!(tags);
+    if replaced_by.is_some() {
+        reply["historical"] = json!("replaced by a newer note");
+    } else if crag_core::recall::retired_tool_named(&source.text).is_some() {
+        reply["historical"] = json!(NAMES_RETIRED_TOOLS);
+    }
+    Ok(Answer { reply, shown })
+}
+
+/// What git did, since note `id` was saved, to the files it declares: as many of
+/// them as were asked about by `until`.
+fn files_since(conn: &Connection, id: i64, until: Deadline) -> Vec<String> {
+    let declared = files::of_note(conn, id).unwrap_or_default();
+    let in_time = declared.iter().take_while(|_| !until.passed());
+    in_time.filter_map(files::since).collect()
+}
+
+const NAMES_RETIRED_TOOLS: &str = "names tools that no longer exist";
+
+/// Why a note is historical: it names a tool that no longer exists, or a newer
+/// handoff of its project replaced it.
+fn historical_of(h: &Hit) -> Option<&'static str> {
     if h.superseded_by_newer.is_some() {
         return Some("a newer handoff is current");
     }
-    crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
+    crag_core::recall::retired_tool_named(&h.content).map(|_| NAMES_RETIRED_TOOLS)
 }
 
 /// How much of an earlier note a later one carries: the window of it the
 /// query is most in, never the whole note, which `recall(source_id=N)`
 /// returns.
-pub(crate) const EARLIER_CHARS: usize = 240;
+const EARLIER_CHARS: usize = 240;
 
 /// The most notes a recall hit names under it in each direction. A relation
 /// that says something about a fact (`replaces`, `builds on`) is named before
 /// one that only says the subject is shared (`see`), so a hit's own words are
 /// not buried under its neighbours.
-pub(crate) const RELATIONS_PER_HIT: usize = 2;
+const RELATIONS_PER_HIT: usize = 2;
 
 /// One recall hit without its words: what it is called, when it was saved, and
 /// its place on its subject. [`detail_hit`] adds what it says.
-pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde_json::Value {
+pub(crate) fn hit_json(h: &Hit, conn: &Connection) -> Value {
     let headline: Option<String> = conn
         .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
             r.get(0)
@@ -127,7 +326,7 @@ pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde
         .ok()
         .flatten();
     let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
-    let mut hit = serde_json::json!({
+    let mut hit = json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
@@ -136,28 +335,29 @@ pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde
         "id": h.id,
         "project": h.project,
         "type": h.note_type,
-        "saved": h.created_at.as_deref().map(crag_core::clock::date),
+        "saved": h.created_at.as_deref().map(clock::date),
         "story": "",
         "chars": h.content.chars().count(),
         "whole": format!("recall(source_id={})", h.id),
         "relevance": { "score": h.score },
     });
     if let Some(old) = h.stood_in_for {
-        hit["stood_in_for"] = serde_json::json!(old);
+        hit["stood_in_for"] = json!(old);
     }
     if let Some(why) = historical_of(h) {
-        hit["historical"] = serde_json::json!(why);
+        hit["historical"] = json!(why);
     }
     if let Some(current) = h.superseded_by_newer {
-        hit["superseded_by_newer"] = serde_json::json!(current);
+        hit["superseded_by_newer"] = json!(current);
     }
     hit
 }
 
 /// Fill in what a hit shows in full: its fragment, what was declared about
-/// it since, what it named, and what git did to its declared files. Only for
-/// the hits a reply shows whole; the rest go by headline and subject.
-pub(crate) fn detail_hit(hit: &mut serde_json::Value, conn: &rusqlite::Connection, query: &str) {
+/// it since, what it named, and what git did to its declared files, asked until
+/// `until`. Only for the hits a reply shows whole; the rest go by headline and
+/// subject.
+pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until: Deadline) {
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
@@ -165,34 +365,31 @@ pub(crate) fn detail_hit(hit: &mut serde_json::Value, conn: &rusqlite::Connectio
         r.get::<_, String>(0)
     }) {
         let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
-        hit["story"] = serde_json::json!(story);
+        hit["story"] = json!(story);
     }
     // What was saved after this note about the same things: said with the
     // note, never as a verdict on it.
-    if let Ok(later) = crag_core::later::later(conn, id, RELATIONS_PER_HIT) {
+    if let Ok(later) = later::later(conn, id, RELATIONS_PER_HIT) {
         if !later.is_empty() {
-            hit["later"] = serde_json::json!(later);
+            hit["later"] = json!(later);
         }
     }
     // What this note named in its refs line, in those notes' own words: a
     // replaced note is not searched, so its old value travels here.
-    if let Ok(earlier) =
-        crag_core::later::earlier(conn, id, RELATIONS_PER_HIT, EARLIER_CHARS, Some(query))
-    {
+    if let Ok(earlier) = later::earlier(conn, id, RELATIONS_PER_HIT, EARLIER_CHARS, Some(query)) {
         if !earlier.is_empty() {
-            hit["earlier"] = serde_json::json!(earlier);
+            hit["earlier"] = json!(earlier);
         }
     }
-    let since: Vec<String> = crag_core::files::of_note(conn, id)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(crag_core::files::since)
-        .collect();
+    let since = files_since(conn, id, until);
     if !since.is_empty() {
-        hit["files_since"] = serde_json::json!(since);
+        hit["files_since"] = json!(since);
     }
 }
 
 /// How much of a note's story a recall hit carries: the fragment around
 /// the query's words.
-pub(crate) const STORY_CHARS: usize = 320;
+const STORY_CHARS: usize = 320;
+
+#[cfg(test)]
+mod tests;
