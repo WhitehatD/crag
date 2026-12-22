@@ -352,8 +352,8 @@ def delivered(text):
 
 
 def passages(text):
-    """How many dated quotes of other sessions a block carries."""
-    return len(re.findall(r"^\[\d{4}-\d\d-\d\d\] ", text, re.M))
+    """How many dated quotes of other sessions a block carries: `[2026-11-20] ...` or `[20 Nov] ...`."""
+    return len(re.findall(r"^\[(?:\d{4}-\d\d-\d\d|\d{1,2} [A-Z][a-z]{2}(?: \d{4})?)\] ", text, re.M))
 
 
 FAILED = re.compile(r"^crag: (.*hook failed|daemon down)")
