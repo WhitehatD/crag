@@ -558,16 +558,14 @@ fn asked(said: &str) -> String {
             "timestamp",
             "git_status",
             "agent_skills",
+            "agent_transcripts",
             "open_and_recently_viewed_files",
         ],
     )
 }
 
-/// One session of the command-line agent. The root blob is a protobuf
-/// message: field 1 the messages in order, each the id of a blob of plain
-/// JSON; 13 what a summary replaced, which comes first; 14 the turns' times.
+/// One session of the command-line agent.
 fn agent(conn: &Connection, source: &Source, out: &mut Sink<'_>) -> Result<Readout> {
-    let mut got = Readout::default();
     let meta: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| {
             column(r, 0)
@@ -578,17 +576,48 @@ fn agent(conn: &Connection, source: &Source, out: &mut Sink<'_>) -> Result<Reado
         .and_then(|h| unhex(&h))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null);
-    let Some(root) = text(&meta, "latestRootBlobId").map(str::to_string) else {
-        got.broken = 1;
-        return Ok(got);
-    };
     let blob = |id: &str| -> Option<Vec<u8>> {
         conn.prepare_cached("SELECT data FROM blobs WHERE id = ?1")
             .ok()?
             .query_row([id], |r| r.get(0))
             .ok()
     };
-    let root = blob(&root).unwrap_or_default();
+    let told = Told {
+        agent: "cursor",
+        root: text(&meta, "latestRootBlobId"),
+        began: when(&meta["createdAt"]),
+        of_agent: text(&meta, "subagentInfo.parentAgentId").is_some(),
+    };
+    conversation(&told, &blob, source, out)
+}
+
+/// What is kept beside a conversation of the engine Cursor's command-line agent
+/// and Grok Build 2 share.
+pub(super) struct Told<'a> {
+    /// Whose it is, by crag's name.
+    pub agent: &'static str,
+    pub root: Option<&'a str>,
+    pub began: Option<u64>,
+    /// Another agent's, not a person's.
+    pub of_agent: bool,
+}
+
+/// A conversation kept as blobs, each asked for by its id. The root blob is a
+/// protobuf message: field 1 the messages in order, each the id of a blob of
+/// plain JSON; 13 what a summary replaced, which comes first; 14 the turns'
+/// times.
+pub(super) fn conversation(
+    told: &Told,
+    blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+    source: &Source,
+    out: &mut Sink<'_>,
+) -> Result<Readout> {
+    let mut got = Readout::default();
+    let Some(root) = told.root else {
+        got.broken = 1;
+        return Ok(got);
+    };
+    let root = blob(root).unwrap_or_default();
     let mut ids = Vec::new();
     let mut turns = Vec::new();
     for (field, value) in Fields(&root) {
@@ -609,11 +638,11 @@ fn agent(conn: &Connection, source: &Source, out: &mut Sink<'_>) -> Result<Reado
     }
     let session = source.session.clone().unwrap_or_default();
     let folder = source.folder.clone().unwrap_or_default();
-    let of_agent = text(&meta, "subagentInfo.parentAgentId").is_some();
+    let of_agent = told.of_agent;
     let mut turn = 0;
-    let mut now = when(&meta["createdAt"]).or(source.from).unwrap_or(0);
+    let mut now = told.began.or(source.from).unwrap_or(0);
     let mut calls: HashMap<String, (String, Value)> = HashMap::new();
-    let mut talk = Talk::new("cursor", out);
+    let mut talk = Talk::new(told.agent, out);
     for (i, id) in ids.iter().enumerate() {
         got.records += 1;
         let Some(v) = blob(id).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
