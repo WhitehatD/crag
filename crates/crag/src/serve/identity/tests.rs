@@ -171,6 +171,75 @@ fn a_computer_signs_in_with_the_key_it_joined_with_and_is_that_member() {
     assert_eq!(out(&owns).1, out(OWNER).1);
 }
 
+/// Every sign-in is in the feed with what allowed it, and whoever signed in as an admin
+/// of a core reads that core's.
+#[test]
+fn a_sign_in_is_in_the_feed_and_an_admin_of_the_core_reads_it() {
+    let bed = bed("feed", "", "");
+    let josh = bed.member("josh-laptop", 2);
+    let ana = bed.ana.sealer();
+    let his = seat(&bed, &josh, "a7");
+    signed_in(&bed, &josh, &[Read], Some(signed(&service(), &his)));
+    let admin = signed_in(&bed, &ana, &[Admin], None).access_token;
+    let reads = signed_in(&bed, &ana, &[Read], None).access_token;
+
+    let feed = |token: &str| {
+        let req = ureq::get(&format!("{}{}", bed.url, audit::FEED));
+        match req.set("authorization", &format!("Bearer {token}")).call() {
+            Ok(reply) => (200, reply.into_string().unwrap()),
+            Err(ureq::Error::Status(status, _)) => (status, String::new()),
+            Err(why) => panic!("{why}"),
+        }
+    };
+    assert_eq!(feed(&reads).0, 403);
+    assert_eq!(feed("josh-laptop").0, 403);
+    let (status, text) = feed(&admin);
+    assert_eq!(status, 200);
+    let events = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let events: Vec<Value> = events
+        .filter(|event| event["metadata"]["event_code"] == "sign_in")
+        .filter(|event| event["unmapped"]["with"] != "invite")
+        .collect();
+    let with = |event: &Value| event["unmapped"]["with"].as_str().unwrap().to_string();
+    let who = |event: &Value| event["actor"]["user"]["name"].as_str().unwrap().to_string();
+    let seen: Vec<(String, String)> = events.iter().map(|e| (who(e), with(e))).collect();
+    let text = |one: &str, other: &str| (one.to_string(), other.to_string());
+    assert_eq!(
+        seen,
+        [
+            text("josh-laptop", "account"),
+            text("laptop", "key"),
+            text("laptop", "key"),
+        ]
+    );
+    for event in &events {
+        let rules = event["unmapped"]["policies"].as_array().unwrap();
+        assert!(!rules.is_empty(), "which rules allowed it: {event}");
+    }
+}
+
+/// What was said of somebody's computer before they left their company signs it in no more.
+#[test]
+fn whoever_left_the_company_signs_in_with_nothing_from_before() {
+    let bed = bed("left", "", "");
+    let josh = bed.member("josh-laptop", 2);
+    let sql = "INSERT INTO core_orgs (core, org) VALUES (1, 'acme');
+               INSERT INTO account_ends (account, org, before) VALUES ('a7', 'acme', '2999')";
+    bed.db.execute_batch(sql).unwrap();
+    let his = Some(signed(&service(), &seat(&bed, &josh, "a7")));
+    let refused = sign_in(&bed, &josh, &[Read], his);
+    assert_eq!(refused.0, 403);
+    assert!(
+        why(&refused).starts_with("you left the team that acme/backend is for"),
+        "{refused:?}"
+    );
+    assert_eq!(bed.one("SELECT COUNT(*) FROM sessions"), 0);
+    let hers = Some(signed(&service(), &seat(&bed, &josh, "b2")));
+    assert_eq!(sign_in(&bed, &josh, &[Read], hers).0, 200);
+}
+
 #[test]
 fn whoever_was_removed_signs_in_no_more_and_what_they_had_is_over() {
     let bed = bed("removed", "", "");

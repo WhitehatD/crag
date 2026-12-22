@@ -10,7 +10,8 @@
 //!   `error` a person is shown. Entries go nowhere without a yes. The last one stands for
 //!   a day when nobody answers, so that those who pay do not stop because of a fault that
 //!   is not theirs. With `"seats": true` the service says that it signs whose a computer
-//!   is ([`identity::Seat`]), and then nobody joins a company's core without that.
+//!   is ([`identity::Seat`]), and then nobody joins a company's core without that. It
+//!   signs that for nobody who is not in the company: this server takes its word.
 //! - `POST /v1/cores/events` of the account service, for each core of an organization:
 //!   who made it, invited, removed and deleted. It is sent until it is taken.
 //! - `POST /v1/admin/revoke-account { account, org, before }` of this server: somebody
@@ -89,8 +90,15 @@ struct Plan {
     no: Option<String>,
     /// When the yes was last written down.
     written: Option<Instant>,
-    /// Whether it says of each computer whose it is.
     seats: bool,
+}
+
+/// What it says of a core that has a plan.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Yes {
+    /// It has `POST /v1/machine/core-seat`, so every computer that is linked to an account
+    /// can show whose it is.
+    pub(super) seats: bool,
 }
 
 impl Accounts {
@@ -312,8 +320,8 @@ pub(super) fn is_welcome(tx: &Transaction, core: i64, name: &str, seat: &Seat) -
 }
 
 /// Refuses an invite to a core of an organization that somebody uses who has left it, or
-/// of whom nobody says who they are although the account service would (`needs_seat`): an
-/// invite they never opened is as good after they left as before.
+/// of whom nobody says who they are although the account service would ([`Yes::seats`]):
+/// an invite they never opened is as good after they left as before.
 pub(super) fn lets_in(
     tx: &Transaction,
     invited: &Member,
@@ -432,18 +440,8 @@ async fn revoke_account(
 struct Covered {
     covered: bool,
     error: Option<String>,
-    /// It has `POST /v1/machine/core-seat`, so every computer that is linked to an account
-    /// can show whose it is.
     #[serde(default)]
     seats: bool,
-}
-
-/// Whether the account service said just now that it says of each computer whose it is.
-/// Asked after [`covers`].
-pub(super) fn signs_seats(s: &Server, member: &Member) -> bool {
-    let service = s.parts.account.0.as_ref();
-    let plan = service.and_then(|service| service.said(&member.id));
-    plan.is_some_and(|plan| plan.seats)
 }
 
 /// What a person is shown when the account service says no and not why.
@@ -462,12 +460,14 @@ fn no_plan<T>(no: String) -> Answer<T> {
 /// is read and before a page is made. Without an account service every core is covered.
 /// With one, nothing passes without its yes: when it does not answer, the last yes
 /// stands for a day, and after that nothing passes until it does.
-pub(super) async fn covers(s: &Server, member: &Member) -> Answer<()> {
+pub(super) async fn covers(s: &Server, member: &Member) -> Answer<Yes> {
     let Some(service) = &s.parts.account.0 else {
-        return Ok(());
+        return Ok(Yes::default());
     };
     match service.said(&member.id) {
-        Some(Plan { no: None, .. }) => return Ok(()),
+        Some(Plan {
+            no: None, seats, ..
+        }) => return Ok(Yes { seats }),
         Some(Plan { no: Some(no), .. }) => return no_plan(no),
         None => {}
     }
@@ -488,7 +488,7 @@ pub(super) async fn covers(s: &Server, member: &Member) -> Answer<()> {
                 s.on_db(move |db| Ok(db.execute(sql, params![core, now])?))
                     .await?;
             }
-            Ok(())
+            Ok(Yes { seats })
         }
         Ok(Covered { error, .. }) => {
             let no = error.filter(|no| !no.trim().is_empty());
@@ -508,7 +508,7 @@ pub(super) async fn covers(s: &Server, member: &Member) -> Answer<()> {
                 Ok(db.prepare_cached(sql)?.exists(params![core, since])?)
             };
             if s.on_db(had).await? {
-                return Ok(());
+                return Ok(Yes::default());
             }
             refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -698,6 +698,9 @@ mod tests {
     use super::*;
     use axum::body::Bytes;
     use axum::http::{header, HeaderMap, Method, Uri};
+    use crag_core::record::Sealer;
+    use crag_crypto::encoding::base64url;
+    use crag_crypto::{Message, PublicKey};
     use crag_record::seal::Envelope;
     use std::sync::Arc;
 
@@ -1005,12 +1008,28 @@ mod tests {
         office.bed.post("/v1/admin/revoke-account", token, &body)
     }
 
-    /// Says whose a member is, as the account service does when somebody joins.
-    fn belongs(office: &Office, label: &str, account: &str) {
-        let sql = "INSERT INTO member_accounts (token_hash, core, account, since)
-                   SELECT token_hash, core, ?2, ?3 FROM members WHERE label = ?1";
-        let given = [label, account, &stamp::utcnow_iso()];
-        assert_eq!(office.bed.db.execute(sql, given).unwrap(), 1);
+    /// What the account service signs of whose a computer is, so many seconds ago.
+    fn seat_of(office: &Office, key: &Sealer, account: &str, ago: i64) -> String {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let seat = json!({
+            "aud": "crag-cores", "seat": true, "core": office.bed.ana.id.to_string(),
+            "key": PublicKey::Ed25519(key.signer().verifying_key()).to_string(),
+            "account": account, "login": account, "iat": now - ago, "exp": now + 300,
+        });
+        let seat = serde_json::to_vec(&seat).unwrap();
+        let signature = office.service.sign(Message::external(&seat));
+        format!("{}.{}", base64url(&seat), base64url(&signature))
+    }
+
+    /// Lets a computer in under this label, which is its token as well. The account service
+    /// says whose it is.
+    fn joins(office: &Office, label: &str, seed: u8, account: &str) -> Sealer {
+        let (key, invite) = (office.bed.key(seed), format!("invite {label}"));
+        assert_eq!(office.bed.invite(label, &invite, 1).0, 200);
+        let seat = Some(seat_of(office, &key, account, 0));
+        let joined = office.bed.join_as(&invite, label, &key, seat);
+        assert_eq!(joined, (200, json!({})));
+        key
     }
 
     /// "Somebody leaves: they are signed out everywhere, their computers too."
@@ -1019,11 +1038,12 @@ mod tests {
         let office = Office::new("leaves");
         let bed = &office.bed;
         let start = moment();
-        let sealers = [("josh", 2), ("josh-desktop", 3), ("emily", 4)]
-            .map(|(label, seed)| (label, bed.member(label, seed)));
-        belongs(&office, "josh", "josh");
-        belongs(&office, "josh-desktop", "josh");
-        belongs(&office, "emily", "emily");
+        let people = [
+            ("josh", 2, "josh"),
+            ("josh-desktop", 3, "josh"),
+            ("emily", 4, "emily"),
+        ];
+        let sealers = people.map(|(label, seed, of)| (label, joins(&office, label, seed, of)));
         let own = Ledger::new(7, "josh/notes");
         let own_token = "his own token";
         assert_eq!(office.make(&own, own_token, "josh", None, 0).0, 200);
@@ -1128,14 +1148,67 @@ mod tests {
         assert!(!has_left("josh", "initech", None) && !has_left("sarah", "acme", None));
     }
 
+    /// An invite names nobody. So one that somebody never opened would let them in again
+    /// after they left, for as long as it is open.
+    #[test]
+    fn whoever_left_comes_back_with_no_invite_they_still_have() {
+        let crag = Crag::default();
+        crag.says(200, YES);
+        let office = office("still-open", &crag);
+        let bed = &office.bed;
+        let invite = |label: &str| {
+            let token = format!("invite {label}");
+            assert_eq!(bed.invite(label, &token, 1).0, 200);
+            token
+        };
+        let (tablet, phone) = (bed.key(2), bed.key(3));
+        let said_before = seat_of(&office, &tablet, "josh", 60);
+        let left = revoke(&office, ADMIN, "josh", &moment());
+        assert_eq!(left.0, 200);
+        let open = invite("tablet");
+        let refused = bed.join_as(&open, "tablet", &tablet, Some(said_before));
+        assert_eq!(refused.0, 403);
+        let said = "you left the team that acme/backend is for since this was allowed.";
+        assert!(why(&refused).starts_with(said), "{refused:?}");
+
+        // While the account service says of nobody whose their computer is, they come in and
+        // are named to the owner. Once it does, nobody comes into a company's core without.
+        assert_eq!(bed.join(&invite("phone"), "phone", &phone).0, 200);
+        crag.says(200, r#"{"covered":true,"seats":true}"#);
+        let refused = bed.join(&open, "tablet", &tablet);
+        assert_eq!(refused.0, 403);
+        assert!(
+            why(&refused).ends_with("run `crag login` first"),
+            "{refused:?}"
+        );
+        // They are back, and crag.sh says so.
+        std::thread::sleep(Duration::from_millis(1100));
+        let back = Some(seat_of(&office, &tablet, "josh", 0));
+        assert_eq!(bed.join_as(&open, "tablet", &tablet, back).0, 200);
+
+        // A core of one's own is nobody else's business.
+        let own = Ledger::new(7, "sarah/notes");
+        assert_eq!(office.make(&own, "hers", "sarah", None, 0).0, 200);
+        let of = Member {
+            core: 2,
+            id: own.id.0,
+            name: "sarah/notes".into(),
+            label: "tablet".into(),
+            is_owner: false,
+            acting: None,
+            who: Who::the_operator(),
+        };
+        let mut db = Connection::open(bed.dir.join("cores.db")).unwrap();
+        assert!(lets_in(&db.transaction().unwrap(), &of, None, true).is_ok());
+    }
+
     /// Whoever made a core can leave as well. The others go on, and somebody has to be
     /// told that nobody can give it a new key.
     #[test]
     fn a_core_without_an_owner_is_named() {
         let office = Office::new("ownerless");
-        office.bed.member("josh", 2);
+        joins(&office, "josh", 2, "josh");
         let sealed = office.says("Prices include tax.");
-        belongs(&office, "josh", "josh");
         let gone = revoke(&office, ADMIN, "sarah", &moment());
         assert_eq!(
             (gone.0, &gone.1["without_owner"]),
@@ -1152,8 +1225,7 @@ mod tests {
         let office = Office::new("unknown");
         let before_him = moment();
         office.bed.member("somebody", 2);
-        office.bed.member("josh", 3);
-        belongs(&office, "josh", "josh");
+        joins(&office, "josh", 3, "josh");
         let gone = revoke(&office, ADMIN, "josh", &moment());
         assert_eq!(gone.0, 409);
         assert!(why(&gone).contains("does not know whose some computers are"));

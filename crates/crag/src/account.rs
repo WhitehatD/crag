@@ -407,14 +407,15 @@ pub fn seat(server: &str, core: &str, key: &str) -> Option<String> {
     crate::sync::identity::ask_for_seat(api, &linked.token, core, key)
 }
 
+/// The account this machine is linked to.
 #[cfg(not(test))]
-fn linked() -> Option<Linked> {
+pub fn linked() -> Option<Linked> {
     load()
 }
 
 /// In a test never the account of whoever runs it.
 #[cfg(test)]
-fn linked() -> Option<Linked> {
+pub fn linked() -> Option<Linked> {
     FOR_TEST.with_borrow(Clone::clone)
 }
 

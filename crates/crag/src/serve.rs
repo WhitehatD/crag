@@ -1266,11 +1266,19 @@ fn tell(tx: &Transaction, told: &Told) -> Answer<()> {
     if let Some((action, detail)) = line {
         event(tx, told.core.n, who, action, detail.as_deref())?;
     }
-    // Before the account service's part, which forgets whose a deleted core was.
+    // The feed and the account service name the account behind whoever did it. So they hear
+    // of a new member once it is known whose that is, and of the end of a core before that
+    // is forgotten. The feed also asks whose the core is, which the account part forgets.
+    let is_over = matches!(told.did, Did::Deleted);
+    if !is_over {
+        identity::heard(tx, told)?;
+    }
     audit::heard(tx, told)?;
     account::heard(tx, told)?;
+    if is_over {
+        identity::heard(tx, told)?;
+    }
     company::heard(tx, told)?;
-    identity::heard(tx, told)?;
     public_log::heard(tx, told)?;
     team::heard(tx, told)
 }
@@ -1469,7 +1477,10 @@ async fn create(
             label,
             is_owner: true,
             acting: None,
-            who,
+            who: Who {
+                token: b.token_hash,
+                ..who
+            },
         };
         owner.did(&tx, made)?;
         tx.commit()?;
@@ -1670,8 +1681,7 @@ async fn join(
     }
     prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
     let seat = identity::seat_of(&s, b.account.as_deref(), &b.core, &b.key)?;
-    account::covers(&s, &invited).await?;
-    let needs_seat = seat.is_none() && account::signs_seats(&s, &invited);
+    let needs_seat = account::covers(&s, &invited).await?.seats;
     s.on_db(move |db| {
         let tx = begin(db)?;
         account::lets_in(&tx, &invited, seat.as_ref(), needs_seat)?;
@@ -2440,9 +2450,9 @@ pub(crate) fn for_test(db: &Path) -> String {
 pub(crate) use identity::for_test as signs_in_for_test;
 
 #[cfg(test)]
-pub(crate) use public_log::{for_test as for_test_with_list, Nearby};
+pub(crate) use company::tests::{Cloud, AWS};
 #[cfg(test)]
-pub(crate) use team::tests::end_for_test;
+pub(crate) use public_log::{for_test as for_test_with_list, Nearby};
 
 #[cfg(test)]
 fn test_server(db: &Path) -> Server {
@@ -2452,6 +2462,22 @@ fn test_server(db: &Path) -> Server {
 #[cfg(test)]
 pub(crate) const ADMIN: &str = "the admin token of a server for tests";
 
+/// Whoever has this label in the first core of the server at `url` leaves the company it
+/// is for, and the account service has them taken out. `db` is that server's.
+#[cfg(test)]
+pub(crate) fn leaves(url: &str, db: &Connection, label: &str) {
+    let of_all = "INSERT OR IGNORE INTO core_orgs (core, org) VALUES (1, 'acme');
+                  INSERT OR IGNORE INTO member_accounts (token_hash, core, account, since)
+                  SELECT token_hash, core, label, '' FROM members WHERE core = 1";
+    db.execute_batch(of_all).unwrap();
+    let left = json!({ "account": label, "org": "acme", "before": "2999-01-01T00:00:00Z" });
+    let asked = ureq::post(&format!("{url}/v1/admin/revoke-account"))
+        .set("authorization", &format!("Bearer {ADMIN}"))
+        .send_json(left);
+    let said: Value = asked.unwrap().into_json().unwrap();
+    assert_eq!(said["removed"].as_array().map(Vec::len), Some(1), "{said}");
+}
+
 #[cfg(test)]
 fn start(server: Server) -> String {
     start_with(server, CONNECTIONS)
@@ -2460,20 +2486,85 @@ fn start(server: Server) -> String {
 /// The same with room for `most` connections.
 #[cfg(test)]
 fn start_with(server: Server, most: usize) -> String {
+    let (listener, url) = bound();
+    answers(listener, server, most, false);
+    url
+}
+
+/// A free loopback port, and the address of whoever answers there. A server that is told
+/// its own address has to know it before it runs.
+#[cfg(test)]
+fn bound() -> (std::net::TcpListener, String) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
+    (listener, url)
+}
+
+/// Answers there for as long as the tests run, and does what the parts do beside
+/// answering when it `keeps_up`.
+#[cfg(test)]
+fn answers(listener: std::net::TcpListener, server: Server, most: usize, keeps_up: bool) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
+            if keeps_up {
+                keep_up(&server);
+            }
             let l = TcpListener::from_std(listener).unwrap();
             answer_on(l, server, most, std::future::pending()).await;
         });
     });
-    format!("http://{addr}")
+}
+
+/// A server with every part on at once.
+#[cfg(test)]
+pub(crate) struct Whole<'a> {
+    /// The folder its data is in.
+    pub(crate) data: &'a Path,
+    /// Where everybody reaches it.
+    pub(crate) url: &'a str,
+    /// Its account service, and the key that signs with.
+    pub(crate) accounts: (&'a str, VerifyingKey),
+    /// The witnesses of its public list, as its settings name them, and what answers for
+    /// them.
+    pub(crate) witnesses: &'a str,
+    pub(crate) nearby: Arc<Nearby>,
+    /// The cloud the companies have their keys in.
+    pub(crate) cloud: Arc<Cloud>,
+}
+
+#[cfg(test)]
+impl Whole<'_> {
+    /// Starts it, and gives the address it listens on.
+    pub(crate) fn start(self) -> String {
+        let setup = Setup {
+            data: self.data,
+            url: Some(self.url),
+            admin: Some(ADMIN),
+        };
+        // The parts read what is in it when they start.
+        let conn = open_db(&self.data.join("cores.db")).unwrap();
+        let (accounts, key) = self.accounts;
+        let public_log = public_log::PublicLog::for_test(&setup, self.witnesses, self.nearby);
+        let parts = Parts {
+            account: account::for_test(accounts),
+            company: company::tests::over(&setup, None, &self.cloud).unwrap(),
+            identity: identity::Identity::with(&setup, "", "").unwrap(),
+            public_log,
+            ..Parts::default()
+        };
+        let server = Server {
+            parts: Arc::new(parts),
+            ..Server::new(conn, Some(ADMIN.into()), Some(key), Some(self.url.into()))
+        };
+        let (listener, address) = bound();
+        answers(listener, server, CONNECTIONS, true);
+        address
+    }
 }
 
 #[cfg(test)]
@@ -2720,13 +2811,24 @@ mod tests {
         }
 
         pub(super) fn join(&self, invite: &str, token: &str, sealer: &Sealer) -> (u16, Value) {
+            self.join_as(invite, token, sealer, None)
+        }
+
+        /// The same with what an account service says of whose the machine is.
+        pub(super) fn join_as(
+            &self,
+            invite: &str,
+            token: &str,
+            sealer: &Sealer,
+            account: Option<String>,
+        ) -> (u16, Value) {
             let token_hash = wire::token_hash(token);
             let body = wire::Join {
                 core: self.ana.id.0,
                 token_hash,
                 key: sealer.key(),
                 proof: sealer.prove(&token_hash),
-                account: None,
+                account,
             };
             self.post("/v2/join", invite, &body)
         }

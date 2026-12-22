@@ -69,7 +69,7 @@ impl Identity {
         Identity::with(setup, &trust, &rules)
     }
 
-    fn with(setup: &Setup, trust: &str, rules: &str) -> Result<Identity> {
+    pub(super) fn with(setup: &Setup, trust: &str, rules: &str) -> Result<Identity> {
         let Some(url) = setup.url else {
             anyhow::ensure!(
                 trust.is_empty() && rules.is_empty(),
@@ -781,8 +781,7 @@ pub(crate) fn for_test(
     trust: &str,
     rules: &str,
 ) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (listener, url) = super::bound();
     let setup = Setup {
         data: db.parent().unwrap(),
         url: Some(&url),
@@ -798,17 +797,7 @@ pub(crate) fn for_test(
         parts: Arc::new(parts),
         ..Server::new(conn, admin, accounts, Some(url.clone()))
     };
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(listener).unwrap();
-            super::answer_on(l, server, super::CONNECTIONS, std::future::pending()).await;
-        });
-    });
+    super::answers(listener, server, super::CONNECTIONS, false);
     url
 }
 

@@ -857,7 +857,7 @@ pub enum Grant {
 /// Asks the account this machine is linked to (`crag login`) for a grant to put
 /// core `name` on a server, and which server that is.
 pub fn grant_from_account(name: &str) -> Result<(Grant, String)> {
-    let linked = crate::account::load().context(
+    let linked = crate::account::linked().context(
         "sharing through crag.sh needs this machine linked to an account: run `crag login`, or \
          give --server and --admin-token for your own server",
     )?;
@@ -1418,6 +1418,9 @@ pub fn restore(conn: &Connection, install: &Install, core: i64) -> Result<usize>
 }
 
 #[cfg(test)]
+mod whole;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::serve::{for_test, ADMIN};
@@ -1656,6 +1659,7 @@ mod tests {
         std::fs::copy(key, record::file_of(there)).unwrap();
     }
 
+    #[track_caller]
     pub(super) fn why<T>(done: Result<T>) -> String {
         format!("{:#}", done.err().expect("it worked"))
     }
@@ -1848,6 +1852,8 @@ mod tests {
     /// says what was asked.
     pub(super) struct Between {
         pub(super) url: String,
+        /// Which server that is.
+        server: Arc<Mutex<String>>,
         asked: Arc<Mutex<Vec<String>>>,
         /// The next reply to a call of this path is lost.
         loses: Arc<Mutex<Option<&'static str>>>,
@@ -1860,11 +1866,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let between = Between {
                 url: format!("http://{}", listener.local_addr().unwrap()),
+                server: Default::default(),
                 asked: Default::default(),
                 loses: Default::default(),
                 refuses: Default::default(),
             };
-            let server = server.strip_prefix("http://").unwrap().to_string();
+            between.leads_to(server);
+            let server = between.server.clone();
             let line = (
                 between.asked.clone(),
                 between.loses.clone(),
@@ -1872,13 +1880,20 @@ mod tests {
             );
             std::thread::spawn(move || {
                 for client in listener.incoming() {
-                    let (server, (asked, loses, refuses)) = (server.clone(), line.clone());
+                    let server = server.lock().unwrap().clone();
+                    let (asked, loses, refuses) = line.clone();
                     std::thread::spawn(move || {
                         pass_on(client.unwrap(), &server, &asked, &loses, &refuses)
                     });
                 }
             });
             between
+        }
+
+        /// Whoever asks from now on is answered by this server.
+        pub(super) fn leads_to(&self, server: &str) {
+            let server = server.strip_prefix("http://").unwrap();
+            *self.server.lock().unwrap() = server.into();
         }
 
         pub(super) fn lose(&self, path: &'static str) {
@@ -1943,6 +1958,54 @@ mod tests {
             return None;
         }
         client.write_all(&reply).ok()
+    }
+
+    /// A deleted note whose words a legal hold keeps on the server is gone here, and
+    /// everything else goes on. When the hold ends they go there as well.
+    #[test]
+    fn a_legal_hold_on_the_server_stops_no_sync() {
+        let bed = Bed::new("held");
+        let laptop = bed.owner();
+        let desktop = bed.member(&laptop, "desktop");
+        let note = laptop.save("vendor", "Initech missed the deadline.");
+        laptop.synced();
+        desktop.synced();
+        let admin = |path: &str, body: Value| -> Value {
+            let asked = ureq::post(&format!("{}{path}", bed.url));
+            let asked = asked.set("authorization", &format!("Bearer {ADMIN}"));
+            asked.send_json(body).unwrap().into_json().unwrap()
+        };
+        let hold = json!({
+            "core": laptop.remote().id.to_string(), "on": { "type": "core" },
+            "reason": "Acme v. Initech", "by": "Sarah Lopez",
+        });
+        let hold = admin("/v1/admin/holds", hold);
+
+        laptop.delete(note);
+        laptop.save("region", "eu-west");
+        for _ in 0..3 {
+            let done = laptop.synced();
+            assert_eq!((done.held, done.forgotten), (1, 0));
+            let text = crag_core::words::one_line(&crate::core_cmd::synced_text(NAME, &done));
+            assert!(
+                text.contains("1 deleted note stays on the server until a legal hold there ends."),
+                "{text}"
+            );
+        }
+        assert_eq!(desktop.synced().deletions, 1);
+        assert_eq!((laptop.words("Initech"), desktop.words("Initech")), (0, 0));
+        assert_eq!(desktop.answers("region"), ["eu-west"]);
+        // It is in the feed once for each computer that asked, and not at every sync.
+        let refused = "SELECT COUNT(*) FROM audit
+                        WHERE json_extract(event, '$.what.kind') = 'core.entries.delete'";
+        let refused: i64 = bed.db().query_row(refused, [], |r| r.get(0)).unwrap();
+        assert_eq!(refused, 2);
+
+        let release = json!({ "id": hold["id"], "by": "Sarah Lopez" });
+        admin("/v1/admin/holds/release", release);
+        let done = laptop.synced();
+        assert_eq!((done.held, done.forgotten), (0, 1));
+        assert_eq!(desktop.synced().held, 0);
     }
 
     #[test]

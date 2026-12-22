@@ -546,7 +546,6 @@ pub(super) mod tests {
     use crag_mls::{
         Client, DeliveryService, Error, GroupKeys, KeyPackages, News, OpenMls, ServerError,
     };
-    use rusqlite::TransactionBehavior;
     use serde::{de::DeserializeOwned, Serialize};
     use std::cell::{Cell, RefCell};
 
@@ -772,33 +771,10 @@ pub(super) mod tests {
         without.map(|w| (w.label.as_str(), w.has)).collect()
     }
 
-    /// Ends the token of whoever has this label in the first core of a server, as the
-    /// account service has it done.
-    pub(crate) fn end_for_test(db: &std::path::Path, label: &str) {
-        let mut db = Connection::open(db).unwrap();
-        db.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate);
-        let tx = tx.unwrap();
-        let (id, token): ([u8; 32], [u8; 32]) = tx
-            .query_row(
-                "SELECT c.id, m.token_hash FROM cores c JOIN members m ON m.core = c.n
-                  WHERE c.n = 1 AND m.label = ?1 AND m.revoked_at IS NULL",
-                [label],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        let core = CoreRef {
-            n: 1,
-            id: &id,
-            name: "",
-        };
-        let done = end_member(&tx, core, By::Admin("account"), &token, label);
-        done.unwrap_or_else(|why| panic!("{}", why.1));
-        tx.commit().unwrap();
-    }
-
+    /// Whoever has this label leaves the company the core is for, and the account service
+    /// says so.
     fn end(bed: &Bed, label: &str) {
-        end_for_test(&bed.dir.join("cores.db"), label);
+        super::super::leaves(&bed.url, &bed.db, label);
     }
 
     #[test]

@@ -697,12 +697,15 @@ impl Work<'_> {
     }
 
     /// Ends the seats of those whose token the server ended, as `crag core remove-member`
-    /// does for a label.
+    /// does for a label. Never that of an owner: it is another computer of this person, and
+    /// a server that lies would have one of them take out the other for good. The core gets
+    /// a new key all the same.
     fn end_ended(&mut self, out: &Out, number: u32) -> Result<()> {
         let mut has_ended = false;
         for member in &out.members {
             let next = after(number.max(floor_of(self.conn, self.r.core)?))?;
             let key = match self.seat(member) {
+                Some(seat) if seat.is_owner => continue,
                 Some(seat) => seat.key,
                 // It never said here that it has the seat. The invite it came with has
                 // it, unless there is another for somebody new.
@@ -1226,7 +1229,7 @@ mod tests {
     use super::super::tests::{copy_to, same, why, Bed, Between, Machine};
     use super::super::{end_seat, join, ready, sync, Invite, Page};
     use super::*;
-    use crate::serve::end_for_test;
+    use crate::serve::leaves;
     use crate::wire::PAGE_MAX;
     use crag_mls::server as mls;
     use crag_record::seal::{open_epoch, Envelope};
@@ -1912,7 +1915,7 @@ mod tests {
         josh.save("s", "by Josh");
         in_step(&bed, &[&laptop, &tower, &josh]);
         let last = laptop.newest();
-        end_for_test(&bed.dir.join("cores.db"), "Josh");
+        leaves(&bed.url, &bed.db(), "Josh");
         assert!(why(josh.sync()).contains("not a member"));
         let done = laptop.synced();
         assert_eq!(done.team.left, ["Josh"]);
@@ -1936,7 +1939,7 @@ mod tests {
 
         // One who joined and was not let in yet leaves no less than that.
         let ann = bed.member(&laptop, "Ann");
-        end_for_test(&bed.dir.join("cores.db"), "Ann");
+        leaves(&bed.url, &bed.db(), "Ann");
         let last = laptop.newest();
         laptop.synced();
         assert_eq!((laptop.newest(), on(&laptop).len()), (last + 1, 2));
@@ -1944,6 +1947,34 @@ mod tests {
         // The label is free for her next computer.
         let ann = bed.member(&laptop, "Ann");
         in_step(&bed, &[&laptop, &tower, &ann]);
+    }
+
+    /// The server says that the token of another computer of the owner has ended. That is
+    /// for its owner to say, so its seat stays, and it goes on once the server knows it.
+    #[test]
+    fn a_server_cannot_have_one_computer_of_an_owner_take_out_another() {
+        let bed = Bed::new("team-owners");
+        let laptop = bed.owner();
+        let desktop = bed.machine("desktop", "work");
+        desktop.clone_of(&laptop);
+        let line = super::super::devices::add(&laptop.conn, &laptop.install, "desktop");
+        let joined =
+            super::super::devices::join(&desktop.conn, &desktop.install, &line.unwrap().line);
+        assert!(joined.unwrap().remove(0).1.is_ok());
+        in_step(&bed, &[&laptop, &desktop]);
+        let (first, second) = (laptop.newest(), "UPDATE members SET revoked_at = NULL");
+        for (ended, other) in [(&laptop, &desktop), (&desktop, &laptop)] {
+            leaves(&bed.url, &bed.db(), &ended.remote().label);
+            assert!(why(ended.sync()).contains("not a member"));
+            other.synced();
+            other.synced();
+            let seats = team::seats(&other.conn, other.core()).unwrap();
+            assert!(seats.iter().all(|seat| seat.until.is_none()), "{seats:?}");
+            assert_eq!(on(other), ["desktop", "laptop"]);
+            bed.db().execute(second, []).unwrap();
+            in_step(&bed, &[&laptop, &desktop]);
+        }
+        assert_eq!(laptop.newest(), first + 2, "a new key each time, and one");
     }
 
     /// A server can stop a team, and cannot have it take a key somebody else knows.

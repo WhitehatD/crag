@@ -5,7 +5,7 @@
 //! crag-mls has the team's keys. Nothing of its types is named here.
 
 use super::accept::words;
-use super::identity::{leave_out, left_out};
+use super::identity::left_out;
 use super::write::end;
 use super::{core_id, file_of, header_of, within, Install};
 use crate::cores;
@@ -163,7 +163,7 @@ pub fn came_by(conn: &Connection, install: &Install, core: i64, invite: &[u8; 32
 }
 
 /// Ends the seat this key has in core `core`, as [`super::remove`] does for a label, and
-/// says whether there was one to end that this ledger can end.
+/// says whether there was one to end.
 pub fn remove_key(
     conn: &Connection,
     install: &Install,
@@ -172,27 +172,21 @@ pub fn remove_key(
     epoch: u32,
 ) -> Result<bool> {
     within(conn, |conn| {
-        let ended: Vec<i64> = left_out(conn, core)?.iter().map(|(n, ..)| *n).collect();
-        let seat: Option<(i64, [u8; 32], bool)> = conn
+        let seat: Option<(i64, [u8; 32])> = conn
             .prepare_cached(
-                "SELECT s.n, e.id, e.kind = 0 FROM record_writers w
+                "SELECT s.n, e.id FROM record_writers w
                    JOIN record_entries l ON l.n = w.let_in
                    JOIN record_seats s
                      ON s.n = CASE WHEN EXISTS (SELECT 1 FROM record_seats WHERE n = l.n)
                                    THEN l.n ELSE l.seat END
                    JOIN record_entries e ON e.n = s.n
-                  WHERE w.core = ?1 AND w.key = ?2 AND s.cut = 0",
+                  WHERE w.core = ?1 AND w.key = ?2 AND s.cut = 0 AND e.kind != 0",
             )?
-            .query_row(params![core, key], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(params![core, key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((seat, id, made_it)) = seat.filter(|(n, ..)| !ended.contains(n)) else {
+        let Some((seat, id)) = seat else {
             return Ok(false);
         };
-        if made_it {
-            return leave_out(conn, install, core, epoch);
-        }
         end(conn, install, core, (seat, Id(id)), epoch, Vec::new())?;
         Ok(true)
     })

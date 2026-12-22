@@ -127,13 +127,11 @@ fn the_computer_that_made_a_core_is_taken_out_by_another_of_the_same_person() {
         m.pull(&ana);
     }
     assert!(why(take_out(&sarah)).contains("Another computer of the same person can"));
-    assert!(!remove_key(&sarah.conn, &sarah.install, sarah.core, &public(1), 4).unwrap());
     let none = |m: &Machine| of(m).iter().all(|seat| seat.until.is_none());
     assert!(none(&sarah) && none(&desktop));
 
     assert_eq!(take_out(&desktop).unwrap(), 1);
     assert_eq!(take_out(&desktop).unwrap(), 0, "it is out");
-    assert!(!remove_key(&desktop.conn, &desktop.install, desktop.core, &public(1), 5).unwrap());
     assert!(!has_seat(&desktop.conn, desktop.core, "laptop").unwrap());
     assert!(has_seat(&desktop.conn, desktop.core, "ben").unwrap());
     let laptop = |m: &Machine| of(m).into_iter().find(|seat| seat.key == public(1));

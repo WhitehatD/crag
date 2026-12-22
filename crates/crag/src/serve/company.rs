@@ -1507,7 +1507,7 @@ async fn destroyed(
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::tests::{Bed, Ledger, OWNER};
-    use super::super::{open_db, start, Parts, Patience, ADMIN, PATIENCE};
+    use super::super::{answers, bound, open_db, Parts, Patience, ADMIN, CONNECTIONS, PATIENCE};
     use super::*;
     use crate::wire;
     use crag_aws::{Error as NoAnswer, Request as Asked, Response as Said};
@@ -1727,7 +1727,7 @@ pub(super) mod tests {
         pub(in crate::serve) cloud: Arc<Cloud>,
         pub(in crate::serve) server: Server,
         /// The account service signs with it.
-        service: SigningKey,
+        pub(in crate::serve) service: SigningKey,
     }
 
     /// A server over the database in this folder.
@@ -1748,6 +1748,29 @@ pub(super) mod tests {
             std::fs::write(&file, text).unwrap();
             file
         });
+        let parts = Parts {
+            company: over(&setup, file.as_deref(), cloud)?,
+            account: how.accounts.map(account::for_test).unwrap_or_default(),
+            ..Parts::default()
+        };
+        let key = Some(service.verifying_key());
+        let server = Server {
+            parts: Arc::new(parts),
+            patience: how.patience,
+            ..Server::new(conn, Some(ADMIN.into()), key, None)
+        };
+        let (listener, url) = bound();
+        answers(listener, server.clone(), CONNECTIONS, how.keeps_up);
+        Ok((server, url))
+    }
+
+    /// The keys of companies whose clouds are this one, for a server that is signed in to
+    /// each of them.
+    pub(in crate::serve) fn over(
+        setup: &Setup,
+        file: Option<&Path>,
+        cloud: &Arc<Cloud>,
+    ) -> Result<Company> {
         let env: Env = Arc::new(|name: &str| {
             let value = match name {
                 "AWS_ACCESS_KEY_ID" => "AKIDEXAMPLE",
@@ -1759,29 +1782,7 @@ pub(super) mod tests {
             Some(value.to_string())
         });
         let fence = Arc::new(Fence(cloud.clone()));
-        let parts = Parts {
-            company: Company::with(&setup, file.as_deref(), cloud.clone(), fence, env)?,
-            account: how.accounts.map(account::for_test).unwrap_or_default(),
-            ..Parts::default()
-        };
-        let key = Some(service.verifying_key());
-        let server = Server {
-            parts: Arc::new(parts),
-            patience: how.patience,
-            ..Server::new(conn, Some(ADMIN.into()), key, None)
-        };
-        let url = start(server.clone());
-        if how.keeps_up {
-            let server = server.clone();
-            std::thread::spawn(move || {
-                let mut rt = tokio::runtime::Builder::new_current_thread();
-                rt.enable_all().build().unwrap().block_on(async move {
-                    super::super::keep_up(&server);
-                    std::future::pending::<()>().await;
-                });
-            });
-        }
-        Ok((server, url))
+        Company::with(setup, file, cloud.clone(), fence, env)
     }
 
     fn folder(name: &str) -> PathBuf {
