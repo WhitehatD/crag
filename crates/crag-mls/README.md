@@ -12,6 +12,8 @@ new **epoch** with a new 32-byte **core key**:
 - Someone added gets the current key and, sealed under it, the key of every
   epoch before. A newcomer reads the whole history, and no note is ever
   encrypted again.
+- `Op::Renew` starts an epoch for the same members: somebody who is not one of
+  them was given the key by other means, and must not have the next.
 
 It has two sides:
 
@@ -52,9 +54,10 @@ if someone added this device, applies the commits it has not seen in their
 order, and finishes a change of its own that a crash or a lost connection left
 undone. `change` does that and then adds or removes someone. If another
 member's commit gets there first, it applies that one and makes its own again
-on top, unless someone changed the same member the other way in the meantime, or
-the author's right to it has ended. A change that has to be made again is saved
-until it is made, or until a call has said why it will not be.
+on top, unless someone changed the same member the other way in the meantime,
+the author's right to it has ended, or the device does not want it any more
+(`wants`). A change that has to be made again is saved until it is made, or until
+a call has said why it will not be.
 
 Several processes of a device, a daemon and a hook say, can do all this at once
 on one directory. What one of them applies counts for the others: they ask the
@@ -76,6 +79,12 @@ caller stores it, not this crate. A person with three devices is three members.
 crag-keys and crag-audit, and never by its name. In the record that is the id of
 its first entry, in hex. A name is free again when its core is deleted, and what
 the old one left here would be taken for the new one's.
+
+A core whose keys have to be made again gets a new group: call it by the core's
+id, a `#` and something that was not there before. MLS binds the welcome to that
+name, so nothing of one group is taken for the other's. Key packages are filed
+under what is before the `#`. The members are the same, and what they left to be
+added with is good for the new group too: whoever makes it adds them at once.
 
 **`crag serve`** calls `server::create_tables` on the database it has, and
 answers each request with the method of the same name:
@@ -124,14 +133,20 @@ fn fetch<A: AuthenticationService>(
   old key, which the removed member still has: send the entry back, and the
   device catches up first.
 - Limit the rate of requests, and of `key_package` above all (RFC 9420, section
-  16.8). `server::delete_core` goes with a core that is deleted.
+  16.8). `server::delete_core` goes with a core that is deleted, and
+  `server::delete_group` with a group that another takes the place of.
+- `server::waiting` says who left key packages and is not a member yet,
+  `server::forget` drops those of somebody who has no business there any more, and
+  `server::size` is what the log takes of a quota.
 
 **`AuthenticationService`** is asked on both sides whose a key is
 (`validate`) and what they may do (`may`). `Principal` is yours to choose. Take
 what stays the same from one login to the next. In a chain of `crag-principal`
 that is the issuer, kind and subject of a vouched link, not the whole chain,
-whose evidence is new each time. A device is asked a third thing: how far the
-core is known to have come (`reached`). A server can answer 0.
+whose evidence is new each time. A device is asked two more things: how far the
+core is known to have come (`reached`), and whether a change it is about to make is
+still to be made (`wants`). A server can answer 0 to the first and leaves out the
+second.
 
 - *On the server.* An enrolled device's key is its own identity: the subject of
   its `device` link is that key, and `PrincipalChain::enrolled_key` gives it. So
@@ -158,11 +173,15 @@ core is known to have come (`reached`). A server can answer 0.
 It runs while the device's directory is locked, so it must not call a method of
 `GroupKeys` that changes something.
 
-**Making a core**: `create` on the device first, and then `start` on the server.
+**Making a core**: `create` on the device first, and then `start` on the server, or
+`start_with` the `fingerprint` of its first key, so that of two copies of one device
+only one can.
 If an answer is lost, do both again: `AlreadyAMember` from `create` says that it
-was done. To make a core's keys again, `set_aside` the old ones on each
-device and call `server::delete_core` first. Its epochs begin at 0 again, so the
-owner's record and `reached` must too.
+was done. To make a core's keys again, make a group with another name (above) and
+call `server::delete_group` for the old one. Or `set_aside` the old keys on each
+device and call `server::delete_core` first. Either way its epochs begin at 0
+again, and `reached` must follow. crag does the first: it numbers a core's keys
+through all of its groups and has the number of the group's first key in the name.
 
 **Sync** calls `Client::sync` before it seals or opens entries. If the answer to
 another request has the core's epoch in it and that is `epoch(core)`, there is
@@ -353,7 +372,8 @@ eight. While a change of the device's own waits for the server, its commit is on
 disk too, and the key package of whoever it adds.
 
 The server keeps a history with every commit, so they add up with the square of
-the number of changes: 160 KB after 100, 16 MB after 1,000.
+the number of changes: 160 KB after 100, 16 MB after 1,000. An answer to `fetch`
+ends after 100 commits, or with the one that takes it over a megabyte.
 
 ## On disk
 

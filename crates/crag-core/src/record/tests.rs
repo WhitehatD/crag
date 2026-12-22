@@ -24,6 +24,8 @@ mod files;
 mod save;
 /// Letting machines in and ending their seats, and what a server has.
 mod share;
+/// Who should have a core's keys.
+mod team;
 
 // --- A ledger, and what is done in it
 

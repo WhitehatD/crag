@@ -85,6 +85,7 @@ fn needs(path: &str) -> Option<Action> {
         | "/v2/forgotten"
         | "/v2/events"
         | "/v2/cores/delete"
+        | team::START
         | team::KEY_PACKAGE
         | team::POST
         | team::OUT => Action::Admin,

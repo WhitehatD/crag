@@ -57,7 +57,7 @@ pub use view::forget_vectors;
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
 pub use write::{attempt, declare, delete, label, may_write, save, started_again, writer};
-pub use write::{let_in, maker, newcomer, remove, take_seat, Maker, Sealer};
+pub use write::{let_in, maker, new_key, newcomer, remove, take_seat, Maker, Sealer};
 pub use write::{Deleted, NewNote, Next, Saved, Writer};
 
 /// What [`crate::subject`] asks where notes stand by.

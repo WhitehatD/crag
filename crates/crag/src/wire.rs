@@ -169,22 +169,25 @@ pub struct Register {
     pub proof: [u8; 64],
 }
 
-/// The core's next key for the member with this label.
+/// A key of the core for whoever has this label.
 #[derive(Serialize, Deserialize)]
 pub struct ForMember {
     pub label: String,
+    pub epoch: u32,
     #[serde(with = "as_hex")]
     pub key: Vec<u8>,
 }
 
-/// `POST /v2/rotate`: the core's next key. Whoever is not in `envelopes` is out.
+/// `POST /v2/rotate`: passes the keys the core's team made on to whoever is not on it.
 #[derive(Serialize, Deserialize)]
 pub struct Rotate {
     #[serde(with = "as_hex")]
     pub core: [u8; 32],
-    pub epoch: u32,
     #[serde(deserialize_with = "at_most::<_, _, KEYS_MAX>")]
     pub envelopes: Vec<ForMember>,
+    /// The labels of those who get none and have no seat in the core. They are out.
+    #[serde(deserialize_with = "at_most::<_, _, KEYS_MAX>")]
+    pub end: Vec<String>,
 }
 
 /// What `GET /v2/keys` gives a member.
@@ -193,13 +196,16 @@ pub struct Keys {
     pub label: String,
     /// The number of the key entries are sealed with now.
     pub epoch: u32,
+    /// The keys that were wrapped for this member: all of them before it is on the
+    /// team, and for an owner always.
     pub envelopes: Vec<Wrapped>,
+    /// `None` while the core has no team.
+    pub team: Option<team::Stand>,
 }
 
 /// What came of it: the labels of everyone who is out.
 #[derive(Serialize, Deserialize)]
 pub struct Rotated {
-    pub epoch: u32,
     pub removed: Vec<String>,
 }
 
@@ -442,9 +448,9 @@ mod tests {
 
         // Every key there is room for passes, and no more of them than that.
         let rotate = |label: &str, key: &str, n: usize| {
-            let one = format!("{{\"label\":\"{label}\",\"key\":\"{key}\"}}");
+            let one = format!("{{\"label\":\"{label}\",\"epoch\":1,\"key\":\"{key}\"}}");
             let all = vec![one; n].join(",");
-            let body = format!("{{\"core\":\"{core}\",\"epoch\":1,\"envelopes\":[{all}]}}");
+            let body = format!("{{\"core\":\"{core}\",\"envelopes\":[{all}],\"end\":[]}}");
             let read = serde_json::from_str::<Rotate>(&body);
             (body.len(), read.map(|rotate| rotate.envelopes.len()))
         };

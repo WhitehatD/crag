@@ -151,6 +151,10 @@ pub trait GroupKeys {
     /// it could then work out the key of the epoch without it.
     fn remove_member(&self, core: &str, at: u64, member: &Member) -> Result<Commit, Error>;
 
+    /// Makes the commit that gives the same members the next key, decided on in epoch
+    /// `at` as for [`add_member`](GroupKeys::add_member).
+    fn renew(&self, core: &str, at: u64) -> Result<Commit, Error>;
+
     /// The commit made here that has not come back from the server yet. Until
     /// it does, or another takes its place, there can be no second one.
     ///
@@ -211,6 +215,10 @@ pub trait GroupKeys {
     /// there are entries to open.
     fn core_key(&self, core: &str, epoch: u64) -> Result<Secret<[u8; 32]>, Error>;
 
+    /// The [`Commit::fingerprint`] of the current epoch. The first one has no commit to
+    /// bring it, so whoever makes a core gives it to the server with that.
+    fn fingerprint(&self, core: &str) -> Result<Vec<u8>, Error>;
+
     /// Everyone who holds the current key.
     fn members(&self, core: &str) -> Result<Vec<Member>, Error>;
 
@@ -229,6 +237,17 @@ pub trait GroupKeys {
     /// was written with them can then be read on other devices alone, if they
     /// have the keys.
     fn forget(&self, core: &str) -> Result<(), Error>;
+}
+
+/// What a core's key packages are filed under, here and on the server: its name up to
+/// the first `#`.
+///
+/// A core whose keys have to be made again is called by its name, a `#` and something
+/// new. That is another group with keys of its own, and no welcome to one is taken for
+/// one to the other. The members it is made of are the same, and what they left to be
+/// added with is good for it too, so nobody has to be there.
+pub(crate) fn without_team(core: &str) -> &str {
+    core.split_once('#').map_or(core, |(core, _)| core)
 }
 
 /// A change of members that was asked for on this device and is not made yet.
@@ -302,9 +321,9 @@ pub enum Error {
     #[error("the name and key of {name} are not valid here: {why}")]
     Credential { name: String, why: String },
     /// Someone changed the same member after this change was asked for, to the
-    /// opposite. Or this device cannot know: it was removed and added again
-    /// since, or another process of it applied commits and the server does not
-    /// say what they did.
+    /// opposite, or this device does not [want](AuthenticationService::wants) it any
+    /// more. Or it cannot know: it was removed and added again since, or another
+    /// process of it applied commits and the server does not say what they did.
     #[error("someone decided otherwise about the same member in the meantime")]
     Overtaken,
     /// The member to add has left no key packages for this core.

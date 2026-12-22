@@ -5,38 +5,46 @@ use crate::Member;
 use crag_crypto::encoding::bytes;
 use serde::{Deserialize, Serialize};
 
-/// A change of members, as whoever makes it asks for it.
+/// A change of a core's key, as whoever makes it asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Add(Member),
     Remove(Member),
+    /// The next key for the same members, made by this one of them: somebody who is
+    /// not a member was given the last one by other means, and must not have the next.
+    Renew(Member),
 }
 
 impl Op {
-    /// Whom it adds or removes.
+    /// Whom it adds or removes, or who renews the key.
     pub fn member(&self) -> &Member {
         match self {
-            Op::Add(member) | Op::Remove(member) => member,
+            Op::Add(member) | Op::Remove(member) | Op::Renew(member) => member,
         }
+    }
+
+    /// Whether it adds or removes this member.
+    pub(crate) fn touches(&self, member: &Member) -> bool {
+        self.added().contains(member) || self.removed().contains(member)
     }
 
     pub(crate) fn added(&self) -> &[Member] {
         match self {
             Op::Add(member) => std::slice::from_ref(member),
-            Op::Remove(_) => &[],
+            Op::Remove(_) | Op::Renew(_) => &[],
         }
     }
 
     pub(crate) fn removed(&self) -> &[Member] {
         match self {
-            Op::Add(_) => &[],
+            Op::Add(_) | Op::Renew(_) => &[],
             Op::Remove(member) => std::slice::from_ref(member),
         }
     }
 }
 
-/// A change of members, made. The server keeps one for each epoch of a core.
+/// A change of the key, made. The server keeps one for each epoch of a core.
 ///
 /// The change itself is encrypted, so the server is told what it does. Every
 /// member checks that this is what it does.

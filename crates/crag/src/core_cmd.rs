@@ -683,7 +683,7 @@ impl Here<'_> {
         if !others.is_empty() {
             writeln!(
                 out,
-                "This ledger had no secret to give the new key to {}: invite them again.",
+                "This ledger cannot pass the new key on to {}: remove them and invite them again.",
                 others.join(", ")
             )?;
         }
@@ -829,7 +829,7 @@ pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
 }
 
 /// `text` in lines of at most 92 characters, each after `indent` spaces.
-fn wrapped(indent: usize, text: &str) -> String {
+pub(crate) fn wrapped(indent: usize, text: &str) -> String {
     let mut out = String::new();
     let mut line = String::new();
     for word in text.split(' ') {
@@ -1367,7 +1367,7 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
         crag_core::words::grouped(done.pushed)
     ));
     if done.new_keys > 0 {
-        out.push_str(" The core has a new key: a member was removed.");
+        out.push_str(" The core has a new key.");
     }
     if done.forgotten > 0 {
         out.push_str(&format!(
@@ -2001,7 +2001,9 @@ mod tests {
         assert_eq!(
             ana.here().sync(&args("acme/backend")).unwrap(),
             (
-                "acme/backend: 3 entries came (1 new note), 0 sent.\n".into(),
+                "acme/backend: 3 entries came (1 new note), 0 sent. The core has a new key.\n\
+                 \x20 desktop is on the team now, and can open every note.\n"
+                    .into(),
                 0
             )
         );
@@ -2039,9 +2041,7 @@ mod tests {
         assert_eq!(
             tower.here().sync(&[]).unwrap(),
             (
-                "acme/backend: 1 entry came, 0 sent. The core has a new key: a member was \
-                 removed.\n"
-                    .into(),
+                "acme/backend: 1 entry came, 0 sent. The core has a new key.\n".into(),
                 0
             )
         );
@@ -2054,7 +2054,7 @@ mod tests {
         let says: Vec<&str> = log.lines().map(|line| line[18..].trim_start()).collect();
         assert_eq!(says[0], "laptop               created");
         assert_eq!(says[2], "laptop               invited desktop");
-        assert_eq!(says.last(), Some(&"laptop               key changed 1"));
+        assert_eq!(says.last(), Some(&"laptop               key changed 3"));
         assert!(why(tower.here().log(&args("acme/backend"))).contains("ask its owner"));
         assert_eq!(
             ana.here().delete(&args("acme/backend")).unwrap(),
@@ -2079,9 +2079,13 @@ mod tests {
         let from = ("9f3e0c11".to_string(), "does not open".to_string());
         done.unread.insert(from, 2);
         done.unsent.insert("the words of #12 were changed".into());
+        done.new_keys = 1;
+        done.team.left.push("Josh".into());
         assert_eq!(
             synced_text("acme/backend", &done),
-            "acme/backend: 1,234 entries came (2 new notes, 1 deletion), 1 sent.\n\
+            "acme/backend: 1,234 entries came (2 new notes, 1 deletion), 1 sent. The core has a \
+             new key.\n\
+             \x20 Josh is off the team, and cannot open what is saved from now on.\n\
              \x20 1 entry waits for entries this copy does not have.\n\
              \x20 2 entries from 9f3e0c11 left out: does not open.\n\
              \x20 Not sent: the words of #12 were changed.\n"
