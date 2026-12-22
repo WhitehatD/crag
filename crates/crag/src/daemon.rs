@@ -35,8 +35,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use crag_core::recall::embed::{self, Semantic};
-use crag_core::recall::engine::{EmbedEngine, Priority};
 use crag_core::store::stamp::Session;
 use crag_core::store::{DeviceRoots, Store};
 use serde::Deserialize;
@@ -48,10 +46,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 // * Step 4 owns it. It becomes a thin shell over [`crate::calls`]: `save`,
 //   `declare_on_note`, `recall`, `search`, `whole_note` and `session_record` move
 //   there, and their tests with them.
-// * Step 3 takes the model out: `Engine::semantic`, `Registry::embed`, `attach`,
-//   the loading in `serve`, and what is between the two marks below. In `recall`
-//   and `search` it changes only what it must to compile; where both changed them,
-//   step 4's text stands.
+// * Step 3 has taken the model out. What is between the two marks below is its own.
 // * Step 5 takes `settle_sessions`, `settle_authors`, `sync_cores` and `maintain`
 //   to [`crate::tidy`] and the bridge, once hooks no longer come here.
 
@@ -73,12 +68,8 @@ pub struct Engine {
     /// test builds, so a test sees only what it asked for.
     pub(crate) maintains: bool,
     started: std::time::Instant,
-    /// The embedding model and every stored vector, once loaded. Empty until
-    /// then, and for good when no model can be had: what was said is then found
-    /// by its words alone. Notes are found without it.
-    semantic: OnceLock<Arc<Semantic>>,
     /// Wakes this ledger's maintenance ([`maintain`]): something was written
-    /// that still needs embedding.
+    /// that the encoder has yet to read.
     work: tokio::sync::Notify,
     /// Wakes this ledger's core sync ([`sync_cores`]): a note was saved to a
     /// shared core.
@@ -166,16 +157,7 @@ fn raise_open_files() {
 #[cfg(not(unix))]
 fn raise_open_files() {}
 
-/// Every ledger one daemon serves, and the one embedding engine they share.
-///
-/// The unit of scale is the process, not the ledger. One model, loaded once,
-/// in a fixed number of workers sized to the machine, serves every ledger
-/// through one priority scheduler ([`EmbedEngine`]): a recall's query is
-/// always embedded first, whichever ledger it is for. Before this, every
-/// ledger was its own daemon with its own model and thread pool; on one
-/// machine they competed for the cores with nothing deciding who went first,
-/// and recall fell back to words whenever its query lost (76% of recalls
-/// with 124 ledgers on a 256-core box).
+/// Every ledger one daemon serves.
 ///
 /// A call names its ledger with [`LEDGER_HEADER`]; without it, the call is
 /// for the daemon's own ledger (`--db`). Named ledgers live in the
@@ -186,7 +168,6 @@ pub(crate) struct Registry {
     /// One cell per ledger name: opening one ledger never waits for another,
     /// and callers of the same ledger share its single open.
     open: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::OnceCell<App>>>>,
-    embed: Option<Arc<EmbedEngine>>,
 }
 
 /// The header naming which ledger a call is for.
@@ -196,15 +177,14 @@ impl Registry {
     #[cfg(test)]
     fn single(default: App) -> Arc<Registry> {
         Arc::new(Registry {
-            embed: default.semantic.get().map(|s| s.engine().clone()),
             default,
             ledgers: None,
             open: Default::default(),
         })
     }
 
-    /// The ledger called `name`, opened (and created) on first use, with its
-    /// vectors loaded and its maintenance running before any call reaches it.
+    /// The ledger called `name`, opened (and created) on first use, its
+    /// maintenance running before any call reaches it.
     async fn ledger(&self, name: &str) -> std::result::Result<App, String> {
         let valid = !name.is_empty()
             && name.len() <= 128
@@ -227,19 +207,13 @@ impl Registry {
             .entry(name.to_string())
             .or_default()
             .clone();
-        let (db, embed) = (dir.join(format!("{name}.db")), self.embed.clone());
+        let db = dir.join(format!("{name}.db"));
         let opened = cell
             .get_or_try_init(|| async move {
-                let app = tokio::task::spawn_blocking(move || -> Result<App> {
-                    let app = engine(db, None)?;
-                    if let Some(embed) = embed {
-                        attach(&app, embed)?;
-                    }
-                    Ok(app)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| format!("opening ledger {name}: {e:#}"))?;
+                let app = tokio::task::spawn_blocking(move || engine(db, None))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("opening ledger {name}: {e:#}"))?;
                 tokio::spawn(maintain(app.clone()));
                 Ok::<App, String>(app)
             })
@@ -289,18 +263,6 @@ impl FromRequestParts<Arc<Registry>> for Ledger {
     }
 }
 
-/// Give `app` its vectors: a [`Semantic`] on the shared `embed` engine,
-/// loaded with every vector its ledger holds. Done before the ledger serves
-/// a call, so no call ever finds it without its model.
-fn attach(app: &App, embed: Arc<EmbedEngine>) -> Result<()> {
-    let sem = Semantic::with_engine(embed);
-    let store = app.reader()?;
-    sem.load(store.conn())?;
-    crag_core::observe::passages::load(store.conn(), &sem)?;
-    let _ = app.semantic.set(Arc::new(sem));
-    Ok(())
-}
-
 /// one; `report` and `retire` serve a check of either. One list, read by
 /// BOTH the router and `/health`. That is what makes the health reply a real
 /// capability handshake rather than a claim: a caller that finds a name here
@@ -311,7 +273,7 @@ fn attach(app: &App, embed: Arc<EmbedEngine>) -> Result<()> {
 pub const CALLS: [(&str, &str); 2] = [("/save", "save"), ("/recall", "recall")];
 
 /// Open the ledger and mount every route onto it — what [`serve`] does,
-/// without binding a port and without an embedding model.
+/// without binding a port.
 ///
 /// A test drives this router directly, which means what it tests is the same
 /// dispatch table the daemon runs rather than a re-declaration of it.
@@ -320,37 +282,15 @@ pub fn build(db: PathBuf, roots: Option<PathBuf>) -> Result<Router> {
     Ok(router(Registry::single(engine(db, roots)?)))
 }
 
-/// A daemon serving many ledgers from `dir` on one shared engine running
-/// `embedder`, as `crag daemon --ledgers DIR` does.
+/// A daemon serving many ledgers from `dir`, as `crag daemon --ledgers DIR` does.
 #[cfg(test)]
-pub fn build_many(
-    db: PathBuf,
-    dir: PathBuf,
-    embedder: Box<dyn embed::TextEmbedder>,
-) -> Result<Router> {
-    let engine = engine(db, None)?;
-    let embed = EmbedEngine::new(vec![embedder])?;
-    attach(&engine, embed.clone())?;
+pub fn build_many(db: PathBuf, dir: PathBuf) -> Result<Router> {
     std::fs::create_dir_all(&dir)?;
     Ok(router(Arc::new(Registry {
-        default: engine,
+        default: engine(db, None)?,
         ledgers: Some(dir),
         open: Default::default(),
-        embed: Some(embed),
     })))
-}
-
-/// [`build`], with `semantic` already loaded: what was said is found by meaning
-/// from the first request.
-#[cfg(test)]
-pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Result<Router> {
-    let engine = engine(db, roots)?;
-    {
-        let store = Store::open_readonly(&engine.db)?;
-        semantic.load(store.conn())?;
-    }
-    let _ = engine.semantic.set(Arc::new(semantic));
-    Ok(router(Registry::single(engine)))
 }
 
 fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
@@ -370,7 +310,6 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         write: Mutex::new(conn),
         maintains: false,
         started: std::time::Instant::now(),
-        semantic: OnceLock::new(),
         work: tokio::sync::Notify::new(),
         sync_now: tokio::sync::Notify::new(),
         closed: std::sync::atomic::AtomicBool::new(false),
@@ -457,10 +396,6 @@ async fn catch_panic(
     }
 }
 
-/// Run the daemon on loopback `port`. With `models`, the embedding model is
-/// loaded from (or fetched into) that directory in the background, and every
-/// ledger source without a vector is embedded after it; requests are served
-/// from the first moment either way.
 /// Run at normal priority, whatever started the daemon. Task Scheduler
 /// starts a task below normal, and on a machine whose every core is busy (a
 /// build, other agents) a below-normal daemon answered a prompt's recall in
@@ -482,11 +417,11 @@ fn normal_priority() {
 #[cfg(not(windows))]
 fn normal_priority() {}
 
+/// Run the daemon on loopback `port`.
 pub fn serve(
     db: PathBuf,
     roots: Option<PathBuf>,
     port: u16,
-    models: Option<PathBuf>,
     ledgers: Option<PathBuf>,
 ) -> Result<()> {
     normal_priority();
@@ -496,31 +431,6 @@ pub fn serve(
         .expect("a fresh engine has one owner")
         .maintains = true;
     let _ = engine.port.set(port);
-    // The model is loaded before the port is bound: no call is ever answered
-    // by a daemon still loading it. Without one, what was said is found by its
-    // words alone.
-    let embed = models.and_then(|models| {
-        let started = std::time::Instant::now();
-        let workers = crag_core::recall::engine::default_workers();
-        match embed::open_engine(&models, workers) {
-            Ok(e) => {
-                eprintln!(
-                    "crag: what was said is found by meaning too: {} in {workers} workers, loaded from {} in {} ms",
-                    e.model(),
-                    models.display(),
-                    started.elapsed().as_millis()
-                );
-                Some(e)
-            }
-            Err(e) => {
-                eprintln!("crag: no embedding model ({e:#}); what was said is found by its words alone");
-                None
-            }
-        }
-    });
-    if let Some(embed) = &embed {
-        attach(&engine, embed.clone())?;
-    }
     if let Some(dir) = &ledgers {
         std::fs::create_dir_all(dir)?;
     }
@@ -528,7 +438,6 @@ pub fn serve(
         default: engine.clone(),
         ledgers,
         open: Default::default(),
-        embed,
     });
     // Every call but /health needs the token written here, which only this
     // account can read ([`crate::auth`]).
@@ -710,9 +619,9 @@ fn answered(r: Result<serde_json::Value>) -> axum::response::Response {
 // ==== step 3 owns from here to the next mark ====
 
 /// Keep one ledger's index complete for as long as it is served: the encoder
-/// reads the notes saved since ([`read_notes`]), and what was said gets its
-/// vectors. Woken by each write ([`Engine::work`]); with nothing to do it
-/// sleeps. One task per ledger.
+/// reads the notes saved since ([`read_notes`]) and what was said since, and what
+/// was seen is packed ([`tend_the_past`]). Woken by each write
+/// ([`Engine::work`]); with nothing to do it sleeps. One task per ledger.
 async fn maintain(app: App) {
     loop {
         if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -724,7 +633,6 @@ async fn maintain(app: App) {
             Ok(Step::Idle) => {
                 let _ = tokio::time::timeout(MAINTAIN_IDLE, app.work.notified()).await;
             }
-            Ok(Step::Wrote) => {}
             // Background work takes at most half of a processor's time.
             Ok(Step::Background) => tokio::time::sleep(started.elapsed()).await,
             Err(e) => {
@@ -777,8 +685,7 @@ async fn sync_cores(app: App) {
     }
 }
 
-/// Run `f` against the ledger off the async workers: SQLite reads and writes
-/// are short and bounded, unlike waiting for the model.
+/// Run `f` against the ledger off the async workers.
 async fn on_ledger<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&App) -> Result<T> + Send + 'static,
@@ -791,7 +698,6 @@ async fn on_ledger<T: Send + 'static>(
 
 enum Step {
     Idle,
-    Wrote,
     Background,
 }
 
@@ -826,102 +732,38 @@ async fn read_notes(app: &App) -> Result<bool> {
     .await
 }
 
-async fn maintain_step(app: &App) -> Result<Step> {
-    let read = if read_notes(app).await? {
-        Step::Background
-    } else {
-        Step::Idle
-    };
-    let Some(sem) = app.semantic.get().cloned() else {
-        return Ok(read);
-    };
-    let model = sem.model().to_string();
-    // What was said, first: a passage without a vector cannot be recalled.
-    let passages = on_ledger(app, |a| {
-        crag_core::observe::passages::pending(a.reader()?.conn(), PASSAGE_BATCH)
+/// How many passages of what was said the encoder reads before others get a turn.
+const SAID_AT_ONCE: usize = 8;
+
+/// Have the encoder read a few passages of what was said, or else pack one block
+/// of what was seen once enough waits. On a connection of its own: the writer that
+/// calls share is not held while it works. Whether there was anything to do.
+async fn tend_the_past(app: &App) -> Result<bool> {
+    use crag_core::index::{notes, seen};
+    on_ledger(app, |a| {
+        let conn = rusqlite::Connection::open(&a.db)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        let encoder = notes::Encoder::open();
+        Ok(
+            seen::read_some(&conn, &encoder, SAID_AT_ONCE)? > 0
+                || seen::fold(&conn, seen::WAITING)?,
+        )
     })
-    .await?;
-    if !passages.is_empty() {
-        let texts: Vec<String> = passages.iter().map(|(_, t)| t.clone()).collect();
-        let vectors = embedded(app, texts, false, Priority::Write)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("embedding passages failed"))?;
-        let rows: Vec<(i64, String, Vec<f32>)> = passages
-            .into_iter()
-            .zip(vectors)
-            .map(|((id, t), v)| (id, t, v))
-            .collect();
-        let sem = sem.clone();
-        on_ledger(app, move |a| {
-            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
-            crag_core::observe::passages::store(&conn, &sem, &rows)
-        })
-        .await?;
-        return Ok(Step::Wrote);
-    }
-    // Notes with no vector from this model lead to no passage yet.
-    let notes = on_ledger(app, move |a| {
-        embed::pending(a.reader()?.conn(), &model, embed::BACKFILL_BATCH)
-    })
-    .await?;
-    if !notes.is_empty() {
-        let mut notes = notes;
-        notes.sort_by_key(|p| p.text.len());
-        let texts: Vec<String> = notes.iter().map(|p| p.text.clone()).collect();
-        let vectors = embedded(app, texts, false, Priority::Background)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("embedding notes failed"))?;
-        let rows: Vec<(i64, Vec<f32>)> = notes.iter().map(|p| p.id).zip(vectors).collect();
-        let sem = sem.clone();
-        on_ledger(app, move |a| {
-            let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
-            embed::store_batch(&conn, &sem, rows)
-        })
-        .await?;
-        return Ok(Step::Background);
-    }
-    Ok(read)
+    .await
 }
 
-/// Passages embedded together.
-const PASSAGE_BATCH: usize = 16;
+async fn maintain_step(app: &App) -> Result<Step> {
+    if read_notes(app).await? || tend_the_past(app).await? {
+        return Ok(Step::Background);
+    }
+    Ok(Step::Idle)
+}
 
 /// How long an idle ledger's maintenance sleeps unless a write wakes it.
 const MAINTAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long maintenance waits after a failed step before trying again.
 const MAINTAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The vector for a query, or `None` when no model is loaded or it fails.
-/// Never an error: a recall without a vector is still a recall.
-async fn vector_for(app: &App, query: String) -> Option<Vec<f32>> {
-    embedded(app, vec![query], true, Priority::Query)
-        .await?
-        .pop()
-}
-
-/// Vectors for `texts` from the shared engine, awaited without holding a
-/// thread: the request parks as a future, not as a blocking thread. When each
-/// waiting request held one, a daemon serving 128 ledgers filled tokio's 512
-/// blocking threads with writes waiting their turn, and recalls queued for a
-/// thread before they reached the engine (p99 17 s). `None` with no model, or
-/// when the model fails (said once in the log).
-async fn embedded(
-    app: &App,
-    texts: Vec<String>,
-    query: bool,
-    priority: Priority,
-) -> Option<Vec<Vec<f32>>> {
-    let sem = app.semantic.get()?.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    sem.engine().submit(texts, query, priority, move |r| {
-        let _ = tx.send(r);
-    });
-    rx.await
-        .ok()?
-        .map_err(|e| eprintln!("crag: embedding failed: {e:#}"))
-        .ok()
-}
 
 // ==== the end of what step 3 owns ====
 
@@ -945,12 +787,10 @@ fn health_body(app: &Engine) -> serde_json::Value {
         "notes_unread": app.reader()
             .ok()
             .and_then(|s| crag_core::index::notes::unread_count(s.conn()).ok()),
+        // Passages of what was said that the encoder has yet to read.
         "passages_pending": app.reader()
             .ok()
-            .and_then(|s| crag_core::observe::passages::pending_count(s.conn()).ok()),
-        // The shared engine's load: workers, what waits in each class, what
-        // was embedded. Every ledger of this daemon reports the same engine.
-        "embedding": app.semantic.get().map(|s| s.engine().stats()),
+            .and_then(|s| crag_core::index::seen::unread_count(s.conn()).ok()),
     })
 }
 
@@ -1433,51 +1273,12 @@ async fn recall(
         _ => return fail("give one of query, source_id or check_id, not several").into_response(),
     };
     let started = std::time::Instant::now();
-    // The reply leaves by `until`, whatever is still being read: a caller
-    // that has given up on it would deliver nothing at all.
-    let wait = body
-        .wait_ms
-        .map(std::time::Duration::from_millis)
-        .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
     // What the query is asked with: its own words, and the reply it answers.
     let asked = body.with_reply.as_deref().unwrap_or(query).to_string();
-    // The model finds what was said near the query. One it cannot embed in half
-    // the wait finds that by words alone; the notes are the same either way. The
-    // query is embedded in the engine's first class: before any passage or
-    // backfill of any ledger.
-    let wants_said = !body.notes_only || body.said.is_some_and(|n| n > 0);
-    let query_vector = match body.wait_ms {
-        _ if !wants_said => None,
-        Some(_) => tokio::time::timeout(wait / 2, vector_for(&app, asked.clone()))
-            .await
-            .ok()
-            .flatten(),
-        None => vector_for(&app, asked.clone()).await,
-    };
-    let degraded =
-        (wants_said && app.semantic.get().is_some() && query_vector.is_none()).then(|| {
-            "the query was not embedded in time; what was said is found by words alone".to_string()
-        });
-    if let Some(d) = &degraded {
-        eprintln!("crag: recall degraded: {d}");
-    }
-    let embed_ms = started.elapsed().as_millis();
     // Ranking and reading touch the disk and git: off the async workers, so
     // one slow recall never holds up a tool call's record.
     let app2 = app.clone();
-    match tokio::task::spawn_blocking(move || {
-        search(
-            &app2,
-            &headers,
-            &body,
-            &asked,
-            query_vector,
-            started,
-            embed_ms,
-            degraded,
-        )
-    })
-    .await
+    match tokio::task::spawn_blocking(move || search(&app2, &headers, &body, &asked, started)).await
     {
         Ok(r) => r,
         Err(e) => fail(format!("recall failed: {e}")).into_response(),
@@ -1486,16 +1287,12 @@ async fn recall(
 
 /// A recall's search: the notes that answer the query, and what was seen and
 /// said about it. `asked` is the query with the reply it answers.
-#[allow(clippy::too_many_arguments)]
 fn search(
     app: &App,
     headers: &HeaderMap,
     body: &Recall,
     asked: &str,
-    query_vector: Option<Vec<f32>>,
     started: std::time::Instant,
-    embed_ms: u128,
-    degraded: Option<String>,
 ) -> axum::response::Response {
     let session = session_of(headers);
     let store = match app.reader() {
@@ -1519,11 +1316,6 @@ fn search(
         crag_core::Scope::Within(p) if p.len() == 1 => Some(p[0].clone()),
         _ => None,
     };
-    let meaning = app
-        .semantic
-        .get()
-        .zip(query_vector.as_deref())
-        .map(|(s, v)| (s.as_ref(), v));
     // Every folder is searched: what one project needs was often learnt in
     // another (30% of real prompts needed a note from another project). The
     // projects the caller stands in only rank higher. An older note of a
@@ -1541,10 +1333,10 @@ fn search(
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
-    let rank_ms = started.elapsed().as_millis() - embed_ms;
+    let rank_ms = started.elapsed().as_millis();
     // Counted for usage: who asked (a hook gives a deadline, an agent does
-    // not), and whether meaning was missing from what was said.
-    app.recalls.add(body.wait_ms.is_some(), degraded.is_some());
+    // not).
+    app.recalls.add(body.wait_ms.is_some(), false);
 
     let mut out: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
     for h in &hits {
@@ -1598,9 +1390,9 @@ fn search(
     }
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
-        "{} embed_ms={embed_ms} rank_ms={rank_ms} read_ms={}",
+        "{} rank_ms={rank_ms} read_ms={}",
         recall_log_line(query, &scope, &hits, elapsed_ms),
-        elapsed_ms.saturating_sub(embed_ms + rank_ms)
+        elapsed_ms.saturating_sub(rank_ms)
     );
     let by = caller_of(headers);
     // A caller asking for notes only gets what was said when it names how much.
@@ -1612,11 +1404,12 @@ fn search(
         asked,
         folder: by.folder.as_deref(),
         here: scope.projects(),
-        hits: &hits,
+        // A hook puts it in front of a session, which has its own words already.
+        but: by.session.as_deref().filter(|_| body.reports_shown),
         seen: if body.notes_only { 0 } else { body.limit() },
         said,
     };
-    let past = past::find(store.conn(), &ask, meaning);
+    let past = past::find(store.conn(), &ask);
     let reply = serde_json::json!({
         "ok": true,
         "query": query,
@@ -1624,9 +1417,6 @@ fn search(
         "said": past.said,
         "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
-        // How what was said was found; notes are always found the same way.
-        "ranking": if meaning.is_some() { "words+meaning" } else { "words" },
-        "degraded": degraded,
         "elapsed_ms": elapsed_ms,
         "hits": out,
         "seen": past.seen,
@@ -2859,17 +2649,6 @@ refs: builds on #{mine}") }),
         );
     }
 
-    /// A router over a fresh ledger with a model-free stand-in embedder
-    /// ([`embed::Hashed`]): the daemon's own wiring, without loading ONNX.
-    fn semantic_bed(tag: &str) -> (Router, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("crag-daemon-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("engine.db");
-        let app = build_with(db.clone(), None, Semantic::new(Box::new(embed::Hashed))).unwrap();
-        (app, db)
-    }
-
     /// `/save` from `folder`.
     async fn save_in(app: &Router, folder: &Path, body: serde_json::Value) -> serde_json::Value {
         let req = Request::builder()
@@ -2886,7 +2665,7 @@ refs: builds on #{mine}") }),
 
     #[tokio::test]
     async fn a_structured_save_declares_every_close_note_and_files_git_can_follow() {
-        let (app, db) = semantic_bed("structured-save");
+        let Bed { app, db } = bed("structured-save");
         let repo = db.parent().unwrap().join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
@@ -2956,7 +2735,7 @@ refs: builds on #{mine}") }),
 
     #[tokio::test]
     async fn refs_declared_on_a_note_that_exists_replace_the_old_one_and_keep_its_words() {
-        let (app, db) = semantic_bed("declare-on");
+        let Bed { app, db } = bed("declare-on");
         let repo = db.parent().unwrap().to_path_buf();
         git_in(&repo, &["init", "-q"]);
         let save = |body| save_in(&app, &repo, body);
@@ -3212,30 +2991,72 @@ refs: none" }),
     }
 
     #[tokio::test]
-    async fn notes_are_found_the_same_with_and_without_a_model() {
-        let Bed { app: plain, .. } = bed("notes-plain");
-        let (with_model, _) = semantic_bed("notes-model");
-        let mut replies = Vec::new();
-        for app in [&plain, &with_model] {
-            for story in [
-                "the daemon binds loopback port 8786",
-                "the teapot is green, as agreed",
-                "nothing about it at all",
-            ] {
-                post(app, "/save", serde_json::json!({ "story": story })).await;
-            }
-            let ask = serde_json::json!({ "query": "which port does the daemon bind" });
-            replies.push(post(app, "/recall", ask).await);
+    async fn what_was_said_is_found_at_once_and_by_the_encoders_words_after() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-said-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = engine(dir.join("engine.db"), None).unwrap();
+        let app = router(Registry::single(engine.clone()));
+        for (session, seen, text) in [
+            ("a", "message", "where shall we keep the old photographs?"),
+            (
+                "a",
+                "reply",
+                "They go in the cellar, in the blue chest beside the wine.",
+            ),
+            (
+                "b",
+                "message",
+                "the train to Lyon leaves at six in the morning",
+            ),
+        ] {
+            let o = serde_json::json!({ "folder": "/w", "session_id": session, "seen": seen, "text": text });
+            let r = post_raw(&app, "/observe", o).await;
+            assert_eq!(r["ok"], true, "{r}");
         }
-        let hits = |r: &serde_json::Value| -> Vec<serde_json::Value> {
-            let hits = r["hits"].as_array().unwrap();
-            hits.iter().map(|h| h["id"].clone()).collect()
+        let ask = |q: &str| {
+            let ask = serde_json::json!({ "query": q, "notes_only": true, "said": 3 });
+            post_raw(&app, "/recall", ask)
         };
-        assert_eq!(hits(&replies[0])[0], 1, "{}", replies[0]);
-        assert_eq!(hits(&replies[0]), hits(&replies[1]));
-        // Only what was said depends on the model, and the reply says how.
-        assert_eq!(replies[0]["ranking"], "words");
-        assert_eq!(replies[1]["ranking"], "words+meaning");
+        let got = ask("what is in the blue chest").await;
+        let first = &got["said"][0];
+        assert_eq!(first["session_id"], "a", "{got}");
+        let text = first["text"].as_str().unwrap();
+        assert!(text.contains("photographs?\nreply: They go"), "{got}");
+        let part = first["part"].as_str().unwrap();
+        assert!(part.contains("blue chest") && part.len() <= 200, "{got}");
+        assert_eq!(health_body(&engine)["passages_pending"], 2);
+        while matches!(maintain_step(&engine).await.unwrap(), Step::Background) {}
+        assert_eq!(health_body(&engine)["passages_pending"], 0);
+        assert_eq!(ask("what is in the blue chest").await["said"][0], *first);
+        // A session is not told what it said itself, when a hook asks for it.
+        let mut own = serde_json::json!({ "query": "blue chest", "notes_only": true, "said": 3, "reports_shown": true });
+        let ask = |body: serde_json::Value, session: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/recall")
+                    .header("content-type", "application/json")
+                    .header(SESSION_HEADER, session)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let of_a = |r: &serde_json::Value| {
+            r["said"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["session_id"] == "a")
+        };
+        assert!(!of_a(&ask(own.clone(), "a").await));
+        assert!(of_a(&ask(own.clone(), "b").await));
+        own["reports_shown"] = false.into();
+        assert!(of_a(&ask(own, "a").await), "an agent that asks is told all");
     }
 
     #[test]
@@ -3375,16 +3196,11 @@ with the hooks and the daemon",
     }
 
     #[tokio::test]
-    async fn named_ledgers_are_separate_memories_on_one_engine() {
+    async fn named_ledgers_are_separate_memories_in_one_daemon() {
         let dir = std::env::temp_dir().join(format!("crag-daemon-many-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let app = build_many(
-            dir.join("own.db"),
-            dir.join("ledgers"),
-            Box::new(embed::Hashed),
-        )
-        .unwrap();
+        let app = build_many(dir.join("own.db"), dir.join("ledgers")).unwrap();
         let note = |story: &str| {
             serde_json::json!({
                 "story": story, "headline": story, "subject": "user.kettle",
@@ -3402,8 +3218,6 @@ with the hooks and the daemon",
         let q =
             serde_json::json!({"query": "what kettle did they buy", "projects": ["p"], "limit": 5});
         let ra = post_to(&app, "alice", "/recall", q.clone()).await;
-        assert_eq!(ra["ranking"], "words+meaning", "{ra}");
-        assert!(ra["degraded"].is_null(), "{ra}");
         let hits: Vec<String> = ra["hits"]
             .as_array()
             .unwrap()
@@ -3428,7 +3242,6 @@ with the hooks and the daemon",
             rb["hits"][0]["headline"], "bob bought a blue kettle",
             "{rb}"
         );
-        assert_eq!(rb["ranking"], "words+meaning", "{rb}");
     }
 
     #[tokio::test]

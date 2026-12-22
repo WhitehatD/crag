@@ -374,12 +374,28 @@ fn subject_lookup(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// What was said, grouped into passages recall ranks beside the notes
-/// ([`crate::observe::passages`]), built from every prompt and reply already
-/// recorded. Their vectors are computed by the daemon in the background.
+/// What was said, in passages with a vector each: how an older crag found it.
+/// Nothing reads or fills these tables now ([`crate::index::seen`]).
 fn passages(conn: &Connection) -> Result<()> {
-    crate::observe::passages::ensure(conn)?;
-    crate::observe::passages::rebuild_without_authors(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS passages (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_key TEXT    NOT NULL,
+             session_id  TEXT,
+             folder      TEXT    NOT NULL,
+             project     TEXT,
+             first_obs   INTEGER NOT NULL,
+             last_obs    INTEGER NOT NULL,
+             first_at    TEXT    NOT NULL,
+             last_at     TEXT    NOT NULL,
+             text        TEXT    NOT NULL,
+             vector      BLOB
+         );
+         CREATE INDEX IF NOT EXISTS idx_passages_session ON passages (session_key, id);
+         CREATE INDEX IF NOT EXISTS idx_passages_pending ON passages (id) WHERE vector IS NULL;
+         CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts
+             USING fts5(text, content='passages', content_rowid='id');",
+    )?;
     Ok(())
 }
 
@@ -502,7 +518,8 @@ fn note_subject(conn: &Connection) -> Result<()> {
 }
 
 /// A note's headline, written by the agent that saved it, and its sentences
-/// with a vector each ([`crate::recall::sentences`]).
+/// with a vector each, which an older crag showed it by. Nothing reads or fills
+/// those now ([`crate::recall::sentences`]).
 fn headline_and_sentences(conn: &Connection) -> Result<()> {
     if !has_column(conn, "insights", "headline")? {
         conn.execute_batch("ALTER TABLE insights ADD COLUMN headline TEXT;")?;
@@ -1362,9 +1379,6 @@ fn trust_from_history(_conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One vector per ledger source, from one named model, for recall by meaning
-/// ([`crate::recall::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
-/// model other than the one a build reads are ignored and embedded again.
 /// Who said each message, as the harness recorded it
 /// ([`crate::observe::Observation::said_by`]). Messages recorded before this
 /// carry none: their author was never recorded.
@@ -1378,6 +1392,8 @@ fn who_said_it(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// One vector for each note, from a model an older crag found notes by. Nothing
+/// reads or fills it now.
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (

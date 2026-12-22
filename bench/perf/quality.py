@@ -1,6 +1,6 @@
 """The quality guard: does this crag still put the right note in front of the agent?
 
-Five sets, each asked through the real `crag hook prompt` and `crag mcp`:
+Six sets, each asked through the real `crag hook prompt` and `crag mcp`:
 
   own      real prompts of the ledger's owner (bench/replay/dataset.py). The right note is the one
            the agent then opened or cited. Each is asked on the ledger as it stood then.
@@ -11,6 +11,9 @@ Five sets, each asked through the real `crag hook prompt` and `crag mcp`:
            conversations were never saved. The right answer is nothing.
   seen     words out of the middle of an old prompt or tool result, asked of the recall tool. The
            right answer names the very moment they were seen.
+  past     LoCoMo again, but its conversations are lived through the hooks, one speaker prompting and
+           the other replying, and nobody saves a note. The right answer quotes a turn the benchmark
+           gives as evidence: at least half of its words of four letters or more, in one line.
 
 `run` writes one row a question and `compare` puts two runs side by side, question by question.
 Rows hold note numbers and scores, never text, and stay in the work folder.
@@ -343,6 +346,82 @@ def ask_public(place, data, saved=SAVED):
     return out
 
 
+def turns_of(sample):
+    """[(session, which turn of it, what was said, the turn's own text, its name)] of one conversation."""
+    out, v, k = [], sample["conversation"], 1
+    while f"session_{k}" in v:
+        date = v.get(f"session_{k}_date_time", "").split(" on ")[-1]
+        for n, t in enumerate(v[f"session_{k}"]):
+            text = " ".join((t["text"] + (f" (shares a photo: {t['blip_caption']})" if t.get("blip_caption") else "")).split())
+            out.append((k, n, f"{t['speaker']} ({date}): {text}", text, t["dia_id"]))
+        k += 1
+    return out
+
+
+def holds(text, evidence):
+    """Whether one line of `text` has at least half the words of one of the turns `evidence`."""
+    words = lambda t: set(re.findall(r"[a-z0-9]{4,}", t.lower()))
+    turns = [w for w in map(words, evidence) if w]
+    return any(len(w & words(line)) * 2 >= len(w) for line in text.splitlines() for w in turns)
+
+
+def ask_past(place, data, every=1, lived=SAVED):
+    """Is what was only said found again, by the next session and by one that asks for it?"""
+    place.use(None, "past")
+    place.start()
+    talks = [turns_of(data[c]) for c in range(lived)]
+    log(f"  quality: living {sum(map(len, talks))} turns of {lived} conversations")
+    # One turn of each conversation at a time, so that every session is heard in order.
+    for n in range(max(map(len, talks))):
+        lines = []
+        for c, turns in enumerate(talks):
+            if n < len(turns):
+                k, i, said, _, _ = turns[n]
+                moment, payload = ("reply", reply_payload) if i % 2 else ("prompt", prompt_payload)
+                lines.append(place.hook_line(moment, payload(f"talk-{c}-{k}", FOLDERS.of(f"locomo-{c}"), said)))
+        place.go("run", lines, len(lines))
+    settle(place)
+    place.close()
+    rig.scratch(place.db).close()
+    lived_db = os.path.join(place.dir, "lived.db")
+    os.replace(place.db, lived_db)
+    lived_db = readied(place, lived_db)
+    asks = []
+    for c, turns in enumerate(talks):
+        text = {name: t for _, _, _, t, name in turns}
+        for i, qa in enumerate(data[c]["qa"]):
+            evidence = [text[e] for e in qa.get("evidence", []) if e in text] if qa["category"] != 5 else []
+            if evidence:
+                asks.append((c, i, qa["question"], evidence))
+    # Questions of every conversation in each part, the same ones for every binary.
+    asks.sort(key=lambda a: (a[1], a[0]))
+    asks = asks[::every]
+    log(f"  quality: {len(asks)} questions about what was said")
+    out = []
+    # A prompt is itself something said. Each part is asked on a ledger that has not heard the others.
+    for part in range(0, len(asks), 20):
+        some = asks[part:part + 20]
+        place.use(lived_db, "past")
+        place.start()
+
+        def ask(k):
+            return place.go("run", [place.hook_line("prompt", prompt_payload(f"ask-{part + n}-{k}", FOLDERS.of(f"locomo-{c}"), q))
+                                    for n, (c, _, q, _) in enumerate(some)], 5), []
+        for r in place.go("talk", [place.talk_line([call(n + 2, "recall", {"query": q, "project": f"locomo-{c}"})
+                                                    for n, (c, _, q, _) in enumerate(some)])]):
+            if r.get("n", 0) >= 2:
+                c, i, _, evidence = some[r["n"] - 2]
+                t = reply_text(r["out"])
+                out.append(dict(set="past-tool", q=f"past-tool:{c}:{i}", gold=[1], shown=[1] if holds(t, evidence) else [], named=[],
+                                tokens=tokens(t), quotes=0, failed=not t, ms=r["ms"]))
+        for r in in_time(place, ask)[0]:
+            c, i, _, evidence = some[r["i"]]
+            x = row("past", f"past:{c}:{i}", [1], r)
+            x["shown"] = [1] if holds(context(r.get("out")), evidence) else []
+            out.append(x)
+    return out
+
+
 def ask_seen(place, ledger, n):
     """Is what a session saw still found? Eight words in a row from an old prompt or tool result."""
     db = sqlite3.connect(f"file:{rig.slash(ledger)}?mode=ro", uri=True)
@@ -388,7 +467,7 @@ LATE = []
 
 
 # What needs the owner's ledger, and what is public and can be asked on any machine.
-PRIVATE, PUBLIC = ("own", "silence", "seen"), ("public",)
+PRIVATE, PUBLIC = ("own", "silence", "seen"), ("public", "past")
 
 
 def run(place, work, ledger, folders, quick=False, sets=PRIVATE + PUBLIC):
@@ -398,7 +477,7 @@ def run(place, work, ledger, folders, quick=False, sets=PRIVATE + PUBLIC):
     base, rows = prepare(work, ledger, folders) if {"own", "silence"} & set(sets) else (None, [])
     if quick:
         rows = rows[::6]
-    data = locomo(work) if "public" in sets else None
+    data = locomo(work) if {"public", "past"} & set(sets) else None
     for c in list(range(SAVED)) + [STRANGER]:
         folders.of(f"locomo-{c}")
     folders.of("fixtures")
@@ -419,6 +498,8 @@ def run(place, work, ledger, folders, quick=False, sets=PRIVATE + PUBLIC):
     if "public" in sets:
         log("  quality: public questions")
         out += ask_public(place, data, 1 if quick else SAVED)
+    if "past" in sets and data:
+        out += ask_past(place, data, 6 if quick else 1)
     place.close()
     return sorted(out, key=lambda r: r["q"])
 
@@ -469,6 +550,8 @@ MEASURES = [
     ("locomo-tool", "right note in the recall reply", hit),
     ("locomo-tool", "1/rank in the recall reply", rank),
     ("seen", "an old prompt or tool result is found again", hit),
+    ("past", "a prompt quotes the turn that answers it", hit),
+    ("past-tool", "the recall reply has the turn that answers", hit),
     ("current", "newest value first, no older one beside it", exact),
     ("offtopic", "silent when nothing is about the prompt", quiet),
     ("smalltalk", "silent when the prompt says nothing", quiet),
@@ -480,14 +563,15 @@ GUARDED = {("own+locomo", "right note among the first 3"), ("own+locomo", "1/ran
            ("own", "right note among the first 3"), ("own", "1/rank of the right note"), ("own-tool", "right note in the recall reply"),
            ("locomo", "right note among the first 3"), ("locomo", "1/rank of the right note"),
            ("locomo-tool", "right note in the recall reply"), ("current", "newest value first, no older one beside it"),
-           ("seen", "an old prompt or tool result is found again"), ("offtopic", "silent when nothing is about the prompt"),
+           ("seen", "an old prompt or tool result is found again"), ("past", "a prompt quotes the turn that answers it"),
+           ("past-tool", "the recall reply has the turn that answers"), ("offtopic", "silent when nothing is about the prompt"),
            ("stranger", "no note about people it was never told of")}
 MARGIN = 0.02
 
 
 # Where the words around the notes are those of real use too. In the others crag also quotes the
 # questions asked a moment before, which no session would have.
-TELLING = {"offtopic", "smalltalk", "own-tool", "locomo-tool", "current", "seen"}
+TELLING = {"offtopic", "smalltalk", "own-tool", "locomo-tool", "current", "seen", "past", "past-tool"}
 
 
 def mean(v):

@@ -232,6 +232,13 @@ pub struct Dialect {
     /// daemon links the two at the session's first prompt). EMPTY where not
     /// known.
     pub start_source_at: &'static [&'static str],
+    /// The tools that open or change one file, by the names a payload gives
+    /// them, or its event where it names no tool. What such a call was about is
+    /// that file and nothing else. Those that take a patch are
+    /// [`Dialect::patch_tools`]; any other tool's files are read off its command
+    /// ([`crag_core::files::named`]). EMPTY where the harness has none and opens
+    /// a file through its shell.
+    pub file_tools: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
     ///
@@ -583,7 +590,8 @@ impl Harness {
                 failed_at: &["error"],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
-                touched_at: &["tool_input.file_path"],
+                // `NotebookEdit` names its file `notebook_path`.
+                touched_at: &["tool_input.file_path", "tool_input.notebook_path"],
                 prompt_at: &["prompt"],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
@@ -597,6 +605,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &["source"],
+                file_tools: &["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
@@ -668,6 +677,8 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &["source"],
+                // It opens a file through its shell.
+                file_tools: &[],
                 detect_by: &["turn_id"],
                 detect_env: &[],
                 env_fields: &[],
@@ -716,7 +727,14 @@ impl Harness {
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
                 cwd_at: &["cwd", "workspace_roots"],
-                touched_at: &["file_path"],
+                // `afterFileEdit` names it at the top; the documentation does
+                // not name the arguments of the file tools in `postToolUse`.
+                touched_at: &[
+                    "file_path",
+                    "tool_input.file_path",
+                    "tool_input.path",
+                    "tool_input.target_file",
+                ],
                 prompt_at: &["prompt"],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
@@ -727,6 +745,14 @@ impl Harness {
                 arguments_at: &[],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &[
+                    "afterFileEdit",
+                    "Read",
+                    "Write",
+                    "StrReplace",
+                    "Delete",
+                    "EditNotebook",
+                ],
                 detect_by: &["workspace_roots", "conversation_id"],
                 detect_env: &[],
                 env_fields: &[],
@@ -774,8 +800,9 @@ impl Harness {
                 failed_at: &[],
                 session_id_at: &["sessionId", "session_id"],
                 cwd_at: &["cwd", "workspaceRoot"],
-                // `search_replace` and `write` both name `file_path`.
-                touched_at: &["toolInput.file_path"],
+                // `search_replace` and `write` name `file_path`, `read_file`
+                // `target_file` (2.0.25 and 1.0.116).
+                touched_at: &["toolInput.file_path", "toolInput.target_file"],
                 prompt_at: &["prompt"],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["toolName", "tool_name"],
@@ -786,6 +813,7 @@ impl Harness {
                 arguments_at: &["toolInput"],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &["read_file", "search_replace", "write"],
                 // Claude Code sends `hook_event_name`; only Grok sends the
                 // camelCase one, carrying its own snake_case event name.
                 detect_by: &["hookEventName"],
@@ -845,6 +873,7 @@ impl Harness {
                 arguments_at: &["toolArgs"],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &["view", "edit", "create"],
                 detect_by: &["toolArgs"],
                 detect_env: &[],
                 env_fields: &[],
@@ -899,6 +928,7 @@ impl Harness {
                 // `failed_at` already reads `tool_response.error`.
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read_file", "write_file", "replace"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -951,6 +981,13 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &[
+                    "read_file",
+                    "str_replace",
+                    "fs_write",
+                    "fs_append",
+                    "delete_file",
+                ],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[("prompt", "USER_PROMPT")],
@@ -1011,6 +1048,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read", "edit", "write", "multi_edit", "notebook_edit"],
                 detect_by: &[],
                 detect_env: &["DEVIN_PROJECT_DIR"],
                 env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
@@ -1072,6 +1110,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read_file", "write_file", "edit", "notebook_edit"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -1119,6 +1158,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["Read", "Edit", "Create"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -1203,6 +1243,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read", "edit", "write"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -1709,6 +1750,34 @@ fn raw_at<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
         Some((outer, inner)) => v.get(outer)?.get(inner),
         None => v.get(field),
     }
+}
+
+/// Whether `tool` opens or changes one file, in any harness: a name means the
+/// same in each that has it, and a call kept long ago may not say which one made
+/// it.
+pub fn is_file_tool(tool: &str) -> bool {
+    let has = |h: &Harness| h.dialect().file_tools.contains(&tool);
+    Harness::ALL.iter().any(has)
+}
+
+/// Whether `tool` takes a patch, in any harness: what it was about is every file
+/// the patch names.
+pub fn is_patch_tool(tool: &str) -> bool {
+    let has = |h: &Harness| h.dialect().patch_tools.contains(&tool);
+    Harness::ALL.iter().any(has)
+}
+
+/// What the harnesses call the argument that is a file's path (`file_path`,
+/// `path`, `target_file`, ...).
+pub fn path_arguments() -> Vec<&'static str> {
+    let mut out: Vec<&str> = Harness::ALL
+        .iter()
+        .flat_map(|h| h.dialect().touched_at)
+        .map(|at| at.rsplit('.').next().unwrap_or(at))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// What crag prints back, and how each harness wants to hear it.
