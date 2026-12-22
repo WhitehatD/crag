@@ -9,59 +9,223 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `crag init` finds the sessions your agents kept before crag was attached,
-  says how many and how far back they go, and asks once about each agent
-  whether to bring them in. It covers every agent crag connects: Claude Code,
-  Codex, Cursor, GitHub Copilot (VS Code and the command line), Gemini CLI,
-  Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok Build. `--import`
-  and `--no-import` answer beforehand; without either, nothing is brought in
-  when nobody is at the terminal.
-- `crag import` does the same any time. It can be stopped and run again
-  without recording anything twice, `--dry-run` only counts, `--list` shows
-  the imports made, and `--undo` takes one back whole.
-- History an agent keeps in a form crag cannot read is named with the reason.
-- When more is asked of the daemon than it can do, it says `the daemon is
-  busy` at once instead of leaving the agent to time out, and a hook whose
-  record cannot be written yet is told it is queued.
-- `/health` says what the daemon is doing: requests in flight and waiting,
-  which write holds the ledger and for how long, and how many requests were
-  refused, timed out or given up on. A write that takes more than 2 seconds,
-  waiting for another program included, is named in the log.
-- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
+- Every note is signed when it is saved, and linked by a hash to the notes it
+  was saved over. `crag core verify` checks all of it, and fails when a single
+  word was changed. The notes you already have are signed once after the
+  update, while you work.
+- The format of that record is written down in `crates/crag-record`. A short
+  Python program beside it checks an exported memory without using crag.
+- Named memories, called cores. `crag core new` makes one. `crag core use`
+  writes `.crag/core` into a repository, and once that file is committed every
+  agent in the repository saves there. All other notes go to the core
+  `personal`, as before.
+- A core can be shared with your other computers and with other people.
+  `crag core share` puts it on crag.sh, which needs `crag login`, or on a
+  server of your own. `crag core invite` makes one line that lets one person
+  in, and `crag core join` uses that line. Each note is sealed before it
+  leaves, so the server cannot read it. What your sessions saw is never sent.
+- crag brings shared notes up to date when it starts, every five minutes, and
+  soon after a save. `crag core sync` does it at once.
+- `crag core remove-member` ends somebody's access and gives the core a new
+  key. What that person already had stays with them. `crag core log` shows who
+  came, who went and what was done, and `crag core delete` takes a core off
+  its server.
+- `crag serve` is the server for shared cores, to run on a machine of your
+  own. `deploy/serve/Dockerfile` builds an image of it.
+- `crag core note` says who saved a note, on which computer, with which agent
+  and in which session, as the one who saved it says.
+- When two people answer the same subject without having seen each other's
+  note, both answers are shown and the subject is called open. The next note
+  on it, saved where both are known, settles it.
+- `crag core delete-note` erases the words of a note. Its signature stays, so
+  the record can still be checked.
+- `crag core export` and `crag core import` pass a core on as a file, and
+  `crag core move` puts notes into another core.
+- `crag init` finds the sessions your agents kept before crag, says how many
+  there are and how far back they go, and asks whether to bring them in. It
+  does this for every agent that `crag agents` lists. `--import` and
+  `--no-import` answer beforehand. When nobody is at the terminal and neither
+  is given, nothing is brought in.
+- `crag import` does the same at any time. You can stop it and run it again,
+  and nothing is recorded twice. `--dry-run` only counts, `--list` shows the
+  imports made, and `--undo` takes one back whole.
+- Old sessions that crag cannot read are named, with the reason.
+- When the daemon is asked for more than it can do, it says
+  `the daemon is busy` at once and no longer lets the agent wait. A hook whose
+  record cannot be written yet is told that it is queued.
+- `/health` says what the daemon is doing. It gives the requests under way and
+  waiting, the write that holds the memory file and for how long, and how many
+  requests were refused, ran out of time or were given up. A write that takes
+  more than 2 seconds is named in the log.
+- `bench/load/daemon.py` puts the calls of twenty agents on a daemon of its
   own and measures whether it keeps answering.
 
 ### Changed
 
+- A signed note is never edited, not even by a command to the database. To
+  change what it says, save a new note on the same subject.
 - Where work in a folder stopped, and how new a search result is, go by when
-  it was seen, not by when it was recorded.
+  it was seen and not by when it was recorded.
+- The address for a security problem is support@crag.sh.
 
 ### Fixed
 
-- The daemon no longer goes silent when its ledger is slow to write. A
-  request that waited for the ledger held up the threads that also serve the
-  network, so one slow write could leave every agent without memory, and even
-  `/health` without an answer, until it ended. Requests now wait without
-  holding a thread.
-- A recall whose caller has gone stops reading, and every request has a
-  deadline.
-- A save is written in one step instead of a few dozen, so it holds up other
-  agents far less. If it fails, nothing of it is kept, and the same is true
-  of relations declared on a note that exists: either can be sent again.
-- A save waits up to 20 seconds for a ledger another program holds, then says
-  the daemon is busy and nothing was written, instead of failing with
-  `database is locked`.
+- The daemon no longer goes silent when the memory file is slow to write. One
+  slow write could leave every agent without memory until it ended, and
+  `/health` without an answer. Requests now wait without holding up the
+  others.
+- A search stops when the one who asked has gone, and every request has a time
+  limit.
+- A save is written in one step, so it holds up other agents far less. When it
+  fails, nothing of it is kept and it can be sent again. The same is true of
+  relations declared on a note that exists.
+- A save waits up to 20 seconds for a memory file that another program holds.
+  Then it says that the daemon is busy and that nothing was written. Before,
+  it failed with `database is locked`.
 - A hook's record that has to be tried again is written once and whole.
-- The end of a turn no longer reads every message in the ledger with the
-  ledger held: it reads its own session's, and holds the ledger only to write.
+- The end of a turn reads only the messages of its own session. It read every
+  message in the memory, and held up other writes while it did.
 - A `git` that does not end within 10 seconds is ended, with every process it
   started.
-- A recall, a prompt's hook and the first prompt in a new folder no longer read
-  whole tables of the ledger, which took seconds once the ledger was hundreds
-  of megabytes. They find the same notes in the same order. The daemon adds two
-  small indexes to an existing ledger the first time it runs, while it answers.
-- The daemon no longer looks through every note after every tool call of every
-  agent for something left to embed. It looks when something was said or saved,
-  and by the notes' numbers, not their text.
+- A search, a prompt and the first prompt in a new folder no longer read whole
+  tables, which took seconds in a memory of hundreds of megabytes. They find
+  the same notes in the same order. The daemon adds two small indexes to an
+  existing memory the first time it runs, and answers meanwhile.
+- After each tool call the daemon no longer looks through every note for
+  something left to index. It looks only when something was said or saved.
+
+### Security
+
+- On macOS and Linux a new memory file can be read by your account only. One
+  that an earlier version made keeps the permissions it had, until you share a
+  core from it. `chmod 600 ~/.crag/engine.db*` closes it.
+- `SECURITY.md` is corrected. It said that passwords in web addresses and
+  whole private keys are replaced before crag keeps a line, and they are not.
+  It said that a prompt hears nothing when the daemon is not running, and it
+  gets one line that says so.
+<!-- NOW feat/privacy -->
+- It also said that usage counts go out once a day. They go out every hour,
+  unless you turn them off with `crag telemetry off`.
+<!-- /NOW feat/privacy -->
+
+<!-- THEN feat/privacy
+### Added, to decide what crag keeps
+
+- `crag keep-out add <folder>` keeps crag out of a folder and everything in
+  it. Nothing there is recorded, no agent gets notes there, and saving and
+  searching are refused. `crag keep-out add --repo` writes `.crag/keep-out`,
+  which a repository can carry for everybody who has it.
+- `crag pause` stops crag for a time, such as `30m`, `2h` or `1d`, or until
+  `crag resume`.
+- `crag forget last`, `crag forget session` and `crag forget folder` erase
+  what was recorded, from the tables, the search index and the file itself. No
+  import brings it back. crag shows what it found and asks first. `--notes`
+  erases the notes saved there too, and `crag forget note` erases one.
+- `crag status` says whether crag records, and what it leaves alone.
+- `crag telemetry status` prints your answer and the next report as it will be
+  sent.
+
+### Changed, in what crag sends
+
+- crag asks before it sends usage counts. `crag init` shows a whole report and
+  asks for a yes or a no. Nothing is sent until you answer. When an agent sets
+  crag up, nobody is asked and the agent is told to ask you.
+- Every computer is asked once more after this update, unless it had said no.
+  Earlier versions turned counts on without asking.
+- One report a day at most, about a day that is over. It was one every hour.
+  Nothing counted before your yes is ever sent.
+- `crag telemetry off` and `DO_NOT_TRACK` stop every count, also on a computer
+  that is linked to an account. Until now such a computer went on sending.
+- The hourly message of a linked computer is gone, and with it the exact
+  number of projects.
+- The daemon's log no longer has the first words of every search and prompt.
+  On Linux it is `~/.crag/logs/daemon.log` and no longer the system's journal.
+- `crag uninstall` ends recording at once, also in agents that are still open.
+- What an agent does while the memory file is busy waits for it, in order.
+  Until now it was given up after some seconds, and lost.
+
+### Fixed, when a note is deleted
+
+- `crag core delete-note` could leave a word of the note in the search index
+  inside the memory file. The index is made anew now.
+
+/THEN feat/privacy -->
+<!-- THEN feat/check
+### Added, the check on pull requests
+
+- `crag check` shows the decisions about the files a change touches, and waits
+  for whoever made them. It exits with 0 when nobody has to answer, 1 while it
+  waits and 2 when it could not look. `--warn` shows the decisions and holds
+  nothing back.
+- `WhitehatD/crag/check` is a GitHub Action that does the same on pull
+  requests. It writes one comment, which it keeps up to date, and one status
+  called `crag / decisions`. In a public repository the comment leaves out
+  what was decided, unless `show-words` is on.
+- `crag check setup` gets a repository ready. It writes two workflows and
+  `.crag/check.toml`, changes no file that is there, and says what is left for
+  you to do. It guesses who is who on GitHub, and a guess counts for nothing
+  until somebody confirms it.
+- `crag check --page` writes every decision about the files of a repository as
+  one page to open in a browser. The page has no script and loads nothing.
+- `crag check key` makes a key that can read a shared core and do nothing
+  else, for the secret of a repository. `crag core remove-member` takes it
+  back.
+
+/THEN feat/check -->
+<!-- THEN test/install-eleven
+### Added, in the agents crag connects
+
+- GitHub Copilot gets notes with your prompt, and Cursor when it opens or
+  changes a file. Grok Build gets crag's instructions.
+- crag's two tools are allowed when `crag init` runs in Grok Build, Devin,
+  Factory Droid and Kiro too, each in its own way.
+- An agent that keeps its settings elsewhere is found there, through
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `QWEN_HOME`, `KIRO_HOME`,
+  `XDG_CONFIG_HOME` and `CURSOR_CONFIG_DIR`. So is one that is installed and
+  was never started.
+- `tests/install` installs crag for each agent on a clean Linux machine and
+  uses it as that agent does.
+
+### Fixed, in the agents crag connects
+
+- A note about a file comes when the file is opened, whichever agent saved it.
+  A note that lists the file comes before one whose session only changed it.
+- With a memory file crag cannot read, the end of a turn no longer makes the
+  agent go on.
+- Settings files are changed in place. Comments, indentation, permissions and
+  links stay, and a file with comments in it is no longer skipped.
+- `crag uninstall` puts every file back byte for byte, removes the ones crag
+  made and its lines in `.profile`, `.bashrc` and `.zshrc`, and stops the
+  daemon where there is no service manager.
+- What you decided about your own hooks in Codex stays when crag's are added
+  or removed.
+- Devin no longer loses sight of your `~/.windsurf/global_rules.md`.
+- A note saved in Cursor's desktop app goes to the project that is open.
+- OpenCode before 1.3.4 is told to update. It was given a plugin that stopped
+  it.
+- `crag init` starts the daemon in containers whose `systemctl` does nothing,
+  GitHub Codespaces among them.
+- `crag status` says when crag is switched off in the agent's own settings.
+
+/THEN test/install-eleven -->
+<!-- THEN rc/keys
+### Added, for teams and companies
+
+TO BE WRITTEN when the four parts work. They are the public list that shows a
+note was there on a date, one identity across your devices, keys that a team's
+own devices make, and a company's own key with its log and legal holds. Write
+only what a command does.
+
+/THEN rc/keys -->
+<!-- THEN feat/optimise
+### Changed, in how crag runs
+
+TO BE WRITTEN when it is finished. crag no longer keeps a program running in
+the background and no longer downloads a search model. The lines about the
+daemon under Added and Fixed above then speak of something this release does
+not have, and go. Numbers only from a run of the release itself.
+
+/THEN feat/optimise -->
 
 ## [1.0.8] - 2026-12-21
 
