@@ -56,15 +56,22 @@ crag runs on a developer's machine, as the user who installed it.
   - the first start downloads the embedding model
     (`BAAI/bge-small-en-v1.5`) into `~/.crag/models`; with no network, recall
     falls back to full-text search;
-  - **usage counts** (hook timings, error counts, how many notes and
-    passages were delivered), once a day to `api.crag.sh`. `crag init` shows
-    what is sent and turns them on unless you decline; `crag telemetry off`,
-    `CRAG_TELEMETRY=off` or `DO_NOT_TRACK` turn them off, and they are never
-    sent from CI. `crag telemetry show` prints a report exactly as it would
-    be sent;
-  - only after `crag login`: an hourly heartbeat to your account (crag
-    version, connected agents, the ledger's size band) and the same counts.
-    `crag logout` stops both and revokes the machine's token.
+  - **usage counts**, only after you said yes: hook timings, error counts, how
+    many notes were delivered and saved. `crag init` prints a whole report and
+    asks, with no default answer. With nobody at the terminal it asks nobody,
+    and nothing is sent until somebody answers. One report a day at most goes to
+    `api.crag.sh`: of a day that is over, never of one before the yes, under a
+    random number. A yes after a no gets a new one. `crag telemetry status`
+    prints your answer and the next report as it will be sent;
+    `crag telemetry off`, `--telemetry off` or `CRAG_TELEMETRY=off` at
+    `crag init`, and `DO_NOT_TRACK` turn all of it off, on a machine with an
+    account too. Nothing is sent from CI. A copy of each report is kept in
+    `~/.crag/telemetry`;
+  - only after `crag login`: once, what your account page shows of the machine
+    (its name, system, crag version and connected agents). It goes again with
+    each usage report, and only then. A linked machine sends its reports to the
+    account instead, after a yes that names the account. `crag logout` ends
+    both and revokes the machine's token.
 - **What the installers check, and what you can check.** `install.sh`,
   `install.ps1` and the npm shim download one release asset and compare it
   with the checksum published in the same release. That catches a corrupted

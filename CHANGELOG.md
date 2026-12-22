@@ -5,6 +5,33 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- crag asks before it sends usage counts. `crag init` shows a whole report and
+  asks for a yes or a no; an empty line is neither. Nothing is sent until you
+  answer. When an agent sets crag up nobody is asked, and it is told to ask you.
+  `--telemetry on|off` and `CRAG_TELEMETRY` answer ahead.
+- Every machine is asked once more after this update, unless it had said no.
+  Earlier versions also turned counts on without asking, and their file does not
+  say which it was. Until you answer nothing is sent, also not by a daemon of an
+  earlier version that is still running.
+- One report a day at most, of a day that is over. It was one every hour.
+  Nothing counted before your yes is ever sent.
+- `crag telemetry off` and `DO_NOT_TRACK` stop every count, also from a machine
+  linked to an account. Until now such a machine went on sending. A yes after a
+  no gets a new random number, so its reports cannot be joined to earlier ones.
+- A linked machine sends its report to the account and no longer a second one
+  without a name. It needs a yes that names the account. The hourly heartbeat is
+  gone, and so is the exact number of projects it held.
+
+### Added
+
+- `crag telemetry status` prints your answer, when you gave it, and the next
+  report as it will be sent. `crag status` says in one line what becomes of the
+  counts.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

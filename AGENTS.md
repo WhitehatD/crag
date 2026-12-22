@@ -34,6 +34,7 @@ are the daemon's only calls.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag-core/src/private_file.rs`: files only this account can read. Every token and key is written and read through it, and every new ledger is made through it.
+- `crates/crag-core/src/choice.rs`: whether usage counts may leave this computer: the owner's answer, what a yes covers, one report a day. Every rule takes crag's folder and uses no network. `crates/crag/src/telemetry.rs` asks the question and holds `send_due`, the only thing that sends counts, linked to an account or not; what it sends is what `crag telemetry status` prints.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger. One task for each ledger signs what no save signed: the notes that were there, once, and those whose session no hook has named after ten seconds. Another syncs its shared cores: at start, every five minutes, and soon after something was written.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it says which session saved a note, which is then signed, and delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
@@ -51,7 +52,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and `.github/e2e/counts.py`: no usage report leaves without a yes, and never two in a day.
 
 ## Rules
 

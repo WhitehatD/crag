@@ -64,23 +64,59 @@ USAGE:
                                             Optional; everything local works without
     crag logout                             Unlink this machine and revoke its token
     crag whoami                             The account this machine is linked to
-    crag telemetry [show [day]|on|off|status|reset-id]
-                                            Usage counts: what a report holds,
-                                            and whether reports are sent
+    crag telemetry [status|show [day]|on|off|reset-id] [--db <path>]
+                                            Usage counts, sent once a day at most
+                                            and only after a yes. status prints
+                                            your answer and the next report, whole
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are the daemon's two
 calls, reached through `crag mcp`.
 ";
 
+/// Runs the command, then asks about usage counts if this computer's owner is
+/// at the terminal and never was asked.
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let name = args.first().map_or("", String::as_str);
+    let helps = args.iter().any(|a| a == "-h" || a == "--help");
+    // Not for a hook, which has no time to spare, and not for a server or its
+    // health check, which may run where crag has no folder.
+    if !helps
+        && !matches!(
+            name,
+            "hook" | "serve" | "serve-health" | "version" | "-V" | "--version"
+        )
+    {
+        telemetry::settle();
+    }
+    let code = run(&args)?;
+    let asks = ["status", "agents", "login", "logout", "whoami", "core"];
+    if code == 0 && !helps && asks.contains(&name) && !args.iter().any(|a| a == "--json") {
+        // The command itself is done: this must not turn it into a failure.
+        if let Err(why) = telemetry::ask_after(&telemetry::Here::new(db_of(&args))) {
+            eprintln!("crag: the answer cannot be kept, so nothing is sent: {why:#}");
+        }
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// The ledger a command names with `--db`, or this machine's.
+fn db_of(args: &[String]) -> PathBuf {
+    flag(args, "--db").map_or_else(default_db, PathBuf::from)
+}
+
+/// Runs one command, and gives the code to exit with.
+fn run(args: &[String]) -> Result<i32> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         let core = args[0] == "core";
         print!("{}", if core { core_cmd::USAGE } else { USAGE });
-        return Ok(());
+        return Ok(0);
     }
     // The two commands that change the machine take only the flags they know,
     // so a typo stops them instead of being ignored.
@@ -93,7 +129,7 @@ fn main() -> Result<()> {
         Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
     }
-    match args.first().map(String::as_str) {
+    let done = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(&args[1..]),
         Some("connect") => connect(&args[1..]),
@@ -111,7 +147,7 @@ fn main() -> Result<()> {
                 ) {
                     eprintln!("crag hook: expected prompt|post-tool");
                 }
-                return Ok(());
+                return Ok(0);
             };
             let db = flag(&args[2..], "--db")
                 .map(PathBuf::from)
@@ -144,21 +180,17 @@ fn main() -> Result<()> {
             index(&db)
         }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
-        Some("login") => account::login(&args[1..]),
-        Some("logout") => account::logout(),
+        Some("login") => account::login(&args[1..], &telemetry::Here::new(default_db())),
+        Some("logout") => account::logout(&telemetry::Here::new(default_db())),
         Some("whoami") => account::whoami(),
         Some("telemetry") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
-            telemetry::command(&args[1..], &db)
+            let here = telemetry::Here::new(db_of(args));
+            telemetry::command(&strip_flag(&args[1..], "--db"), &here)
         }
         Some("core") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
+            let db = db_of(args);
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
-            std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
+            return core_cmd::command(&rest, &db, &install(&db));
         }
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
@@ -192,14 +224,12 @@ fn main() -> Result<()> {
             }
         }
         Some("status") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
-            std::process::exit(status::run(
-                &db,
-                &install(&db),
+            let here = telemetry::Here::new(db_of(args));
+            return status::run(
+                &here,
+                &install(&here.db),
                 &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
-            )?)
+            );
         }
         Some("-V") | Some("--version") | Some("version") => {
             println!("crag {}", env!("CARGO_PKG_VERSION"));
@@ -211,9 +241,10 @@ fn main() -> Result<()> {
         }
         Some(other) => {
             eprintln!("crag: unknown command {other:?}\n\n{USAGE}");
-            std::process::exit(2);
+            return Ok(2);
         }
-    }
+    };
+    done.map(|()| 0)
 }
 
 /// Refuse any argument that is not one of `valued` (followed by its value)
@@ -581,6 +612,7 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
 fn init(argv: &[String]) -> Result<()> {
     // Checked before anything is written.
     let agents = selected_agents(argv)?;
+    let told = telemetry::told(flag(argv, "--telemetry"))?;
     let db = flag(argv, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(default_db);
@@ -767,9 +799,17 @@ fn init(argv: &[String]) -> Result<()> {
         println!("  {name:<12} crag's tools allowed");
     }
 
-    match telemetry::ask_at_init(flag(argv, "--telemetry").as_deref()) {
-        Ok(said) => println!("usage       {said}"),
-        Err(e) => println!("usage       {e}"),
+    let here = telemetry::Here::new(db);
+    let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout());
+    let person: Option<(&mut dyn std::io::BufRead, &mut dyn std::io::Write)> =
+        telemetry::a_person_is_here().then_some((&mut input, &mut out));
+    match telemetry::at_init(&here, told, person, crag_core::store::stamp::now_micros()) {
+        Ok(said) => println!("counts      {said}"),
+        // What holds now is what was on file before.
+        Err(e) => println!(
+            "counts      {}. The answer could not be kept: {e:#}",
+            telemetry::line(&here)
+        ),
     }
 
     if attached == 0 {

@@ -74,8 +74,11 @@ pub mod private_file;
 // The local clock, for the minute a hook says it checked.
 pub mod clock;
 
-// Counts per day, what an opt-in usage report is made of.
+// Counts per day, what a usage report is made of.
 pub mod usage;
+
+// Whether a usage report may leave this computer, and when.
+pub mod choice;
 
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};

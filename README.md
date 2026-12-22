@@ -49,14 +49,17 @@ To connect or detach only some agents, name them: `crag init --agent opencode`,
 `crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
-crag sends anonymous usage counts: hook speed, errors, how many notes reached
-your agents. Never prompts, notes, code, file or project names, or anything
-that identifies you. `crag telemetry show` prints exactly what is sent, and
-`crag telemetry off` turns it off.
+`crag init` asks whether crag may send usage counts, and shows you a whole
+report before you answer: hook speed, errors, how many notes reached your
+agents. Only a yes turns them on. One report a day at most, never with a prompt,
+a note, code, or a file or project name in it. `crag telemetry status` prints
+your answer and the next report, and `crag telemetry off` stops every report
+from this machine.
 
 An account is optional. `crag login` links the machine to a free crag.sh
-account, whose page shows how crag is doing for you on each machine and when an
-update is out. Your notes stay on the machine.
+account, whose page lists your machines and says when an update is out. With
+usage counts on, they go to your account, and its page shows how crag is doing
+for you. Your notes stay on the machine.
 
 ## What it does
 
@@ -180,6 +183,8 @@ crag init | uninstall          set up or remove crag on this machine
 crag agents                    every agent crag supports and what it gets
 crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
+crag telemetry                 your answer on usage counts, and the next report
+  on | off | show              change it, or print what a report holds
 crag connect <agent>           print the config for one agent
 crag index                     embed every note now, at idle priority
 crag daemon | mcp | hook       what the agent attachments run

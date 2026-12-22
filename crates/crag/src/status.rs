@@ -1,24 +1,27 @@
 //! `crag status`: what this machine's crag is doing, read without the agent.
 //!
 //! One screen, read-only: the binary, the ledger and its schema version,
-//! whether the daemon answers, what the memory holds and what relations
-//! agents declared on it, and per harness and moment how often the hooks ran, how often
-//! they failed and how long they took. Nothing here writes; a ledger that
-//! cannot be opened is said, and the rest still prints.
+//! whether the daemon answers, whether usage counts are sent, what the memory
+//! holds and what relations agents declared on it, and per harness and moment
+//! how often the hooks ran, how often they failed and how long they took.
+//! Nothing here writes; a ledger that cannot be opened is said, and the rest
+//! still prints.
 
+use crate::telemetry::Here;
 use anyhow::Result;
 use crag_core::private_file::Guard;
 use crag_core::record::{self, Install};
 use std::path::Path;
 
-/// Print the status of the ledger at `db`, written by `install`, and the daemon
-/// at `daemon_url`.
-pub fn run(db: &Path, install: &Install, daemon_url: &str) -> Result<i32> {
-    print!("{}", render(db, install, daemon_url));
+/// Print the status of this computer's ledger, written by `install`, and the
+/// daemon at `daemon_url`.
+pub fn run(here: &Here, install: &Install, daemon_url: &str) -> Result<i32> {
+    print!("{}", render(here, install, daemon_url));
     Ok(0)
 }
 
-fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
+fn render(here: &Here, install: &Install, daemon_url: &str) -> String {
+    let db = here.db.as_path();
     let mut out = String::new();
     out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
@@ -47,6 +50,8 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             "daemon    {daemon_url} does not answer: memory is not delivered until it runs\n"
         )),
     }
+
+    out.push_str(&format!("counts    {}\n", crate::telemetry::line(here)));
 
     let conn =
         match rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -256,14 +261,13 @@ fn under(name: &str, lines: &[String]) -> String {
 
 /// The connected agents and what their own settings say, as a report sends
 /// it: `{agent: {blocked: {code: count}}}`.
-pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
-    let home = crate::home_dir();
+pub(crate) fn agent_checks(conn: &rusqlite::Connection, home: &Path) -> serde_json::Value {
     let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
         .into_iter()
-        .filter(|h| h.is_present(&home) && hooked(*h, &home))
+        .filter(|h| h.is_present(home) && hooked(*h, home))
         .map(|h| (h.name(), recent_folders(conn, h.name())))
         .collect();
-    crate::gates::report(&home, &agents)
+    crate::gates::report(home, &agents)
 }
 
 /// Whether crag's hooks are written in `h`'s hook config.

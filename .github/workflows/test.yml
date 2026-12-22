@@ -42,6 +42,7 @@ jobs:
               - '.cargo/**'
               - 'agents.json'
               - '.github/e2e/small_machine.py'
+              - '.github/e2e/counts.py'
               - '.github/workflows/test.yml'
             install:
               - 'install.sh'
@@ -107,6 +108,12 @@ jobs:
           cargo build -p crag --locked
           . /etc/os-release
           python3 .github/e2e/small_machine.py target/debug/crag "ubuntu:$VERSION_ID"
+
+      # What leaves the computer before a yes, after a no, and twice in a day:
+      # nothing. The real program, with a server of our own.
+      - name: Usage counts
+        if: runner.os == 'Linux'
+        run: python3 .github/e2e/counts.py target/debug/crag
 
   # The installers and the npm shim are what every user runs first. The
   # release workflow installs each release on ten machines; this catches a

@@ -5,13 +5,14 @@
 //! the account page, and polls until the person approves it there. The API
 //! then hands back a machine token, kept in `~/.crag/account.toml`.
 //!
-//! A linked machine tells its account how it is doing: the daemon sends a
-//! heartbeat at start and once an hour (crag version, connected agents, a
-//! band for the memory's size), and the same usage counts the improvement
-//! data holds, tied to the account: each finished day, and today so far. Being logged in is that
-//! consent, and `crag login` says so before it starts. `crag logout` stops
-//! both and revokes the token.
+//! Linking sends the account what its page shows of this machine: the name, the
+//! system, the crag version and the agents crag is connected to ([`card`]).
+//! Being linked is no yes to usage counts. They go to the account only when the
+//! owner said yes to that, one report a day, in place of the one without a name
+//! ([`crate::telemetry::send_due`]); the card goes with each. `crag logout`
+//! ends the link and revokes the token.
 
+use crate::telemetry::Here;
 use anyhow::{anyhow, bail, Context, Result};
 use crag_core::private_file;
 use serde_json::{json, Value};
@@ -21,12 +22,6 @@ use std::time::Duration;
 /// The API. `CRAG_API_URL` moves it (staging, a test server).
 const API: &str = "https://api.crag.sh";
 
-/// How often the daemon tells the account it is alive.
-const EVERY: Duration = Duration::from_secs(3600);
-
-/// How far back an unsent day of usage is still sent.
-const DAYS_BACK: i64 = 7;
-
 /// A linked machine, as kept in `~/.crag/account.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Linked {
@@ -35,12 +30,10 @@ pub struct Linked {
     pub machine_id: String,
     pub login: String,
     pub linked_at: String,
-    /// The last day whose usage the account took.
-    pub usage_through: Option<String>,
 }
 
-fn file() -> PathBuf {
-    crate::crag_home().join("account.toml")
+fn file(crag_home: &Path) -> PathBuf {
+    crag_home.join("account.toml")
 }
 
 fn api_base() -> String {
@@ -52,52 +45,63 @@ fn api_base() -> String {
         .to_string()
 }
 
+/// The account this machine is linked to.
 pub fn load() -> Option<Linked> {
-    load_from(&file())
+    load_in(&crate::crag_home())
 }
 
-fn load_from(path: &Path) -> Option<Linked> {
-    let v = private_file::read(path)
-        .ok()?
-        .text
-        .parse::<toml::Value>()
-        .ok()?;
+fn read(crag_home: &Path) -> Option<toml::Value> {
+    private_file::read(&file(crag_home)).ok()?.text.parse().ok()
+}
+
+/// The account in the file under `crag_home`. The token was called `token` in
+/// files of versions up to 1.0.8.
+pub fn load_in(crag_home: &Path) -> Option<Linked> {
+    let v = read(crag_home)?;
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let l = Linked {
         api: s("api")?,
-        token: s("token")?,
+        token: s("machine_token").or_else(|| s("token"))?,
         machine_id: s("machine_id").unwrap_or_default(),
         login: s("login").unwrap_or_default(),
         linked_at: s("linked_at").unwrap_or_default(),
-        usage_through: s("usage_through"),
     };
     (l.token.starts_with("crag_m_")).then_some(l)
 }
 
-fn save(l: &Linked) -> Result<()> {
-    save_to(&file(), l)
-}
-
-fn save_to(path: &Path, l: &Linked) -> Result<()> {
+fn save(crag_home: &Path, l: &Linked) -> Result<()> {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-    let mut out = format!(
+    let out = format!(
         "# This machine's link to a crag.sh account. `crag logout` removes it.\n\
-         api = {}\ntoken = {}\nmachine_id = {}\nlogin = {}\nlinked_at = {}\n",
+         api = {}\nmachine_token = {}\nmachine_id = {}\nlogin = {}\nlinked_at = {}\n",
         q(&l.api),
         q(&l.token),
         q(&l.machine_id),
         q(&l.login),
         q(&l.linked_at)
     );
-    if let Some(d) = &l.usage_through {
-        out.push_str(&format!("usage_through = {}\n", q(d)));
-    }
-    private_file::write(path, &out)?;
+    private_file::write(&file(crag_home), &out)?;
     Ok(())
 }
 
-fn forget() {
-    let _ = std::fs::remove_file(file());
+/// Writes a file of an earlier version anew. Those versions sent counts to the
+/// account every hour whatever `crag telemetry` was told. A daemon of theirs
+/// that is still running reads this file each time and finds no `token` in it,
+/// so it sends nothing more.
+pub fn settle(crag_home: &Path) -> Result<()> {
+    if read(crag_home).is_some_and(|v| v.get("token").is_some()) {
+        if let Some(l) = load_in(crag_home) {
+            save(crag_home, &l)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the link `l`, unless another took its place meanwhile.
+fn forget(crag_home: &Path, l: &Linked) {
+    if load_in(crag_home).is_none_or(|now| now.token == l.token) {
+        let _ = std::fs::remove_file(file(crag_home));
+    }
 }
 
 fn os() -> &'static str {
@@ -154,14 +158,13 @@ fn agent_id(name: &str) -> String {
 
 /// The agents crag is connected to on this machine: installed, and their
 /// config names crag.
-fn connected_agents() -> Vec<String> {
-    let home = crate::home_dir();
+fn connected_agents(home: &Path) -> Vec<String> {
     crate::harness::Harness::ALL
         .into_iter()
-        .filter(|h| h.is_present(&home))
+        .filter(|h| h.is_present(home))
         .filter(|h| {
-            std::fs::read_to_string(h.config_path(&home)).is_ok_and(|c| c.contains("crag"))
-                || h.mcp_config_path(&home)
+            std::fs::read_to_string(h.config_path(home)).is_ok_and(|c| c.contains("crag"))
+                || h.mcp_config_path(home)
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .is_some_and(|c| c.contains("crag"))
         })
@@ -170,33 +173,12 @@ fn connected_agents() -> Vec<String> {
         .collect()
 }
 
-/// The size of a memory as a band, never the number.
-pub fn notes_band(n: i64) -> &'static str {
-    match n {
-        i64::MIN..=0 => "0",
-        1..=99 => "1-99",
-        100..=999 => "100-999",
-        1000..=9999 => "1k-10k",
-        10000..=99999 => "10k-100k",
-        _ => "100k+",
-    }
-}
-
-fn memory(db: &Path) -> Value {
-    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
-        return json!({ "notes_band": "0", "projects": 0 });
-    };
-    let notes: i64 = store
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM insights
-             WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let projects = store.projects().map(|p| p.len()).unwrap_or(0).min(10_000);
-    json!({ "notes_band": notes_band(notes), "projects": projects })
+/// What the account page shows of this machine. No count is in it: how many
+/// notes there are is in the report, as a range.
+pub fn card(home: &Path) -> Value {
+    let mut card = machine();
+    card["agents"] = json!(connected_agents(home));
+    card
 }
 
 /// What an API call came back with.
@@ -243,18 +225,18 @@ pub const SUGGESTION: &str = "\
 Next: run `crag login` (free). It opens a sign-in page in the browser; the
 person signs in and presses Connect, and the machine is linked. If you are an
 agent setting crag up, run it now and tell the person to press Connect.
-The account page then shows what crag does for them: sessions that started
-with their memory, decisions remembered, notes shared between agents, and
-whether crag runs in each agent. Notes stay on this machine.";
+The account page then lists this machine and says when an update is out. With
+usage counts on, it also shows what crag does: sessions that started with
+notes, notes saved, and notes one agent saved and another one used. Notes stay
+on this machine.";
 
 const WHAT_IT_SENDS: &str = "\
-A linked machine shows on your account page with its crag version, the
-agents crag is connected to, and how many notes it holds (as a range).
-It also sends the same counts as improvement data. Your notes, prompts
-and code stay on this machine.";
+Your account page will show this machine: its name, its system, its crag
+version, and the agents crag is connected to. Usage counts go to the account
+only if you say yes to them. Your notes, prompts and code stay on this machine.";
 
 /// `crag login [--no-browser]`.
-pub fn login(argv: &[String]) -> Result<()> {
+pub fn login(argv: &[String], here: &Here) -> Result<()> {
     if let Some(l) = load() {
         println!(
             "This machine is already linked to {} on {}. `crag logout` first to link another account.",
@@ -329,11 +311,8 @@ pub fn login(argv: &[String]) -> Result<()> {
                     machine_id: v["machine_id"].as_str().unwrap_or_default().to_string(),
                     login: login.clone(),
                     linked_at: now_iso(),
-                    // Usage starts from today: earlier days were not covered
-                    // by this consent.
-                    usage_through: Some(yesterday()),
                 };
-                save(&l)?;
+                save(&here.crag_home(), &l)?;
                 println!(
                     "\nLinked to {}. This machine now shows on your account page.",
                     if login.is_empty() {
@@ -345,8 +324,11 @@ pub fn login(argv: &[String]) -> Result<()> {
                 if v["account"]["founding_member"] == true {
                     println!("Founding member. Thank you for being here early.");
                 }
-                // Tell the account at once rather than at the daemon's next hour.
-                let _ = heartbeat(&l, &crate::default_db());
+                // The page shows the agents at once. This is the card alone.
+                let _ = post_as(&l, "heartbeat", &card(&here.home));
+                if let Some(said) = crate::telemetry::after_login(here) {
+                    println!("{said}");
+                }
                 return Ok(());
             }
             Reply::Refused(_, e) => match e.as_str() {
@@ -361,23 +343,21 @@ pub fn login(argv: &[String]) -> Result<()> {
 }
 
 /// `crag logout`: revoke this machine's token and forget it.
-pub fn logout() -> Result<()> {
+pub fn logout(here: &Here) -> Result<()> {
     let Some(l) = load() else {
         println!("This machine is not linked to an account.");
         return Ok(());
     };
-    let revoked = post(
-        &format!("{}/v1/machine/logout", l.api),
-        Some(&l.token),
-        &json!({}),
-        Duration::from_secs(5),
-    );
-    forget();
+    let revoked = post_as(&l, "logout", &json!({}));
+    forget(&here.crag_home(), &l);
     match revoked {
         Ok(_) => println!("Logged out. This machine is no longer linked to {}.", l.login),
         Err(_) => println!(
             "Logged out here. The server could not be reached, so also disconnect this machine on your account page."
         ),
+    }
+    if let Some(said) = crate::telemetry::after_logout(here) {
+        println!("{said}");
     }
     Ok(())
 }
@@ -416,7 +396,7 @@ fn now_iso() -> String {
 /// The machine id as the usage report's `install` field: the same 32
 /// lowercase hex characters an anonymous report carries, so the server checks
 /// both with one schema.
-fn install_of(machine_id: &str) -> String {
+pub fn install_of(machine_id: &str) -> String {
     machine_id
         .chars()
         .filter(char::is_ascii_hexdigit)
@@ -424,96 +404,34 @@ fn install_of(machine_id: &str) -> String {
         .collect()
 }
 
-fn yesterday() -> String {
-    let today = crag_core::usage::today();
-    crate::telemetry::days_before(&today, 1)
-        .into_iter()
-        .next()
-        .unwrap_or(today)
-}
-
-/// Whether the server says this token is gone; then the link is forgotten.
-fn revoked(r: &Reply) -> bool {
-    matches!(r, Reply::Refused(401, _))
-}
-
-fn heartbeat(l: &Linked, db: &Path) -> Result<()> {
-    let mut body = machine();
-    body["agents"] = json!(connected_agents());
-    body["memory"] = memory(db);
-    let r = post(
-        &format!("{}/v1/machine/heartbeat", l.api),
+/// Posts to one of the calls a linked machine has.
+fn post_as(l: &Linked, call: &str, body: &Value) -> Result<Reply> {
+    post(
+        &format!("{}/v1/machine/{call}", l.api.trim_end_matches('/')),
         Some(&l.token),
-        &body,
+        body,
         Duration::from_secs(5),
-    )?;
-    if revoked(&r) {
-        forget();
-        bail!("revoked");
-    }
-    Ok(())
+    )
 }
 
-/// Send each finished day of usage the account has not taken yet.
-fn send_usage(l: &mut Linked, db: &Path) -> Result<()> {
-    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
-        return Ok(());
-    };
-    let conn = store.conn();
-    let today = crag_core::usage::today();
-    for day in crate::telemetry::unsent_days_since(&today, l.usage_through.as_deref(), DAYS_BACK) {
-        let has = crag_core::usage::any(conn, &day).unwrap_or(false);
-        if has {
-            let body = crate::telemetry::report_for(conn, &day, &install_of(&l.machine_id))?;
-            let r = post(
-                &format!("{}/v1/machine/usage", l.api),
-                Some(&l.token),
-                &body,
-                Duration::from_secs(5),
-            )?;
-            if revoked(&r) {
-                forget();
-                bail!("revoked");
+/// Sends the account one report, after the card its page shows, and says
+/// whether it took the report. A machine that was disconnected on the account
+/// page learns it here, and forgets the link. Only
+/// [`crate::telemetry::send_due`] calls this: it knows whether counts may go.
+pub fn send_counts(crag_home: &Path, l: &Linked, card: &Value, report: &Value) -> bool {
+    let mut taken = false;
+    for (call, body) in [("heartbeat", card), ("usage", report)] {
+        taken = match post_as(l, call, body) {
+            Ok(Reply::Ok(_)) => true,
+            Ok(Reply::Refused(401, _)) => {
+                forget(crag_home, l);
+                return false;
             }
-            if let Reply::Refused(..) = r {
-                // A report the server will not take is not retried forever.
-            }
-        }
-        l.usage_through = Some(day);
-        save(l)?;
+            Ok(Reply::Refused(..)) => false,
+            Err(_) => return false,
+        };
     }
-    // Today so far, so the account page is current within the hour. Not
-    // marked sent: the server replaces it each hour until the day is over.
-    if crag_core::usage::any(conn, &today).unwrap_or(false) {
-        let body = crate::telemetry::report_for(conn, &today, &install_of(&l.machine_id))?;
-        let r = post(
-            &format!("{}/v1/machine/usage", l.api),
-            Some(&l.token),
-            &body,
-            Duration::from_secs(5),
-        )?;
-        if revoked(&r) {
-            forget();
-            bail!("revoked");
-        }
-    }
-    Ok(())
-}
-
-/// The daemon's side: a heartbeat at start and once an hour, then any
-/// finished days of usage. On its own thread; nothing waits on it, and a
-/// failure is retried at the next hour without a word.
-pub fn spawn(db: PathBuf) {
-    let _ = std::thread::Builder::new()
-        .name("crag-account".into())
-        .spawn(move || loop {
-            if let Some(mut l) = load() {
-                if heartbeat(&l, &db).is_ok() {
-                    let _ = send_usage(&mut l, &db);
-                }
-            }
-            std::thread::sleep(EVERY);
-        });
+    taken
 }
 
 #[cfg(test)]
@@ -524,25 +442,68 @@ mod tests {
         let d = std::env::temp_dir().join(format!("crag-account-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d.join("account.toml")
+        d
     }
 
     #[test]
     fn a_link_round_trips_and_a_bad_one_is_none() {
-        let p = scratch("rt");
-        assert_eq!(load_from(&p), None);
+        let home = scratch("rt");
+        assert_eq!(load_in(&home), None);
         let l = Linked {
             api: "https://staging.api.crag.sh".into(),
             token: "crag_m_abc\"def".into(),
             machine_id: "m-1".into(),
-            login: "someone".into(),
+            login: "emily".into(),
             linked_at: "2026-12-02T18:00:00Z".into(),
-            usage_through: Some("2026-12-01".into()),
         };
-        save_to(&p, &l).unwrap();
-        assert_eq!(load_from(&p), Some(l));
-        std::fs::write(&p, "api = \"x\"\ntoken = \"not-a-machine-token\"\n").unwrap();
-        assert_eq!(load_from(&p), None);
+        save(&home, &l).unwrap();
+        assert_eq!(load_in(&home), Some(l.clone()));
+        let other = Linked {
+            token: "crag_m_other".into(),
+            ..l.clone()
+        };
+        forget(&home, &other);
+        assert_eq!(load_in(&home), Some(l.clone()), "a newer link stays");
+        forget(&home, &l);
+        assert_eq!(load_in(&home), None);
+        std::fs::write(
+            file(&home),
+            "api = \"x\"\ntoken = \"not-a-machine-token\"\n",
+        )
+        .unwrap();
+        assert_eq!(load_in(&home), None);
+    }
+
+    #[test]
+    fn a_link_an_earlier_version_made_holds_and_that_version_finds_none() {
+        let home = scratch("settle");
+        // What versions up to 1.0.8 need to find before they send anything.
+        let old_version_is_linked = || {
+            let text = std::fs::read_to_string(file(&home)).unwrap();
+            let v = text.parse::<toml::Value>().unwrap();
+            v.get("token").and_then(|t| t.as_str()).is_some()
+        };
+        std::fs::write(
+            file(&home),
+            "# This machine's link to a crag.sh account. `crag logout` removes it.\n\
+             api = \"https://api.crag.sh\"\ntoken = \"crag_m_0123\"\nmachine_id = \"m-1\"\n\
+             login = \"emily\"\nlinked_at = \"2026-12-02T18:00:00Z\"\n\
+             usage_through = \"2026-12-20\"\n",
+        )
+        .unwrap();
+        assert!(old_version_is_linked());
+        let before = load_in(&home).unwrap();
+        assert_eq!(before.token, "crag_m_0123");
+        settle(&home).unwrap();
+        assert_eq!(load_in(&home), Some(before));
+        assert!(!old_version_is_linked());
+        let text = std::fs::read(file(&home)).unwrap();
+        settle(&home).unwrap();
+        assert_eq!(
+            std::fs::read(file(&home)).unwrap(),
+            text,
+            "and is left alone after"
+        );
     }
 
     #[test]
@@ -559,14 +520,5 @@ mod tests {
             install_of("0F8FAD5B-D9CB-469F-A165-70867728950E"),
             "0f8fad5bd9cb469fa16570867728950e"
         );
-    }
-
-    #[test]
-    fn note_counts_become_bands() {
-        assert_eq!(notes_band(0), "0");
-        assert_eq!(notes_band(1), "1-99");
-        assert_eq!(notes_band(999), "100-999");
-        assert_eq!(notes_band(4204), "1k-10k");
-        assert_eq!(notes_band(250_000), "100k+");
     }
 }

@@ -567,11 +567,9 @@ pub fn serve(
         gate,
         crate::auth::guard,
     ));
-    // Opt-in usage reports: off unless the owner said yes; a thread of its
-    // own, so no call waits on it.
+    // One usage report a day, if the owner said yes; on a thread of its own, so
+    // no call waits on it.
     crate::telemetry::spawn(engine.db.clone());
-    // A machine linked with `crag login` tells its account it is alive.
-    crate::account::spawn(engine.db.clone());
     // Messages recorded before crag kept who wrote them are given the
     // author their harness's own records say, once, when the daemon starts:
     // an update fills them in with no step anyone has to take.

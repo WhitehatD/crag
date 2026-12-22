@@ -1,4 +1,5 @@
-//! Usage counts, per UTC day: what an opt-in report is made of.
+//! Usage counts, per UTC day: what a report is made of, for a computer whose
+//! owner said it may send one ([`crate::choice`]).
 //!
 //! Only what crag can count without judging: runs, failures by the reason
 //! crag itself gave, times, notes delivered, searches, saves and refusals.
@@ -7,8 +8,7 @@
 //!
 //! Counted inside writes the daemon already makes (a hook's tally, a
 //! prompt's delivery), so a hook pays nothing extra. Kept locally whether or
-//! not reports are shared: `crag telemetry show` prints the report a day
-//! would send, and nothing leaves the machine unless its owner said yes.
+//! not reports are sent: `crag telemetry show` prints what a day's would hold.
 //!
 //! A report holds counts and ranges only. Never a prompt, a note's text, a
 //! path, a project or repository name, or who the user is.
@@ -223,17 +223,22 @@ pub fn unreached(home: &Path, day: &str) -> i64 {
         .map_or(0, |m| m.len() as i64)
 }
 
-/// Whether anything at all was counted for `day`.
-pub fn any(conn: &Connection, day: &str) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM usage_counts WHERE day = ?1 LIMIT 1",
-            [day],
-            |_| Ok(()),
-        )
-        .optional()
-        .unwrap_or(None)
-        .is_some())
+/// Whether a report of `day` would have anything to say: every table [`report`]
+/// counts by day, so an agent that saves notes and runs no hook counts too.
+pub fn any(conn: &Connection, day: &str) -> bool {
+    [
+        ("usage_counts", "day"),
+        ("save_attempts", "at"),
+        ("notes_shown", "shown_at"),
+        ("note_refs", "declared_at"),
+    ]
+    .iter()
+    .any(|(table, column)| {
+        let sql = format!("SELECT 1 FROM {table} WHERE substr({column}, 1, 10) = ?1 LIMIT 1");
+        conn.query_row(&sql, [day], |_| Ok(()))
+            .optional()
+            .is_ok_and(|found| found.is_some())
+    })
 }
 
 /// Who is reporting, and what was counted outside the ledger.
@@ -361,6 +366,55 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
         "saves": { "saved": saved, "replaces": replaces, "refused": refused },
         "size": { "notes": notes_band(notes), "projects": projects_band(projects) },
     }))
+}
+
+/// A whole report with made-up numbers, for a person who is asked whether
+/// reports may go. It is counted and put together the way a real one is, from
+/// a small ledger in memory, so it has every field a real one has.
+pub fn example(who: &Reporter) -> Result<Value> {
+    let conn = Connection::open_in_memory()?;
+    crate::store::schema::ensure(&conn)?;
+    for ms in [90, 120, 180, 180, 240, 320, 410] {
+        hook_run(&conn, "claude-code", "prompt", None, Some(ms))?;
+    }
+    hook_run(&conn, "claude-code", "prompt", Some("timeout"), Some(5_200))?;
+    for ms in [20, 30, 30, 40, 60] {
+        hook_run(&conn, "claude-code", "pre-tool", None, Some(ms))?;
+        hook_run(&conn, "claude-code", "post-tool", None, Some(ms))?;
+    }
+    for _ in 0..2 {
+        session_started(&conn)?;
+        session_with_memory(&conn)?;
+    }
+    for _ in 0..5 {
+        prompt_with_memory(&conn)?;
+    }
+    notes_crossed(&conn, 2)?;
+    add(&conn, &today(), "recall	hook", 8)?;
+    add(&conn, &today(), "recall	agent", 3)?;
+    let at = crate::store::stamp::utcnow_iso();
+    for note in 1..=6 {
+        conn.execute(
+            "INSERT INTO notes_shown (session_id, note_id, shown_at) VALUES ('example', ?1, ?2)",
+            params![note, at],
+        )?;
+    }
+    for outcome in ["refs", "none", "refused_malformed"] {
+        conn.execute(
+            "INSERT INTO save_attempts (at, outcome) VALUES (?1, ?2)",
+            params![at, outcome],
+        )?;
+    }
+    conn.execute(
+        "INSERT INTO note_refs (note_id, ref_id, relation, declared_at)
+         VALUES (2, 1, 'supersedes', ?1)",
+        [&at],
+    )?;
+    let mut example = report(&conn, &today(), who)?;
+    // The ledger in memory holds no notes; the ranges are those of one that does.
+    example["size"]["notes"] = json!(notes_band(40));
+    example["size"]["projects"] = json!(projects_band(3));
+    Ok(example)
 }
 
 fn empty_hook() -> Value {
@@ -523,6 +577,43 @@ mod tests {
                 "v"
             ]
         );
+    }
+
+    #[test]
+    fn the_example_has_every_field_a_report_can_have() {
+        let example = example(&WHO).unwrap();
+        for event in ["prompt", "pre-tool", "post-tool"] {
+            let hook = &example["hooks"]["claude-code"][event];
+            assert_eq!(keys(hook), keys(&empty_hook()), "{event}");
+            assert!(hook["runs"].as_i64() > Some(0), "{event}");
+        }
+        let mut real = report(&ledger(), &today(), &WHO).unwrap();
+        real["hooks"] = example["hooks"].clone();
+        assert_eq!(keys(&example), keys(&real));
+        assert_eq!(example["memory"]["notes_shown"], 6);
+        assert_eq!(example["saves"]["saved"], 2);
+    }
+
+    /// The path of every field, at any depth.
+    fn keys(v: &Value) -> Vec<String> {
+        let Some(map) = v.as_object() else {
+            return vec![String::new()];
+        };
+        let below = |(k, v)| keys(v).into_iter().map(move |rest| format!("{k}/{rest}"));
+        map.iter().flat_map(below).collect()
+    }
+
+    #[test]
+    fn a_day_with_only_a_save_has_something_to_say() {
+        let conn = ledger();
+        assert!(!any(&conn, "2026-12-20"));
+        conn.execute(
+            "INSERT INTO save_attempts (at, outcome) VALUES ('2026-12-20T10:00:00Z', 'none')",
+            [],
+        )
+        .unwrap();
+        assert!(any(&conn, "2026-12-20") && !any(&conn, "2026-12-21"));
+        assert!(!any(&Connection::open_in_memory().unwrap(), "2026-12-20"));
     }
 
     #[test]
