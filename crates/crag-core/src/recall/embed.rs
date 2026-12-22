@@ -311,15 +311,17 @@ pub struct Pending {
 /// Up to `limit` recallable ledger sources with no vector from `model`,
 /// newest first.
 pub fn pending(conn: &Connection, model: &str, limit: usize) -> Result<Vec<Pending>> {
+    // By the two tables' keys first: usually none is left, and that is known
+    // without reading a note or a vector.
     let mut stmt = conn.prepare(
         "SELECT i.id, i.content, i.tags
            FROM insights i
-           LEFT JOIN source_embeddings e ON e.source_id = i.id
-          WHERE i.origin = 'ledger'
+          WHERE i.id IN (SELECT id FROM insights WHERE superseded_by IS NULL
+                         EXCEPT SELECT source_id FROM source_embeddings WHERE model = ?1)
+            AND i.origin = 'ledger'
             AND i.content <> ''
             AND i.status = 'active'
             AND i.superseded_by IS NULL
-            AND (e.source_id IS NULL OR e.model <> ?1)
           ORDER BY i.id DESC
           LIMIT ?2",
     )?;

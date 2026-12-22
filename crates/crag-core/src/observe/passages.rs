@@ -413,7 +413,7 @@ pub fn recall(
     if let (Some((sem, qv)), false) = (meaning, here.is_empty()) {
         let marks = vec!["?"; here.len()].join(",");
         let mut stmt = conn.prepare(&format!(
-            "SELECT id FROM passages WHERE project IN ({marks})"
+            "SELECT id FROM passages WHERE project IN ({marks}) ORDER BY id"
         ))?;
         let mine: Vec<i64> = stmt
             .query_map(rusqlite::params_from_iter(here), |r| r.get(0))?

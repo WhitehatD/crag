@@ -805,9 +805,21 @@ async fn maintain(app: App) {
     let Some(sem) = app.semantic.get().cloned() else {
         return;
     };
+    let mut indexed = false;
     loop {
         if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
+        }
+        // Built here and not as the ledger opens: this runs once the daemon
+        // answers, and only another write waits for it.
+        if !indexed {
+            let built = app.maintain_write("the indexes a search reads", |_, conn| {
+                crag_core::store::schema::late_indexes(conn)
+            });
+            match built.await {
+                Ok(()) => indexed = true,
+                Err(e) => eprintln!("crag: indexing {}: {e:#}", app.db.display()),
+            }
         }
         let started = std::time::Instant::now();
         let step = maintain_step(&app, &sem).await;
@@ -1164,7 +1176,9 @@ async fn save(
     let until = Instant::now() + ASK_WAIT;
     if let Some(id) = body.note {
         let declare = move |_: &App, conn: &rusqlite::Connection| declare_on_note(conn, id, &body);
-        let write = app.write("relations on a note", until, declare, |_, reply| {
+        let write = app.write("relations on a note", until, declare, |app, reply| {
+            // A new headline leaves its sentences to be embedded again.
+            app.work.notify_one();
             Json(reply)
         });
         return match write.await {
@@ -1238,6 +1252,8 @@ async fn save(
             {
                 sem.put(*id, v);
             }
+            // What the model was too slow for is embedded by the upkeep.
+            app.work.notify_one();
             noted
         },
     );
@@ -2740,10 +2756,12 @@ async fn observe(
         "an observation",
         move |_, conn| crag_core::observe::record_at(conn, &body, &seen_at),
         move |app, id| {
+            // Only what was said is embedded. A tool call leaves the upkeep
+            // nothing to do, and there is one for every call of every agent.
             if said {
                 app.count_pending();
+                app.work.notify_one();
             }
-            app.work.notify_one();
             serde_json::json!({ "ok": true, "id": id })
         },
     )
@@ -3493,6 +3511,95 @@ refs: builds on #{mine}") }),
         let got = crag_core::observe::recent(&conn, "D:/w/notes", 5).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].text, "the deadline is 7 Dec");
+    }
+
+    /// One ledger served as [`serve`] does, with [`embed::Hashed`] for a model,
+    /// and the engine behind it.
+    fn served(tag: &str) -> (Router, App) {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = engine(dir.join("engine.db"), None, Load::new(Limits::default())).unwrap();
+        let embed = EmbedEngine::new(vec![Box::new(embed::Hashed)]).unwrap();
+        attach(&engine, embed).unwrap();
+        (router(Registry::single(engine.clone())), engine)
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_leaves_the_upkeep_asleep_and_what_is_said_or_saved_wakes_it() {
+        let (app, engine) = served("upkeep-wakes");
+        let woken = || async {
+            let wait = std::time::Duration::from_millis(50);
+            tokio::time::timeout(wait, engine.work.notified())
+                .await
+                .is_ok()
+        };
+        let seen = |seen: &str| {
+            serde_json::json!({"folder": "D:/w", "seen": seen, "tool": "Bash", "text": "the build passed",
+                               "harness": "claude-code", "session_id": "s"})
+        };
+        assert_eq!(post(&app, "/observe", seen("tool")).await["ok"], true);
+        assert!(!woken().await, "a tool call leaves nothing to embed");
+        for said in ["message", "reply"] {
+            assert_eq!(post(&app, "/observe", seen(said)).await["ok"], true);
+            assert!(woken().await, "a {said} is embedded as a passage");
+        }
+        let saved = post(
+            &app,
+            "/save",
+            serde_json::json!({"story": "The build runs on the rented machine since the move."}),
+        )
+        .await;
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert!(woken().await, "a save the model was too slow for");
+        let named = post_raw(
+            &app,
+            "/save",
+            serde_json::json!({"note": saved["source_id"], "headline": "The build moved in May"}),
+        )
+        .await;
+        assert_eq!(named["ok"], true, "{named}");
+        assert!(woken().await, "a new headline's sentences");
+    }
+
+    #[tokio::test]
+    async fn the_indexes_a_search_reads_are_built_while_the_daemon_answers() {
+        let (app, engine) = served("late-indexes");
+        let built = |c: &rusqlite::Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                  AND name IN ('idx_passages_project', 'idx_source_embeddings_model')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Another program holds the ledger, so the build has to wait: longer
+        // than one over a large ledger takes.
+        let other = rusqlite::Connection::open(&engine.db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let upkeep = tokio::spawn(maintain(engine.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let asked = std::time::Instant::now();
+        let req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+        let found = post(&app, "/recall", serde_json::json!({"query": "anything"})).await;
+        assert_eq!(found["ok"], true, "{found}");
+        assert_eq!(built(&other), 0, "the build is still waiting");
+        other.execute_batch("COMMIT").unwrap();
+        for _ in 0..100 {
+            if built(&other) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(built(&other), 2);
+        upkeep.abort();
     }
 
     #[tokio::test]

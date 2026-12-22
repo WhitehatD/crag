@@ -27,6 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ledger held: it reads its own session's, and holds the ledger only to write.
 - A `git` that does not end within 10 seconds is ended, with every process it
   started.
+- A recall, a prompt's hook and the first prompt in a new folder no longer read
+  whole tables of the ledger, which took seconds once the ledger was hundreds
+  of megabytes. They find the same notes in the same order. The daemon adds two
+  small indexes to an existing ledger the first time it runs, while it answers.
+- The daemon no longer looks through every note after every tool call of every
+  agent for something left to embed. It looks when something was said or saved,
+  and by the notes' numbers, not their text.
 
 ### Added
 
