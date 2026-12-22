@@ -1,7 +1,7 @@
 # crag with almost no footprint
 
 The design that replaces the daemon and the neural model, the measurements that decided it, and how
-it is built. Status: decided on 22 December 2026. Steps 1 and 2 of 8 are built and judged, and steps
+it is built. Status: decided on 22 December 2026. Steps 1 to 3 of 8 are built and judged, and steps
 2 to 8 are built at the same time ("Who builds what").
 What is measured here comes from throwaway prototypes, except where it says "built".
 
@@ -339,8 +339,8 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
 - **Ten prompts at once on a tenth of a core**: 400 to 450 ms against 100. They need about 30 ms of
   processor and get 10 ms in every 100.
 - **Peak memory while moving a ledger**: 65 MB against 40 in the prototype, which finished inside a 64 MB
-  container. Reading and folding the notes is down to 38 MB (step 2, below). Packing is not measured yet:
-  smaller batches should fix it, and step 6 has to show that.
+  container. Built, reading and folding the notes peaks at 38 MB (step 2, below), and reading what was said and
+  packing what was seen at 15 MB (step 3). Step 6 has to show it for the whole move.
 - **Silence about strangers**: of 80 questions about people it was never told of, crag names some note at
   every one, and today's crag stayed silent at two. That too would need a cutoff.
 
@@ -498,6 +498,31 @@ same on a synthetic ledger, and on another whose `crag tidy` was killed 60 times
 passage, packing included; peak memory 14.7 MB. Through today's daemon a recall takes 22 ms (p95 53) and
 recording a turn 1.6, and the daemon holds 10 MB of memory of its own. With the model it held 1,500 on Windows.
 
+## What joining steps 2 and 3 settled
+
+**Neither step changes what the other finds.** Against step 2 alone, no score moves on 1,360 public questions about
+notes (Linux, 4 vCPU), and on 605 of the owner's all notes shown are the same, in the same order (Windows). Past
+talk is found as step 3 found it (Linux):
+
+| | n | Step 2, or step 3 joined for the trial | The two together |
+|---|---|---|---|
+| LoCoMo: first 3, 1/rank, recall tool | 630 | 74.0 / 66.9 / 79.0% | 74.0 / 66.9 / 79.0% |
+| `current`, `stranger` | 20, 80 | 100%, 0% | 100%, 0% |
+| `past-tool` | 759 | 54.3% | 54.5% |
+| `past`, once step 7's words are in | 759 | 39.5% | 39.5% |
+| own: first 3, 1/rank (Windows) | 351 | 37.9 / 32.6% | 37.9 / 32.6% |
+| own-tool (Windows) | 204 | 61.3% | 61.3% |
+
+- **Until step 7 is merged a prompt quotes nothing**: `say` still asks for the `similarity` that step 3 took out,
+  as agreed in rule 3.
+- **The scoreboard winds a packed ledger back.** What was seen after a prompt is taken out of the index of what is
+  packed too (`rig.blot`), so that no prompt is asked with its own future in the ledger. On made-up rows, all of
+  19 earlier ones asked for were still found, and none of 17 later ones, nor of 15 of a session taken out.
+- **`index::seen::held`** counts how many passages have each word of a question, for whoever has to tell a rare
+  word from a common one. The tables an older crag kept that in are filled no more.
+- The golden test of `crag-find` gives the same bytes with step 2's weights on x64 with and without AVX2, and on
+  emulated ARM64, ARMv7 and RISC-V; the crate builds as WebAssembly.
+
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
@@ -545,6 +570,7 @@ than the arm of a command of theirs.
 | what changed indexed, in the same transaction | `crag_core::index::settle(conn)` | 2, built |
 | what was seen, what was said | `index::seen::search`, `index::seen::said` | 3, built |
 | the encoder to read what was said; how much it has yet to read; rows packed | `index::seen::read_some`, `unread_count`, `fold(conn, waiting)` | 3, built |
+| how many passages have each word of a question | `index::seen::held(conn, question)` | 3, built |
 | every row seen, packed or not | `index::seen::each(conn, after, f)` | 3, built |
 | bytes packed | `store::pack::{pack, unpack}` | 3, built |
 | the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
