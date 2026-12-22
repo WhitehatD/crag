@@ -30,7 +30,8 @@ namespace Crag {
     sub_agent?: Link,
   };
 
-  // Its tags are the link's attributes, such as a job's `ref`.
+  // Its tags are the link's attributes, such as a job's `ref`, or the `role`
+  // an administrator gave a device.
   entity Link = {
     subject: String,
     // Only a link that is vouched for has these two.

@@ -5,10 +5,12 @@ mod common;
 use common::store::Store;
 use common::{at, Memory, Web, NOW, SERVER};
 use crag_crypto::p256;
-use crag_principal::server::{join_token, Device, Error, JoinGrant, Scope, Verified, Verifier};
+use crag_principal::server::{
+    join_token, Core, Device, Error, JoinGrant, Policies, Scope, Verified, Verifier,
+};
 use crag_principal::{
-    evidence_digest, DeviceLogin, Enrollment, FileKey, KeyError, KeyStore, Kind, Method, PublicKey,
-    Vouch,
+    evidence_digest, Action, ChainLink, DeviceLogin, Enrollment, FileKey, KeyError, KeyStore, Kind,
+    Method, PublicKey, Vouch,
 };
 use serde_json::{json, Value};
 
@@ -115,11 +117,7 @@ fn a_device_enrolls_once_and_signs_in_from_then_on() {
             assert_eq!(device.kind, Kind::Device);
             assert_eq!(device.subject, key.public_key().to_string());
             let attributes: Vec<_> = device.attributes.iter().collect();
-            let expected = [
-                ("core", "backend"),
-                ("name", "alice-laptop"),
-                ("role", "writer"),
-            ];
+            let expected = [("core", "backend"), ("role", "writer")];
             assert!(attributes
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -236,11 +234,56 @@ fn a_name_that_no_chain_can_hold_is_refused() {
     let s = setup();
     let token = s.token(false);
     let long = "x".repeat(17 << 10);
-    for name in ["a\nb", "a\u{202e}b", &long] {
+    for name in ["", "a\nb", "a\u{202e}b", &long] {
         let request = Enrollment::new(SERVER, &token, name, &Memory::new()).unwrap();
         assert!(matches!(s.enroll(&request), Err(Error::Chain(_))));
     }
     assert_eq!(s.store.count(), (1, 0));
+}
+
+/// Any device may call itself like one that a rule trusts.
+#[test]
+fn the_name_a_device_gives_itself_opens_nothing() {
+    let s = setup();
+    let key = Memory::new();
+    let request = Enrollment::new(SERVER, &s.token(false), "release-box", &key).unwrap();
+    let mut device = s.enroll(&request).unwrap();
+    device.scope.role = "reader".into();
+    s.store.put_device(&device);
+    let chain = s.sign_in(&key).unwrap().chain;
+
+    let core = Core {
+        name: "backend".into(),
+        organisation: "acme".into(),
+        personal: false,
+    };
+    let appends = |own: &str, chain| {
+        let policies = Policies::from_cedar(own).unwrap();
+        let decision = policies.evaluate(chain, Action::Append, &core, at(NOW));
+        decision.unwrap().allowed
+    };
+    let tagged = |tag: &str, value: &str| {
+        format!(
+            r#"@id("a") permit (principal, action, resource) when {{
+                 principal has vouched.device &&
+                 principal.vouched.device.hasTag("{tag}") &&
+                 principal.vouched.device.getTag("{tag}") == "{value}" }};"#
+        )
+    };
+    let named = |name: &str| {
+        format!(r#"@id("a") permit (principal in Crag::Device::"{name}", action, resource);"#)
+    };
+    // It can put the name in the record, as its own word.
+    let claimed = ChainLink::self_asserted(Kind::Device, &device.name);
+    let with_name = chain.clone().with(claimed).unwrap();
+    assert!(with_name.extends(&chain));
+    for chain in [&chain, &with_name] {
+        assert!(!appends(&tagged("name", "release-box"), chain));
+        assert!(!appends(&named("release-box"), chain));
+        // What the administrator set, and the key it signed in with, do count.
+        assert!(appends(&tagged("role", "reader"), chain));
+        assert!(appends(&named(&key.public_key().to_string()), chain));
+    }
 }
 
 #[test]

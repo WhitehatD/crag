@@ -52,7 +52,9 @@ pub struct JoinGrant {
 pub struct Device {
     /// This is the device. Its name can be anything.
     pub key: PublicKey,
-    /// What the device calls itself.
+    /// What the device calls itself, for an administrator's list of devices.
+    /// It is not in the device's link, where a rule would take it for
+    /// something the server vouches for.
     pub name: String,
     pub scope: Scope,
     /// Until this is true the device cannot sign in.
@@ -118,8 +120,10 @@ impl Verifier {
             scope: grant.scope,
             approved: !grant.needs_approval,
         };
-        // A name that no chain can hold is refused here and not at each login.
-        device.chain(&self.audience, [0; 32])?;
+        // What no chain can hold is refused here and not at each login. That
+        // goes for the name too: the device may add a link with it.
+        let name = ChainLink::self_asserted(Kind::Device, &device.name);
+        device.chain(&self.audience, [0; 32])?.with(name)?;
         match store.enroll(&id, &device).map_err(Error::Store)? {
             true => Ok(device),
             false => Err(Error::JoinToken),
@@ -192,7 +196,7 @@ impl Device {
             core,
             role,
         } = &self.scope;
-        let device = [("name", &self.name), ("core", core), ("role", role)];
+        let device = [("core", core), ("role", role)];
         Ok(PrincipalChain::new(vec![
             link(Kind::Organisation, organisation.clone(), &[]),
             link(Kind::Device, self.key.to_string(), &device),

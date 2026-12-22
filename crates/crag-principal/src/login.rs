@@ -30,7 +30,8 @@ pub struct Enrollment {
 
 impl Enrollment {
     /// `server` is the server's URL as this device was set up with it, and
-    /// `name` is what people call the device.
+    /// `name` is what people call the device. The server's administrator sees
+    /// the name. It is in no chain, unless the device adds a link with it.
     pub fn new(
         server: &str,
         token: &str,

@@ -201,7 +201,10 @@ A workload with an RSA key signs in with a JWT-SVID. ML-DSA is not read at all.
    returns: organisation, core, role, when it expires, and whether the device
    has to be approved. The token itself, 32 random bytes, is shown once.
 2. The device makes its key with `FileKey::open_or_create`, and sends
-   `Enrollment::new(server, token, name, &key)`.
+   `Enrollment::new(server, token, name, &key)`. The name is for the
+   administrator's list of devices. It is the device's own word, so it is not in
+   the link the server vouches for. A device that wants it in the record adds a
+   self-asserted link with it.
 3. The server calls `Verifier::enroll`. That uses up the token and stores the
    device with the grant's scope. The device has no say in it.
 4. If it has to be approved, an administrator compares the key's text with what
@@ -321,6 +324,8 @@ permit (principal, action == Crag::Action::"append",
   its `subject`, `issuer` and `method`, and its attributes as tags.
 - Names are the issuers'. Where two trusted issuers could use the same one for
   different things, compare `issuer` as well.
+- An enrolled device's `subject` is its key, and its tags are the `core` and the
+  `role` its administrator gave it. No tag has the name it gave itself.
 - `context.now` is the time. The schema is `src/server/policy/crag.cedarschema`.
 
 Each policy needs an `@id`. `from_cedar` refuses one without, one that does not
@@ -531,7 +536,8 @@ What it protects against:
   dearest one we could write within those limits takes 13 ms to check for two
   rights.
 - **A name that nobody vouches for.** The rules keep claimed links apart from
-  vouched ones.
+  vouched ones, and a vouched link has nothing in it that a device chose but its
+  key.
 - **A rule that does not do what it seems to.** See the rules above.
 - **A grant that outlives its proof.** It ends with the first of them.
 - **A server used against others.** Made-up tokens and certificates cause at
@@ -603,7 +609,7 @@ A program that reads chains both from text and from a `serde_json::Value` pays
 | Wire: enrolling, once | 248 bytes |
 | Wire: each session | 252 bytes for the login of a device, about 1 KB with one SPIFFE certificate, 2 KB with an AWS role, and 0.2 KB for the request around it. Before it, a challenge of 75 bytes. |
 | Wire: a pass | 355 bytes and about 190 for each sub-agent, in base64, with the chain it was made for. For a laptop's agent and its sub-agent that is 1.5 KB. |
-| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 470 bytes for the two links of an enrolled device, 180 for each sub-agent |
+| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 450 bytes for the two links of an enrolled device, 180 for each sub-agent |
 | Wire and disk: each note | 32 bytes, the digest |
 
 | Server | |
