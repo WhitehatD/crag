@@ -48,4 +48,4 @@ pub mod words;
 pub use encoder::{Encoder, HEAVIEST, LONGEST};
 pub use lists::Doc;
 pub use note::{pieces_of, Note};
-pub use rank::{rank, signs, Ask, Found, Index, SIGNS, WEIGHTS};
+pub use rank::{best, rank, signs, Ask, Found, Index, Shown, FOLLOWED, SIGNS, WEIGHTS};

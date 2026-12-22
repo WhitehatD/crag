@@ -109,14 +109,67 @@ pub fn part(docs: &[Doc]) -> Part {
     }
     all.sort_unstable();
     for same in all.chunk_by(|a, b| a.0 == b.0) {
-        let (mut list, mut last) = (Vec::with_capacity(same.len() * 2), 0);
-        for (_, place, weight) in same {
-            put(&mut list, place - last);
-            list.push(*weight);
-            last = *place;
-        }
-        out.lists.push((same[0].0, list));
+        let notes = same.iter().map(|(_, place, weight)| (*place, *weight));
+        out.lists.push((same[0].0, list(notes)));
     }
+    out
+}
+
+/// `parts` and the notes `new` as one part of at most [`MOST`] notes, in order
+/// of number and without the places that hold none: what [`part`] makes of all
+/// of them, byte for byte, with never more than one list taken apart.
+pub fn join(parts: &[Part], new: &[Doc]) -> Part {
+    let new = part(new);
+    let all: Vec<&Part> = parts.iter().chain([&new]).collect();
+    // Where each note goes: the order of all of them by number.
+    let mut order: Vec<(u32, usize, usize)> = Vec::new();
+    for (from, p) in all.iter().enumerate() {
+        let notes = numbers(&p.facts).enumerate().filter(|(_, n)| *n != 0);
+        order.extend(notes.map(|(place, n)| (n, from, place)));
+    }
+    order.sort_unstable();
+    let mut out = Part::default();
+    let mut goes: Vec<Vec<Option<u32>>> = all
+        .iter()
+        .map(|p| vec![None; p.facts.len() / FACTS])
+        .collect();
+    for (to, (_, from, place)) in order.iter().enumerate() {
+        goes[*from][*place] = Some(to as u32);
+        let facts = &all[*from].facts[place * FACTS..(place + 1) * FACTS];
+        out.facts.extend_from_slice(facts);
+    }
+    let mut at = vec![0; all.len()];
+    let head = |at: &[usize], from: usize| all[from].lists.get(at[from]).map(|l| l.0);
+    let mut notes: Vec<(u32, u8)> = Vec::new();
+    while let Some(term) = (0..all.len()).filter_map(|from| head(&at, from)).min() {
+        notes.clear();
+        for from in 0..all.len() {
+            if head(&at, from) == Some(term) {
+                each(&all[from].lists[at[from]].1, |place, weight| {
+                    if let Some(Some(to)) = goes[from].get(place) {
+                        notes.push((*to, weight));
+                    }
+                });
+                at[from] += 1;
+            }
+        }
+        if !notes.is_empty() {
+            notes.sort_unstable();
+            out.lists.push((term, list(notes.iter().copied())));
+        }
+    }
+    out
+}
+
+/// The list of notes at these places, in order, each with a weight.
+fn list(notes: impl ExactSizeIterator<Item = (u32, u8)>) -> Vec<u8> {
+    let (mut out, mut last) = (Vec::with_capacity(notes.len() * 2), 0);
+    for (place, weight) in notes {
+        put(&mut out, place - last);
+        out.push(weight);
+        last = place;
+    }
+    out.shrink_to_fit();
     out
 }
 
@@ -257,6 +310,34 @@ mod tests {
             assert_eq!(n, if i == 300 { 0 } else { a.number });
         }
         assert_eq!(without(&[], |_| true), None);
+    }
+
+    #[test]
+    fn parts_joined_are_what_all_their_notes_would_have_been_made_into() {
+        let all = some_docs(700);
+        let of = |keep: fn(usize) -> bool| -> Vec<Doc> {
+            let kept = all.iter().enumerate().filter(|(i, _)| keep(*i));
+            kept.map(|x| x.1.clone()).collect()
+        };
+        // Notes that fall between those of the others, and a note gone from one part.
+        let mut a = part(&of(|i| i % 3 == 0));
+        let (b, new) = (part(&of(|i| i % 3 == 1 && i > 200)), of(|i| i % 3 == 2));
+        let gone = |place: usize| place == 7;
+        clear(&mut a.facts, 7);
+        for (_, l) in &mut a.lists {
+            *l = without(l, gone).unwrap_or(std::mem::take(l));
+        }
+        a.lists.retain(|l| !l.1.is_empty());
+        let left = of(|i| i != 21 && (i % 3 != 1 || i > 200));
+        assert_eq!(join(&[a.clone(), b.clone()], &new), part(&left));
+        assert_eq!(join(&[b, a], &new), part(&left), "in whatever order");
+        assert_eq!(join(&[], &all), part(&all));
+        assert_eq!(join(&[part(&all)], &[]), part(&all));
+        assert_eq!(join(&[], &[]), Part::default());
+        // A list that still names the place of a note that is gone.
+        let mut p = part(&all[..2]);
+        clear(&mut p.facts, 0);
+        assert_eq!(join(&[p], &[]), part(&all[1..2]));
     }
 
     #[test]

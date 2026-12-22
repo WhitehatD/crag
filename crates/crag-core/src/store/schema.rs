@@ -125,12 +125,14 @@ const MIGRATIONS: &[Migration] = &[
 /// indexed by its own words; the encoder reads them after. An older crag may go
 /// on writing to this ledger: the triggers mark what it writes. The full-text
 /// index and the vectors it found notes by stay as they are, for its sake.
+/// A project's notes are kept by date too, so its newest handoff is found
+/// without reading the others.
 fn note_index(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "insights", "created_at", "TEXT")?;
     crate::index::notes::ensure(conn)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO note_changed (note) SELECT id FROM insights",
-        [],
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_insights_project_saved ON insights (project, created_at);
+         INSERT OR IGNORE INTO note_changed (note) SELECT id FROM insights;",
     )?;
     crate::index::settle(conn)?;
     Ok(())

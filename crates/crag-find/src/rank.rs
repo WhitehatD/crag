@@ -9,6 +9,7 @@
 //! the caller.
 
 use crate::{lists, maths::ln_1p, wordpiece, words, Doc, HEAVIEST};
+use std::collections::VecDeque;
 
 /// A question, and where it is asked from.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,20 +49,24 @@ const PIECES: usize = 8;
 
 /// What each sign is worth, fitted by `tools/encoder/fit.py` on the real
 /// prompts of a ledger, where the right note is the one the agent then used.
-#[allow(clippy::approx_constant)] // 3.140 is what the fit gave, not a short pi.
 pub const WEIGHTS: [f32; SIGNS] = [
-    0.676,  // the share of the prompt's words that are in the note's label
-    0.958,  // the prompt's words, rare ones for more, and how often they are there
-    1.042,  // both again of the prompt with the reply
-    0.055,  //
-    0.486,  // the share of the words of the session's record
-    -0.790, // age
-    1.693,  // of a project asked from
-    0.813,  // of no project
-    3.140,  // the share of the prompt's word pieces
-    7.110,  // of those of the prompt with the reply
-    1.547,  // of those of the record
+    0.698,  // the share of the prompt's words that are in the note's label
+    0.947,  // the prompt's words, rare ones for more, and how often they are there
+    1.369,  // both again of the prompt with the reply
+    0.053,  //
+    0.454,  // the share of the words of the session's record
+    -0.763, // age
+    1.624,  // of a project asked from
+    0.713,  // of no project
+    2.838,  // the share of the prompt's word pieces
+    7.667,  // of those of the prompt with the reply
+    1.515,  // of those of the record
 ];
+
+/// What the place of an older note is worth less to the newest on its subject,
+/// which is shown for it ([`best`]): it was the older one's words that were
+/// asked for. Fitted with the weights.
+pub const FOLLOWED: f32 = 1.0;
 
 /// What a question finds in every note.
 #[derive(Debug, Clone, Default)]
@@ -276,6 +281,66 @@ pub fn rank<E>(
     Ok(out)
 }
 
+/// A note to show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shown {
+    pub number: u32,
+    pub score: f32,
+    /// The older note of its subject that was found before it, if one was.
+    pub stands_for: Option<u32>,
+}
+
+/// The best `most` of the notes [`rank`] found, each once. `current` says which
+/// note answers for one: itself, the newest on its subject, or none when it no
+/// longer stands. The newest is shown where its own words put it, or where the
+/// older note's put that one less [`FOLLOWED`], whichever is higher.
+pub fn best<E>(
+    ranked: &[(u32, f32)],
+    most: usize,
+    mut current: impl FnMut(u32) -> Result<Option<u32>, E>,
+) -> Result<Vec<Shown>, E> {
+    let mut out: Vec<Shown> = Vec::new();
+    let mut ranked = ranked.iter().peekable();
+    // Those that stand for an older one and wait for their place. Each comes
+    // after the one before it, since the older ones came in order.
+    let mut wait: VecDeque<Shown> = VecDeque::new();
+    while out.len() < most {
+        let waited = match (wait.front(), ranked.peek()) {
+            (Some(w), Some(r)) => w.score > r.1,
+            (w, _) => w.is_some(),
+        };
+        let next = if waited {
+            wait.pop_front()
+        } else {
+            let Some(&(number, score)) = ranked.next() else {
+                break;
+            };
+            match current(number)? {
+                Some(newest) if newest != number => {
+                    wait.push_back(Shown {
+                        number: newest,
+                        score: score - FOLLOWED,
+                        stands_for: Some(number),
+                    });
+                    None
+                }
+                found => found.map(|_| Shown {
+                    number,
+                    score,
+                    stands_for: wait
+                        .iter()
+                        .find(|w| w.number == number)
+                        .and_then(|w| w.stands_for),
+                }),
+            }
+        };
+        if let Some(next) = next.filter(|n| out.iter().all(|o| o.number != n.number)) {
+            out.push(next);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +528,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(rank(&ask, &index, |_, _, _| Err("disk")), Err("disk"));
+    }
+
+    #[test]
+    fn the_newest_is_shown_for_an_older_note_a_little_below_it() {
+        // 1 and 2 are older than 3; 9 no longer stands.
+        let current = |n: u32| -> Result<Option<u32>, Infallible> {
+            Ok(match n {
+                1 | 2 => Some(3),
+                9 => None,
+                n => Some(n),
+            })
+        };
+        let of = |ranked: &[(u32, f32)], most| -> Vec<(u32, f32, Option<u32>)> {
+            let got = best(ranked, most, current).unwrap();
+            got.iter()
+                .map(|s| (s.number, s.score, s.stands_for))
+                .collect()
+        };
+        let ranked = [(1, 9.0), (4, 8.5), (9, 8.2), (5, 8.0), (2, 7.5), (3, 2.0)];
+        assert_eq!(
+            of(&ranked, 9),
+            [(4, 8.5, None), (5, 8.0, None), (3, 8.0, Some(1))],
+            "each once, and of two in one place the one found by its own words"
+        );
+        assert_eq!(of(&ranked, 2).len(), 2);
+        assert_eq!(of(&ranked, 0), []);
+        // Its own words put it higher.
+        let ranked = [(1, 9.0), (3, 8.9), (4, 8.5)];
+        assert_eq!(of(&ranked, 2), [(3, 8.9, Some(1)), (4, 8.5, None)]);
+        assert_eq!(of(&ranked[1..], 1), [(3, 8.9, None)]);
+        // It was not found itself, and nothing else was.
+        assert_eq!(of(&[(2, 1.0)], 5), [(3, 0.0, Some(2))]);
+        assert_eq!(of(&[], 5), []);
+        assert_eq!(best(&[(1, 1.0)], 5, |_| Err("disk")), Err("disk"));
     }
 }

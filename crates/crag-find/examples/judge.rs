@@ -9,15 +9,16 @@
 //! the encoder reads them are kept in the file `docs`, and used again when it
 //! is there. A question is `{q, prompt, with_reply, record, here, now, most}`,
 //! with `before`, to ask only the notes saved by then, `gone`, the numbers of
-//! notes that no longer stood, and `gold`, the right ones. Out comes a line for
-//! each: the `most` best notes, or with `--signs` what each sign says of them
-//! and of the right ones.
+//! notes that no longer stood, `later`, pairs of an older note and the newest
+//! on its subject, and `gold`, the right ones. Out comes a line for each: the
+//! `most` best notes, or with `--signs` what each sign says of the `most` that
+//! rank first, older ones among them, and of those that lead to a right one.
 
 // A program around the crate, not a part of it: it has files, threads and a clock.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crag_find::lists::{part, Part, MOST};
-use crag_find::{rank, signs, Ask, Doc, Encoder, Index, Note};
+use crag_find::{best, rank, signs, Ask, Doc, Encoder, Index, Note};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -90,21 +91,27 @@ fn main() {
             now: q["now"].as_u64().unwrap() as u32,
         };
         let gone: std::collections::HashSet<u32> = numbers("gone").into_iter().collect();
-        let mut best: Vec<u32> = rank(&ask, &index, lists)
-            .unwrap()
+        let later: HashMap<u32, u32> = q["later"]
+            .as_array()
             .into_iter()
-            .map(|x| x.0)
-            .filter(|n| !gone.contains(n))
+            .flatten()
+            .map(|x| {
+                let [old, new] = [&x[0], &x[1]].map(|n| n.as_u64().unwrap() as u32);
+                (old, new)
+            })
             .collect();
+        let newest = |n: u32| later.get(&n).copied().unwrap_or(n);
+        let mut ranked = rank(&ask, &index, lists).unwrap();
+        ranked.retain(|x| !gone.contains(&x.0));
         let most = q["most"].as_u64().unwrap() as usize;
         let mut line = json!({"q": q["q"]});
         if with_signs {
             let gold = numbers("gold");
-            let kept: Vec<u32> = best
+            let kept: Vec<u32> = ranked
                 .iter()
                 .enumerate()
-                .filter(|(i, n)| *i < most || gold.contains(n))
-                .map(|x| *x.1)
+                .filter(|(i, x)| *i < most || gold.contains(&newest(x.0)))
+                .map(|x| x.1 .0)
                 .collect();
             let found = signs(&ask, &index, lists).unwrap();
             let rows = found
@@ -114,8 +121,9 @@ fn main() {
                 .filter(|(n, _)| kept.contains(n));
             line["rows"] = rows.map(|(n, s)| json!([n, s])).collect();
         } else {
-            best.truncate(most);
-            line["ids"] = json!(best);
+            let stands = |n| Ok::<_, Infallible>(Some(newest(n)));
+            let shown = best(&ranked, most, stands).unwrap();
+            line["ids"] = shown.iter().map(|s| s.number).collect();
         }
         writeln!(out, "{line}").unwrap();
     }

@@ -14,7 +14,7 @@
 use super::{at_one_moment, together};
 use crate::recall::sentences::flat_body;
 use anyhow::Result;
-use crag_find::{lists, rank, Doc, Index, Note};
+use crag_find::{best, lists, rank, Doc, Index, Note};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
@@ -169,26 +169,36 @@ pub(super) fn settle(conn: &Connection) -> Result<usize> {
     if changed.is_empty() {
         return Ok(0);
     }
-    forget(conn, &changed)?;
-    for id in &changed {
-        let (Some(text), Ok(number)) = (text(conn, *id)?, u32::try_from(*id)) else {
-            continue;
-        };
-        let project = project(conn, &text.project)?;
-        put(conn, &text.doc(number, project, None), false)?;
-    }
-    conn.execute("DELETE FROM note_changed", [])?;
-    Ok(changed.len())
+    overwriting(conn, |conn| {
+        forget(conn, &changed)?;
+        for id in &changed {
+            let (Some(text), Ok(number)) = (text(conn, *id)?, u32::try_from(*id)) else {
+                continue;
+            };
+            let project = project(conn, &text.project)?;
+            put(conn, &text.doc(number, project, None), false)?;
+        }
+        conn.execute("DELETE FROM note_changed", [])?;
+        Ok(changed.len())
+    })
+}
+
+/// Run `f`, and have what it takes out of a table overwritten in the file.
+/// Whatever moves a note from one place of the index to another does it here
+/// too: a copy left behind in the free space would outlive the note, and the
+/// numbers of its words with it.
+fn overwriting<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let set = |to: i64| conn.query_row(&format!("PRAGMA secure_delete = {to}"), [], |_| Ok(()));
+    let was = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+    set(1)?;
+    let done = f(conn);
+    set(was)?;
+    done
 }
 
 /// Take `notes`, in order, out of the index: from those that wait, and from
-/// the facts and every list of the parts they are in. What held them in the
-/// file is overwritten, so the numbers of a deleted note's words do not outlive
-/// it there.
+/// the facts and every list of the parts they are in.
 fn forget(conn: &Connection, notes: &[i64]) -> Result<()> {
-    let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
-    let set = |to: i64| conn.query_row(&format!("PRAGMA secure_delete = {to}"), [], |_| Ok(()));
-    set(1)?;
     for id in notes {
         conn.prepare_cached("DELETE FROM note_new WHERE note = ?1")?
             .execute([id])?;
@@ -227,7 +237,6 @@ fn forget(conn: &Connection, notes: &[i64]) -> Result<()> {
             }
         }
     }
-    set(secure)?;
     Ok(())
 }
 
@@ -314,7 +323,7 @@ impl Unread {
 /// Keep what the encoder read, each note only if it still says what was read.
 /// Returns how many were kept.
 pub fn keep(conn: &Connection, read: Vec<Read>) -> Result<usize> {
-    together(conn, |conn| {
+    let kept = |conn: &Connection| {
         let mut kept = 0;
         for Read { mut doc, text: was } in read {
             let waiting = conn
@@ -327,50 +336,51 @@ pub fn keep(conn: &Connection, read: Vec<Read>) -> Result<usize> {
             }
         }
         Ok(kept)
-    })
+    };
+    together(conn, |conn| overwriting(conn, kept))
 }
 
 /// Notes made into parts, ready to take the place of what they were made from.
 pub struct Fold {
     parts: Vec<(i64, Vec<u8>)>,
     new: Vec<(i64, Vec<u8>)>,
-    made: Vec<lists::Part>,
+    made: lists::Part,
 }
 
 /// Fold the notes the encoder has read, once `waiting` of them wait, together
 /// with the parts that are small beside them. Only reads; [`Fold::put`] writes.
 pub fn fold(conn: &Connection, waiting: usize) -> Result<Option<Fold>> {
     at_one_moment(conn, |conn| {
-        let mut stmt =
-            conn.prepare_cached("SELECT note, doc FROM note_new WHERE read = 1 ORDER BY note")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT note, doc FROM note_new WHERE read = 1 ORDER BY note LIMIT ?1",
+        )?;
         let new: Vec<(i64, Vec<u8>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([lists::MOST as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if new.len() < waiting.max(1) {
             return Ok(None);
         }
-        let mut docs: Vec<Doc> = new.iter().filter_map(|n| Doc::from_bytes(&n.1)).collect();
+        let docs: Vec<Doc> = new.iter().filter_map(|n| Doc::from_bytes(&n.1)).collect();
         let mut all = parts(conn)?;
         all.sort_by_key(|p| p.1.len());
+        let (mut join, mut notes) = (Vec::new(), docs.len());
         let mut taken = Vec::new();
         for (part, facts) in all {
             let holds = facts.len() / lists::FACTS;
-            if holds >= docs.len() * GROWTH || docs.len() + holds > lists::MOST {
+            if holds >= notes * GROWTH || notes + holds > lists::MOST {
                 break;
             }
-            let lists = lists_of(conn, part)?;
-            docs.extend(lists::docs(
-                &facts,
-                lists.iter().map(|(t, l)| (*t, l.as_slice())),
-            ));
+            notes += holds;
+            join.push(lists::Part {
+                facts: facts.clone(),
+                lists: lists_of(conn, part)?,
+            });
             taken.push((part, facts));
         }
-        docs.retain(|d| d.number != 0);
-        docs.sort_unstable_by_key(|d| d.number);
         Ok(Some(Fold {
             parts: taken,
             new,
-            made: docs.chunks(lists::MOST).map(lists::part).collect(),
+            made: lists::join(&join, &docs),
         }))
     })
 }
@@ -379,41 +389,44 @@ impl Fold {
     /// Put the parts in place, unless what they were made from has changed
     /// since: then nothing is done, and it is folded another time.
     pub fn put(self, conn: &Connection) -> Result<bool> {
-        together(conn, |conn| {
-            for (part, facts) in &self.parts {
-                let same = conn
-                    .prepare_cached("SELECT 1 FROM note_part WHERE id = ?1 AND facts = ?2")?
-                    .exists(params![part, facts])?;
-                if !same {
-                    return Ok(false);
-                }
+        together(conn, |conn| overwriting(conn, |conn| self.put_now(conn)))
+    }
+
+    fn put_now(self, conn: &Connection) -> Result<bool> {
+        for (part, facts) in &self.parts {
+            let same = conn
+                .prepare_cached("SELECT 1 FROM note_part WHERE id = ?1 AND facts = ?2")?
+                .exists(params![part, facts])?;
+            if !same {
+                return Ok(false);
             }
-            for (note, doc) in &self.new {
-                let same = conn
-                    .prepare_cached("SELECT 1 FROM note_new WHERE note = ?1 AND doc = ?2")?
-                    .exists(params![note, doc])?;
-                if !same {
-                    return Ok(false);
-                }
+        }
+        for (note, doc) in &self.new {
+            let same = conn
+                .prepare_cached("SELECT 1 FROM note_new WHERE note = ?1 AND doc = ?2")?
+                .exists(params![note, doc])?;
+            if !same {
+                return Ok(false);
             }
-            for (part, _) in &self.parts {
-                remove_part(conn, *part)?;
-            }
-            for (note, _) in &self.new {
-                conn.prepare_cached("DELETE FROM note_new WHERE note = ?1")?
-                    .execute([note])?;
-            }
-            let mut add = conn
-                .prepare_cached("INSERT INTO note_list (part, term, notes) VALUES (?1, ?2, ?3)")?;
-            for part in &self.made {
-                conn.execute("INSERT INTO note_part (facts) VALUES (?1)", [&part.facts])?;
-                let id = conn.last_insert_rowid();
-                for (term, list) in &part.lists {
-                    add.execute(params![id, term, list])?;
-                }
-            }
-            Ok(true)
-        })
+        }
+        for (part, _) in &self.parts {
+            remove_part(conn, *part)?;
+        }
+        for (note, _) in &self.new {
+            conn.prepare_cached("DELETE FROM note_new WHERE note = ?1")?
+                .execute([note])?;
+        }
+        let mut add =
+            conn.prepare_cached("INSERT INTO note_list (part, term, notes) VALUES (?1, ?2, ?3)")?;
+        conn.execute(
+            "INSERT INTO note_part (facts) VALUES (?1)",
+            [&self.made.facts],
+        )?;
+        let id = conn.last_insert_rowid();
+        for (term, list) in &self.made.lists {
+            add.execute(params![id, term, list])?;
+        }
+        Ok(true)
     }
 }
 
@@ -444,25 +457,20 @@ pub struct Found {
 /// The best `most` notes about what is asked that stand, best first.
 pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
-        let mut out: Vec<Found> = Vec::new();
-        for (number, score) in ranked(conn, ask)? {
-            if out.len() == most {
-                break;
-            }
-            let found = i64::from(number);
-            let Some(current) = crate::subject::current(conn, found)? else {
-                continue;
-            };
-            let id = if ask.as_ranked { found } else { current };
-            if out.iter().all(|f| f.id != id) {
-                out.push(Found {
-                    id,
-                    score,
-                    stood_in_for: (id != found).then_some(found),
-                });
-            }
-        }
-        Ok(out)
+        let stands = |number: u32| -> Result<Option<u32>> {
+            let current = crate::subject::current(conn, i64::from(number))?;
+            Ok(match current {
+                Some(_) if ask.as_ranked => Some(number),
+                current => current.and_then(|n| u32::try_from(n).ok()),
+            })
+        };
+        let shown = best(&ranked(conn, ask)?, most, stands)?;
+        let found = shown.into_iter().map(|s| Found {
+            id: i64::from(s.number),
+            score: s.score,
+            stood_in_for: s.stands_for.map(i64::from),
+        });
+        Ok(found.collect())
     })
 }
 

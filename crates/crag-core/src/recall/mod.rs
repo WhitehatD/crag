@@ -248,61 +248,22 @@ pub fn by_id(conn: &Connection, id: i64) -> Result<Option<Hit>> {
 }
 
 /// Mark each session record among `hits` that has a newer one of its project
-/// ([`Hit::superseded_by_newer`]), in one statement whatever their number.
+/// ([`Hit::superseded_by_newer`]). Most hits are none, and cost nothing.
 fn older_handoffs(conn: &Connection, hits: &mut [Hit]) -> Result<()> {
-    use rusqlite::types::Value;
-
-    // The session records of every project the hits belong to, newest first.
-    let projects: Vec<Value> = {
-        let mut p: Vec<&str> = hits.iter().filter_map(|h| h.project.as_deref()).collect();
-        p.sort_unstable();
-        p.dedup();
-        p.into_iter().map(|p| Value::Text(p.to_string())).collect()
-    };
-    if projects.is_empty() {
-        return Ok(());
-    }
-    let marks = vec!["?"; projects.len()].join(",");
-    let sql = format!(
-        "SELECT id, project, type, created_at, substr(content, 1, {HEADLINE_SCAN})
-           FROM insights
-          WHERE project IN ({marks})
-            AND status = 'active'
-            AND superseded_by IS NULL
-            AND origin = 'ledger'
-            AND type IN ({SESSION_RECORD_TYPES_SQL})
-            AND (substr(content, 1, {HEADLINE_SCAN}) LIKE '%session%'
-                 OR substr(content, 1, {HEADLINE_SCAN}) LIKE '%handoff%')
-          ORDER BY created_at DESC, id DESC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(projects), |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })?;
-    let mut newest: HashMap<String, (i64, String)> = HashMap::new();
-    let mut born: HashMap<i64, String> = HashMap::new();
-    for row in rows {
-        let (id, project, note_type, created_at, head) = row?;
-        if !is_session_record(&note_type, &head) {
-            continue;
-        }
-        newest
-            .entry(project)
-            .or_insert_with(|| (id, created_at.clone()));
-        born.insert(id, created_at);
-    }
+    let mut newest: HashMap<String, Option<(i64, String)>> = HashMap::new();
     for h in hits.iter_mut() {
-        let (Some(project), Some(created_at)) = (h.project.as_deref(), born.get(&h.id)) else {
+        let (Some(project), Some(at)) = (&h.project, &h.created_at) else {
             continue;
         };
-        if let Some((current, at)) = newest.get(project) {
-            if *current != h.id && at > created_at {
+        if !is_session_record(&h.note_type, &h.content) {
+            continue;
+        }
+        if !newest.contains_key(project) {
+            let latest = latest_handoff(conn, std::slice::from_ref(project))?;
+            newest.insert(project.clone(), latest.map(|(id, _, at, _)| (id, at)));
+        }
+        if let Some((current, saved)) = &newest[project] {
+            if *current != h.id && saved > at {
                 h.superseded_by_newer = Some(*current);
             }
         }
@@ -328,13 +289,14 @@ pub fn latest_handoff(
     projects: &[String],
 ) -> Result<Option<(i64, String, String, String)>> {
     for project in projects {
-        let mut stmt = conn.prepare(&format!(
+        // Newest first off an index, so what is read ends at the first one.
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT id, type, created_at, content FROM insights
               WHERE project = ?1 AND status = 'active' AND superseded_by IS NULL
                 AND origin = 'ledger' AND type IN ({SESSION_RECORD_TYPES_SQL})
                 AND (substr(content, 1, {HEADLINE_SCAN}) LIKE '%session%'
                      OR substr(content, 1, {HEADLINE_SCAN}) LIKE '%handoff%')
-              ORDER BY created_at DESC, id DESC LIMIT 20"
+              ORDER BY created_at DESC, id DESC"
         ))?;
         let rows = stmt.query_map([project], |r| {
             Ok((
@@ -537,6 +499,20 @@ mod tests {
                 .superseded_by_newer
         };
         assert_eq!((by(old), by(new)), (Some(new), None));
+        // The newest is found off the index: nothing is sorted, so no other
+        // note of the project is read.
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT content FROM insights
+                  WHERE project = ?1 ORDER BY created_at DESC, id DESC",
+            )
+            .unwrap()
+            .query_map(["crag"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].contains("idx_insights_project_saved"), "{plan:?}");
     }
 
     #[test]
