@@ -480,6 +480,9 @@ def rewind(db, ts):
     """The ledger as it stood at `ts`: later notes gone, later replacements undone, later record
     gone (the rules of bench/ab/deliver.py)."""
     have = tables(db)
+    # Whoever still writes to it, a bridge after its reply or `crag tidy`, comes first.
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     gone = "(SELECT id FROM temp.gone)"
     db.execute("CREATE TEMP TABLE IF NOT EXISTS gone (id INTEGER PRIMARY KEY)")
     db.execute("DELETE FROM temp.gone")

@@ -84,8 +84,11 @@ probe) $build --release --locked --manifest-path tests/devices/probe/Cargo.toml 
     exit 1
     ;;
 esac
-# A linker on Linux leaves a Mac program the names of all its functions.
+# A linker on Linux leaves a Mac program the names of all its functions. Rust's own tool takes
+# them out, and it finds its library only where it is told to look.
 case "$(uname -s)-$target" in
-Linux-*-darwin) "$(rustc --print target-libdir --target "$(rustc -vV | sed -n 's/^host: //p')")/../bin/rust-objcopy" --strip-all "target/$target/release/$what" ;;
+Linux-*-darwin)
+    LD_LIBRARY_PATH="$(rustc --print sysroot)/lib" "$(rustc --print target-libdir --target "$(rustc -vV | sed -n 's/^host: //p')")/../bin/rust-objcopy" --strip-all "target/$target/release/$what"
+    ;;
 esac
 echo "target/$target/release/$what$end"

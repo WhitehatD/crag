@@ -7,7 +7,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE)); sys.path.insert(0, os.path.join(os.path.dirname(HERE), "perf"))
 from crag import Ledger  # noqa: E402
-from rig import rewind  # noqa: E402
+from rig import rewind, scratch  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 K = 8
@@ -31,7 +31,10 @@ vec = dict(zip([i for i, _ in texts], (np.array(v, dtype=np.float32) for v in em
 fts = sqlite3.connect(":memory:")
 fts.execute("CREATE VIRTUAL TABLE s USING fts5(t, tokenize='porter unicode61')")
 fts.executemany("INSERT INTO s(rowid,t) VALUES(?,?)", texts)
+# Nobody has it open while crag moves it over, and what winds it back sees it as it is then.
+db.close()
 ledger.index()
+db = scratch("ledger.db")
 
 
 def live(n, ts):
