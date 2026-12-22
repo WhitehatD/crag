@@ -50,6 +50,36 @@ Each adapter's docstring says exactly how it calls the tool. Tools that call a
 model to read your history (Mem0, LangMem, Zep, claude-mem) cost money in
 proportion to it; `replay.py --budget` stops a run at a dollar cap.
 
+## Inside Claude Code
+
+[`cc/`](./cc) asks the same question in the normal, interactive Claude Code: each memory installed as
+its documentation says, the agent free to use its tools, the project's files as they were at that
+moment, and every token counted. The method is the second half of [`DESIGN.md`](./DESIGN.md). It has
+not been run yet, so it has no numbers here.
+
+```sh
+pip install pyte psutil pywinpty        # ptyprocess instead of pywinpty on Linux and macOS
+python -I cc/dry.py                     # checks the harness: no Claude, no memory, nobody's data
+python -I cc/world.py keep              # now: git forgets where you were after 90 days
+python -I cc/world.py choose            # draws the returns
+python -I cc/memories.py install crag   # once per memory, into a private folder
+python -I cc/intake.py crag             # plays your history into it; hours, resumable
+python -I cc/run.py --plan              # what is ready, what is missing
+python -I cc/run.py --shakedown         # one return in every arm
+python -I cc/run.py                     # the run, resumable
+python -I cc/judge.py needs             # and grade, control, guess, one-reply
+python -I cc/report.py
+```
+
+Your own choices go in `out-cc/local.toml`, over [`cc/bench.toml`](./cc/bench.toml): which crag program
+(`memory.crag.exe`), which ledger to start from (`memory.crag.ledger`, copied and never written; empty
+for a new one), where the events are, and the stand-in root. For a crag without a background program,
+set `serve`, `ready` and `idle` to empty and drop `--url` from the two flag lists.
+
+It is heavy: playing 15,000 events into one memory starts 15,000 to 27,000 short programs. Do it when
+nobody needs the machine. Test sessions use your own Claude Code sign-in, read in place, and stop at
+`week_ceiling` percent of your weekly limit.
+
 ## Variants
 
 `AB_REF=next` hides the real agent's reply from the judge and grades from your
