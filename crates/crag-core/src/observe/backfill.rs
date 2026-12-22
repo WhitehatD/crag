@@ -16,7 +16,8 @@
 //! window, or dropped) before the harness kept it ([`super::author::DRAFT`]).
 //! The later turn is what proves the transcript was written past it. Anything
 //! else (no transcript, no later turn, turns that cannot be paired, a turn
-//! that records none) is left without an author and counted.
+//! that records none) is left without an author and counted. Imported
+//! messages were given their author as they were read ([`crate::import`]).
 
 use super::author::Turn;
 use super::author::DRAFT;
@@ -79,9 +80,10 @@ impl Found {
     }
 }
 
-/// Every message of a harness (`?1`), or of one session of it (`?2`), oldest
-/// first. One session's are found through the index on it: a turn's end asks
-/// for them, and must not read what every other session ever said.
+/// Every message crag recorded of a harness (`?1`), or of one session of it
+/// (`?2`), oldest first. One session's are found through the index on it: a
+/// turn's end asks for them, and must not read what every other session ever
+/// said. An imported one has the author it was read with.
 fn messages_sql(one_session: bool) -> String {
     let only = if one_session {
         "session_id = ?2 AND"
@@ -90,7 +92,8 @@ fn messages_sql(one_session: bool) -> String {
     };
     format!(
         "SELECT id, session_id, text, seen_at, said_by IS NULL FROM observations
-          WHERE {only} seen = 'message' AND harness = ?1 ORDER BY id"
+          WHERE {only} seen = 'message' AND harness = ?1 AND import_id IS NULL
+          ORDER BY id"
     )
 }
 

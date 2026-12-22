@@ -1,0 +1,63 @@
+{
+  "id": "msg_w2",
+  "role": "assistant",
+  "parts": [
+    {
+      "type": "step-start"
+    },
+    {
+      "type": "tool-invocation",
+      "toolInvocation": {
+        "state": "result",
+        "toolCallId": "c1",
+        "toolName": "bash",
+        "args": {
+          "command": "knock loaf"
+        },
+        "result": "hollow"
+      }
+    },
+    {
+      "type": "tool-invocation",
+      "toolInvocation": {
+        "state": "call",
+        "toolCallId": "c2",
+        "toolName": "bash",
+        "args": {
+          "command": "never ended"
+        }
+      }
+    },
+    {
+      "type": "text",
+      "text": "It sounds hollow, so yes."
+    }
+  ],
+  "metadata": {
+    "time": {
+      "created": 1750000001000,
+      "completed": 1750000005000
+    },
+    "sessionID": "ses_weeks",
+    "tool": {
+      "c1": {
+        "title": "x",
+        "time": {
+          "start": 1750000002000,
+          "end": 1750000002500
+        }
+      }
+    },
+    "assistant": {
+      "system": [],
+      "modelID": "m",
+      "providerID": "p",
+      "path": {
+        "cwd": "/home/sam/bread",
+        "root": "/home/sam"
+      },
+      "cost": 0,
+      "tokens": {}
+    }
+  }
+}

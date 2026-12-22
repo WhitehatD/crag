@@ -31,11 +31,13 @@ are the daemon's only calls.
 - `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names, and its place on it in a core and a project: the note that is current, the earlier values under it, and every answer when nobody has said which holds. One `Slots` keeps what a recall works out.
 - `crates/crag-core/src/recall/sentences.rs`: each note's sentences, embedded with its headline; a hit is delivered by the sentence nearest the query.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
+- `crates/crag-core/src/import/`: sessions agents kept from before crag. One reader per agent behind the `Reader` trait, every one in `READERS`; `talk.rs` turns what a reader says into the entries live recording would have made; `ledger.rs` records each once under an import that is undone whole, and decides between two records of one session (`Record`); like everything a session saw, none of it is signed or leaves this machine: the record is of notes; `store.rs` opens an agent's database without touching it. `fixtures/<agent>/` is a home folder as that agent lays it out, with every word replaced.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag-core/src/private_file.rs`: files only this account can read. Every token and key is written and read through it, and every new ledger is made through it.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger. One task for each ledger signs what no save signed: the notes that were there, once, and those whose session no hook has named after ten seconds. Another syncs its shared cores: at start, every five minutes, and soon after something was written.
 - `crates/crag/src/load.rs`: how a request waits. No handler blocks an async worker: a read, a write and a hook's record each go through `Engine::read`, `write` or `record`, which queue them within a bound, end them at a deadline and answer `busy` past either. A write and a record are each one transaction of `record::begin`, opened there: a handler never opens its own.
+- `crates/crag/src/import.rs`: `crag import` and the question `crag init` asks: it reads at idle priority and sends small batches to the daemon, which writes.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it says which session saved a note, which is then signed, and delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.
@@ -63,5 +65,6 @@ are the daemon's only calls.
 - Comments state what the code does and why, in the present tense. No dates, incident stories, note numbers or commit hashes in code; the reason a constraint exists belongs in a test.
 - Commits follow Conventional Commits (`feat(scope):`, `fix(scope):`, `refactor(scope):`, `docs:`).
 - Commits written with an agent carry a `Co-Authored-By:` trailer.
+- An agent crag attaches to has a reader in `import::READERS` (a test fails when one is missing), and a fixture never holds a person's real text.
 - No secrets in the tree; `.gitleaks.toml` configures the scan.
 - Never write an absolute local path into an instruction file or a doc; paths are repository-relative.

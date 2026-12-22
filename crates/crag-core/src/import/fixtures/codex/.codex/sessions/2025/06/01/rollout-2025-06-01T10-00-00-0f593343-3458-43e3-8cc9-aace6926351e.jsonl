@@ -1,0 +1,7 @@
+{"id":"0f593343-3458-43e3-8cc9-aace6926351e","timestamp":"2025-06-01T10:00:00.000Z","instructions":null}
+{"record_type":"state"}
+{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\nCurrent working directory: C:\\work\\shop\nApproval policy: on-request\n</environment_context>"}]}
+{"type":"message","role":"user","content":[{"type":"input_text","text":"how many kettles"}]}
+{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"ls kettles\"]}","call_id":"call_1"}
+{"type":"function_call_output","call_id":"call_1","output":"{\"output\":\"one\\ntwo\\n\",\"metadata\":{\"exit_code\":0}}"}
+{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Two kettles."}]}

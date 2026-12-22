@@ -16,8 +16,9 @@
 
 pub mod author;
 pub mod backfill;
-pub mod import;
+pub mod call;
 pub mod passages;
+pub mod records;
 
 use crate::read::redact::scan_content_secrets;
 use crate::store::stamp::utcnow_iso;
@@ -28,6 +29,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// result past it, a whole file read or a long build log, keeps its head and
 /// says how much was cut.
 pub const TEXT_CAP: usize = 12_000;
+
+/// The most characters [`scrub_lines`] adds to a text it cut.
+const CUT_MARK: usize = 40;
 
 /// The most characters of an observation's subject that are kept.
 pub const SUBJECT_CAP: usize = 600;
@@ -145,15 +149,37 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// before crag was attached is brought into the stream at the time it was
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
-    crate::store::atomically(conn, |tx| insert(tx, o, seen_at))
+    crate::store::atomically(conn, |tx| insert(tx, o, seen_at, None))
 }
 
-/// The two inserts of one observation, inside the caller's transaction.
-pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
+/// What an imported observation belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Batch<'a> {
+    /// The import that brings it in ([`crate::import::ledger`]).
+    pub import: i64,
+    /// The passages it joins: one source's turns are grouped among
+    /// themselves, never with what was recorded live.
+    pub passages: &'a str,
+}
+
+/// The inserts of one observation, inside the caller's transaction.
+pub(crate) fn insert(
+    conn: &Connection,
+    o: &Observation,
+    seen_at: &str,
+    batch: Option<Batch<'_>>,
+) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
         return Ok(None);
     }
-    let text = scrub_lines(&o.text, TEXT_CAP);
+    // An imported text was cut to the cap where it was read
+    // ([`crate::import::Entry::trimmed`]) and says how much is missing: it is
+    // scrubbed again here, and cut only when it was not cut there.
+    let cap = match batch {
+        Some(_) if o.text.chars().count() <= TEXT_CAP + CUT_MARK => usize::MAX,
+        _ => TEXT_CAP,
+    };
+    let text = scrub_lines(&o.text, cap);
     let subject = o
         .subject
         .as_deref()
@@ -177,11 +203,15 @@ pub(crate) fn insert(conn: &Connection, o: &Observation, seen_at: &str) -> Resul
         ],
     )?;
     let id = conn.last_insert_rowid();
+    if let Some(b) = batch {
+        conn.prepare_cached("UPDATE observations SET import_id = ?1 WHERE id = ?2")?
+            .execute(params![b.import, id])?;
+    }
     conn.execute(
         "INSERT INTO observations_fts (rowid, subject, text) VALUES (?1, ?2, ?3)",
         params![id, subject.unwrap_or_default(), text],
     )?;
-    passages::extend(conn, id, o, &text, seen_at)?;
+    passages::extend(conn, id, o, &text, seen_at, batch)?;
     Ok(Some(id))
 }
 
@@ -195,7 +225,7 @@ pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recor
         "SELECT id, seen_at, folder, project, session_id, seen, tool, subject, text, said_by
            FROM observations
           WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'
-          ORDER BY id DESC
+          ORDER BY seen_at DESC, id DESC
           LIMIT ?3",
     )?;
     let below = format!("{}/%", escape_like(folder));
@@ -270,42 +300,115 @@ pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result
     // and from the one asking: it never counts as "the last one". The rows
     // are found in the index of folders first: walking back from the newest
     // reads the whole stream for a folder nothing was ever seen in.
-    let last = conn
-        .query_row(
-            "SELECT session_id, harness, seen_at FROM observations
-              WHERE id IN (SELECT id FROM observations
-                            WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
-                AND session_id IS NOT NULL AND session_id IS NOT ?3
-              ORDER BY id DESC LIMIT 1",
-            params![folder, below, asking],
-            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((session, harness, last_seen_at)) = last else {
+    // By time it is walked back from the newest of all, in the index of when
+    // things were seen: only a folder with something of its own comes to that.
+    let last = newest(|order| {
+        let stream = match order {
+            Order::Recorded => "observations",
+            Order::Seen => "observations INDEXED BY idx_observations_seen_at",
+        };
+        let found = conn
+            .query_row(
+                &format!(
+                    "SELECT session_id, harness, seen_at, import_id IS NOT NULL FROM {stream}
+                      WHERE id IN (SELECT id FROM observations
+                                    WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
+                        AND session_id IS NOT NULL AND session_id IS NOT ?3
+                      ORDER BY {} LIMIT 1",
+                    order.sql("")
+                ),
+                params![folder, below, asking],
+                |r| Ok(((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
+            )
+            .optional()?;
+        Ok(found.into_iter().collect())
+    })?;
+    let Some((session, harness, last_seen_at)) = last.into_iter().next() else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM observations o
-          WHERE o.session_id = ?1 AND (o.folder = ?2 OR o.folder LIKE ?3 ESCAPE '\\')
-          ORDER BY o.id DESC LIMIT 400"
-    ))?;
-    let rows: Vec<Recorded> = stmt
-        .query_map(params![session, folder, below], row)?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows = newest(|order| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, o.import_id IS NOT NULL FROM observations o
+              WHERE o.session_id = ?1 AND (o.folder = ?2 OR o.folder LIKE ?3 ESCAPE '\\')
+              ORDER BY {} LIMIT {ROWS_READ}",
+            order.sql("o.")
+        ))?;
+        let rows = stmt.query_map(params![session, folder, below], |r| {
+            Ok((row(r)?, r.get(10)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
     Ok(Some(told(session, harness, last_seen_at, &rows)))
+}
+
+/// The last reply the agent gave in a session, when one was recorded.
+pub fn last_reply(conn: &Connection, session_id: &str) -> Result<Option<String>> {
+    let last = newest(|order| {
+        let last = conn
+            .query_row(
+                &format!(
+                    "SELECT text, import_id IS NOT NULL FROM observations
+                      WHERE session_id = ?1 AND seen = 'reply' ORDER BY {} LIMIT 1",
+                    order.sql("")
+                ),
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(last.into_iter().collect())
+    })?;
+    Ok(last.into_iter().next())
+}
+
+/// How many of a session's rows are read for its record.
+const ROWS_READ: usize = 400;
+
+/// The order rows are asked for in, the newest first.
+#[derive(Debug, Clone, Copy)]
+enum Order {
+    /// As they were recorded, which an index gives.
+    Recorded,
+    /// As they were seen, for which every row that is asked about is read.
+    Seen,
+}
+
+impl Order {
+    fn sql(self, of: &str) -> String {
+        match self {
+            Order::Recorded => format!("{of}id DESC"),
+            Order::Seen => format!("{of}seen_at DESC, {of}id DESC"),
+        }
+    }
+}
+
+/// The newest rows by when they were seen. `read` gives them in an order, each
+/// with whether it was imported.
+///
+/// What crag records live is recorded as it is seen, and what an import brought in
+/// happened before it was brought in. So the last ones recorded are the last ones
+/// seen, unless an imported one is among them: only then is every row read. A
+/// session at work has no such row, and this is asked at each of its prompts.
+fn newest<T>(read: impl Fn(Order) -> Result<Vec<(T, bool)>>) -> Result<Vec<T>> {
+    let mut rows = read(Order::Recorded)?;
+    if rows.iter().any(|(_, imported)| *imported) {
+        rows = read(Order::Seen)?;
+    }
+    Ok(rows.into_iter().map(|(row, _)| row).collect())
 }
 
 /// One session's record, wherever it worked: what was said there and its
 /// last actions. `None` for a session the stream holds nothing of. This is
 /// what [`left_off`] points a new session to, opened whole.
 pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS}, o.harness FROM observations o
-          WHERE o.session_id = ?1 ORDER BY o.id DESC LIMIT 400"
-    ))?;
-    let rows: Vec<(Recorded, Option<String>)> = stmt
-        .query_map([session_id], |r| Ok((row(r)?, r.get(10)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(Recorded, Option<String>)> = newest(|order| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, o.harness, o.import_id IS NOT NULL FROM observations o
+              WHERE o.session_id = ?1 ORDER BY {} LIMIT {ROWS_READ}",
+            order.sql("o.")
+        ))?;
+        let rows = stmt.query_map([session_id], |r| Ok(((row(r)?, r.get(10)?), r.get(11)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
     let Some((newest, harness)) = rows.first() else {
         return Ok(None);
     };
@@ -460,11 +563,14 @@ pub fn search(
     let parent = near
         .as_deref()
         .and_then(|n| n.rsplit_once('/').map(|(p, _)| p.to_string()));
-    let newest = conn
-        .query_row("SELECT COALESCE(MAX(id), 1) FROM observations", [], |r| {
-            r.get::<_, i64>(0)
-        })?
-        .max(1) as f64;
+    // How new an observation is, 0 to 1 over the time the stream covers: by
+    // when it was seen, since history brought in later has the highest ids.
+    let seconds = |sql: &str| -> Result<Option<i64>> {
+        let at: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
+        Ok(at.as_deref().and_then(crate::clock::unix_seconds))
+    };
+    let oldest = seconds("SELECT MIN(seen_at) FROM observations")?.unwrap_or(0);
+    let span = (seconds("SELECT MAX(seen_at) FROM observations")?.unwrap_or(0) - oldest).max(1);
     let mut found: Vec<Found> = Vec::new();
     for got in rows {
         let (o, bm25, snippet) = got?;
@@ -476,7 +582,8 @@ pub fn search(
         } else if parent.as_deref().is_some_and(at) {
             score *= 1.4;
         }
-        score *= 1.0 + 0.3 * (o.id as f64 / newest);
+        let at = crate::clock::unix_seconds(&o.seen_at).unwrap_or(oldest);
+        score *= 1.0 + 0.3 * ((at - oldest) as f64 / span as f64);
         found.push(Found {
             observation: o,
             snippet: one_line(&snippet, 240),

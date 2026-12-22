@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `crag init` finds the sessions your agents kept before crag was attached,
+  says how many and how far back they go, and asks once about each agent
+  whether to bring them in. It covers every agent crag connects: Claude Code,
+  Codex, Cursor, GitHub Copilot (VS Code and the command line), Gemini CLI,
+  Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok Build. `--import`
+  and `--no-import` answer beforehand; without either, nothing is brought in
+  when nobody is at the terminal.
+- `crag import` does the same any time. It can be stopped and run again
+  without recording anything twice, `--dry-run` only counts, `--list` shows
+  the imports made, and `--undo` takes one back whole.
+- History an agent keeps in a form crag cannot read is named with the reason.
+- When more is asked of the daemon than it can do, it says `the daemon is
+  busy` at once instead of leaving the agent to time out, and a hook whose
+  record cannot be written yet is told it is queued.
+- `/health` says what the daemon is doing: requests in flight and waiting,
+  which write holds the ledger and for how long, and how many requests were
+  refused, timed out or given up on. A write that takes more than 2 seconds,
+  waiting for another program included, is named in the log.
+- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
+  own and measures whether it keeps answering.
+
+### Changed
+
+- Where work in a folder stopped, and how new a search result is, go by when
+  it was seen, not by when it was recorded.
+
 ### Fixed
 
 - The daemon no longer goes silent when its ledger is slow to write. A
@@ -34,18 +62,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The daemon no longer looks through every note after every tool call of every
   agent for something left to embed. It looks when something was said or saved,
   and by the notes' numbers, not their text.
-
-### Added
-
-- When more is asked of the daemon than it can do, it says `the daemon is
-  busy` at once instead of leaving the agent to time out, and a hook whose
-  record cannot be written yet is told it is queued.
-- `/health` says what the daemon is doing: requests in flight and waiting,
-  which write holds the ledger and for how long, and how many requests were
-  refused, timed out or given up on. A write that takes more than 2 seconds,
-  waiting for another program included, is named in the log.
-- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
-  own and measures whether it keeps answering.
 
 ## [1.0.8] - 2026-12-21
 

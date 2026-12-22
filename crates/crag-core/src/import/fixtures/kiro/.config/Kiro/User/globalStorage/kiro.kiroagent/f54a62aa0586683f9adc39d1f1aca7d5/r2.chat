@@ -1,0 +1,44 @@
+{
+  "executionId": "old-2",
+  "actionId": "act",
+  "context": [],
+  "validations": {},
+  "chat": [
+    {
+      "role": "human",
+      "content": "<identity>\nnever kept\n</identity>"
+    },
+    {
+      "role": "bot",
+      "content": "I will follow these instructions."
+    },
+    {
+      "role": "human",
+      "content": "<kiro-ide-message>\nsow the barley\n</kiro-ide-message>"
+    },
+    {
+      "role": "bot",
+      "content": "Sown.\n<tool_use><name>fsWrite</name></tool_use>"
+    },
+    {
+      "role": "tool",
+      "content": "ok"
+    },
+    {
+      "role": "human",
+      "content": "sow the barley"
+    },
+    {
+      "role": "bot",
+      "content": "Sown again."
+    }
+  ],
+  "metadata": {
+    "modelId": "m",
+    "modelProvider": "p",
+    "workflow": "act",
+    "workflowId": "wf-1",
+    "startTime": 1755000600000,
+    "endTime": 1755000605000
+  }
+}

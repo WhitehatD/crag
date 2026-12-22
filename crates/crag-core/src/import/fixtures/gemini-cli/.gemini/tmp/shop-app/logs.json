@@ -1,0 +1,23 @@
+[
+  {
+    "sessionId": "22222222-aaaa-4bbb-8ccc-000000000002",
+    "messageId": 0,
+    "type": "user",
+    "message": "Explain @notes.md",
+    "timestamp": "2026-12-22T07:35:01.262Z"
+  },
+  {
+    "sessionId": "22222222-aaaa-4bbb-8ccc-000000000002",
+    "messageId": 1,
+    "type": "user",
+    "message": "/stats",
+    "timestamp": "2026-12-22T07:35:01.265Z"
+  },
+  {
+    "sessionId": "22222222-aaaa-4bbb-8ccc-000000000002",
+    "messageId": 2,
+    "type": "user",
+    "message": "Now write hello.txt",
+    "timestamp": "2026-12-22T07:35:01.267Z"
+  }
+]

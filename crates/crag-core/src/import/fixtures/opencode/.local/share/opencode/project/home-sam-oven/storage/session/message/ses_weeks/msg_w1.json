@@ -1,0 +1,17 @@
+{
+  "id": "msg_w1",
+  "role": "user",
+  "parts": [
+    {
+      "type": "text",
+      "text": "is the bread done"
+    }
+  ],
+  "metadata": {
+    "time": {
+      "created": 1750000000500
+    },
+    "sessionID": "ses_weeks",
+    "tool": {}
+  }
+}

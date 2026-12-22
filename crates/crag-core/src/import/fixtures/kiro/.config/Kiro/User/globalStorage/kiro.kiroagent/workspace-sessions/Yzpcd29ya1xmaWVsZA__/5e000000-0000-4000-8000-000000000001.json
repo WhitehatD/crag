@@ -1,0 +1,61 @@
+{
+  "sessionId": "5e000000-0000-4000-8000-000000000001",
+  "title": "x",
+  "workspaceDirectory": "c:\\work\\field",
+  "history": [
+    {
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "plough the north field"
+          }
+        ],
+        "id": "h1"
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "On it.",
+        "id": "h2"
+      },
+      "executionId": "run-1"
+    },
+    {
+      "message": {
+        "role": "user",
+        "content": "and the south one",
+        "id": "h3"
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "The south field is too wet.",
+        "id": "h4"
+      }
+    },
+    {
+      "message": {
+        "role": "user",
+        "content": "then wait",
+        "id": "h5"
+      }
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "On it.",
+        "id": "h6"
+      },
+      "executionId": "run-gone",
+      "promptLogs": [
+        {
+          "completion": "I will wait for a dry week."
+        }
+      ]
+    }
+  ]
+}

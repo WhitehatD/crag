@@ -15,8 +15,11 @@
 //!
 //! A change the batch cannot express — a column added to a table that already
 //! exists, a rewrite of rows — is a numbered migration in [`MIGRATIONS`].
-//! `PRAGMA user_version` records the last one applied; `ensure` runs every
-//! migration above it, each in its own transaction, after the batch.
+//! `ensure` runs every one a ledger has not had, each in its own transaction,
+//! after the batch. Which those are is kept by name in `migrations_run`, not
+//! read off the highest number: two changes made side by side can reach a
+//! ledger in either order, and the lower number must still run when it comes
+//! second. `PRAGMA user_version` is the highest applied.
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
@@ -43,10 +46,9 @@ pub fn late_indexes(conn: &Connection) -> Result<()> {
 /// One migration: its version, its name, and what it does.
 pub type Migration = (u32, &'static str, fn(&Connection) -> Result<()>);
 
-/// Every migration ever shipped, in order, each applied once above the
-/// ledger's recorded version. A number is never reused and an entry is never
-/// edited after it ships: a ledger at version N has run exactly entries 1..=N
-/// as they were when it ran them.
+/// Every migration ever shipped, in order, each applied once. A number and a
+/// name are never reused and an entry is never edited after it ships: a
+/// ledger has run each entry as it was when it ran it.
 const MIGRATIONS: &[Migration] = &[
     (1, "sources", sources),
     (2, "holds", holds),
@@ -124,6 +126,7 @@ const MIGRATIONS: &[Migration] = &[
     // what they left there.
     (62, "jobs_done", jobs_done),
     (63, "record", record),
+    (64, "imports", imports),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -1439,6 +1442,59 @@ fn who_said_it(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// History brought in from what agents kept before crag was attached
+/// ([`crate::import`]). Each run is one row of `imports`, and everything it
+/// added carries its number, so it is taken back as one unit. `import_keys`
+/// holds a digest of every event ever brought in, so the same event is never
+/// brought in twice, and `import_sources` each file or stored session read to
+/// its end, with what it looked like then, so an unchanged one is not read
+/// again. `import_records` says which source gave which stretch of a session
+/// (microseconds since the epoch; no times for all of it), so what a second
+/// record of it holds too is not brought in from there.
+fn imports(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "observations", "import_id", "INTEGER")?;
+    add_column_if_missing(conn, "passages", "import_id", "INTEGER")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS imports (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             started_at  TEXT    NOT NULL,
+             finished_at TEXT,
+             state       TEXT    NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS import_keys (
+             key       BLOB    PRIMARY KEY,
+             import_id INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_import_keys_import ON import_keys (import_id);
+         CREATE TABLE IF NOT EXISTS import_sources (
+             harness    TEXT    NOT NULL,
+             source     TEXT    NOT NULL,
+             stamp      TEXT    NOT NULL,
+             import_id  INTEGER NOT NULL,
+             PRIMARY KEY (harness, source)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS import_records (
+             harness    TEXT    NOT NULL,
+             session_id TEXT    NOT NULL,
+             source     TEXT    NOT NULL,
+             import_id  INTEGER NOT NULL,
+             record     TEXT    NOT NULL,
+             since      INTEGER,
+             until      INTEGER,
+             PRIMARY KEY (harness, session_id, source, import_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_observations_import
+             ON observations (import_id) WHERE import_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_import
+             ON passages (import_id) WHERE import_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_pending_live
+             ON passages (id) WHERE vector IS NULL AND import_id IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_passages_pending_imported
+             ON passages (id) WHERE vector IS NULL AND import_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
@@ -1457,32 +1513,78 @@ pub fn latest() -> u32 {
     MIGRATIONS.last().map_or(0, |m| m.0)
 }
 
-/// `PRAGMA user_version`: the last migration applied, 0 for a ledger that has
-/// only ever seen the base batch.
+/// `PRAGMA user_version`: the highest migration applied, 0 for a ledger that
+/// has only ever seen the base batch.
 pub fn user_version(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as u32)
 }
 
-/// Apply every migration in `migrations` above the ledger's version, each in
-/// its own transaction with the version bump inside it, so a migration that
-/// fails leaves the ledger exactly at the version before it.
+/// The name `migrations_run` has for everything up to the version a ledger
+/// was at when the table came to it.
+const BEFORE_NAMES: &str = "(all up to here)";
+
+/// The last migration of a crag that was released before names were kept. The
+/// ones above it were made side by side, so a ledger's version does not say
+/// which of them it had.
+const RELEASED: u32 = 56;
+
+/// Migrations above [`RELEASED`] that must not run twice, each with a table it
+/// makes: one a ledger without names has is one it ran. The others change nothing
+/// where what they make is there.
+const SHOWN_BY: [(u32, &str, &str); 1] = [(63, "record", "record_entries")];
+
+/// Apply every migration in `migrations` the ledger has not had, each in its
+/// own transaction with its name and the version inside it, so a migration
+/// that fails leaves the ledger exactly as it was before it.
 ///
 /// Two processes can open one ledger at the same moment. Each transaction
 /// takes the write lock before it does anything, for which the connection's
-/// busy timeout waits, and then reads the version again: a migration another
-/// process ran meanwhile is passed over, never run twice.
+/// busy timeout waits, and then asks again: a migration another process ran
+/// meanwhile is passed over, never run twice.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
-    let current = user_version(conn)?;
+    if !has_table(conn, "migrations_run")? {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS migrations_run (
+                 name    TEXT    PRIMARY KEY,
+                 version INTEGER NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
+        let mut ran =
+            tx.prepare("INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)")?;
+        let version = user_version(&tx)?;
+        ran.execute(params![BEFORE_NAMES, version.min(RELEASED)])?;
+        for (number, name, table) in SHOWN_BY {
+            if version >= number && has_table(&tx, table)? {
+                ran.execute(params![name, number])?;
+            }
+        }
+        drop(ran);
+        tx.commit()?;
+    }
+    let had = |conn: &Connection, version: u32, name: &str| -> Result<bool> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM migrations_run
+                  WHERE name = ?1 OR (name = ?2 AND version >= ?3))",
+            )?
+            .query_row(params![name, BEFORE_NAMES, version], |r| r.get(0))?)
+    };
     for (version, name, apply) in migrations {
-        if *version <= current {
+        if had(conn, *version, name)? {
             continue;
         }
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        if *version <= user_version(&tx)? {
+        // Another process may have opened this ledger at the same moment.
+        if had(&tx, *version, name)? {
             continue;
         }
         apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
-        tx.pragma_update(None, "user_version", version)?;
+        tx.execute(
+            "INSERT INTO migrations_run (name, version) VALUES (?1, ?2)",
+            params![name, version],
+        )?;
+        tx.pragma_update(None, "user_version", user_version(&tx)?.max(*version))?;
         tx.commit()?;
     }
     Ok(())
@@ -1787,6 +1889,8 @@ pub(crate) fn before_the_record(conn: &Connection) {
     conn.execute_batch(SCHEMA).unwrap();
     let shipped: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 56).collect();
     migrate(conn, &shipped).unwrap();
+    // It kept no names.
+    conn.execute_batch("DROP TABLE migrations_run;").unwrap();
     assert_eq!(user_version(conn).unwrap(), 56);
 }
 
@@ -1830,10 +1934,15 @@ mod tests {
                 "fact_deliveries",
                 "git_watermarks",
                 "harness_sightings",
+                "import_keys",
+                "import_records",
+                "import_sources",
+                "imports",
                 "insights",
                 "insights_fts",
                 "jobs_done",
                 "line_reasons",
+                "migrations_run",
                 "note_edits",
                 "note_files",
                 "note_left",
@@ -2156,7 +2265,7 @@ mod tests {
         released(&conn);
         let (notes, edits) = (rows(&conn, "insights"), rows(&conn, "note_edits"));
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
         assert_eq!(rows(&conn, "insights"), notes);
         assert_eq!(rows(&conn, "note_edits"), edits);
 
@@ -2246,7 +2355,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 62).unwrap();
 
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
         assert_eq!(rows(&conn, "insights"), notes);
         let known = |id, harness: &str, session: &str| {
             (id, Some(harness.to_string()), Some(session.to_string()))
@@ -2305,7 +2414,7 @@ mod tests {
         assert!(err.contains("migration 63 (record)"), "{err}");
         assert_eq!(user_version(&conn).unwrap(), 62);
         let mut after = tables(&conn);
-        after.retain(|t| t != "jobs_done");
+        after.retain(|t| !["jobs_done", "migrations_run"].contains(&t.as_str()));
         assert_eq!(
             (after, rows(&conn, "insights"), rows(&conn, "note_refs")),
             before
@@ -2500,7 +2609,117 @@ mod tests {
         )
         .unwrap();
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
+    }
+
+    /// Everything a ledger has: its tables with their columns, its indexes and
+    /// its triggers.
+    fn shape(conn: &Connection) -> Vec<String> {
+        let mut shape: Vec<String> = conn
+            .prepare(
+                "SELECT type || ' ' || name || ' on ' || tbl_name FROM sqlite_master
+                  WHERE name NOT LIKE 'sqlite_%'
+                 UNION ALL
+                 SELECT 'column ' || m.name || '.' || c.name || ' ' || c.type || ' ' || c.\"notnull\"
+                   FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        shape.sort();
+        shape
+    }
+
+    /// Run the migrations with these numbers as a crag did that kept no names:
+    /// they leave their version and nothing else.
+    fn ran_without_names(conn: &Connection, numbers: &[u32]) {
+        for (number, _, apply) in MIGRATIONS.iter().filter(|m| numbers.contains(&m.0)) {
+            apply(conn).unwrap();
+            conn.pragma_update(None, "user_version", number).unwrap();
+        }
+    }
+
+    /// The program of each branch leaves a ledger of its own, and so does each
+    /// released crag. Whichever of them a ledger was used with, the next start
+    /// brings it to what a new one is, once, and loses nothing.
+    #[test]
+    fn whatever_ran_on_a_ledger_before_it_comes_to_the_same_shape() {
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure(&fresh).unwrap();
+        late_indexes(&fresh).unwrap();
+        let fresh = shape(&fresh);
+        type Before = fn(&Connection);
+        let before: [(&str, Before); 7] = [
+            ("crag 1.0.8", |_| {}),
+            // Its two indexes have no number.
+            ("the daemon that no longer hangs", |c| {
+                late_indexes(c).unwrap()
+            }),
+            ("the record", |c| ran_without_names(c, &[62, 63])),
+            // It kept names, and had none of the record's.
+            ("the import", |c| {
+                let list: Vec<Migration> = MIGRATIONS
+                    .iter()
+                    .filter(|m| m.0 < 57 || m.0 == 64)
+                    .copied()
+                    .collect();
+                migrate(c, &list).unwrap();
+                assert_eq!(user_version(c).unwrap(), 64);
+                assert!(!has_table(c, "record_entries").unwrap());
+            }),
+            ("the import and then the record", |c| {
+                ran_without_names(c, &[64, 62, 63]);
+            }),
+            // Those cut from the record's first version.
+            ("the keys", |c| {
+                c.execute_batch(DEVELOPMENT).unwrap();
+                ran_without_names(c, &[62]);
+            }),
+            // One whose own number is higher than any here.
+            ("the program without a daemon", |c| {
+                c.execute_batch(DEVELOPMENT).unwrap();
+                ran_without_names(c, &[62]);
+                c.pragma_update(None, "user_version", 65).unwrap();
+            }),
+        ];
+        for (what, ran) in before {
+            let conn = Connection::open_in_memory().unwrap();
+            released(&conn);
+            let (notes, edits) = (rows(&conn, "insights"), rows(&conn, "note_edits"));
+            ran(&conn);
+            let version = user_version(&conn).unwrap();
+            let signed = has_table(&conn, "record_entries").unwrap();
+            if signed {
+                // A record that is there is never begun again.
+                conn.execute_batch(
+                    "UPDATE note_origin SET entry = 9 WHERE note_id = 2;
+                     UPDATE cores SET id = x'01', shared = 1;
+                     INSERT INTO core_keys VALUES (1, 0, 'k');",
+                )
+                .unwrap();
+            }
+            ensure(&conn).unwrap();
+            late_indexes(&conn).unwrap();
+            assert_eq!(shape(&conn), fresh, "{what}");
+            assert_eq!(
+                user_version(&conn).unwrap(),
+                latest().max(version),
+                "{what}"
+            );
+            assert_eq!(rows(&conn, "insights"), notes, "{what}");
+            assert_eq!(rows(&conn, "note_edits"), edits, "{what}");
+            assert_eq!(origins(&conn).len(), 6, "{what}");
+            let kept = count(&conn, "SELECT COUNT(*) FROM note_origin WHERE entry = 9")
+                + count(&conn, "SELECT COUNT(*) FROM cores WHERE shared = 1")
+                + count(&conn, "SELECT COUNT(*) FROM core_keys");
+            assert_eq!(kept, if signed { 3 } else { 0 }, "{what}");
+            // Nothing is left to run.
+            let changes = conn.total_changes();
+            ensure(&conn).unwrap();
+            assert_eq!(conn.total_changes(), changes, "{what}");
+        }
     }
 
     /// A folder for one test's ledger file, and the file.
@@ -2579,6 +2798,48 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM cores"), 1);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_number_that_comes_after_a_higher_one_still_runs() {
+        // Two changes made side by side: the one with the higher number
+        // reaches this ledger first.
+        let conn = version_zero_ledger();
+        let first: &[Migration] = &[(1, "marker", add_marker), (3, "usage_counts", usage_counts)];
+        migrate(&conn, first).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 3);
+        let both: &[Migration] = &[
+            (1, "marker", add_marker),
+            (2, "second", add_second_marker),
+            (3, "usage_counts", usage_counts),
+        ];
+        migrate(&conn, both).unwrap();
+        assert!(columns(&conn, "insights").contains(&"second_marker".to_string()));
+        assert_eq!(user_version(&conn).unwrap(), 3, "never back down");
+    }
+
+    #[test]
+    fn a_ledger_from_before_names_were_kept_runs_only_what_is_above_its_version() {
+        let conn = version_zero_ledger();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        // The second would fail: it is not run again.
+        let list: &[Migration] = &[
+            (1, "marker", add_marker),
+            (2, "broken", fails),
+            (3, "second", add_second_marker),
+        ];
+        migrate(&conn, list).unwrap();
+        let cols = columns(&conn, "insights");
+        assert!(!cols.contains(&"marker".to_string()));
+        assert!(cols.contains(&"second_marker".to_string()));
+    }
+
+    #[test]
+    fn no_two_migrations_share_a_number_or_a_name() {
+        let numbers: Vec<u32> = MIGRATIONS.iter().map(|m| m.0).collect();
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        let names: std::collections::HashSet<_> = MIGRATIONS.iter().map(|m| m.1).collect();
+        assert_eq!(names.len(), MIGRATIONS.len());
     }
 
     #[test]

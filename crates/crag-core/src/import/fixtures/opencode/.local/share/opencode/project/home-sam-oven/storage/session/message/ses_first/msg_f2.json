@@ -1,0 +1,13 @@
+{
+  "id": "msg_f2",
+  "sessionID": "ses_first",
+  "role": "assistant",
+  "path": {
+    "cwd": "/home/sam/oven",
+    "root": "/home/sam/oven"
+  },
+  "time": {
+    "created": 1752000001000,
+    "completed": 1752000004000
+  }
+}

@@ -13,6 +13,7 @@ mod daemon;
 mod gates;
 mod harness;
 mod hook;
+mod import;
 mod instructions;
 mod load;
 mod mcp;
@@ -31,11 +32,18 @@ crag: the memory layer for AI agents
 
 USAGE:
     crag init      [--db <path>] [--no-service] [--telemetry on|off] [--agent <name>]...
+                   [--import | --no-import]
                                             Set crag up on this machine: the
                                             memory, the daemon as a background
                                             service, and every agent found, or
                                             only the agents named (`crag agents`
-                                            lists the names)
+                                            lists the names). It says what your
+                                            agents kept from before crag and asks
+                                            once whether to bring it in; the two
+                                            flags answer beforehand
+    crag import    [--agent <name>]... [--dry-run | --list | --undo [<n>]]
+                                            Bring in the sessions your agents kept
+                                            before crag, at the times they happened
     crag uninstall [--agent <name>]...      Detach it from every agent, or only
                                             the ones named; the ledger is untouched
     crag connect   <harness>                Print what init would write for one
@@ -79,8 +87,12 @@ fn main() -> Result<()> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        let core = args[0] == "core";
-        print!("{}", if core { core_cmd::USAGE } else { USAGE });
+        let usage = match args[0].as_str() {
+            "core" => core_cmd::USAGE,
+            "import" => import::USAGE,
+            _ => USAGE,
+        };
+        print!("{usage}");
         return Ok(());
     }
     // The two commands that change the machine take only the flags they know,
@@ -89,7 +101,7 @@ fn main() -> Result<()> {
         Some("init") => known_flags(
             &args[1..],
             &["--db", "--telemetry", "--agent"],
-            &["--no-service"],
+            &["--no-service", "--import", "--no-import"],
         )?,
         Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
@@ -144,6 +156,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             index(&db)
         }
+        Some("import") => import::command(&args[1..]),
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
         Some("login") => account::login(&args[1..]),
         Some("logout") => account::logout(),
@@ -237,7 +250,7 @@ fn known_flags(argv: &[String], valued: &[&str], bare: &[&str]) -> Result<()> {
 /// value also read as a comma-separated list. Every agent when none is
 /// given. A name crag does not know stops the command, so a typo never
 /// reads as "every agent".
-fn selected_agents(argv: &[String]) -> Result<Vec<harness::Harness>> {
+pub(crate) fn selected_agents(argv: &[String]) -> Result<Vec<harness::Harness>> {
     let mut named = Vec::new();
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -410,7 +423,7 @@ fn index(db: &std::path::Path) -> Result<()> {
 
 /// Run this process at the lowest priority Windows schedules.
 #[cfg(windows)]
-fn idle_priority() {
+pub(crate) fn idle_priority() {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
@@ -421,8 +434,15 @@ fn idle_priority() {
     unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
 }
 
-#[cfg(not(windows))]
-fn idle_priority() {}
+/// Run this process after everything else that wants the processor.
+#[cfg(unix)]
+pub(crate) fn idle_priority() {
+    // SAFETY: changes only this process's own niceness, and only upwards.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn idle_priority() {}
 
 /// Where the ledger lives when nobody says otherwise.
 ///
@@ -582,6 +602,13 @@ fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
 fn init(argv: &[String]) -> Result<()> {
     // Checked before anything is written.
     let agents = selected_agents(argv)?;
+    let given = |f: &str| argv.iter().any(|a| a == f);
+    let history = match (given("--import"), given("--no-import")) {
+        (true, true) => bail!("--import and --no-import say opposite things"),
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
     let db = flag(argv, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(default_db);
@@ -811,6 +838,12 @@ fn init(argv: &[String]) -> Result<()> {
     if account::load().is_none() {
         println!("\n{}", account::SUGGESTION);
     }
+    // Last, since it can take minutes: by now everything else is done, and
+    // what goes wrong here undoes none of it.
+    let daemon = matches!(speaks, Daemon::Ours).then_some(DAEMON_URL);
+    if let Err(e) = import::at_init(&agents, history, daemon) {
+        println!("history     {e:#}");
+    }
     Ok(())
 }
 
@@ -898,6 +931,7 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
             Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
+    let _ = import::forget(&agents);
     // crag's allow-list and trust entries, now that its hooks and server are gone.
     gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
     // The daemon serves every agent: it stays while any of them is attached.

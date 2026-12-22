@@ -273,6 +273,71 @@ fn a_save_reads_its_own_subject_and_no_other() {
     bounded("a save", read, NOTES / 5, NOTES);
 }
 
+/// The rows of one long session, in a ledger of its own: a session at work asks
+/// for its last reply at every prompt, and the next one for what it did.
+#[test]
+fn the_end_of_a_long_session_is_read_without_its_beginning() {
+    let dir = std::env::temp_dir().join(format!("crag-reads-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("engine.db");
+    let conn = Connection::open(&db).unwrap();
+    schema::ensure(&conn).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    // Months from before crag, brought in late, and then the work since: twice
+    // in one folder and in one session, and once in one of its own.
+    for i in 0..OBSERVATIONS {
+        let imported = i < OBSERVATIONS / 2;
+        let seen = if i % 5 == 0 { "reply" } else { "tool" };
+        let session = match (imported, i % 2) {
+            (true, 0) => "before crag",
+            _ => "long",
+        };
+        tx.execute(
+            "INSERT INTO observations (seen_at, folder, session_id, seen, tool, subject, text, import_id)
+             VALUES (?1, 'D:/w/long', ?2, ?3, 'Bash', ?4, ?5, ?6)",
+            params![
+                format!("2026-{:02}-01T10:{:02}:{:02}.000000+00:00", if imported { 3 } else { 12 }, i / 60 % 60, i % 60),
+                session,
+                seen,
+                format!("call {i}"),
+                words(i, 250),
+                imported.then_some(1)
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let last = |session: &'static str| {
+        let of = move |c: &Connection| observe::last_reply(c, session).unwrap();
+        pages_read(&db, of)
+    };
+    let (reply, read) = last("long");
+    assert_eq!(reply, Some(words(OBSERVATIONS - 5, 250)));
+    bounded(
+        "the last reply of a session at work",
+        read,
+        20,
+        OBSERVATIONS,
+    );
+    let (left, read) = pages_read(&db, |c| {
+        observe::left_off(c, "D:/w/long", Some("new")).unwrap()
+    });
+    let left = left.unwrap();
+    assert_eq!(left.session_id.as_deref(), Some("long"));
+    assert_eq!(
+        left.did.last(),
+        Some(&format!("ran call {}", OBSERVATIONS - 1))
+    );
+    // At most 400 rows of it, each a page or two.
+    bounded("where work stopped", read, OBSERVATIONS / 4, OBSERVATIONS);
+    // A session that was brought in is told by when it happened.
+    let (reply, _) = last("before crag");
+    assert_eq!(reply, Some(words(OBSERVATIONS / 2 - 10, 250)));
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_session_starting_in_a_new_folder_reads_no_observation() {
     let (db, _) = &*LEDGER;

@@ -1,0 +1,14 @@
+{
+ "records": [
+  {
+   "source_path": "\\\\?\\C:\\Users\\sam\\.claude\\projects\\C--work-shop\\e07da34b-e05b-4a2b-8f8f-69598f2808a8.jsonl",
+   "imported_thread_id": "c246d078-52b2-44d1-87ee-ca5e6d4cda61",
+   "imported_at": 1797888700
+  },
+  {
+   "source_path": "@HOME@/.claude/projects/C--work-shop/1f69c676-d019-4a23-826f-aa8c444f0733.jsonl",
+   "imported_thread_id": "94c575de-a06f-4026-8a32-9eb804c029c0",
+   "imported_at": 1797888700
+  }
+ ]
+}

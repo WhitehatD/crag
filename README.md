@@ -49,6 +49,32 @@ To connect or detach only some agents, name them: `crag init --agent opencode`,
 `crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
+### The sessions you already have
+
+Your agents kept their sessions before crag was there. `crag init` counts them
+(for example "Claude Code 214 sessions, Codex 37, Cursor 12, going back to
+March 2026") and asks once whether to bring them in. Every agent crag connects
+is covered: Claude Code, Codex, Cursor, GitHub Copilot (VS Code and the command
+line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok
+Build. The answer is kept per agent: one you add later is asked about then.
+
+- Each prompt, reply and tool result goes in at the time it happened, with the
+  same replacing of passwords and keys as live recording.
+- It only reads your agents' files. Nothing is sent anywhere.
+- What came in is found by its words at once, and by meaning over the next
+  hours: that part runs slowly on purpose, to keep your machine cool.
+- You can work while it runs, and stop it: `crag import` carries on where it
+  stopped, and running it again adds only what is new.
+- `crag import --undo` takes the whole import back. `crag import --dry-run`
+  says what is there and brings in nothing.
+- What it cannot read it names, with the reason: Copilot's chats in JetBrains
+  and its command line's sessions from before October 2025, what Gemini CLI
+  saved with `/chat save`, and the encrypted chats of the old Windsurf Cascade.
+
+A script answers beforehand with `crag init --import` or `crag init
+--no-import`. Without either, and with nobody at the terminal, nothing is
+brought in.
+
 crag sends anonymous usage counts: hook speed, errors, how many notes reached
 your agents. Never prompts, notes, code, file or project names, or anything
 that identifies you. `crag telemetry show` prints exactly what is sent, and
@@ -177,6 +203,10 @@ answering and grading calls go to the model you choose.
 ```text
 crag init | uninstall          set up or remove crag on this machine
   [--agent <name>]...          only for the agents named, e.g. --agent opencode
+  [--import | --no-import]     bring in earlier sessions, or don't, without asking
+crag import                    bring in the sessions your agents kept before crag
+  [--dry-run | --list]         say what is there; list the imports made
+  [--undo [<n>]]               take one back whole
 crag agents                    every agent crag supports and what it gets
 crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)

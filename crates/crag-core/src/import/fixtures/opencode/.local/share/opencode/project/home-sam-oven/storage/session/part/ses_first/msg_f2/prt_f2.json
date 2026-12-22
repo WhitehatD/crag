@@ -1,0 +1,21 @@
+{
+  "id": "prt_f2",
+  "messageID": "msg_f2",
+  "sessionID": "ses_first",
+  "type": "tool",
+  "callID": "c1",
+  "tool": "bash",
+  "state": {
+    "status": "completed",
+    "input": {
+      "command": "dial"
+    },
+    "output": "220",
+    "title": "x",
+    "metadata": {},
+    "time": {
+      "start": 1752000002000,
+      "end": 1752000002100
+    }
+  }
+}

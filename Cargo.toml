@@ -31,6 +31,8 @@ ureq = { version = "2", features = ["tls", "json"], default-features = false }
 url = "2"
 # Clears key material from memory when it is dropped.
 zeroize = "1.8"
+# Codex compresses the transcripts it keeps (zstd); pure Rust, decoding only.
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 # Local time for the minute a hook or recall says it checked, and the clock
 # time a session rule names a call at.
 time = { version = "0.3", features = ["local-offset"] }

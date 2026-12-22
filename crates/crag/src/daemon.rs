@@ -489,7 +489,13 @@ fn router(registry: Arc<Registry>) -> Router {
         .route("/edited", post(edited))
         .route("/sighting", post(sighting))
         .route("/delivered", post(delivered))
-        .route("/close", post(close));
+        .route("/close", post(close))
+        // What `crag import` asks, never a hook: see [`crate::import`].
+        .route("/import/begin", post(import_begin))
+        .route("/import/add", post(import_add))
+        .route("/import/finish", post(import_finish))
+        .route("/import/list", post(import_list))
+        .route("/import/undo", post(import_undo));
     // A replay of recorded sessions (bench/ab) moves the daemon's clock to
     // each event's own time. Mounted only for a daemon started with
     // CRAG_REPLAY=1, never for a live one.
@@ -584,6 +590,8 @@ pub fn serve(
 ) -> Result<()> {
     normal_priority();
     raise_open_files();
+    // Copies of agents' databases that an import killed midway left.
+    crate::import::clear_copies();
     let mut engine = engine(db, roots, install, Load::new(Limits::default()))?;
     Arc::get_mut(&mut engine)
         .expect("a fresh engine has one owner")
@@ -896,6 +904,9 @@ async fn maintain(app: App) {
         return;
     };
     let mut indexed = false;
+    // Before this, no imported history is embedded. A time and not a sleep:
+    // whatever wakes this loop meanwhile, the rest is still the whole rest.
+    let mut imported_from = std::time::Instant::now();
     loop {
         if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -912,14 +923,23 @@ async fn maintain(app: App) {
             }
         }
         let started = std::time::Instant::now();
-        let step = maintain_step(&app, &sem).await;
+        let step = maintain_step(&app, &sem, started >= imported_from).await;
         match step {
             Ok(Step::Idle) => {
-                let _ = tokio::time::timeout(MAINTAIN_IDLE, app.work.notified()).await;
+                let rest = imported_from.saturating_duration_since(std::time::Instant::now());
+                let wait = if rest.is_zero() {
+                    MAINTAIN_IDLE
+                } else {
+                    rest.min(MAINTAIN_IDLE)
+                };
+                let _ = tokio::time::timeout(wait, app.work.notified()).await;
             }
             Ok(Step::Wrote) => {}
             // Background work takes at most half of what the engine gives it.
             Ok(Step::Background) => tokio::time::sleep(started.elapsed()).await,
+            Ok(Step::Imported) => {
+                imported_from = std::time::Instant::now() + started.elapsed() * IMPORTED_REST;
+            }
             Err(e) => {
                 eprintln!("crag: maintaining {}: {e:#}", app.db.display());
                 tokio::time::sleep(MAINTAIN_RETRY).await;
@@ -1092,9 +1112,19 @@ enum Step {
     Idle,
     Wrote,
     Background,
+    Imported,
 }
 
-async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
+/// How long the embedding of imported history rests after each batch, in
+/// times what the batch took. A passage costs about a third of a second of
+/// one core, and months of history are tens of thousands of them: a laptop
+/// that works through those flat out is hot and loud for hours, for passages
+/// that are found by their words already. This keeps it under one core.
+const IMPORTED_REST: u32 = 15;
+
+/// One step of [`maintain`]: the first kind of work there is any of. With
+/// `imported`, history brought in is one of them.
+async fn maintain_step(app: &App, sem: &Arc<Semantic>, imported: bool) -> Result<Step> {
     let model = sem.model().to_string();
     // What was said, first: a passage without a vector cannot be recalled.
     let passages = on_ledger(app, |a| {
@@ -1102,22 +1132,7 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
     })
     .await?;
     if !passages.is_empty() {
-        let texts: Vec<String> = passages.iter().map(|(_, t)| t.clone()).collect();
-        let vectors = embedded(app, texts, false, Priority::Write)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("embedding passages failed"))?;
-        let rows: Vec<(i64, String, Vec<f32>)> = passages
-            .into_iter()
-            .zip(vectors)
-            .map(|((id, t), v)| (id, t, v))
-            .collect();
-        let sem = sem.clone();
-        app.maintain_write("passage vectors", move |a, conn| {
-            let stored = crag_core::observe::passages::store(conn, &sem, &rows);
-            a.count_pending();
-            stored
-        })
-        .await?;
+        embed_passages(app, sem, passages, Priority::Write).await?;
         return Ok(Step::Wrote);
     }
     // Notes with no vector from this model: saved before it, or by an older one.
@@ -1146,7 +1161,19 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
     })
     .await?;
     if old.is_empty() {
-        return Ok(Step::Idle);
+        // Imported history, last: nothing waits for it.
+        if !imported {
+            return Ok(Step::Idle);
+        }
+        let imported = on_ledger(app, |a| {
+            crag_core::observe::passages::pending_imported(a.reader()?.conn(), PASSAGE_BATCH)
+        })
+        .await?;
+        if imported.is_empty() {
+            return Ok(Step::Idle);
+        }
+        embed_passages(app, sem, imported, Priority::Background).await?;
+        return Ok(Step::Imported);
     }
     let mut rows = Vec::with_capacity(old.len());
     for (id, content, headline) in old {
@@ -1171,6 +1198,32 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
     })
     .await?;
     Ok(Step::Background)
+}
+
+/// Give `passages` their vectors, in the ledger and in memory.
+async fn embed_passages(
+    app: &App,
+    sem: &Arc<Semantic>,
+    passages: Vec<(i64, String)>,
+    priority: Priority,
+) -> Result<()> {
+    let texts: Vec<String> = passages.iter().map(|(_, t)| t.clone()).collect();
+    let vectors = embedded(app, texts, false, priority)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("embedding passages failed"))?;
+    let rows: Vec<(i64, String, Vec<f32>)> = passages
+        .into_iter()
+        .zip(vectors)
+        .map(|((id, t), v)| (id, t, v))
+        .collect();
+    let sem = sem.clone();
+    app.maintain_write("passage vectors", move |a, conn| {
+        let stored = crag_core::observe::passages::store(conn, &sem, &rows);
+        a.count_pending();
+        stored
+    })
+    .await?;
+    Ok(())
 }
 
 /// Passages embedded together.
@@ -3232,6 +3285,142 @@ async fn authors(Ledger(app): Ledger, Json(body): Json<AuthorsIn>) -> impl IntoR
     Json(serde_json::json!({ "ok": true, "recorded": true })).into_response()
 }
 
+/// One step of an import, in its turn for the writer like every other write.
+/// `crag import` sends one that was answered `busy` again: none of them is done
+/// twice.
+async fn importing<K: Send + 'static>(
+    app: &App,
+    until: Instant,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<K> + Send + 'static,
+    kept: impl FnOnce(&App, K) -> serde_json::Value + Send + 'static,
+) -> axum::response::Response {
+    let step = app.write("a step of an import", until, |_, conn| f(conn), kept);
+    match step.await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(instead) => instead.into_response(),
+    }
+}
+
+/// `/import/begin`: the open import, or a new one, and the sources already
+/// read to their end ([`crag_core::import::ledger`]).
+async fn import_begin(Ledger(app): Ledger) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    importing(
+        &app,
+        until,
+        crag_core::import::ledger::begin,
+        |_, (import, done)| serde_json::json!({ "ok": true, "import": import, "done": done }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ImportAddIn {
+    import: i64,
+    source: String,
+    #[serde(default)]
+    entries: Vec<crag_core::import::Entry>,
+    #[serde(default)]
+    done: Option<crag_core::import::ledger::Done>,
+}
+
+/// `/import/add`: a batch of entries of one source, each recorded once.
+async fn import_add(Ledger(app): Ledger, Json(body): Json<ImportAddIn>) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    // Which project each folder is, asked before the writer is: it reads the
+    // disk.
+    let read = app.read(Kind::Lookup, until, move |a, store, _| {
+        let roots = DeviceRoots::load(a.roots.as_deref());
+        let mut projects = std::collections::HashMap::new();
+        for e in &body.entries {
+            let folder = e.seen.folder.as_str();
+            if !projects.contains_key(folder) {
+                let dir = std::path::Path::new(folder);
+                let p = dir
+                    .is_absolute()
+                    .then(|| crate::hook::project_at(dir, store, &roots))
+                    .flatten();
+                projects.insert(folder.to_string(), p);
+            }
+        }
+        (body, projects)
+    });
+    let (body, projects) = match read.await {
+        Ok(read) => read,
+        Err(busy) => return busy.into_response(),
+    };
+    let add = move |conn: &rusqlite::Connection| {
+        let got = crag_core::import::ledger::add(
+            conn,
+            body.import,
+            &body.source,
+            &body.entries,
+            body.done.as_ref(),
+            &|f| projects.get(f).cloned().flatten(),
+        )?;
+        Ok(serde_json::to_value(got)?)
+    };
+    importing(&app, until, add, |_, got| got).await
+}
+
+#[derive(Deserialize)]
+struct ImportIn {
+    import: i64,
+}
+
+/// `/import/finish`: everything there was is read.
+async fn import_finish(Ledger(app): Ledger, Json(body): Json<ImportIn>) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    let finish =
+        move |conn: &rusqlite::Connection| crag_core::import::ledger::finish(conn, body.import);
+    importing(&app, until, finish, |a, ()| {
+        a.count_pending();
+        // Only now: woken by every batch, the embedding would never rest.
+        a.work.notify_one();
+        serde_json::json!({ "ok": true })
+    })
+    .await
+}
+
+/// `/import/list`: the imports this ledger holds, newest first.
+async fn import_list(Ledger(app): Ledger) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    let read = app.read(Kind::Lookup, until, |_, store, _| {
+        crag_core::import::ledger::list(store.conn())
+    });
+    match read.await {
+        Ok(Ok(imports)) => {
+            Json(serde_json::json!({ "ok": true, "imports": imports })).into_response()
+        }
+        Ok(Err(e)) => fail(e).into_response(),
+        Err(busy) => busy.into_response(),
+    }
+}
+
+/// Rows one `/import/undo` takes back. Each is taken out of the word index
+/// too, and 500 at once held the writer for over a second at worst: hooks
+/// get their turn between two of these.
+const UNDO_ROWS: usize = 100;
+
+/// `/import/undo`: one step of taking an import back, asked again until it
+/// says it is done.
+async fn import_undo(Ledger(app): Ledger, Json(body): Json<ImportIn>) -> impl IntoResponse {
+    let until = Instant::now() + ASK_WAIT;
+    let undo = move |conn: &rusqlite::Connection| {
+        crag_core::import::ledger::undo(conn, body.import, UNDO_ROWS)
+    };
+    importing(&app, until, undo, |a, got| {
+        if let Some(sem) = a.semantic.get() {
+            sem.drop_passages(&got.passages);
+        }
+        if got.done {
+            a.count_pending();
+        }
+        serde_json::json!({ "ok": true, "rows": got.rows, "done": got.done })
+    })
+    .await
+}
+
 /// `/clock` (replay daemons only): `{"at": "<ISO-8601 instant>"}` sets the
 /// time every ledger timestamp reads; `{"at": null}` gives it back to the
 /// system clock.
@@ -3861,6 +4050,152 @@ refs: builds on #{mine}") }),
         )
         .await;
         assert_eq!(resp["recorded"], false, "{resp}");
+    }
+
+    /// An embedder that takes `CALL_TOOK` per call and keeps what each call was
+    /// given and when it began.
+    struct Timed(Arc<Mutex<Vec<EmbedCall>>>);
+
+    type EmbedCall = (std::time::Instant, Vec<String>);
+
+    const CALL_TOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+    impl embed::TextEmbedder for Timed {
+        fn model(&self) -> &str {
+            "timed"
+        }
+
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let now = std::time::Instant::now();
+            self.0.lock().unwrap().push((now, texts.to_vec()));
+            std::thread::sleep(CALL_TOOK);
+            embed::Hashed.embed(texts)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_agent_does_not_cut_short_the_rest_between_batches_of_imported_history() {
+        let Bed { db, .. } = bed("import-rest");
+        let install = own_key(&db);
+        let app = engine(db, None, install, Load::new(Limits::default())).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let timed = Timed(calls.clone());
+        attach(&app, EmbedEngine::new(vec![Box::new(timed)]).unwrap()).unwrap();
+        {
+            let conn = app.write.lock().unwrap();
+            let (id, _) = crag_core::import::ledger::begin(&conn).unwrap();
+            let entries: Vec<crag_core::import::Entry> = (0..PASSAGE_BATCH * 3)
+                .map(|i| {
+                    // A session each, so each is a passage of its own.
+                    serde_json::from_value(serde_json::json!({
+                        "key": i.to_string(), "at": "2026-03-01T10:00:00.000000+00:00",
+                        "folder": "D:/w/notes", "seen": "message", "harness": "codex",
+                        "text": format!("history number {i}"), "said_by": "operator",
+                        "session_id": format!("old-{i}"),
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            for (i, e) in entries.iter().enumerate() {
+                let source = format!("f{i}");
+                let one = std::slice::from_ref(e);
+                crag_core::import::ledger::add(&conn, id, &source, one, None, &|_| None).unwrap();
+            }
+        }
+        // When each imported passage and the live one were given to the model.
+        let given = |what: &str| -> Vec<std::time::Instant> {
+            let calls = calls.lock().unwrap();
+            let all = calls.iter().flat_map(|(at, texts)| {
+                let of = texts.iter().filter(|t| t.contains(what));
+                of.map(|_| *at).collect::<Vec<_>>()
+            });
+            all.collect()
+        };
+        let running = tokio::spawn(maintain(app.clone()));
+        // Agents at work: a call every few milliseconds, and one prompt.
+        let began = std::time::Instant::now();
+        let mut asked = false;
+        while given("history number").len() <= PASSAGE_BATCH {
+            assert!(began.elapsed().as_secs() < 60, "it goes on after the rest");
+            if !asked && given("history number").len() == PASSAGE_BATCH {
+                asked = true;
+                let said = serde_json::from_value(serde_json::json!({
+                    "folder": "D:/w/notes", "seen": "message", "text": "asked just now",
+                    "harness": "codex", "session_id": "live"
+                }))
+                .unwrap();
+                let conn = app.write.lock().unwrap();
+                crag_core::observe::record(&conn, &said).unwrap();
+            }
+            app.work.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        app.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.work.notify_one();
+        running.await.unwrap();
+        let imported = given("history number");
+        let rested = imported[PASSAGE_BATCH] - imported[PASSAGE_BATCH - 1];
+        assert!(rested >= CALL_TOOK * IMPORTED_REST, "{rested:?}");
+        // What was said meanwhile did not wait for the rest to end.
+        assert!(given("asked just now")[0] < imported[PASSAGE_BATCH]);
+    }
+
+    #[tokio::test]
+    async fn history_is_brought_in_through_the_daemon_once_and_taken_back_whole() {
+        let Bed { app, db, .. } = bed("import");
+        post(
+            &app,
+            "/observe",
+            serde_json::json!({
+                "folder": "D:/w/notes", "seen": "message", "text": "said while crag ran",
+                "harness": "codex", "session_id": "live"
+            }),
+        )
+        .await;
+        let begun = post(&app, "/import/begin", serde_json::json!({})).await;
+        let id = begun["import"].as_i64().unwrap();
+        assert_eq!(begun["done"], serde_json::json!([]));
+        let batch = serde_json::json!({
+            "import": id, "source": "f",
+            "entries": [
+                { "key": "1", "at": "2026-03-01T10:00:00.000000+00:00", "folder": "D:/w/notes",
+                  "seen": "message", "text": "the March deadline", "harness": "codex",
+                  "session_id": "old", "said_by": "operator" },
+                { "key": "2", "at": "2026-03-01T10:00:05.000000+00:00", "folder": "D:/w/notes",
+                  "seen": "reply", "text": "It is the ninth.", "harness": "codex",
+                  "session_id": "old" }
+            ],
+            "done": { "agent": "codex", "source": "f", "stamp": "1:1", "session": "old" }
+        });
+        let got = post(&app, "/import/add", batch.clone()).await;
+        assert_eq!(got["added"], 2, "{got}");
+        let got = post(&app, "/import/add", batch.clone()).await;
+        assert_eq!((&got["added"], &got["known"]), (&0.into(), &2.into()));
+        // Carried on, it says what was read to its end.
+        let again = post(&app, "/import/begin", serde_json::json!({})).await;
+        assert_eq!(again["import"], id);
+        assert_eq!(again["done"][0]["stamp"], "1:1");
+        let ended = post(&app, "/import/finish", serde_json::json!({ "import": id })).await;
+        assert_eq!(ended["ok"], true);
+        let late = post(&app, "/import/add", batch).await;
+        assert_eq!(late["ok"], false, "a finished import takes no more: {late}");
+        // Its session is opened like any other, at the time it happened.
+        let old = post(&app, "/recall", serde_json::json!({ "session": "old" })).await;
+        assert_eq!(old["last_seen_at"], "2026-03-01T10:00:05.000000+00:00");
+        assert_eq!(old["said"][0], "the March deadline");
+        let listed = post(&app, "/import/list", serde_json::json!({})).await;
+        assert_eq!(listed["imports"][0]["entries"], 2);
+        loop {
+            let step = post(&app, "/import/undo", serde_json::json!({ "import": id })).await;
+            assert_eq!(step["ok"], true, "{step}");
+            if step["done"] == true {
+                break;
+            }
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let left = crag_core::observe::recent(&conn, "D:/w/notes", 5).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "said while crag ran");
     }
 
     #[tokio::test]

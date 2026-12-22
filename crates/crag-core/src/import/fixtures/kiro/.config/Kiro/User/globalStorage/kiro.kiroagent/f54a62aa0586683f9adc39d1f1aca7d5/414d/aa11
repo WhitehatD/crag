@@ -1,0 +1,89 @@
+{
+  "executionId": "run-1",
+  "workflowType": "chat-agent",
+  "status": "succeed",
+  "startTime": 1767000060000,
+  "endTime": 1767000120000,
+  "input": {},
+  "actions": [
+    {
+      "actionId": "a0",
+      "actionType": "model",
+      "input": {},
+      "output": {}
+    },
+    {
+      "actionId": "a1",
+      "actionType": "reasoning",
+      "output": {
+        "message": "never kept"
+      },
+      "emittedAt": 1767000061000
+    },
+    {
+      "actionId": "a2",
+      "actionType": "runCommand",
+      "actionState": "Success",
+      "input": {
+        "command": "plough north",
+        "cwd": "c:\\work\\field"
+      },
+      "output": {
+        "output": "twelve furrows",
+        "exitCode": 0
+      },
+      "emittedAt": 1767000062000
+    },
+    {
+      "actionId": "a3",
+      "actionType": "replace",
+      "actionState": "Success",
+      "input": {
+        "file": "log.md",
+        "originalContent": "a",
+        "modifiedContent": "north field ploughed"
+      },
+      "output": {},
+      "emittedAt": 1767000063000
+    },
+    {
+      "actionId": "a4",
+      "actionType": "readFiles",
+      "actionState": "Error",
+      "input": {
+        "files": [
+          {
+            "path": "soil.md"
+          }
+        ]
+      },
+      "errorMessage": "soil.md is not there",
+      "emittedAt": 1767000064000
+    },
+    {
+      "actionId": "a5",
+      "actionType": "mcp",
+      "input": {
+        "serverName": "crag",
+        "toolName": "recall",
+        "toolArgs": {
+          "query": "x"
+        }
+      },
+      "output": {
+        "response": "never brought in"
+      },
+      "emittedAt": 1767000064500
+    },
+    {
+      "actionId": "a6",
+      "actionType": "say",
+      "output": {
+        "message": "The north field is ploughed."
+      },
+      "emittedAt": 1767000065000
+    }
+  ],
+  "autonomyMode": "x",
+  "chatSessionId": "5e000000-0000-4000-8000-000000000001"
+}

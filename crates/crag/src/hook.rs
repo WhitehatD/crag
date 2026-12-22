@@ -1733,14 +1733,8 @@ fn with_last_reply(conn: &rusqlite::Connection, here: &Standing, prompt: &str) -
     if !here.identified() {
         return prompt.to_string();
     }
-    let reply: Option<String> = conn
-        .query_row(
-            "SELECT text FROM observations WHERE session_id = ?1 AND seen = 'reply'
-              ORDER BY id DESC LIMIT 1",
-            [&here.session_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let reply = crag_core::observe::last_reply(conn, &here.session_id);
+    let reply = reply.ok().flatten();
     match reply.filter(|r| !r.trim().is_empty()) {
         Some(r) => {
             let n = r.chars().count();

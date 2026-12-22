@@ -1,0 +1,21 @@
+{
+  "history": [
+    {
+      "role": "user",
+      "parts": [
+        {
+          "text": "Explain @notes.md"
+        }
+      ]
+    },
+    {
+      "role": "model",
+      "parts": [
+        {
+          "text": "The notes list two tasks."
+        }
+      ]
+    }
+  ],
+  "authType": "gemini-api-key"
+}

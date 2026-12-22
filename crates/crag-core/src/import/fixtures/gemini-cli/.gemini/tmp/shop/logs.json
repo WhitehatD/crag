@@ -1,0 +1,16 @@
+[
+ {
+  "sessionId": "a4400e9c-d461-414d-9ba2-46c86bfc19cc",
+  "messageId": 0,
+  "type": "user",
+  "message": "Add tax to the checkout page.",
+  "timestamp": "2026-12-22T02:58:41.700Z"
+ },
+ {
+  "sessionId": "1197012d-3a14-4dbd-8623-b4ddcd42b9e5",
+  "messageId": 0,
+  "type": "user",
+  "message": "what is a kettle",
+  "timestamp": "2025-08-01T10:00:00.000Z"
+ }
+]

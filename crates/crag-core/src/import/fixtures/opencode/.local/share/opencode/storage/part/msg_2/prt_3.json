@@ -1,0 +1,21 @@
+{
+  "id": "prt_3",
+  "messageID": "msg_2",
+  "type": "tool",
+  "callID": "c",
+  "tool": "read",
+  "state": {
+    "status": "completed",
+    "input": {
+      "filePath": "/home/sam/kettle/recipe.md"
+    },
+    "output": "<path>/home/sam/kettle/recipe.md</path>\n<type>file</type>\n<content>\n1: water\n2: tea\n</content>",
+    "metadata": {
+      "truncated": false
+    },
+    "time": {
+      "start": 1765000002000,
+      "end": 1765000002100
+    }
+  }
+}

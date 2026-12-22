@@ -1,0 +1,7 @@
+{"timestamp":"2026-10-01T08:00:00.000Z","payload":{"type":"session_start","content":"system"}}
+{"timestamp":"2026-10-01T08:00:01.000Z","payload":{"type":"user","content":[{"type":"text","text":"mow the meadow"}]}}
+{"timestamp":"2026-10-01T08:00:02.000Z","payload":{"type":"assistant","operationType":"Reasoning","content":"..."}}
+{"timestamp":"2026-10-01T08:00:03.000Z","payload":{"type":"tool_call","toolCallId":"k1","actionType":"shell","toolName":"execute_bash","args":{"command":"mow"},"status":"running"}}
+{"timestamp":"2026-10-01T08:00:04.000Z","payload":{"type":"tool_call","toolCallId":"k1","actionType":"shell","toolName":"execute_bash","args":{"command":"mow"},"status":"completed"}}
+{"timestamp":"2026-10-01T08:00:05.000Z","payload":{"type":"tool_result","toolCallId":"k1","content":"mown"}}
+{"timestamp":"2026-10-01T08:00:06.000Z","payload":{"type":"assistant","operationType":"Say","content":"The meadow is mown."}}

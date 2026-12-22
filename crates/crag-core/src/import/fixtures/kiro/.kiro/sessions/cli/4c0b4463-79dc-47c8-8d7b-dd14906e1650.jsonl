@@ -1,0 +1,5 @@
+{"version":"v1","kind":"Prompt","data":{"message_id":"a","content":[{"kind":"text","data":"water the garden"}],"meta":{"timestamp":1767000000}}}
+{"version":"v1","kind":"AssistantMessage","data":{"message_id":"b","content":[{"kind":"text","data":"First the "},{"kind":"toolUse","data":{"toolUseId":"t1","name":"shell","input":{"command":"water --all"}}}]}}
+{"version":"v1","kind":"ToolResults","data":{"message_id":"c","content":[{"kind":"toolResult","data":{"toolUseId":"t1","content":[{"kind":"json","data":{"exit_status":"exit status: 0","stdout":"watered","stderr":""}}],"status":"success"}}]}}
+{"version":"v1","kind":"AssistantMessage","data":{"message_id":"d","content":[{"kind":"text","data":"The garden is"}]}}
+{"version":"v1","kind":"AssistantMessage","data":{"message_id":"d","content":[{"kind":"text","data":"watered."}]}}

@@ -1,0 +1,8 @@
+{
+  "id": "msg_1",
+  "sessionID": "ses_jsononly",
+  "role": "user",
+  "time": {
+    "created": 1765000000500
+  }
+}
