@@ -28,15 +28,35 @@ pkg-fmt = "tgz"
 pkg-fmt = "zip"
 
 [features]
-default = ["embed"]
+default = ["embed", "server"]
 # Passed through to crag-core: `--no-default-features` builds a crag whose
 # recall is full-text only.
 embed = ["crag-core/embed"]
+# `crag serve`, the server shared cores sync through, and what a server alone needs:
+# keeping the public list, checking who signs in and by which rules, passing a team's
+# messages on, a company's own key, the audit feed. A program that is only for a device
+# is built without it, and has none of that in it.
+server = [
+    "dep:crag-audit",
+    "dep:crag-aws",
+    "dep:crag-keys",
+    "crag-mls/server",
+    "crag-principal/server",
+    "crag-tlog/log",
+]
 
 [dependencies]
 crag-core = { path = "../crag-core", default-features = false }
 crag-crypto = { path = "../crag-crypto" }
 crag-record = { path = "../crag-record" }
+# A device's side of the team's keys, of signing in and of the public list.
+crag-mls = { path = "../crag-mls" }
+crag-principal = { path = "../crag-principal" }
+crag-tlog = { path = "../crag-tlog" }
+# For a server alone.
+crag-audit = { path = "../crag-audit", optional = true }
+crag-aws = { path = "../crag-aws", optional = true }
+crag-keys = { path = "../crag-keys", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
@@ -54,7 +74,14 @@ time.workspace = true
 toml_edit.workspace = true
 regex.workspace = true
 
+# The tests have the server whatever is built: sync is tried against it.
 [dev-dependencies]
+crag-audit = { path = "../crag-audit" }
+crag-aws = { path = "../crag-aws" }
+crag-keys = { path = "../crag-keys" }
+crag-mls = { path = "../crag-mls", features = ["server"] }
+crag-principal = { path = "../crag-principal", features = ["server"] }
+crag-tlog = { path = "../crag-tlog", features = ["log"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["io-util"] }

@@ -12,8 +12,17 @@
 //!
 //! Every token is made here and stored before its hash is sent. A command that
 //! was cut short, or whose reply was lost, goes on when it is run again.
+//!
+//! What reaches past passing entries on is in a module of its own, called from here at
+//! fixed places: who this machine is to the server ([`identity`]), the keys of a core
+//! from its team ([`team`]), and the public list ([`public_log`]).
+
+pub mod identity;
+pub mod public_log;
+pub mod team;
 
 use crate::auth::new_token;
+use crate::wire::public_log::About;
 use crate::wire::{self, address, as_hex, token_hash, Page, Wrapped};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::cores;
@@ -361,6 +370,8 @@ pub struct Synced {
     /// Whose tokens the server ended because they got no new key from this
     /// owner.
     pub ended: Vec<String>,
+    pub team: team::Followed,
+    pub list: public_log::Checked,
 }
 
 /// Pulls, merges and pushes core `core` once.
@@ -400,9 +411,16 @@ fn run<'a>(
     r: &'a Remote,
     done: &mut Synced,
 ) -> Result<Sending<'a>> {
-    let (keys, current) = take_keys(conn, r, done)?;
-    pull(conn, r, &keys, done)?;
+    let (mut keys, current) = take_keys(conn, r, done)?;
+    let read = pull(conn, r, r.pulled, &keys, done)?;
+    let known = keys.len();
+    let (current, followed) = team::follow(conn, install, r, &mut keys, current)?;
+    done.team = followed;
+    if keys.len() > known {
+        pull(conn, r, read, &keys, done)?;
+    }
 
+    identity::sign_in(conn, install, r)?;
     let sealer = ready(conn, install, r.core)?;
     if r.key != Some(sealer.key()) {
         register(conn, r, &sealer)?;
@@ -425,6 +443,7 @@ fn run<'a>(
         pushed => pushed?,
     }
     sending.forget(done)?;
+    done.list = public_log::check(conn, r)?;
     done.waiting = server::waiting(conn, r.core)?;
     conn.execute(
         "UPDATE core_remotes SET synced_at = ?2 WHERE core = ?1",
@@ -462,11 +481,16 @@ fn take_keys(conn: &Connection, r: &Remote, done: &mut Synced) -> Result<(Keys, 
     Ok((keys, given.epoch))
 }
 
-/// Takes in every entry after what this copy has read, page by page. A page and
-/// the position after it are stored together, so nothing is read twice or missed,
-/// and no more than one page is held.
-fn pull(conn: &Connection, r: &Remote, keys: &Keys, done: &mut Synced) -> Result<()> {
-    let mut after = r.pulled;
+/// Takes in every entry after what this copy has read, page by page, and gives the
+/// position it has read to. A page and the position after it are stored together, so
+/// nothing is read twice or missed, and no more than one page is held.
+fn pull(
+    conn: &Connection,
+    r: &Remote,
+    mut after: i64,
+    keys: &Keys,
+    done: &mut Synced,
+) -> Result<i64> {
     loop {
         let reply = r.get("/v2/pull", &[("after", &after.to_string())], wire::PAGE_MAX)?;
         let page = Page::read(&reply)?;
@@ -480,7 +504,7 @@ fn pull(conn: &Connection, r: &Remote, keys: &Keys, done: &mut Synced) -> Result
         }
         after = page.last;
         if !page.more {
-            return Ok(());
+            return Ok(after);
         }
     }
 }
@@ -942,6 +966,9 @@ struct Invite {
     seed: [u8; 32],
     /// The core's key number when this was made.
     epoch: u32,
+    /// The public list of the server, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list: Option<About>,
 }
 
 const INVITE_PREFIX: &str = "crag-core-invite:";
@@ -1001,6 +1028,7 @@ pub fn invite(conn: &Connection, install: &Install, core: i64, label: &str) -> R
                 member: random()?,
                 seed: random()?,
                 epoch: keys.keys().last().copied().unwrap_or(0),
+                list: public_log::about(conn, &r)?,
             };
             conn.execute(
                 "INSERT INTO core_members (core, label, secret, invite) VALUES (?1, ?2, ?3, ?4)
@@ -1102,7 +1130,7 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
                 invite.epoch
             );
         }
-        pull(conn, &r, &keys, &mut synced)?;
+        pull(conn, &r, r.pulled, &keys, &mut synced)?;
         if !server::has_first(conn, r.core)? {
             leave(conn, &r)?;
             bail!(
@@ -1184,6 +1212,7 @@ fn begin_join(conn: &Connection, invite: &Invite) -> Result<Remote> {
         synced_at: None,
     };
     r.keep(&change)?;
+    public_log::pin(&change, &r.url, invite.list.as_ref())?;
     change.commit()?;
     Ok(r)
 }
@@ -1198,6 +1227,7 @@ fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Invite) -
         token_hash: hash,
         key: sealer.key(),
         proof: sealer.prove(&hash),
+        account: identity::account(&r.name, &sealer)?,
     };
     let bearer = format!("Bearer {}", invite.token);
     if let Err(e) = post::<Value>(&r.url, "/v2/join", &bearer, &body) {
@@ -1336,13 +1366,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     /// A server with its data in a file, and the machines that sync through it.
-    struct Bed {
-        dir: PathBuf,
-        url: String,
+    pub(super) struct Bed {
+        pub(super) dir: PathBuf,
+        pub(super) url: String,
     }
 
     impl Bed {
-        fn new(name: &str) -> Bed {
+        pub(super) fn new(name: &str) -> Bed {
             let dir = std::env::temp_dir().join(format!("crag-sync-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1350,7 +1380,7 @@ mod tests {
             Bed { dir, url }
         }
 
-        fn db(&self) -> Connection {
+        pub(super) fn db(&self) -> Connection {
             let db = Connection::open(self.dir.join("cores.db")).unwrap();
             db.busy_timeout(Duration::from_secs(10)).unwrap();
             db
@@ -1358,7 +1388,7 @@ mod tests {
 
         /// A machine with a ledger and a key of its own, whose clone of the
         /// repository is in a folder of this name.
-        fn machine(&self, name: &str, clone: &str) -> Machine {
+        pub(super) fn machine(&self, name: &str, clone: &str) -> Machine {
             let folder = self.dir.join(name).join(clone);
             std::fs::create_dir_all(folder.join(".git")).unwrap();
             std::fs::write(folder.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -1367,7 +1397,7 @@ mod tests {
 
         /// A machine that made acme/backend and shares it, whose repository
         /// names it.
-        fn owner(&self) -> Machine {
+        pub(super) fn owner(&self) -> Machine {
             let laptop = self.machine("laptop", "backend");
             laptop.make();
             laptop.share(&self.url).unwrap();
@@ -1375,7 +1405,7 @@ mod tests {
         }
 
         /// One more, which came by an invite.
-        fn member(&self, owner: &Machine, name: &str) -> Machine {
+        pub(super) fn member(&self, owner: &Machine, name: &str) -> Machine {
             let m = self.machine(name, &format!("clone-of-{name}"));
             m.clone_of(owner);
             m.join(&owner.invite(name).unwrap().line).unwrap();
@@ -1389,16 +1419,16 @@ mod tests {
         }
     }
 
-    struct Machine {
-        conn: Connection,
-        install: Install,
-        folder: PathBuf,
+    pub(super) struct Machine {
+        pub(super) conn: Connection,
+        pub(super) install: Install,
+        pub(super) folder: PathBuf,
     }
 
     const NAME: &str = "acme/backend";
 
     impl Machine {
-        fn open(ledger: &Path, name: &str, folder: PathBuf) -> Machine {
+        pub(super) fn open(ledger: &Path, name: &str, folder: PathBuf) -> Machine {
             let conn = Connection::open(ledger).unwrap();
             conn.busy_timeout(Duration::from_secs(10)).unwrap();
             schema::ensure(&conn).unwrap();
@@ -1414,33 +1444,33 @@ mod tests {
             }
         }
 
-        fn make(&self) {
+        pub(super) fn make(&self) {
             let (_, id) = cores::make(&self.conn, &self.install, NAME).unwrap();
             cores::use_in(&self.folder, NAME, &id, Some("backend")).unwrap();
         }
 
-        fn core(&self) -> i64 {
+        pub(super) fn core(&self) -> i64 {
             cores::find(&self.conn, NAME).unwrap().unwrap()
         }
 
-        fn share(&self, url: &str) -> Result<Synced> {
+        pub(super) fn share(&self, url: &str) -> Result<Synced> {
             let grant = Grant::Admin(ADMIN.into());
             share(&self.conn, &self.install, self.core(), url, &grant)
         }
 
-        fn invite(&self, label: &str) -> Result<Invited> {
+        pub(super) fn invite(&self, label: &str) -> Result<Invited> {
             invite(&self.conn, &self.install, self.core(), label)
         }
 
-        fn join(&self, line: &str) -> Result<Joined> {
+        pub(super) fn join(&self, line: &str) -> Result<Joined> {
             join(&self.conn, &self.install, line)
         }
 
-        fn sync(&self) -> Result<Synced> {
+        pub(super) fn sync(&self) -> Result<Synced> {
             sync(&self.conn, &self.install, self.core())
         }
 
-        fn synced(&self) -> Synced {
+        pub(super) fn synced(&self) -> Synced {
             let done = self.sync().unwrap();
             assert!(done.unread.is_empty(), "{:?}", done.unread);
             assert!(done.unsent.is_empty(), "{:?}", done.unsent);
@@ -1448,19 +1478,19 @@ mod tests {
             done
         }
 
-        fn remove(&self, label: &str) -> Result<Vec<String>> {
+        pub(super) fn remove(&self, label: &str) -> Result<Vec<String>> {
             remove_member(&self.conn, &self.install, self.core(), label, &[])
         }
 
         /// The repository's `.crag/core`, as a clone has it.
-        fn clone_of(&self, other: &Machine) {
+        pub(super) fn clone_of(&self, other: &Machine) {
             let file = self.folder.join(cores::CORE_FILE);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::copy(other.folder.join(cores::CORE_FILE), file).unwrap();
         }
 
         /// Saves a note the way the daemon does for an agent in this clone.
-        fn save(&self, subject: &str, story: &str) -> i64 {
+        pub(super) fn save(&self, subject: &str, story: &str) -> i64 {
             let folder = Some(self.folder.as_path());
             let standing = self.folder.file_name().unwrap().to_str().map(String::from);
             let project = cores::project_for(&self.conn, folder, standing).unwrap();
@@ -1480,20 +1510,20 @@ mod tests {
             saved.id
         }
 
-        fn delete(&self, note: i64) {
+        pub(super) fn delete(&self, note: i64) {
             let deleted = record::delete(&self.conn, &self.install, note).unwrap();
             assert_eq!(deleted.owed, None);
         }
 
         /// How many notes of the ledger have this in their words.
-        fn words(&self, like: &str) -> i64 {
+        pub(super) fn words(&self, like: &str) -> i64 {
             let sql = "SELECT COUNT(*) FROM insights WHERE content LIKE '%' || ?1 || '%'";
             self.one(sql, like)
         }
 
         /// What the notes that answer a subject say, in the core and under the
         /// name everybody has for the repository.
-        fn answers(&self, subject: &str) -> Vec<String> {
+        pub(super) fn answers(&self, subject: &str) -> Vec<String> {
             let heads =
                 crag_core::subject::heads(&self.conn, self.core(), Some("backend"), subject);
             let story = |id: i64| self.one("SELECT content FROM insights WHERE id = ?1", id);
@@ -1502,25 +1532,29 @@ mod tests {
             stories
         }
 
-        fn export(&self) -> String {
+        pub(super) fn export(&self) -> String {
             let mut out = Vec::new();
             record::export(&self.conn, self.core(), &mut out).unwrap();
             String::from_utf8(out).unwrap()
         }
 
-        fn one<T: rusqlite::types::FromSql>(&self, sql: &str, with: impl rusqlite::ToSql) -> T {
+        pub(super) fn one<T: rusqlite::types::FromSql>(
+            &self,
+            sql: &str,
+            with: impl rusqlite::ToSql,
+        ) -> T {
             self.conn.query_row(sql, [with], |r| r.get(0)).unwrap()
         }
 
-        fn remote(&self) -> Remote {
+        pub(super) fn remote(&self) -> Remote {
             Remote::of(&self.conn, self.core()).unwrap().unwrap()
         }
 
-        fn floor(&self) -> u32 {
+        pub(super) fn floor(&self) -> u32 {
             floor_of(&self.conn, self.core()).unwrap()
         }
 
-        fn assert_verifies(&self) {
+        pub(super) fn assert_verifies(&self) {
             for core in [1, self.core()] {
                 let found = record::verify(&self.conn, core).unwrap();
                 assert_eq!(found.damage, [] as [String; 0]);
@@ -2452,7 +2486,13 @@ mod tests {
                 pulled: 5,
                 ..Remote::of(&laptop.conn, real.core).unwrap().unwrap()
             };
-            pull(&laptop.conn, &r, &Keys::new(), &mut Synced::default())
+            pull(
+                &laptop.conn,
+                &r,
+                r.pulled,
+                &Keys::new(),
+                &mut Synced::default(),
+            )
         };
         let page = |last: i64, more: bool| Page {
             last,

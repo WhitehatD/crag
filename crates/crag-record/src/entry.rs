@@ -1,7 +1,7 @@
 //! One entry: making it, and checking it alone.
 
 use crate::{id_of, json, Error, Header, Id, Kind, Payload};
-use crate::{PAYLOAD, PAYLOAD_MAX, SIGNATURE, SMALL_MAX};
+use crate::{LEAF, PAYLOAD, PAYLOAD_MAX, SIGNATURE, SMALL_MAX};
 use crag_crypto::ed25519::{SigningKey, VerifyingKey};
 use crag_crypto::Message;
 
@@ -101,6 +101,23 @@ fn sign_header(header: &Header, body: Body, key: &SigningKey) -> (Id, Entry) {
 
 fn commitment(blinder: &[u8; 32], payload: &[u8]) -> [u8; 32] {
     crag_crypto::sha256(PAYLOAD.over(&[blinder, payload]))
+}
+
+/// What a public log keeps of an entry. It says nothing about the words, not even
+/// to somebody who guesses them, so it can stay there after they are erased.
+///
+/// The signature is in it, or somebody could have an entry in another's name
+/// logged today, steal the key next month and sign it then. Whoever checks a leaf
+/// makes it from an entry that verifies: one that does not proves nothing.
+pub fn leaf(id: &Id, signature: &[u8; 64]) -> [u8; 32] {
+    crag_crypto::sha256(LEAF.over(&[&id.0, signature]))
+}
+
+/// Whether `key` made this signature of the entry `id`. A server that holds the
+/// entry sealed has both beside it, and finds out this way whose of the keys it
+/// knows wrote it. That the entry is what `id` says is for whoever can open it.
+pub fn signed_by(id: &Id, signature: &[u8; 64], key: &[u8; 32]) -> bool {
+    verify(key, SIGNATURE.over(&[&id.0]), signature).is_ok()
 }
 
 /// Refuses a signature `key` did not make, and a key no honest signer has.

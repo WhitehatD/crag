@@ -9,13 +9,13 @@ mod common;
 use common::{read, read_alone, refused, SAMPLE};
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{hex, unhex};
-use crag_crypto::{sha256, Domain, Message};
+use crag_crypto::{sha256, Message};
 use crag_record::seal::{
     check_key, check_share, open, open_epoch, prove_key, prove_share, seal, wrap_epoch, Envelope,
 };
 use crag_record::{
-    json, line, sign, Body, Draft, Entry, Error, Genesis, Header, Id, Kind, Late, LetIn, Link,
-    Note, Payload, Place, Rel, Role,
+    json, leaf, line, sign, signed_by, Body, Draft, Entry, Error, Genesis, Header, Id, Kind, Late,
+    LetIn, Link, Note, Payload, Place, Rel, Role,
 };
 use serde_json::Value;
 
@@ -578,14 +578,32 @@ fn the_proofs_for_a_server_hold_for_what_they_name() {
     }
 }
 
-/// A transparency log keeps this of an entry, and nothing here makes one yet.
+/// A public log keeps this of an entry.
 #[test]
 fn a_leaf_is_over_an_entrys_id_and_signature() {
-    const LEAF: Domain = Domain::new("crag-record/leaf/v2");
     let record: Value = serde_json::from_str(RECORD).unwrap();
     let (id, entry) = &made()[number(&record["leaf"], "entry") as usize];
-    let leaf = sha256(LEAF.over(&[&id.0, &entry.signature]));
-    assert_eq!(hex(&leaf), text(&record["leaf"], "hash"));
+    assert_eq!(
+        hex(&leaf(id, &entry.signature)),
+        text(&record["leaf"], "hash")
+    );
+}
+
+/// A server that holds an entry sealed has its id and its signature, and knows
+/// the keys it can be from.
+#[test]
+fn whose_signature_an_entry_has_shows_without_the_entry() {
+    let made = made();
+    let (id, entry) = &made[1];
+    let writer = Header::from_bytes(&entry.header).unwrap().writer;
+    let other = *SigningKey::from_seed(&[9; 32])
+        .unwrap()
+        .verifying_key()
+        .as_bytes();
+    assert!(signed_by(id, &entry.signature, &writer));
+    assert!(!signed_by(id, &entry.signature, &other));
+    assert!(!signed_by(&made[0].0, &entry.signature, &writer));
+    assert!(!signed_by(id, &entry.signature, &[0; 32]), "not a key");
 }
 
 #[test]

@@ -757,13 +757,14 @@ impl Here<'_> {
     fn check(&self, conn: &Connection, core: i64) -> Result<(Verified, String)> {
         record::try_again(conn, Some(core))?;
         self.sign(conn, Scope::Core(core))?;
-        let verified = record::verify(conn, core)?;
+        let mut verified = record::verify(conn, core)?;
         let unsigned = record::unsigned(conn, self.install, Some(core))?;
         let lines = unsigned_lines(&unsigned);
-        Ok((
-            verified,
-            lines.iter().map(|line| wrapped(2, line)).collect(),
-        ))
+        let lines: String = lines.iter().map(|line| wrapped(2, line)).collect();
+        let (list, broken) = sync::public_log::verified(conn, self.install, core)?;
+        verified.damaged += broken.len();
+        verified.damage.extend(broken);
+        Ok((verified, lines + &list))
     }
 }
 
@@ -1374,7 +1375,7 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
             many(done.forgotten, "deleted note")
         ));
     }
-    out + "\n" + &trouble(done)
+    out + "\n" + &done.team.text() + &done.list.text() + &trouble(done)
 }
 
 /// A line about everything a sync left out, and why.

@@ -17,11 +17,14 @@ mod import;
 mod instructions;
 mod load;
 mod mcp;
+#[cfg(any(feature = "server", test))]
 mod serve;
 mod service;
 mod status;
 mod sync;
 mod telemetry;
+// What only a server reads of it is not used in a program without one.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
 mod wire;
 
 use anyhow::{bail, Result};
@@ -174,6 +177,11 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
         }
+        #[cfg(not(any(feature = "server", test)))]
+        Some("serve" | "serve-health") => {
+            bail!("this crag was built without its server: build it with the feature `server`")
+        }
+        #[cfg(any(feature = "server", test))]
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
             let data = flag(&args[1..], "--data")
@@ -189,6 +197,7 @@ fn main() -> Result<()> {
             serve::run(data, port, &bind, args.iter().any(|a| a == "--open"))
         }
         // The container's health probe: the image has no shell or wget.
+        #[cfg(any(feature = "server", test))]
         Some("serve-health") => {
             let url = args
                 .get(1)

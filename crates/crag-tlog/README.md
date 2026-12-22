@@ -219,10 +219,12 @@ the payload it commits to is blinded.
 **`crag serve`.**
 
 - Turn on `log` in the server's build alone.
-- Give each core a log of its own, `<host>/log/<core id>`. In one log for all,
-  each team could read how many entries the others write, and when. One signing
-  key will do for all of them.
-- Call `Log::create` when the core is made and `Log::open` at every start.
+- Keep one log for the server, `<host>/log`, with the leaves of all its cores. Its
+  witnesses are told of it once. A log for each core would have to be told to them
+  each time somebody makes a core. A leaf does not say whose it is. What everybody
+  can see is how many entries the server takes in, and when. A log for each core
+  would show that of one team, to whoever knows the core's id.
+- Call `Log::create` the first time the server starts, and `Log::open` after that.
 - After the entries of a push are stored, call `append` once with all their
   leaves and store the index of each. It writes files and waits for the disk:
   use `spawn_blocking`.

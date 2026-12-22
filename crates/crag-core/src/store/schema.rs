@@ -127,6 +127,10 @@ const MIGRATIONS: &[Migration] = &[
     (62, "jobs_done", jobs_done),
     (63, "record", record),
     (64, "imports", imports),
+    // 65 to 69 are kept for a concurrent change.
+    (70, "public_log", crate::record::public_log::tables),
+    (71, "identity", crate::record::identity::tables),
+    (72, "team", crate::record::team::tables),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -1945,6 +1949,8 @@ mod tests {
                 "core_keys",
                 "core_members",
                 "core_remotes",
+                "core_sign_ins",
+                "core_teams",
                 "cores",
                 "corroborations",
                 "extractions",
@@ -1973,7 +1979,9 @@ mod tests {
                 "observations_fts",
                 "passages",
                 "passages_fts",
+                "public_logs",
                 "record_entries",
+                "record_proofs",
                 "record_seats",
                 "record_waiting",
                 "record_writers",
@@ -2670,7 +2678,7 @@ mod tests {
         late_indexes(&fresh).unwrap();
         let fresh = shape(&fresh);
         type Before = fn(&Connection);
-        let before: [(&str, Before); 9] = [
+        let before: [(&str, Before); 11] = [
             ("crag 1.0.8", |_| {}),
             // Its two indexes have no number.
             ("the daemon that no longer hangs", |c| {
@@ -2710,6 +2718,17 @@ mod tests {
                      INSERT INTO migrations_run VALUES ('(all up to here)', 63), ('imports', 64);",
                 )
                 .unwrap();
+            }),
+            (
+                "the record with the import, before what a server needs",
+                |c| {
+                    let list: Vec<Migration> =
+                        MIGRATIONS.iter().filter(|m| m.0 < 65).copied().collect();
+                    migrate(c, &list).unwrap();
+                },
+            ),
+            ("everything, and no names", |c| {
+                ran_without_names(c, &[62, 63, 64, 70, 71, 72]);
             }),
             // Those cut from the record's first version.
             ("the keys", |c| {

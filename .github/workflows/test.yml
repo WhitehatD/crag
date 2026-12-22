@@ -82,6 +82,18 @@ jobs:
       - name: Clippy, without the embedding model
         run: cargo clippy -p crag --no-default-features --all-targets --locked -- -D warnings
 
+      - name: Clippy, the server without the embedding model
+        if: runner.os == 'Linux'
+        run: cargo clippy -p crag --no-default-features --features server --all-targets --locked -- -D warnings
+
+      # Checking who signs in, a company's key and the audit feed are some nine
+      # megabytes that a device has no use for.
+      - name: A program without the server has nothing in it that only a server needs
+        if: runner.os == 'Linux'
+        run: |
+          cargo tree -p crag --no-default-features -e normal --prefix none --locked > tree.txt
+          if grep -E '^(crag-audit|crag-aws|crag-keys|cedar-policy|biscuit-auth) ' tree.txt; then exit 1; fi
+
       # crag-record's tests also run verify_core.py, the program that checks a
       # core without crag. Without this package they skip that.
       - name: Python's cryptography package

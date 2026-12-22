@@ -21,6 +21,9 @@
 //! - [`server`] keeps what the server a core is shared through has of it. A
 //!   [`Sealer`] seals entries for that, and [`let_in`], [`take_seat`] and
 //!   [`remove`] say who may write to such a core.
+//! - [`identity`], [`team`] and [`public_log`] keep what a core's server has to do
+//!   with who this ledger is, who holds the core's keys, and proving when an entry
+//!   was there.
 //! - [`Install`] is who writes: the ledger's key, the person, the machine.
 //!   [`writers`] and [`about`] say who wrote.
 //!
@@ -30,9 +33,12 @@
 mod accept;
 mod enter;
 mod file;
+pub mod identity;
 mod key;
 mod place;
+pub mod public_log;
 pub mod server;
+pub mod team;
 mod verify;
 mod view;
 mod who;

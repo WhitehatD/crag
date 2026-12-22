@@ -7,7 +7,7 @@ use super::accept::{hands_over, put, words, Came};
 use super::enter::{enter, Entered, Scope, PARENTS};
 use super::key::{Install, Key};
 use super::{core_id, core_name, header_of, heads_to_save_over, note_of, number, place, rest_of};
-use super::{view, within};
+use super::{identity, view, within};
 use crate::cores::{self, Named, Shut};
 use crate::files::Declared;
 use crate::refs::{Ref, Relation};
@@ -15,10 +15,11 @@ use crate::store::stamp;
 use anyhow::{bail, ensure, Context, Result};
 use crag_crypto::ed25519::SigningKey;
 use crag_record::seal::{self, Envelope};
-use crag_record::{json, sign, Draft, Entry, Genesis, Header, Id, Late, LetIn, Link, Payload};
+use crag_record::{json, sign, Draft, Entry, Genesis, Header, Id, Late, LetIn, Payload};
 use crag_record::{Place, Removed, Role};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 // --- Saving
 
@@ -421,7 +422,7 @@ impl Writer {
     pub fn sealer(self) -> Sealer {
         Sealer {
             core: self.id,
-            key: self.key.signing,
+            key: Arc::new(self.key.signing),
         }
     }
 
@@ -435,15 +436,7 @@ impl Writer {
     /// Says who this ledger is when its key has not, or has said something
     /// else. An identity that was erased is not said again.
     fn say_who(&mut self, conn: &Connection, install: &Install) -> Result<()> {
-        let known = [("person", &install.person), ("machine", &install.machine)];
-        let link = |(kind, name): (&str, &Option<String>)| {
-            Some(Link {
-                kind: kind.into(),
-                name: name.clone()?,
-                vouched: None,
-            })
-        };
-        let chain: Vec<Link> = known.into_iter().filter_map(link).collect();
+        let chain = identity::links(conn, install, self.core)?;
         if chain.is_empty() {
             return Ok(());
         }
@@ -754,13 +747,21 @@ pub(super) fn held(conn: &Connection, header: &Header) -> Result<BTreeSet<i64>> 
 /// sign is a proof or an envelope, never an entry.
 pub struct Sealer {
     core: Id,
-    key: SigningKey,
+    key: Arc<SigningKey>,
 }
 
 impl Sealer {
     /// The public key.
     pub fn key(&self) -> [u8; 32] {
         *self.key.verifying_key().as_bytes()
+    }
+
+    /// The same key, for whatever else this device proves with it: that it is the
+    /// one a server let in, and its place in the core's team. A device has this one
+    /// key in a core. When the ledger hands over to a new one it is another device
+    /// to both of them.
+    pub fn signer(&self) -> Arc<SigningKey> {
+        self.key.clone()
     }
 
     /// Proves to a server that this ledger holds the key, for the member whose
@@ -826,7 +827,7 @@ pub fn maker(conn: &Connection, install: &Install, core: i64) -> Result<Maker> {
         label,
         sealer: Sealer {
             core,
-            key: key.signing,
+            key: Arc::new(key.signing),
         },
     })
 }
@@ -838,7 +839,7 @@ pub fn newcomer(conn: &Connection, install: &Install, core: i64) -> Result<Seale
     within(conn, |conn| {
         Ok(Sealer {
             core: core_id(conn, core)?.context("the core has no id yet")?,
-            key: unused(conn, install, core)?.signing,
+            key: Arc::new(unused(conn, install, core)?.signing),
         })
     })
 }

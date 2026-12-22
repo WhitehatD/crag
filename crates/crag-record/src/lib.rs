@@ -40,7 +40,7 @@ mod payload;
 mod rules;
 pub mod seal;
 
-pub use entry::{sign, Body, Draft, Entry};
+pub use entry::{leaf, sign, signed_by, Body, Draft, Entry};
 pub use header::{id_of, Header, Kind};
 pub use heads::{heads, replaced, stands_over, under, under_any, Links};
 pub use payload::{
@@ -97,6 +97,8 @@ const WRAPPED_EPOCH_KEY: Domain = Domain::new("crag-record/wrapped-epoch-key/v2"
 const SHARE: Domain = Domain::new("crag-record/share/v2");
 /// What a key signs to be registered with a server.
 const REGISTER: Domain = Domain::new("crag-record/register/v2");
+/// What a public log keeps of an entry.
+const LEAF: Domain = Domain::new("crag-record/leaf/v2");
 
 /// The hash of a header, which names its entry. A core's id is that of its
 /// genesis entry.

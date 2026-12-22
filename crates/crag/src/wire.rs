@@ -5,6 +5,10 @@
 //! Tokens are made by whoever will use them and only their SHA-256 is sent, once.
 //! A call whose reply was lost can therefore be made again and means the same.
 
+pub mod identity;
+pub mod public_log;
+pub mod team;
+
 use anyhow::{bail, ensure, Context, Result};
 use crag_crypto::Message;
 use crag_record::seal::Envelope;
@@ -149,6 +153,9 @@ pub struct Join {
     pub key: [u8; 32],
     #[serde(with = "as_hex")]
     pub proof: [u8; 64],
+    /// What an account service signed about whose machine this is, where there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// `POST /v2/writers`: registers a key the member seals with.
