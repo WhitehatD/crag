@@ -89,7 +89,7 @@ def looked_at(test):
     """The questions that may have been looked at: (those set aside for it, those seen before the list was made)."""
     d = json.load(open(STANDARD + "/looked-at.json", encoding="utf-8"))
     if test == "lme":
-        return set(d["longmemeval_s"]), set(d["seen_before"]["longmemeval_s_wrong_on_2026_12_21"])
+        return set(d["longmemeval_s"]), set(d["seen_before"]["longmemeval_s_wrong_on_2026_12_21"]) | set(d["read_later"]["longmemeval_s_wrong_with_opus_5_6_on_2026_12_23"])
     return set(d["locomo" if test == "locomo" else "beam_100k"]), set()
 
 
