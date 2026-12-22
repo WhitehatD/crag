@@ -132,10 +132,12 @@ def row(set_, key, gold, out, **more):
 
 
 def readied(place, base):
-    """`base` with everything this binary works out from the notes already worked out, so that it is
-    done once and not again before every prompt. A binary with nothing to do beforehand leaves it as it is."""
+    """`base` with everything this binary works out from it already worked out, so that it is done once
+    and not again before every prompt. `index` reads the notes; what was said is read, and what was seen
+    is packed, by `tidy` where `index` does not do that too. A binary that has neither leaves it as it is."""
     place.use(base, "ready")
-    subprocess.run([place.exe, "index", "--db", place.db], env=place.env(), capture_output=True)
+    for work in ("index", "tidy"):
+        subprocess.run([place.exe, work, "--db", place.db], env=place.env(), capture_output=True)
     place.close()
     out = os.path.join(place.dir, "ready.db")
     rig.scratch(place.db).close()

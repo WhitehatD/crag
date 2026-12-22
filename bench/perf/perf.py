@@ -1059,6 +1059,8 @@ def main():
     if not a.crag and not a.linux:
         ap.error("give --crag, --linux, or both")
 
+    if rig.packed(a.ledger):
+        ap.error("this ledger's old rows are packed, and what to ask is picked from them as they were: give what `crag unpack <new file>` writes from it")
     parts, n = set(a.only.split(",")), QUICK if a.quick else FULL
     work = rig.work_dir(a.work)
     models = None if a.no_models else os.path.abspath(a.models or os.path.expanduser("~/.crag/models"))

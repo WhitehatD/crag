@@ -5,7 +5,7 @@ crag is only ever reached the way a harness reaches it: `crag hook <moment>` wit
 stdin, `crag mcp` over stdio, and `crag daemon` where the binary still has one. Nothing here reads
 crag's own storage while it runs, so a crag built another way is measured by the same rules.
 """
-import contextlib, hashlib, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile, threading, time
+import contextlib, datetime, hashlib, json, os, re, shutil, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NT = os.name == "nt"
@@ -386,6 +386,15 @@ def tables(db):
     return {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+def packed(path):
+    """Whether a ledger keeps what was seen where only crag reads it."""
+    db = sqlite3.connect(f"file:{slash(path)}?mode=ro", uri=True)
+    try:
+        return "seen_block" in tables(db) and db.execute("SELECT 1 FROM seen_block LIMIT 1").fetchone() is not None
+    finally:
+        db.close()
+
+
 def quiet(db):
     """Take out of a copy what would reach a network: the servers its shared memories sync with."""
     for t in ("core_remotes",):
@@ -417,6 +426,56 @@ def drop(db, table, where, args):
     db.execute(f"DELETE FROM {table} WHERE {where}", args)
 
 
+# What a part of `seen_part` holds of each of its rows (0) or passages (1), and how it begins: a
+# number, then when it was seen, in seconds. A passage was said when its last turn was.
+FACTS = {0: 19, 1: 14}
+
+
+def blot(db, gone):
+    """Take what was seen out of the index of a crag that packs it, where `gone(at, session)` says so:
+    `at` in seconds, `session` as [`numbered`]. A place whose facts are empty holds nothing: it is found
+    by nobody, and its text, which stays in its block, is read by nobody. A passage that began
+    earlier and went on goes whole."""
+    have = tables(db)
+    if "seen_part" not in have:
+        return
+    for row, session, doc in db.execute("SELECT row, session, doc FROM seen_new WHERE length(doc) >= 8").fetchall():
+        if gone(struct.unpack_from("<I", doc, 4)[0], session):
+            db.execute("DELETE FROM seen_new WHERE row = ?", (row,))
+    for part, said, facts, who in db.execute("SELECT id, said, facts, who FROM seen_part WHERE rows > 0").fetchall():
+        size, left, whose = FACTS[said], bytearray(facts), iter(sessions_of(who))
+        for i in range(0, len(left), size):
+            number, at = struct.unpack_from("<II", left, i)
+            session = next(whose) if said else struct.unpack_from("<I", left, i + 8)[0]
+            if number and gone(at, session):
+                left[i:i + size] = bytes(size)
+        if left != facts:
+            db.execute("UPDATE seen_part SET facts = ? WHERE id = ?", (bytes(left), part))
+
+
+def sessions_of(who):
+    """The session of each passage of a part, in order: four bytes, before its turns and their length."""
+    at = 0
+    while at < len(who):
+        yield struct.unpack_from("<I", who, at)[0]
+        at, long, shift = at + 4, 0, 0
+        while True:
+            b, at = who[at], at + 1
+            long |= (b & 0x7f) << shift
+            shift += 7
+            if b < 0x80:
+                break
+        at += long
+
+
+def numbered(session):
+    """A session's name as the index has it (FNV-1a)."""
+    h = 0x811c9dc5
+    for b in session.encode():
+        h = (h ^ b) * 0x01000193 & 0xffffffff
+    return max(h, 1)
+
+
 def rewind(db, ts):
     """The ledger as it stood at `ts`: later notes gone, later replacements undone, later record
     gone (the rules of bench/ab/deliver.py)."""
@@ -437,6 +496,8 @@ def rewind(db, ts):
                  ("save_attempts", "at"), ("sessions_answered", "answered_at"), ("note_refs", "declared_at")]:
         drop(db, t, f"{c} >= ?", (ts,))
     db.execute("UPDATE session_meta SET last_seen_at=? WHERE last_seen_at >= ?", (ts, ts))
+    then = int(datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+    blot(db, lambda at, _: at >= then)
     db.commit()
 
 
@@ -445,6 +506,8 @@ def without(db, session):
     name, and must not meet itself."""
     for t in ("observations", "passages", "tool_calls", "working_set", "notes_shown"):
         drop(db, t, "session_id = ?", (session,))
+    its = numbered(session)
+    blot(db, lambda _, whose: whose == its)
     db.execute("DELETE FROM session_meta WHERE session_uuid = ?", (session,))
     db.commit()
 

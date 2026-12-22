@@ -37,8 +37,10 @@ say nothing about real hardware; whether it runs, what it answers and what it sa
 
 `perf.py compare OLD.rows.json NEW.rows.json` compares the quality of two finished runs. A whole run
 takes about half an hour a binary on a busy 32-core laptop, three minutes a container, and 5 GB of
-disk while it runs. Keep the work folder between runs: the real prompts are picked once per ledger
-copy and kept there, and two runs can only be compared on the same prompts.
+disk while it runs. The ledger has to hold what was seen as rows, since the questions are picked from
+them: of one whose rows are packed, give what `crag unpack` writes. Keep the work folder between runs:
+the real prompts are picked once per ledger copy and kept there, and two runs can only be compared on the
+same prompts.
 
 ## How it measures
 
