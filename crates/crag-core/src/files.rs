@@ -47,7 +47,7 @@ pub fn snapshot(path: &str, folder: Option<&str>) -> Declared {
     let abs = resolve(path, folder);
     let sha256 = std::fs::read(&abs)
         .ok()
-        .map(|b| crate::identity::author::hex(&crate::identity::author::sha256(&b)));
+        .map(|b| crate::identity::sha256_hex(&b));
     let anchored = crate::observe::anchored(&crate::paths::slash(&abs));
     let (repo, rel) = match &anchored {
         Some(a) => (Some(a.root.clone()), Some(a.rel.clone())),
@@ -223,7 +223,7 @@ pub fn since(f: &Declared) -> Option<String> {
     let abs = repo.join(rel);
     let now = std::fs::read(&abs)
         .ok()
-        .map(|b| crate::identity::author::hex(&crate::identity::author::sha256(&b)));
+        .map(|b| crate::identity::sha256_hex(&b));
     if now.is_some() && now == f.sha256 {
         return None;
     }

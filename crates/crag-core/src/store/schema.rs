@@ -19,7 +19,7 @@
 //! migration above it, each in its own transaction, after the batch.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
@@ -107,12 +107,10 @@ const MIGRATIONS: &[Migration] = &[
     (54, "subject_lookup", subject_lookup),
     (55, "usage_counts", usage_counts),
     (56, "who_said_it", who_said_it),
-    (57, "note_origin", note_origin),
-    (58, "cores", cores),
-    (59, "core_entries", core_entries),
-    (60, "core_remotes", core_remotes),
-    (61, "note_follows", note_follows),
+    // 57 to 61 never shipped. A development ledger ran them, and 63 clears
+    // what they left there.
     (62, "jobs_done", jobs_done),
+    (63, "record", record),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -126,204 +124,233 @@ fn jobs_done(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Which notes on its subject each note was saved over ([`crate::subject`]):
-/// the live ones its machine held at that moment, by key. With it two notes
-/// on one subject saved on two machines that had not yet synced are told
-/// apart from one that followed the other. `follows_known` marks notes saved
-/// since this was recorded; older notes say nothing either way.
-fn note_follows(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "note_origin", "follows_known")? {
-        conn.execute_batch(
-            "ALTER TABLE note_origin ADD COLUMN follows_known INTEGER NOT NULL DEFAULT 0;",
-        )?;
+/// The signed record (`crag-record`), and what each note is in it. Nothing is
+/// signed here: a migration has no key. No row a released crag wrote changes,
+/// and `note_refs` gains a column that one leaves NULL.
+fn record(conn: &Connection) -> Result<()> {
+    // Only a development ledger has one already. It steps aside until what it
+    // says has been read.
+    let development = has_table(conn, "note_origin")?;
+    if development {
+        conn.execute_batch("ALTER TABLE note_origin RENAME TO note_origin_before;")?;
     }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS note_follows (
-             note_key TEXT NOT NULL,
-             follows  TEXT NOT NULL,
-             PRIMARY KEY (note_key, follows)
-         );",
-    )?;
-    Ok(())
-}
-
-/// Where each shared core syncs ([`crate::cores`]): the server, this
-/// machine's member token, label and own secret, and how far this copy has
-/// pulled. Every key the core has had, by number (never sent to the server
-/// as such). On the owner's machine, each member's secret, which the next
-/// key is sealed with when someone is removed. Which entries this copy has
-/// sent, by name, and for a note's entry which note, so a deleted note's
-/// entry can be dropped from the server too.
-fn core_remotes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS core_remotes (
-             core      TEXT PRIMARY KEY,
-             url       TEXT NOT NULL,
-             token     TEXT NOT NULL,
-             label     TEXT NOT NULL,
-             member    TEXT NOT NULL,
-             owner     INTEGER NOT NULL DEFAULT 0,
-             pulled    INTEGER NOT NULL DEFAULT 0,
-             synced_at TEXT
-         );
-         CREATE TABLE IF NOT EXISTS core_keys (
-             core   TEXT    NOT NULL,
-             epoch  INTEGER NOT NULL,
-             secret TEXT    NOT NULL,
-             PRIMARY KEY (core, epoch)
-         );
-         CREATE TABLE IF NOT EXISTS core_members (
-             core   TEXT NOT NULL,
-             label  TEXT NOT NULL,
-             secret TEXT NOT NULL,
-             PRIMARY KEY (core, label)
-         );
-         CREATE TABLE IF NOT EXISTS core_sent (
-             core     TEXT NOT NULL,
-             entry_id TEXT NOT NULL,
-             note_key TEXT,
-             PRIMARY KEY (core, entry_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_core_sent_note ON core_sent (note_key);",
-    )?;
-    Ok(())
-}
-
-/// What merging copies of a core needs ([`crate::entries`]): the deletions a
-/// core carries, by key, and relations waiting for a note not yet here.
-fn core_entries(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS note_deletions (
-             key  TEXT PRIMARY KEY,
-             core TEXT NOT NULL,
-             at   TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_note_deletions_core ON note_deletions (core, key);
-         CREATE TABLE IF NOT EXISTS waiting_relations (
-             note        TEXT NOT NULL,
-             relation    TEXT NOT NULL,
-             target      TEXT NOT NULL,
-             declared_at TEXT NOT NULL,
-             core        TEXT NOT NULL,
-             PRIMARY KEY (note, relation, target)
-         );",
-    )?;
-    Ok(())
-}
-
-/// Memory cores ([`crate::cores`]): the cores this machine has, and the one
-/// each note belongs to. Every note there is goes to `personal`, which is
-/// what the whole ledger was before cores.
-fn cores(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "note_origin", "core")? {
-        conn.execute_batch(
-            "ALTER TABLE note_origin ADD COLUMN core TEXT NOT NULL DEFAULT 'personal';",
-        )?;
+    for left in [
+        "note_follows",
+        "note_deletions",
+        "waiting_relations",
+        "core_sent",
+        "core_remotes",
+        "core_keys",
+        "core_members",
+        "cores",
+    ] {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {left};"))?;
     }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_note_origin_core ON note_origin (core, saved_at);
-         CREATE TABLE IF NOT EXISTS cores (
-             name       TEXT PRIMARY KEY,
-             created_at TEXT NOT NULL
-         );
-         INSERT OR IGNORE INTO cores (name, created_at)
-             VALUES ('personal', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));",
-    )?;
-    Ok(())
-}
+    conn.execute_batch(RECORD)?;
 
-/// Every saved note's permanent key and where it was saved
-/// ([`crate::origin`]). Notes saved before this have their key made from their
-/// save time; their tool comes from the save log and their session from the
-/// files it edited, where those say. Their machine is not known and stays so.
-fn note_origin(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS note_origin (
-             note_id    INTEGER PRIMARY KEY,
-             key        TEXT    NOT NULL UNIQUE,
-             harness    TEXT,
-             session_id TEXT,
-             machine    TEXT,
-             saved_at   TEXT    NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_note_origin_session ON note_origin (session_id);",
-    )?;
-    // A ledger grown by an older engine may lack any of these columns or
-    // tables; what it lacks is simply not known for its notes.
-    let col = |c: &str| -> Result<String> {
-        Ok(if has_column(conn, "insights", c)? {
-            format!("i.{c}")
+    // Which tool saved each note and in which session: what a development
+    // ledger recorded, else what the save log and the files its session edited
+    // say. A ledger without one of those does not know it for its notes.
+    let before = |column: &str| {
+        if development {
+            format!("(SELECT b.{column} FROM note_origin_before b WHERE b.note_id = i.id)")
         } else {
-            "NULL".into()
-        })
+            "NULL".to_string()
+        }
     };
-    let saved = format!("COALESCE({}, {})", col("created_at")?, col("updated_at")?);
-    let only_notes = if has_column(conn, "insights", "origin")? {
-        "i.origin = 'ledger'"
+    let (attempts, harness) = if has_table(conn, "save_attempts")? {
+        (
+            "LEFT JOIN (SELECT note_id, harness, MIN(id) FROM save_attempts
+                         WHERE note_id IS NOT NULL AND harness IS NOT NULL
+                         GROUP BY note_id) a ON a.note_id = i.id",
+            "a.harness",
+        )
     } else {
-        "1"
-    };
-    let harness = if has_table(conn, "save_attempts")? {
-        "(SELECT a.harness FROM save_attempts a
-           WHERE a.note_id = i.id AND a.harness IS NOT NULL ORDER BY a.id LIMIT 1)"
-    } else {
-        "NULL"
+        ("", "NULL")
     };
     let session = if has_table(conn, "note_edits")? {
         "(SELECT MIN(e.session_id) FROM note_edits e WHERE e.note_id = i.id)"
     } else {
         "NULL"
     };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, {saved}, {harness}, {session}, i.project, i.content
-           FROM insights i
-          WHERE {only_notes}
-            AND NOT EXISTS (SELECT 1 FROM note_origin o WHERE o.note_id = i.id)
-          ORDER BY i.id"
+    // The words of a deleted note went before the record began. A row for it
+    // would count as unsigned for ever.
+    conn.execute_batch(&format!(
+        "INSERT INTO note_origin (note_id, harness, session_id)
+         SELECT i.id, COALESCE({}, {harness}), COALESCE({}, {session})
+           FROM insights i {attempts}
+          WHERE i.origin = 'ledger' AND i.status IS NOT 'deleted'
+          ORDER BY i.id;
+         DROP TABLE IF EXISTS note_origin_before;",
+        before("harness"),
+        before("session_id"),
     ))?;
-    struct Row {
-        id: i64,
-        at: Option<String>,
-        harness: Option<String>,
-        session: Option<String>,
-        project: Option<String>,
-        story: String,
-    }
-    let rows: Vec<Row> = stmt
-        .query_map([], |r| {
-            Ok(Row {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                harness: r.get(2)?,
-                session: r.get(3)?,
-                project: r.get(4)?,
-                story: r.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for Row {
-        id,
-        at,
-        harness,
-        session,
-        project,
-        story,
-    } in rows
-    {
-        let at = at
-            .filter(|a| crate::origin::millis_of_iso(a).is_some())
-            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
-        // Made from the note itself, so a copy of this ledger migrated on
-        // another machine gives the note the same key.
-        let millis = crate::origin::millis_of_iso(&at).unwrap_or(0);
-        let key = crate::origin::settled_key(millis, project.as_deref(), &story, &at);
-        crate::origin::assign_key(conn, id, &at, harness.as_deref(), None, key)?;
-        if let Some(s) = session {
-            crate::origin::record_session(conn, id, &s)?;
-        }
-    }
     Ok(())
 }
+
+/// What migration 63 creates.
+const RECORD: &str = r#"
+-- The cores this ledger has. `id` is NULL until the core's genesis entry is
+-- signed here. `name` is what this machine calls it. `confirmed` is 0 for a
+-- core that came in a file and that nobody here has named by its id.
+-- `shared` is 1 once other machines may hold it, and never goes back.
+-- `epoch_floor` is the oldest key number this ledger will still seal with.
+CREATE TABLE cores (
+    n           INTEGER PRIMARY KEY,
+    id          BLOB UNIQUE,
+    name        TEXT NOT NULL UNIQUE,
+    confirmed   INTEGER NOT NULL DEFAULT 1,
+    shared      INTEGER NOT NULL DEFAULT 0,
+    epoch_floor INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+INSERT INTO cores (n, name, created_at)
+    VALUES (1, 'personal', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
+
+-- What a note is in the record. `entry` is record_entries.n, NULL until the
+-- note is signed. `held` is a JSON list of the note numbers it was saved
+-- over; NULL for a note saved before the record or by an older crag, and once
+-- it is signed. `harness` and `session_id` are kept until the note is signed,
+-- when they are in its payload. `wanted` and `wanted_id` are the core its
+-- repository names when the note could not go there. `unsigned_why` is set
+-- when this one note cannot be signed. `deletion_owed` is 1 for a signed note
+-- whose words were erased before the deletion could be signed.
+CREATE TABLE note_origin (
+    note_id       INTEGER PRIMARY KEY,
+    core          INTEGER NOT NULL DEFAULT 1,
+    entry         INTEGER UNIQUE,
+    held          TEXT,
+    harness       TEXT,
+    session_id    TEXT,
+    wanted        TEXT,
+    wanted_id     BLOB,
+    unsigned_why  TEXT,
+    deletion_owed INTEGER
+);
+CREATE INDEX idx_note_origin_unsigned ON note_origin (note_id) WHERE entry IS NULL;
+CREATE INDEX idx_note_origin_owed ON note_origin (note_id) WHERE deletion_owed IS NOT NULL;
+
+-- The record. `payload` is NULL once the words are gone. For a note it is
+-- the payload without the keys `insights` holds. `writer` is
+-- record_writers.w, `seat` the n of the entry that made its seat, and `about`,
+-- for a relation or a deletion, the n of its first parent. `state` is what the
+-- rules say of the entry. `on_server` is 1 when the server has it, 2 when it
+-- has it without its words, which its sender lacked, and 3 when its words were
+-- dropped there. `received_at` is in seconds since the epoch, by this
+-- machine's clock.
+CREATE TABLE record_entries (
+    n           INTEGER PRIMARY KEY,
+    id          BLOB    NOT NULL UNIQUE,
+    core        INTEGER NOT NULL,
+    kind        INTEGER NOT NULL,
+    writer      INTEGER NOT NULL,
+    seq         INTEGER NOT NULL,
+    height      INTEGER NOT NULL,
+    seat        INTEGER,
+    about       INTEGER,
+    state       INTEGER NOT NULL,
+    on_server   INTEGER NOT NULL DEFAULT 0,
+    received_at INTEGER NOT NULL,
+    header      BLOB    NOT NULL,
+    signature   BLOB    NOT NULL,
+    blinder     BLOB,
+    payload     BLOB
+);
+CREATE INDEX record_entries_chain ON record_entries (writer, seq);
+CREATE INDEX record_entries_order ON record_entries (core, height);
+CREATE INDEX record_entries_about ON record_entries (about) WHERE about IS NOT NULL;
+CREATE INDEX record_entries_wordless ON record_entries (core) WHERE on_server = 2;
+
+-- One row for each key seen in each core. `let_in` is the first entry that
+-- let it in, NULL while none has. `tip` is set for this ledger's own keys: the
+-- last entry of the key that this ledger goes on from. `fork` is the lowest
+-- seq the key used twice, `elsewhere` the lowest seq of an entry signed with
+-- one of this ledger's keys that this ledger did not write. `given` is 1 for a
+-- key of this ledger that came from CRAG_WRITER_KEY.
+CREATE TABLE record_writers (
+    w         INTEGER PRIMARY KEY,
+    core      INTEGER NOT NULL,
+    key       BLOB    NOT NULL,
+    let_in    INTEGER,
+    tip       INTEGER,
+    fork      INTEGER,
+    elsewhere INTEGER,
+    given     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (core, key)
+);
+
+-- One row for each seat: `n` is the entry that made it. `cut` is 1 when a
+-- removal applies to it, or when the entry that made it does not count any more.
+CREATE TABLE record_seats (
+    n     INTEGER PRIMARY KEY,
+    core  INTEGER NOT NULL,
+    label TEXT    NOT NULL,
+    owner INTEGER NOT NULL,
+    cut   INTEGER NOT NULL DEFAULT 0
+);
+
+-- Entries that wait, and the id each waits for: one not here, or itself
+-- waiting.
+CREATE TABLE record_waiting (
+    on_id BLOB    NOT NULL,
+    n     INTEGER NOT NULL,
+    PRIMARY KEY (on_id, n)
+) WITHOUT ROWID;
+
+-- Where a shared core syncs. `pulled` is the server's position this copy has
+-- read to, `pushed` the record_entries.n it has sent to, `key` the writer key
+-- last registered there.
+CREATE TABLE core_remotes (
+    core      INTEGER PRIMARY KEY,
+    url       TEXT    NOT NULL,
+    token     TEXT    NOT NULL,
+    label     TEXT    NOT NULL,
+    member    TEXT    NOT NULL,
+    owner     INTEGER NOT NULL DEFAULT 0,
+    pulled    INTEGER NOT NULL DEFAULT 0,
+    pushed    INTEGER NOT NULL DEFAULT 0,
+    key       BLOB,
+    synced_at TEXT
+);
+
+-- Every key a shared core has had, by number.
+CREATE TABLE core_keys (
+    core   INTEGER NOT NULL,
+    epoch  INTEGER NOT NULL,
+    secret TEXT    NOT NULL,
+    PRIMARY KEY (core, epoch)
+);
+
+-- On an owner's machine, the secret each member's next key is wrapped with.
+CREATE TABLE core_members (
+    core   INTEGER NOT NULL,
+    label  TEXT    NOT NULL,
+    secret TEXT    NOT NULL,
+    PRIMARY KEY (core, label)
+);
+
+-- The entry that states a relation, NULL while no entry does.
+ALTER TABLE note_refs ADD COLUMN entry INTEGER;
+CREATE INDEX idx_note_refs_unstated ON note_refs (ref_id) WHERE entry IS NULL;
+
+-- A signed note's words never change, whoever writes to this file. A deleted
+-- note can get its own words back, which its commitment checks.
+CREATE TRIGGER signed_note_unchanged
+BEFORE UPDATE OF content, headline, subject, tags, type, project ON insights
+WHEN NEW.status IS NOT 'deleted' AND OLD.status IS NOT 'deleted'
+ AND (NEW.content IS NOT OLD.content OR NEW.headline IS NOT OLD.headline
+   OR NEW.subject IS NOT OLD.subject OR NEW.tags IS NOT OLD.tags
+   OR NEW.type IS NOT OLD.type OR NEW.project IS NOT OLD.project)
+ AND EXISTS (SELECT 1 FROM note_origin WHERE note_id = OLD.id AND entry IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a signed note is never edited: save a new note that replaces it');
+END;
+CREATE TRIGGER signed_note_kept BEFORE DELETE ON insights
+WHEN EXISTS (SELECT 1 FROM note_origin WHERE note_id = OLD.id AND entry IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a signed note is never removed: crag core delete-note erases its words');
+END;
+"#;
 
 /// Counts per UTC day ([`crate::usage`]): hook runs, their time bands and
 /// failures, prompts that carried memory. What an opt-in report is made of,
@@ -1382,13 +1409,21 @@ pub fn user_version(conn: &Connection) -> Result<u32> {
 /// Apply every migration in `migrations` above the ledger's version, each in
 /// its own transaction with the version bump inside it, so a migration that
 /// fails leaves the ledger exactly at the version before it.
+///
+/// Two processes can open one ledger at the same moment. Each transaction
+/// takes the write lock before it does anything, for which the connection's
+/// busy timeout waits, and then reads the version again: a migration another
+/// process ran meanwhile is passed over, never run twice.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     let current = user_version(conn)?;
     for (version, name, apply) in migrations {
         if *version <= current {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if *version <= user_version(&tx)? {
+            continue;
+        }
         apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
@@ -1721,7 +1756,6 @@ mod tests {
                 "core_keys",
                 "core_members",
                 "core_remotes",
-                "core_sent",
                 "cores",
                 "corroborations",
                 "extractions",
@@ -1733,10 +1767,8 @@ mod tests {
                 "insights_fts",
                 "jobs_done",
                 "line_reasons",
-                "note_deletions",
                 "note_edits",
                 "note_files",
-                "note_follows",
                 "note_origin",
                 "note_refs",
                 "note_sentences",
@@ -1746,13 +1778,16 @@ mod tests {
                 "observations_fts",
                 "passages",
                 "passages_fts",
+                "record_entries",
+                "record_seats",
+                "record_waiting",
+                "record_writers",
                 "save_attempts",
                 "session_meta",
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",
                 "usage_counts",
-                "waiting_relations",
                 "working_set",
             ]
         );
@@ -1988,6 +2023,459 @@ mod tests {
         migrate(&conn, list).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 2);
         assert_eq!(columns(&conn, "insights").len(), cols.len());
+    }
+
+    /// Notes in every state a released crag leaves them in, and an instruction
+    /// file, in a ledger at version 56: the last one released before the
+    /// record. Notes 1 to 6 are the ones with words.
+    fn released(conn: &Connection) {
+        conn.execute_batch(SCHEMA).unwrap();
+        let shipped: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 56).collect();
+        migrate(conn, &shipped).unwrap();
+        assert_eq!(user_version(conn).unwrap(), 56);
+        conn.execute_batch(
+            "INSERT INTO insights (id, project, type, content, context, tags, status, superseded_by,
+                                   superseded_at, created_at, updated_at, origin, path, headline, subject)
+             VALUES (1, 'p', 'decision', 'the first', NULL, 'a, b', 'superseded', 2, '2026-06-03',
+                     '2026-06-02T10:00:00.000000+00:00', '2026-06-02', 'ledger', NULL, 'h1', 'deploy.key'),
+                    (2, 'p', 'decision', 'the second', 'c', NULL, 'active', NULL, NULL,
+                     '2026-06-03T10:00:00.000000+00:00', NULL, 'ledger', NULL, 'h2', 'deploy.key'),
+                    (3, NULL, 'fact', 'no date', NULL, NULL, 'active', NULL, NULL,
+                     NULL, NULL, 'ledger', NULL, NULL, NULL),
+                    (4, 'p', 'decision', 'put away', NULL, NULL, 'archived', NULL, NULL,
+                     '2026-06-02 10:00:00', NULL, 'ledger', NULL, NULL, 'x'),
+                    (5, '', 'decision', 'active and replaced', NULL, '', 'active', 2, NULL,
+                     '2026-06-02', NULL, 'ledger', NULL, '', NULL),
+                    (6, 'p', 'decision', 'no status', NULL, NULL, NULL, NULL, NULL,
+                     'yesterday', NULL, 'ledger', NULL, NULL, NULL),
+                    (7, 'p', 'decision', '', NULL, NULL, 'deleted', NULL, NULL,
+                     '2026-06-02T10:00:00Z', NULL, 'ledger', NULL, NULL, NULL),
+                    (8, 'p', 'file', '', NULL, NULL, 'active', NULL, NULL,
+                     '2026-06-02T10:00:00Z', NULL, 'repo', 'AGENTS.md', NULL, NULL);
+             INSERT INTO save_attempts (at, harness, outcome, note_id)
+             VALUES ('t', NULL, 'refs', 1), ('t', 'codex', 'refs', 1), ('t', 'cursor', 'refs', 1),
+                    ('t', 'codex', 'bad_ref', NULL), ('t', 'claude-code', 'none', 7);
+             INSERT INTO note_edits (note_id, session_id, project, path)
+             VALUES (1, 's2', 'p', 'a.rs'), (1, 's1', 'p', 'b.rs'), (2, 's3', 'p', 'a.rs');
+             INSERT INTO note_refs (note_id, ref_id, relation, declared_at)
+             VALUES (2, 1, 'supersedes', '2026-06-03T10:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    /// Every row of `table`, every column, by number.
+    fn rows(conn: &Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+            .unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The tool and session of each note the record will have an entry for.
+    fn origins(conn: &Connection) -> Vec<(i64, Option<String>, Option<String>)> {
+        conn.prepare("SELECT note_id, harness, session_id FROM note_origin ORDER BY note_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_released_ledger_gets_the_record_and_no_note_in_it_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        let (notes, edits) = (rows(&conn, "insights"), rows(&conn, "note_edits"));
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(rows(&conn, "insights"), notes);
+        assert_eq!(rows(&conn, "note_edits"), edits);
+
+        let known = |id, harness: &str, session: &str| {
+            (id, Some(harness.to_string()), Some(session.to_string()))
+        };
+        assert_eq!(
+            origins(&conn),
+            [
+                known(1, "codex", "s1"),
+                (2, None, Some("s3".into())),
+                (3, None, None),
+                (4, None, None),
+                (5, None, None),
+                (6, None, None),
+            ],
+            "one row for each note that has words, and none for a file"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM note_origin
+                  WHERE core = 1 AND entry IS NULL AND held IS NULL AND wanted IS NULL"
+            ),
+            6
+        );
+        let core: (i64, Option<Vec<u8>>, String, i64, i64) = conn
+            .query_row(
+                "SELECT n, id, name, confirmed, shared FROM cores",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(core, (1, None, "personal".into(), 1, 0));
+        // The tables are the ones a new ledger has.
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure(&fresh).unwrap();
+        assert_eq!(tables(&conn), tables(&fresh));
+    }
+
+    /// What migrations 57 to 61 made on a development ledger, with rows in it.
+    const DEVELOPMENT: &str = "
+        CREATE TABLE note_origin (
+            note_id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, harness TEXT,
+            session_id TEXT, machine TEXT, saved_at TEXT NOT NULL,
+            core TEXT NOT NULL DEFAULT 'personal', follows_known INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX idx_note_origin_session ON note_origin (session_id);
+        CREATE INDEX idx_note_origin_core ON note_origin (core, saved_at);
+        CREATE TABLE cores (name TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+        CREATE TABLE note_deletions (key TEXT PRIMARY KEY, core TEXT NOT NULL, at TEXT NOT NULL);
+        CREATE INDEX idx_note_deletions_core ON note_deletions (core, key);
+        CREATE TABLE waiting_relations (
+            note TEXT NOT NULL, relation TEXT NOT NULL, target TEXT NOT NULL,
+            declared_at TEXT NOT NULL, core TEXT NOT NULL, PRIMARY KEY (note, relation, target));
+        CREATE TABLE core_remotes (
+            core TEXT PRIMARY KEY, url TEXT NOT NULL, token TEXT NOT NULL, label TEXT NOT NULL,
+            member TEXT NOT NULL, owner INTEGER NOT NULL DEFAULT 0,
+            pulled INTEGER NOT NULL DEFAULT 0, synced_at TEXT);
+        CREATE TABLE core_keys (
+            core TEXT NOT NULL, epoch INTEGER NOT NULL, secret TEXT NOT NULL,
+            PRIMARY KEY (core, epoch));
+        CREATE TABLE core_members (
+            core TEXT NOT NULL, label TEXT NOT NULL, secret TEXT NOT NULL,
+            PRIMARY KEY (core, label));
+        CREATE TABLE core_sent (
+            core TEXT NOT NULL, entry_id TEXT NOT NULL, note_key TEXT, PRIMARY KEY (core, entry_id));
+        CREATE INDEX idx_core_sent_note ON core_sent (note_key);
+        CREATE TABLE note_follows (
+            note_key TEXT NOT NULL, follows TEXT NOT NULL, PRIMARY KEY (note_key, follows));
+        INSERT INTO cores VALUES ('personal', 't'), ('acme/backend', 't');
+        INSERT INTO note_origin (note_id, key, harness, session_id, machine, saved_at, core)
+            VALUES (1, 'K1', 'opencode', 's9', 'laptop', 't', 'acme/backend'),
+                   (2, 'K2', 'codex', NULL, 'laptop', 't', 'personal'),
+                   (7, 'K7', 'codex', 's7', 'laptop', 't', 'personal');
+        INSERT INTO note_follows VALUES ('K2', 'K1');
+        INSERT INTO core_remotes (core, url, token, label, member)
+            VALUES ('acme/backend', 'u', 't', 'l', 'm');
+        INSERT INTO core_keys VALUES ('acme/backend', 0, 'k');";
+
+    #[test]
+    fn a_development_ledger_keeps_who_saved_its_notes_and_loses_format_1() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        let notes = rows(&conn, "insights");
+        conn.execute_batch(DEVELOPMENT).unwrap();
+        jobs_done(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 62).unwrap();
+
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(rows(&conn, "insights"), notes);
+        let known = |id, harness: &str, session: &str| {
+            (id, Some(harness.to_string()), Some(session.to_string()))
+        };
+        assert_eq!(
+            origins(&conn),
+            [
+                known(1, "opencode", "s9"),
+                known(2, "codex", "s3"),
+                (3, None, None),
+                (4, None, None),
+                (5, None, None),
+                (6, None, None),
+            ],
+            "what it recorded, else what the save log and the edits say"
+        );
+        let fresh = Connection::open_in_memory().unwrap();
+        ensure(&fresh).unwrap();
+        assert_eq!(tables(&conn), tables(&fresh));
+        for table in [
+            "note_origin",
+            "cores",
+            "core_remotes",
+            "core_keys",
+            "core_members",
+        ] {
+            assert_eq!(columns(&conn, table), columns(&fresh, table), "{table}");
+        }
+        let indexes = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(indexes(&conn), indexes(&fresh));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cores"), 1);
+    }
+
+    #[test]
+    fn a_failed_record_migration_leaves_a_released_ledger_as_it_was() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        // Something in the way of the last thing the migration makes.
+        conn.execute_batch(
+            "CREATE TRIGGER signed_note_kept BEFORE DELETE ON insights BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        let before = (
+            tables(&conn),
+            rows(&conn, "insights"),
+            rows(&conn, "note_refs"),
+        );
+        let err = format!("{:#}", ensure(&conn).unwrap_err());
+        assert!(err.contains("migration 63 (record)"), "{err}");
+        assert_eq!(user_version(&conn).unwrap(), 62);
+        let mut after = tables(&conn);
+        after.retain(|t| t != "jobs_done");
+        assert_eq!(
+            (after, rows(&conn, "insights"), rows(&conn, "note_refs")),
+            before
+        );
+        conn.execute_batch("DROP TRIGGER signed_note_kept;")
+            .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(origins(&conn).len(), 6);
+    }
+
+    #[test]
+    fn a_signed_note_s_words_cannot_be_edited_or_removed() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        ensure(&conn).unwrap();
+        conn.execute("UPDATE note_origin SET entry = 1 WHERE note_id = 2", [])
+            .unwrap();
+        for column in ["content", "headline", "subject", "tags", "type", "project"] {
+            let set = |id: i64, to: &str| {
+                conn.execute(
+                    &format!("UPDATE insights SET {column} = {to} WHERE id = ?1"),
+                    [id],
+                )
+            };
+            let err = set(2, "'other'").unwrap_err().to_string();
+            assert!(err.contains("a signed note is never edited"), "{err}");
+            assert_eq!(set(2, column).unwrap(), 1, "the same words are no edit");
+            assert_eq!(set(3, "'other'").unwrap(), 1, "note 3 is not signed");
+        }
+        let err = conn
+            .execute("DELETE FROM insights WHERE id = 2", [])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a signed note is never removed"), "{err}");
+        // What is not in the record can still change, and a deletion erases.
+        conn.execute_batch(
+            "UPDATE insights SET status = 'superseded', superseded_by = 3, updated_at = 't' WHERE id = 2;
+             UPDATE insights SET status = 'deleted', content = '', headline = NULL, subject = NULL,
+                                 project = NULL WHERE id = 2;
+             DELETE FROM insights WHERE id = 3;",
+        )
+        .unwrap();
+    }
+
+    /// The statements crag 1.0.8 writes and reads `note_refs` with, word for
+    /// word: an update that is undone must leave a ledger it can go on with.
+    #[test]
+    fn crag_1_0_8_goes_on_with_a_migrated_ledger() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        ensure(&conn).unwrap();
+        conn.execute("UPDATE note_refs SET entry = 7", []).unwrap();
+        // refs::declare_on, on a pair an entry states and on a new one.
+        for (note, target, relation) in [(2, 1, "builds on"), (4, 3, "see")] {
+            conn.execute(
+                "INSERT OR REPLACE INTO note_refs (note_id, ref_id, relation, declared_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![note, target, relation],
+            )
+            .unwrap();
+        }
+        // refs::record, for a new note.
+        conn.execute("DELETE FROM note_refs WHERE note_id = ?1", [5])
+            .unwrap();
+        for target in [1, 1, 2] {
+            conn.execute(
+                "INSERT OR IGNORE INTO note_refs (note_id, ref_id, relation, declared_at)
+         VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![5, target, "supersedes"],
+            )
+            .unwrap();
+        }
+        let stated: Vec<(i64, i64, String, Option<i64>)> = conn
+            .prepare("SELECT note_id, ref_id, relation, entry FROM note_refs ORDER BY 1, 2")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let row = |note, target, relation: &str| (note, target, relation.to_string(), None);
+        assert_eq!(
+            stated,
+            [
+                row(2, 1, "builds on"),
+                row(4, 3, "see"),
+                row(5, 1, "supersedes"),
+                row(5, 2, "supersedes"),
+            ],
+            "what it declares has no entry, so it is found and signed later"
+        );
+        // later::later, what `status` counts, and later::earlier.
+        let later: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT r.note_id, i.created_at, r.relation FROM note_refs r
+           JOIN insights i ON i.id = r.note_id
+          WHERE r.ref_id = ?1 AND r.note_id != ?1 AND r.relation != 'unrelated'
+            AND i.status = 'active' AND i.superseded_by IS NULL
+          ORDER BY CASE r.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,
+                   i.created_at ASC
+          LIMIT ?2)",
+                params![1, 9],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(later, 1);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM note_refs WHERE declared_at IS NOT NULL
+                       AND relation = 'supersedes'"
+            ),
+            2
+        );
+        let earlier: Vec<(i64, String)> = conn
+            .prepare(
+                "WITH RECURSIVE chain(ref_id, relation, depth) AS (
+             SELECT ref_id, relation, 0 FROM note_refs
+              WHERE note_id = ?1 AND ref_id != ?1 AND relation != 'unrelated'
+             UNION
+             SELECT r.ref_id, 'supersedes', c.depth + 1 FROM note_refs r
+               JOIN chain c ON r.note_id = c.ref_id
+              WHERE c.relation = 'supersedes' AND r.relation = 'supersedes'
+                AND r.ref_id != ?1 AND c.depth < 8
+         )
+         SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
+           JOIN insights i ON i.id = c.ref_id
+          GROUP BY c.ref_id
+          ORDER BY c.depth ASC,
+                   CASE c.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,
+                   i.created_at DESC
+          LIMIT ?2",
+            )
+            .unwrap()
+            .query_map(params![5, 9], |r| Ok((r.get(0)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let replaced = |id| (id, "supersedes".to_string());
+        assert_eq!(earlier, [replaced(2), replaced(1)]);
+        // It opens the ledger without noticing, and saves as before.
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO insights (project, type, content, tags, status, created_at, updated_at,
+                               supersedes)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, ?6)",
+            params![
+                "p",
+                "decision",
+                "saved by 1.0.8",
+                None::<String>,
+                "t",
+                None::<i64>
+            ],
+        )
+        .unwrap();
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 63);
+    }
+
+    /// A folder for one test's ledger file, and the file.
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("crag-schema-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        (dir, db)
+    }
+
+    /// Run `f` in `n` threads at the same moment, each with a connection of
+    /// its own to `db` that waits as every caller's does.
+    fn at_once(db: &std::path::Path, n: usize, f: impl Fn(&Connection) + Sync) {
+        let start = std::sync::Barrier::new(n);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| {
+                    let conn = Connection::open(db).unwrap();
+                    conn.busy_timeout(std::time::Duration::from_secs(30))
+                        .unwrap();
+                    start.wait();
+                    f(&conn);
+                });
+            }
+        });
+    }
+
+    /// Slow enough that whoever opens the ledger meanwhile still reads the old
+    /// version.
+    fn counts_its_runs(conn: &Connection) -> Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        conn.execute_batch("INSERT INTO runs DEFAULT VALUES;")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_migration_runs_once_whoever_else_opens_the_ledger_at_that_moment() {
+        for journal in ["WAL", "DELETE"] {
+            let (dir, db) = scratch(&format!("once-{journal}"));
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "journal_mode", journal).unwrap();
+            conn.execute_batch("CREATE TABLE runs (n INTEGER PRIMARY KEY);")
+                .unwrap();
+            let list: &[Migration] = &[(1, "first", counts_its_runs), (2, "next", counts_its_runs)];
+            at_once(&db, 4, |conn| migrate(conn, list).unwrap());
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM runs"), 2, "{journal}");
+            assert_eq!(user_version(&conn).unwrap(), 2);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn two_processes_bring_one_released_ledger_to_the_record_together() {
+        let (dir, db) = scratch("together");
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        released(&conn);
+        let notes = rows(&conn, "insights");
+        at_once(&db, 2, |conn| ensure(conn).unwrap());
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(rows(&conn, "insights"), notes);
+        assert_eq!(origins(&conn).len(), 6);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cores"), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_processes_make_one_new_ledger_together() {
+        let (dir, db) = scratch("new");
+        at_once(&db, 2, |conn| ensure(conn).unwrap());
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cores"), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2231,7 +2719,9 @@ mod tests {
         for (q, n) in queries.iter().zip(before) {
             eprintln!("before  {n:>8}  {q}");
         }
+        let started = std::time::Instant::now();
         ensure(&conn).unwrap();
+        eprintln!("migrated in {:?}", started.elapsed());
         let after = queries.map(|q| count(&conn, q));
         eprintln!("live checks by trust after:  {:?}", trust_counts(&conn));
         eprintln!("user_version after:  {}", user_version(&conn).unwrap());
@@ -2271,7 +2761,10 @@ mod tests {
         assert_eq!(after[6], 0, "no instruction_file rows remain");
         let repo = count(&conn, "SELECT COUNT(*) FROM insights WHERE origin = 'repo'");
         eprintln!("repo sources after: {repo}");
-        assert_eq!(repo, before[6]);
+        // A ledger past version 1 has its repo sources already.
+        if before[6] > 0 {
+            assert_eq!(repo, before[6]);
+        }
         let orphans = count(
             &conn,
             "SELECT COUNT(*) FROM checks c

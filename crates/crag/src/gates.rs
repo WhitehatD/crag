@@ -12,7 +12,6 @@
 //! ledger) are the evidence.
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// One finding about one agent.
@@ -157,9 +156,7 @@ pub fn codex_hook_hash(event_key: &str, matcher: Option<&str>, hook: &Value) -> 
     // so the keys are sorted here.
     let bytes =
         serde_json::to_vec(&crate::harness::canonical(Value::Object(ident))).unwrap_or_default();
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("sha256:{hex}")
+    format!("sha256:{}", crag_core::identity::sha256_hex(&bytes))
 }
 
 /// "UserPromptSubmit" -> "user_prompt_submit".

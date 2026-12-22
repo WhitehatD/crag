@@ -13,6 +13,7 @@
 //! both and revokes the token.
 
 use anyhow::{anyhow, bail, Context, Result};
+use crag_core::private_file;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -56,8 +57,9 @@ pub fn load() -> Option<Linked> {
 }
 
 fn load_from(path: &Path) -> Option<Linked> {
-    let v = std::fs::read_to_string(path)
+    let v = private_file::read(path)
         .ok()?
+        .text
         .parse::<toml::Value>()
         .ok()?;
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
@@ -77,9 +79,6 @@ fn save(l: &Linked) -> Result<()> {
 }
 
 fn save_to(path: &Path, l: &Linked) -> Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let mut out = format!(
         "# This machine's link to a crag.sh account. `crag logout` removes it.\n\
@@ -93,12 +92,7 @@ fn save_to(path: &Path, l: &Linked) -> Result<()> {
     if let Some(d) = &l.usage_through {
         out.push_str(&format!("usage_through = {}\n", q(d)));
     }
-    std::fs::write(path, out)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    private_file::write(path, &out)?;
     Ok(())
 }
 

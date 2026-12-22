@@ -23,7 +23,7 @@
 //! reconciled, sessions gone quiet are answered, and checks that never read
 //! anything are retired ([`crate::arrival`]).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
@@ -63,9 +63,6 @@ pub struct Engine {
     /// Wakes this ledger's maintenance ([`maintain`]): something was written
     /// that still needs embedding.
     work: tokio::sync::Notify,
-    /// Wakes this ledger's core sync ([`sync_cores`]): a note was saved to a
-    /// shared core.
-    sync_now: tokio::sync::Notify,
     /// The ledger was closed ([`Registry::close`]): its maintenance stops.
     closed: std::sync::atomic::AtomicBool,
     /// Read-only connections kept open for reuse ([`Engine::reader`]).
@@ -337,6 +334,8 @@ pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Re
 }
 
 fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
+    crag_core::private_file::new_database(&db)
+        .with_context(|| format!("creating the ledger at {}", db.display()))?;
     let conn = rusqlite::Connection::open(&db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -355,7 +354,6 @@ fn engine(db: PathBuf, roots: Option<PathBuf>) -> Result<App> {
         started: std::time::Instant::now(),
         semantic: OnceLock::new(),
         work: tokio::sync::Notify::new(),
-        sync_now: tokio::sync::Notify::new(),
         closed: std::sync::atomic::AtomicBool::new(false),
         readers: Mutex::new(Vec::new()),
         port: OnceLock::new(),
@@ -538,7 +536,6 @@ pub fn serve(
     }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        tokio::spawn(sync_cores(engine.clone()));
         tokio::spawn(maintain(engine));
         // Loopback only, and every call checked by [`crate::auth::guard`].
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -731,48 +728,6 @@ async fn maintain(app: App) {
                 eprintln!("crag: maintaining {}: {e:#}", app.db.display());
                 tokio::time::sleep(MAINTAIN_RETRY).await;
             }
-        }
-    }
-}
-
-/// How often shared cores sync when nothing was saved to them.
-const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// Keep this ledger's shared cores in step with their servers: shortly after
-/// a note is saved to one, and every [`SYNC_EVERY`]. The network is reached
-/// on a connection of its own, outside the daemon's writer, so a slow or
-/// absent server never holds up a save or a recall; each merge is one short
-/// transaction. Nothing happens on a machine that shares no core.
-async fn sync_cores(app: App) {
-    loop {
-        let _ = tokio::time::timeout(SYNC_EVERY, app.sync_now.notified()).await;
-        if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        // Saves come in bursts; one sync after the burst carries them all.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let db = app.db.clone();
-        let merged = tokio::task::spawn_blocking(move || -> Result<usize> {
-            let conn = rusqlite::Connection::open(&db)?;
-            conn.busy_timeout(std::time::Duration::from_secs(10))?;
-            if !crag_core::store::schema::has_table(&conn, "core_remotes")? {
-                return Ok(0);
-            }
-            let mut merged = 0;
-            for (core, r) in crate::sync::sync_all(&conn) {
-                match r {
-                    Ok(s) => merged += s.merged.notes + s.merged.deletions,
-                    Err(e) => eprintln!("crag: syncing core {core}: {e:#}"),
-                }
-            }
-            Ok(merged)
-        })
-        .await;
-        match merged {
-            // New notes from other machines get their vectors next.
-            Ok(Ok(n)) if n > 0 => app.work.notify_one(),
-            Ok(Err(e)) => eprintln!("crag: syncing cores: {e:#}"),
-            _ => {}
         }
     }
 }
@@ -1351,15 +1306,16 @@ async fn save(
                         }
                     }
                     // The repository's `.crag/core` names the core this note
-                    // belongs to; without one it stays personal.
+                    // belongs in. No note goes to another core than `personal`
+                    // yet, so the name is kept with the note.
                     if let Some((name, _)) = folder_of(&headers)
                         .and_then(|f| crag_core::cores::for_folder(std::path::Path::new(f)))
+                        .filter(|(name, _)| name != crag_core::cores::PERSONAL)
                     {
-                        match crag_core::cores::put(&conn, id, &name) {
-                            Ok(_) => app.sync_now.notify_one(),
-                            Err(e) => {
-                                eprintln!("crag: putting note {id} in core {name} failed: {e:#}")
-                            }
+                        if let Err(e) = crag_core::cores::want(&conn, id, &name) {
+                            eprintln!(
+                                "crag: recording that note {id} belongs in {name} failed: {e:#}"
+                            );
                         }
                     }
                     for old in superseded.iter().skip(1) {
@@ -1404,12 +1360,6 @@ async fn save(
                         ) {
                             eprintln!("crag: recording note {id}'s subject failed: {e:#}");
                         }
-                    }
-                    // What it was saved over on its subject, as this machine
-                    // holds it now: how another machine tells an update from
-                    // a value saved before the two had synced.
-                    if let Err(e) = crag_core::origin::record_follows(&conn, id) {
-                        eprintln!("crag: recording what note {id} follows failed: {e:#}");
                     }
                     if let Some((spans, vectors)) = sentence_vectors {
                         if let Err(e) =
@@ -2012,7 +1962,6 @@ fn hit_json(
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
-        "unresolved_on_subject": slot.as_ref().map(|s| s.unresolved.clone()).unwrap_or_default(),
         "headline": headline,
         "id": h.id,
         "project": h.project,
@@ -3588,6 +3537,57 @@ refs: builds on #{mine}") }),
             Some(format!("crag-cwd-elsewhere-{}", std::process::id())),
             "{outside}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_note_whose_repository_names_a_core_is_personal_and_wanted_there() {
+        let Bed { app, db, .. } = bed("wanted-core");
+        let dir = db.parent().unwrap();
+        for (name, core) in [
+            (
+                "shared",
+                Some(
+                    "Acme/Backend
+",
+                ),
+            ),
+            (
+                "own",
+                Some(
+                    "personal
+",
+                ),
+            ),
+            ("none", None),
+        ] {
+            std::fs::create_dir_all(dir.join(name).join(".crag")).unwrap();
+            git_in(&dir.join(name), &["init", "-q"]);
+            if let Some(core) = core {
+                std::fs::write(dir.join(name).join(crag_core::cores::CORE_FILE), core).unwrap();
+            }
+        }
+        for (name, wanted) in [
+            ("shared", Some("acme/backend")),
+            ("own", None),
+            ("none", None),
+        ] {
+            let saved = save_in(
+                &app,
+                &dir.join(name),
+                serde_json::json!({ "story": format!("a note saved in {name}"), "refs": [], "headline": "h" }),
+            )
+            .await;
+            assert_eq!(saved["core"], "personal", "{saved}");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let origin: (i64, Option<String>) = conn
+                .query_row(
+                    "SELECT core, wanted FROM note_origin WHERE note_id = ?1",
+                    [saved["source_id"].as_i64().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(origin, (1, wanted.map(str::to_string)), "{name}");
+        }
     }
 
     #[test]

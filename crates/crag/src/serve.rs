@@ -18,7 +18,8 @@
 //! written to the core's audit log with the member that did it. Each token is
 //! rate limited; each core holds at most its quota of sealed bytes.
 
-use anyhow::{bail, Context, Result};
+use crate::auth::new_token;
+use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -26,6 +27,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use crag_core::private_file;
+use crag_crypto::ed25519::VerifyingKey;
+use crag_crypto::Message;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::json;
@@ -50,7 +54,7 @@ struct Server {
     db: Arc<Mutex<Connection>>,
     admin: Option<String>,
     /// The account service's Ed25519 public key, for grants.
-    grant_key: Option<Vec<u8>>,
+    grant_key: Option<VerifyingKey>,
     /// Requests counted per caller in the current minute.
     window: Arc<Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>>,
 }
@@ -65,7 +69,9 @@ pub fn run(data: PathBuf, port: u16, bind: &str, open: bool) -> Result<()> {
         );
     }
     std::fs::create_dir_all(&data).with_context(|| format!("creating {}", data.display()))?;
-    let conn = open_db(&data.join("cores.db"))?;
+    let db = data.join("cores.db");
+    private_file::new_database(&db).with_context(|| format!("creating {}", db.display()))?;
+    let conn = open_db(&db)?;
     let admin = if open {
         None
     } else {
@@ -76,17 +82,17 @@ pub fn run(data: PathBuf, port: u16, bind: &str, open: bool) -> Result<()> {
             let key = base64::engine::general_purpose::STANDARD
                 .decode(k.trim())
                 .context("CRAG_SERVE_GRANT_KEY is not base64")?;
-            if key.len() != 32 {
-                bail!("CRAG_SERVE_GRANT_KEY is not an Ed25519 public key (32 bytes)");
-            }
-            Some(key)
+            let key = <[u8; 32]>::try_from(key).map_err(|_| {
+                anyhow!("CRAG_SERVE_GRANT_KEY is not an Ed25519 public key (32 bytes)")
+            })?;
+            Some(VerifyingKey::from_bytes(&key).context("CRAG_SERVE_GRANT_KEY")?)
         }
         _ => None,
     };
     let server = Server {
         db: Arc::new(Mutex::new(conn)),
         admin,
-        grant_key: grant_key.clone(),
+        grant_key,
         window: Default::default(),
     };
     let rt = tokio::runtime::Runtime::new()?;
@@ -214,7 +220,7 @@ fn router(server: Server) -> Router {
         .with_state(server)
 }
 
-pub(crate) fn open_db(path: &Path) -> Result<Connection> {
+fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(
@@ -275,33 +281,22 @@ fn admin_token(data: &Path) -> Result<String> {
         bail!("CRAG_SERVE_ADMIN_TOKEN is shorter than 32 characters");
     }
     let path = data.join("admin.token");
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        if !t.trim().is_empty() {
-            return Ok(t.trim().to_string());
+    match private_file::read(&path) {
+        Ok(kept) if !kept.text.trim().is_empty() => return Ok(kept.text.trim().to_string()),
+        // One that is there and cannot be read is not replaced.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("reading {}", path.display()))
         }
+        _ => {}
     }
     let t = new_token()?;
-    std::fs::write(&path, &t)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    private_file::write(&path, &t).with_context(|| format!("writing {}", path.display()))?;
     Ok(t)
-}
-
-/// Equal in time independent of where two strings first differ.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
 }
 
 fn is_admin(s: &Server, headers: &HeaderMap) -> bool {
     match (&s.admin, bearer(headers)) {
-        (Some(admin), Some(given)) => same(admin, given),
+        (Some(admin), Some(given)) => crag_crypto::ct_eq(admin.as_bytes(), given.as_bytes()),
         _ => false,
     }
 }
@@ -339,8 +334,7 @@ fn grant(s: &Server, headers: &HeaderMap, core: &str) -> std::result::Result<Gra
     let sig = b64
         .decode(sig)
         .map_err(|_| "the grant's signature is not base64url")?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(&payload, &sig)
+    key.verify(Message::external(&payload), &sig)
         .map_err(|_| "the grant's signature does not verify")?;
     let g: Grant =
         serde_json::from_slice(&payload).map_err(|_| "the grant is not one this server reads")?;
@@ -365,14 +359,8 @@ fn event(conn: &Connection, core: &str, actor: &str, action: &str, detail: Optio
     );
 }
 
-pub(crate) fn new_token() -> Result<String> {
-    let mut b = [0u8; 32];
-    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness for a token: {e}"))?;
-    Ok(crag_core::identity::author::hex(&b))
-}
-
 fn hash(token: &str) -> String {
-    crag_core::identity::author::hex(&crag_core::identity::author::sha256(token.as_bytes()))
+    crag_core::identity::sha256_hex(token.as_bytes())
 }
 
 fn now() -> String {
@@ -678,6 +666,12 @@ fn epoch(conn: &Connection, core: &str) -> i64 {
     .unwrap_or(0)
 }
 
+/// The number of the key an entry was sealed with: its first four bytes.
+fn epoch_of(sealed: &[u8]) -> Option<u32> {
+    let first = sealed.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*first))
+}
+
 #[derive(Deserialize)]
 struct PushEntry {
     id: String,
@@ -744,7 +738,7 @@ async fn push(State(s): State<Server>, headers: HeaderMap, Json(b): Json<PushIn>
         }
         // Sealed with an older key: a machine that has not yet received the
         // new one. It syncs again and seals with the new key.
-        if crag_core::seal::epoch_of(&blob).map(i64::from) != Some(current) {
+        if epoch_of(&blob).map(i64::from) != Some(current) {
             return refuse(
                 StatusCode::CONFLICT,
                 format!(
@@ -959,13 +953,13 @@ async fn delete_account(
 /// A server on a free loopback port for tests, with `admin` as its admin
 /// token and its data in memory. Returns its URL.
 #[cfg(test)]
-pub(crate) fn for_test(admin: &str) -> String {
+fn for_test(admin: &str) -> String {
     for_test_with(admin, None)
 }
 
 /// [`for_test`] taking grants signed with the key whose public half is given.
 #[cfg(test)]
-pub(crate) fn for_test_with(admin: &str, grant_key: Option<Vec<u8>>) -> String {
+fn for_test_with(admin: &str, grant_key: Option<VerifyingKey>) -> String {
     let server = Server {
         db: Arc::new(Mutex::new(open_db(Path::new(":memory:")).unwrap())),
         admin: Some(admin.to_string()),
@@ -991,21 +985,15 @@ pub(crate) fn for_test_with(admin: &str, grant_key: Option<Vec<u8>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::KeyPair;
+    use crag_crypto::ed25519::SigningKey;
 
-    fn keypair() -> ring::signature::Ed25519KeyPair {
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
-    }
-
-    fn sign(k: &ring::signature::Ed25519KeyPair, payload: serde_json::Value) -> String {
+    fn sign(k: &SigningKey, payload: serde_json::Value) -> String {
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let bytes = serde_json::to_vec(&payload).unwrap();
         format!(
             "{}.{}",
             b64.encode(&bytes),
-            b64.encode(k.sign(&bytes).as_ref())
+            b64.encode(k.sign(Message::external(&bytes)))
         )
     }
 
@@ -1042,11 +1030,8 @@ mod tests {
 
     #[test]
     fn a_core_is_made_only_with_a_valid_grant_for_it_or_the_admin_token() {
-        let k = keypair();
-        let url = for_test_with(
-            "a".repeat(40).as_str(),
-            Some(k.public_key().as_ref().to_vec()),
-        );
+        let k = SigningKey::generate().unwrap();
+        let url = for_test_with("a".repeat(40).as_str(), Some(k.verifying_key()));
         let grant = |core: &str, exp: i64| {
             format!(
                 "Grant {}",
@@ -1088,7 +1073,7 @@ mod tests {
             .0,
             401
         );
-        let other = keypair();
+        let other = SigningKey::generate().unwrap();
         let forged = format!(
             "Grant {}",
             sign(
@@ -1209,12 +1194,9 @@ mod tests {
     }
 
     #[test]
-    fn open_is_refused_off_loopback_and_admin_tokens_compare_whole() {
+    fn open_is_refused_off_loopback() {
         let dir = std::env::temp_dir().join(format!("crag-serve-open-{}", std::process::id()));
         let err = run(dir, 0, "0.0.0.0", true).unwrap_err().to_string();
         assert!(err.contains("loopback"), "{err}");
-        assert!(same("abc", "abc"));
-        assert!(!same("abc", "abd"));
-        assert!(!same("abc", "abcd"));
     }
 }

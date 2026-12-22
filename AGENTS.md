@@ -14,7 +14,7 @@ are the daemon's only calls.
 - One Cargo workspace, four crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
-- `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules.
+- `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. Every other crate takes its cryptography from here; its README has the rules.
 - `crates/crag-record/`: the format of the signed record: canonical payloads, headers, ids, signatures and export lines; the rules that say whether an entry counts; the heads of a subject; sealing for a server. Bytes in, bytes out: no SQLite, network, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. `tests/vectors/` was made by a separate implementation, and `tests/verify_core.py` checks a core without crag; the tests compare the two. The format changes only with a new version.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
@@ -25,6 +25,7 @@ are the daemon's only calls.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
+- `crates/crag-core/src/private_file.rs`: files only this account can read. Every token and key is written and read through it, and every new ledger is made through it.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.

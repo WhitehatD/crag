@@ -36,17 +36,11 @@ pub mod later;
 // The references line every saved note carries, recorded as exact edges.
 pub mod refs;
 
-/// Each note's permanent key and where it was saved: tool, session, machine.
+/// Where a note was saved: the tool and the session.
 pub mod origin;
 
 /// Memory cores: the named memory each note belongs to, and `.crag/core`.
 pub mod cores;
-
-/// A core as entries (note, relation, deletion); export, import and merge.
-pub mod entries;
-
-/// Encrypting a shared core's entries with its key, on the machine.
-pub mod seal;
 
 // The key a note's saving agent names what it is about by.
 pub mod subject;
@@ -69,6 +63,9 @@ pub mod harness;
 
 // The one spelling of a path.
 pub mod paths;
+
+// Files only this account can read: keys, tokens, new ledgers.
+pub mod private_file;
 
 // The local clock, for the minute a hook says it checked.
 pub mod clock;

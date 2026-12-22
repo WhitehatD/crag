@@ -18,7 +18,6 @@ mod mcp;
 mod serve;
 mod service;
 mod status;
-mod sync;
 mod telemetry;
 
 use anyhow::{bail, Result};
@@ -47,7 +46,7 @@ USAGE:
                                             What a harness runs at each moment
     crag index     [--db <path>]            Index the sentences of every note that
                                             has none, at idle priority
-    crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
+    crag core      <list|new|use|which> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
@@ -353,6 +352,7 @@ fn models_dir() -> PathBuf {
 fn index(db: &std::path::Path) -> Result<()> {
     idle_priority();
     let sem = crag_core::recall::embed::Semantic::open(&models_dir())?;
+    crag_core::private_file::new_database(db)?;
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     let total: i64 = conn.query_row(
@@ -565,7 +565,9 @@ fn init(argv: &[String]) -> Result<()> {
     // saying out loud: adopting means an existing corpus just gained a second
     // reader, and starting means the first thing this machine remembers has
     // not happened yet.
+    crag_core::private_file::new_database(&db)?;
     let conn = rusqlite::Connection::open(&db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
     let adopted = crag_core::store::schema::is_established(&conn);
     crag_core::store::schema::ensure(&conn)?;
     let notes: i64 = conn

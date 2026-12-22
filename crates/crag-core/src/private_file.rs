@@ -1,0 +1,363 @@
+//! Files only this account can read: keys and tokens, and a ledger, which holds
+//! every note in plain text.
+//!
+//! On Unix such a file is made with mode 0600. On Windows a new file takes the
+//! access list of its folder, and outside the user's profile that usually lets
+//! every account of the machine in. A key or token therefore gets a list of
+//! its own there: this account, SYSTEM and administrators. A ledger keeps its
+//! folder's, because SQLite makes two more files beside it that would not have
+//! the same one.
+//!
+//! A process of this same account can read all of them. The account is the
+//! boundary.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+/// What keeps other accounts out of a file [`write`] made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// Its own mode or access list.
+    Itself,
+    /// Only what its folder lets in: the filesystem or Windows did not take a
+    /// mode or a list for the file.
+    Folder,
+}
+
+/// What [`read`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub text: String,
+    /// Other accounts could read the file until now. A restored backup is the
+    /// usual cause. Never set on Windows, where nobody is asked.
+    pub was_open: bool,
+}
+
+/// Write `text` to `path`, making its folder if there is none. A reader sees
+/// the old file or the whole new one: the text goes to a file of another name
+/// beside it, reaches the disk, and is then renamed.
+pub fn write(path: &Path, text: &str) -> io::Result<Guard> {
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(folder)?;
+    // The name is random: two containers that share a folder can also share a
+    // process number.
+    let random = crag_crypto::random::<8>().map_err(io::Error::other)?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.part",
+        crag_crypto::encoding::hex(random.expose())
+    ));
+    let part = folder.join(name);
+    let written = (|| {
+        let mut file = create(&part)?;
+        // Before the first byte of the text is in it.
+        let guard = guard(&file, &part);
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, path)?;
+        Ok(guard)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    // On Unix the new name is only on the disk once the folder is.
+    #[cfg(unix)]
+    if let Ok(folder) = File::open(folder) {
+        let _ = folder.sync_all();
+    }
+    written
+}
+
+/// Read the text at `path`. On Unix a file that other accounts can read is
+/// closed to them first, when this account may do that.
+pub fn read(path: &Path) -> io::Result<Found> {
+    let mut file = File::open(path)?;
+    let was_open = is_open(&file)?;
+    #[cfg(unix)]
+    if was_open {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Found { text, was_open })
+}
+
+/// Make the file of a database that does not exist yet, empty, for SQLite to
+/// open. On Unix it has mode 0600, which SQLite gives the `-wal` and `-shm`
+/// files beside it too. A database that is there is left as it is. On Windows
+/// this does nothing: all three files have their folder's access list.
+pub fn new_database(path: &Path) -> io::Result<()> {
+    if cfg!(windows) || path.exists() {
+        return Ok(());
+    }
+    match create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A new empty file at `path`, which must not exist. On Unix nobody else can
+/// open it even while it is empty.
+fn create(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Whether the file's mode lets another account in.
+#[cfg(unix)]
+fn is_open(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(file.metadata()?.permissions().mode() & 0o077 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_open(_: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// What guards the file just made at `path`. Some filesystems keep no modes
+/// and give every file the same one.
+#[cfg(unix)]
+fn guard(file: &File, _: &Path) -> Guard {
+    match is_open(file) {
+        Ok(false) => Guard::Itself,
+        _ => Guard::Folder,
+    }
+}
+
+/// Gives the file just made at `path` an access list of its own.
+#[cfg(windows)]
+fn guard(_: &File, path: &Path) -> Guard {
+    let (Ok(domain), Ok(user)) = (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) else {
+        return Guard::Folder;
+    };
+    // SYSTEM and administrators by number: their names differ by language.
+    let closed = icacls(
+        path,
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            &format!("{domain}\\{user}:F"),
+        ],
+    );
+    // The name is the environment's word. If it is another account's, this one
+    // has just shut itself out, and the folder's list is put back.
+    if closed && File::open(path).is_err() {
+        icacls(path, &["/reset"]);
+        return Guard::Folder;
+    }
+    if closed {
+        Guard::Itself
+    } else {
+        Guard::Folder
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn guard(_: &File, _: &Path) -> Guard {
+    Guard::Folder
+}
+
+/// Windows' own tool for access lists. Whether it did what `args` say.
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    /// Without it a daemon, which has no console, would flash one.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // By its full path: this runs in whatever folder crag was started in.
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    Command::new(Path::new(&system).join("System32").join("icacls.exe"))
+        .arg(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-private-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_file_is_written_whole_and_replaced_whole_and_leaves_nothing_beside_it() {
+        let dir = folder("whole");
+        let path = dir.join("made/for it/a.token");
+        write(&path, "first, and longer").unwrap();
+        assert_eq!(read(&path).unwrap().text, "first, and longer");
+        write(&path, "second").unwrap();
+        let found = read(&path).unwrap();
+        assert_eq!((found.text.as_str(), found.was_open), ("second", false));
+        assert_eq!(names(path.parent().unwrap()), ["a.token"]);
+
+        // What cannot be written leaves what was there, and nothing beside it.
+        let taken = dir.join("taken");
+        std::fs::create_dir_all(taken.join("full")).unwrap();
+        assert!(write(&taken, "x").is_err());
+        assert_eq!(names(&taken), ["full"]);
+        assert!(!names(&dir).iter().any(|n| n.ends_with(".part")));
+        assert_eq!(
+            read(&dir.join("absent")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writers_at_the_same_moment_never_mix_their_texts() {
+        let dir = folder("race");
+        let path = dir.join("a.token");
+        let texts: Vec<String> = (0..4u8)
+            .map(|i| char::from(b'a' + i).to_string().repeat(9000))
+            .collect();
+        write(&path, &texts[0]).unwrap();
+        std::thread::scope(|s| {
+            for text in &texts {
+                let path = &path;
+                // On Windows a rename can lose to another one. That writer is
+                // told, and the file stays whole.
+                s.spawn(move || {
+                    for _ in 0..5 {
+                        let _ = write(path, text);
+                    }
+                });
+            }
+            for _ in 0..50 {
+                if let Ok(found) = read(&path) {
+                    assert!(texts.contains(&found.text), "{} bytes", found.text.len());
+                }
+            }
+        });
+        assert_eq!(names(&dir), ["a.token"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_that_is_there_is_left_as_it_is() {
+        let dir = folder("database");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine.db");
+        for _ in 0..2 {
+            new_database(&path).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn a_secret_has_mode_0600_also_where_a_wider_one_was() {
+            let dir = folder("mode");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.token");
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(write(&path, "new").unwrap(), Guard::Itself);
+            assert_eq!(mode(&path), 0o600);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_file_others_can_read_is_closed_to_them_when_it_is_read() {
+            let dir = folder("open");
+            let path = dir.join("a.token");
+            write(&path, "text").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let found = read(&path).unwrap();
+            assert_eq!((found.text.as_str(), found.was_open), ("text", true));
+            assert_eq!(mode(&path), 0o600);
+            assert!(!read(&path).unwrap().was_open);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_new_database_and_the_files_sqlite_makes_beside_it_are_closed() {
+            let dir = folder("wal");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("engine.db");
+            new_database(&path).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch("CREATE TABLE t (x);").unwrap();
+            for file in ["engine.db", "engine.db-wal", "engine.db-shm"] {
+                assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+            }
+            // One an owner opened to a group stays so.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            new_database(&path).unwrap();
+            assert_eq!(mode(&path), 0o640);
+            assert!(new_database(&dir.join("no folder/engine.db")).is_err());
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_has_an_access_list_of_its_own() {
+        let dir = folder("list");
+        let path = dir.join("a.token");
+        assert_eq!(write(&path, "text").unwrap(), Guard::Itself);
+        let out = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        // One line for each account let in, none of them from the folder.
+        let list: Vec<&str> = out.lines().filter(|l| l.contains(":(")).collect();
+        assert_eq!(list.len(), 3, "{out}");
+        assert!(!out.contains("(I)"), "{out}");
+        let user = std::env::var("USERNAME").unwrap();
+        assert!(
+            out.to_lowercase()
+                .contains(&format!("\\{}:(f)", user.to_lowercase())),
+            "{out}"
+        );
+        assert_eq!(read(&path).unwrap().text, "text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

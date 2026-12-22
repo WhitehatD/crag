@@ -154,8 +154,7 @@ impl Repo {
         for (name, value) in loose {
             lines.push(format!("{name} {value}"));
         }
-        let digest = crate::identity::author::sha256(lines.join("\n").as_bytes());
-        Some(crate::identity::author::hex(&digest)[..32].to_string())
+        Some(crate::identity::sha256_hex(lines.join("\n").as_bytes())[..32].to_string())
     }
 }
 

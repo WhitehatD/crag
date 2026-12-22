@@ -10,7 +10,8 @@
 //! A repository chooses its core with a committed file, `.crag/core`, whose
 //! first line is the core's name. Every agent working in that repository, on
 //! any machine and for any teammate, saves to that core. Without the file a
-//! note goes to `personal`.
+//! note goes to `personal`. So does a note whose core it cannot be put in, and
+//! the ledger keeps the name of the core it is wanted in ([`want`]).
 
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
@@ -98,18 +99,14 @@ pub fn ensure(conn: &Connection, name: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Put note `id` in core `name`, making the core known if it is not. A note
-/// belongs to one core; putting it in another moves it.
-pub fn put(conn: &Connection, id: i64, name: &str) -> Result<String> {
-    let name = ensure(conn, name)?;
-    let moved = conn.execute(
-        "UPDATE note_origin SET core = ?2 WHERE note_id = ?1",
+/// Record that the repository note `id` was saved in names core `name`, for a
+/// note that stays in `personal` because it could not go there.
+pub fn want(conn: &Connection, id: i64, name: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE note_origin SET wanted = ?2 WHERE note_id = ?1",
         params![id, name],
     )?;
-    if moved == 0 {
-        bail!("note {id} has no origin: it is not a saved note");
-    }
-    Ok(name)
+    Ok(())
 }
 
 /// The core note `id` belongs to.
@@ -117,7 +114,7 @@ pub fn of(conn: &Connection, id: i64) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
-            "SELECT core FROM note_origin WHERE note_id = ?1",
+            "SELECT c.name FROM note_origin o JOIN cores c ON c.n = o.core WHERE o.note_id = ?1",
             [id],
             |r| r.get(0),
         )
@@ -137,10 +134,12 @@ pub struct Listed {
 pub fn list(conn: &Connection) -> Result<Vec<Listed>> {
     let mut stmt = conn.prepare(
         "SELECT c.name,
-                (SELECT COUNT(*) FROM note_origin o JOIN insights i ON i.id = o.note_id
-                  WHERE o.core = c.name AND i.status = 'active' AND i.superseded_by IS NULL),
-                (SELECT MAX(o.saved_at) FROM note_origin o WHERE o.core = c.name)
+                COUNT(CASE WHEN i.status = 'active' AND i.superseded_by IS NULL THEN 1 END),
+                MAX(i.created_at)
            FROM cores c
+           LEFT JOIN note_origin o ON o.core = c.n
+           LEFT JOIN insights i ON i.id = o.note_id
+          GROUP BY c.n
           ORDER BY c.name != 'personal', c.name",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -173,18 +172,55 @@ mod tests {
     }
 
     #[test]
-    fn a_new_note_is_personal_and_moves_to_the_core_it_is_put_in() {
+    fn a_note_is_personal_and_keeps_the_name_of_the_core_it_is_wanted_in() {
         let conn = ledger();
+        let note = |story: &str| {
+            crate::recall::save_note(&conn, story, Some("p"), "decision", None, None).unwrap()
+        };
+        let (here, there) = (note("one"), note("two"));
+        want(&conn, there, "acme/backend").unwrap();
+        let wanted = |id: i64| -> Option<String> {
+            conn.query_row(
+                "SELECT wanted FROM note_origin WHERE note_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(wanted(here), None);
+        assert_eq!(wanted(there).as_deref(), Some("acme/backend"));
+        for id in [here, there] {
+            assert_eq!(of(&conn, id).unwrap().as_deref(), Some(PERSONAL));
+        }
+        assert_eq!(of(&conn, 99).unwrap(), None);
+    }
+
+    #[test]
+    fn cores_are_listed_personal_first_with_their_current_notes() {
+        let conn = ledger();
+        assert_eq!(ensure(&conn, "Acme/Backend").unwrap(), "acme/backend");
+        ensure(&conn, "acme/backend").unwrap();
         let id =
             crate::recall::save_note(&conn, "story", Some("p"), "decision", None, None).unwrap();
-        assert_eq!(of(&conn, id).unwrap().as_deref(), Some(PERSONAL));
-        put(&conn, id, "Acme/Backend").unwrap();
-        assert_eq!(of(&conn, id).unwrap().as_deref(), Some("acme/backend"));
-        let listed = list(&conn).unwrap();
-        assert_eq!(listed[0].name, PERSONAL);
-        assert_eq!(listed[0].notes, 0);
-        assert_eq!(listed[1].name, "acme/backend");
-        assert_eq!(listed[1].notes, 1);
+        crate::recall::save_note(&conn, "newer", Some("p"), "decision", None, Some(id)).unwrap();
+        let newest: String = conn
+            .query_row("SELECT MAX(created_at) FROM insights", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            list(&conn).unwrap(),
+            [
+                Listed {
+                    name: PERSONAL.into(),
+                    notes: 1,
+                    newest: Some(newest)
+                },
+                Listed {
+                    name: "acme/backend".into(),
+                    notes: 0,
+                    newest: None
+                },
+            ]
+        );
     }
 
     #[test]

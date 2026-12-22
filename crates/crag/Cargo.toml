@@ -35,12 +35,10 @@ embed = ["crag-core/embed"]
 
 [dependencies]
 crag-core = { path = "../crag-core", default-features = false }
+crag-crypto = { path = "../crag-crypto" }
 anyhow.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-getrandom = "0.3"
 base64 = "0.22"
-ring = "0.17"
 ureq.workspace = true
 rusqlite.workspace = true
 axum.workspace = true

@@ -17,10 +17,12 @@
 //! A process running as this same account can read the token, as it can read
 //! the ledger file itself: the account is the boundary, as for any file.
 
+use anyhow::Context;
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use crag_core::private_file;
 use std::path::{Path, PathBuf};
 
 /// The header a caller names itself with.
@@ -35,38 +37,15 @@ pub fn token_path(home: &Path, port: u16) -> PathBuf {
 /// and readable by this account alone. A new one at every start: a token
 /// read from an earlier run is no use to anyone.
 pub fn issue(home: &Path, port: u16) -> anyhow::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for a token: {e}"))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let path = token_path(home, port);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("token.tmp");
-    write_private(&tmp, &token)?;
-    std::fs::rename(&tmp, &path)?;
+    let token = new_token()?;
+    private_file::write(&token_path(home, port), &token)?;
     Ok(token)
 }
 
-/// `text` to `path`, readable and writable by this account only.
-fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(text.as_bytes())?;
-    }
-    // On Windows a file under the user's profile takes the profile's access
-    // list: the account, SYSTEM and administrators.
-    #[cfg(not(unix))]
-    std::fs::write(path, text)?;
-    Ok(())
+/// 32 random bytes in hex.
+pub fn new_token() -> anyhow::Result<String> {
+    let bytes = crag_crypto::random::<32>().context("no randomness for a token")?;
+    Ok(crag_crypto::encoding::hex(bytes.expose()))
 }
 
 /// The token of the daemon at `url`, read now: a daemon that restarted has a
@@ -80,7 +59,7 @@ pub fn token_for(home: &Path, url: &str) -> Option<String> {
         .next()?
         .parse()
         .ok()?;
-    let token = std::fs::read_to_string(token_path(home, port)).ok()?;
+    let token = private_file::read(&token_path(home, port)).ok()?.text;
     Some(token.trim().to_string()).filter(|t| !t.is_empty())
 }
 
@@ -151,17 +130,12 @@ fn refused(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix(BEARER));
     match given {
-        Some(t) if same(t.as_bytes(), gate.token.as_bytes()) => None,
+        Some(t) if crag_crypto::ct_eq(t.as_bytes(), gate.token.as_bytes()) => None,
         _ => Some((
             StatusCode::UNAUTHORIZED,
             "a token is required: crag's callers read it from ~/.crag",
         )),
     }
-}
-
-/// `a == b`, in time that does not depend on where they differ.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]
