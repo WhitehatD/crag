@@ -453,7 +453,7 @@ What crag puts in front of an agent, counted with `o200k_base` as the scoreboard
 
 | Tokens | Limit | Before | After | How the after was counted |
 |---|---|---|---|---|
-| Every session: server text, two tools, instruction file | 300 | 1,441 | **299** (11, 149 and 76, 63) | the scoreboard, on the program |
+| Every session: server text, two tools, instruction file | 300 | 1,441 | **300** (9, 154 and 76, 61) | the scoreboard, on the program |
 | A prompt that speaks, 99 real prompts of 9 sessions | 150 | 834 | **141** | offline, see below |
 | The same, a session's first prompt with nothing shown yet | | | 212 | offline |
 | A reply to a real search, as many notes as asked for (5.8) | 1,700 | 2,594 | **about 1,600** | offline |
@@ -523,9 +523,43 @@ and at a prompt, where the newest note of a subject stands in for an older one t
   gave an old value 11 times in 20 from such a reply, and never from today's.
 - It does answer what was decided back then: 20 of 20 against none. The number is still said, and opens it.
 
-**Not known:** whether agents save as well from the shorter tool descriptions. The guard measures what is found,
-not what agents write. A headline is now asked for in twelve words, since a prompt shows 80 characters of it: all
-the headlines of the notes shown to real prompts are longer, 165 on average.
+A headline is asked for in twelve words, since a prompt shows 80 characters of it: all the headlines of the notes
+shown to real prompts are longer, 165 on average.
+
+## What a note is asked to say
+
+**A story opens with when it will be needed**: `Story: "When X or Y: ..."` in what `save` says of itself, for the
+words `decision, result or preference, with`, which the instruction file says as well. The guard cannot show what
+this does: it measures what is found, not what agents write, and its rows do not move (LoCoMo first 3 74.0%,
+locomo-tool 79.0%, current 100%, stranger 0%, before and after). So agents were given work to save.
+
+The work is invented: 18 sessions of six pieces of work, each saved twice under each wording by Claude Opus 5.6 in
+the normal Claude Code, with crag's own server. Another model, which saw no note, wrote what a person would type
+weeks later: a question, a piece of work, and a remark of a few words. They were asked through the prompt hook of a
+ledger that also held 1,080 other notes about the same work, written the old way.
+
+| 396 questions, two rounds of saving | Before | After | 95% interval of the change |
+|---|---|---|---|
+| Right note in first 3 | 74.7% | 79.3% | +1.4 to +7.7 |
+| Right note shown (first 5) | 80.8% | 85.5% | +2.5 to +7.1 |
+| 1/rank | 66.0% | 70.1% | +1.8 to +6.5 |
+| In the recall reply | 81.4% | 86.5% | +2.8 to +7.5 |
+| First 3, the 113 that share at most one word with what is asked for | 45.1% | 58.4% | +7.1 to +19.5 |
+| First 3, with the other notes written the new way too | 74.7% | 77.9% | +0.1 to +6.2 |
+
+- All 377 notes saved the new way open so, and none of 378 saved the old way. A story is 14 to 16 tokens longer,
+  a recall reply 14. A session pays 300 tokens, from 299.
+- Each round alone says the same (first 3 +4.0 and +5.1). Without the other notes there is little to win: 93% are
+  in the first 3 either way.
+- **It costs something:** notes on the cause of a fault are found less often, first 3 92.6% to 86.1% (-13.0 to
+  -0.9, 54 questions). Why was not looked into.
+- An older value is now quoted by its headline and then its story. By the story alone, the 120 characters there
+  are for it would often end before the value.
+- A note on where a day's work stopped no longer has the word `session` in how it opens, by which a handoff is
+  known: 1 of 221 notes was taken for one, from 8 of 222.
+
+**Not known:** what other models write from these words, and what it does for real notes. Notes that exist are not
+changed by it.
 
 ## The steps
 
