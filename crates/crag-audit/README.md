@@ -182,9 +182,9 @@ added:
 
 ## How `crag serve` uses it
 
-`crates/crag/src/serve/audit.rs` does what this section says, but for what is marked
-**not yet**. It has the feed, the holds and what was refused. It gives no addresses:
-crag serve keeps none, so an event says from which computer it came.
+`crates/crag/src/serve/audit.rs` does what this section says, but for destroying by
+age, which is not wired yet. It has the feed, the holds and what was refused. It gives
+no addresses: crag serve keeps none, so an event says from which computer it came.
 
 **A core gets an id that no other core has later.** Its name is not one: when a
 core is deleted, its name is free, and whoever makes the next one with it would
@@ -210,13 +210,16 @@ deleted row again. crag serve also keeps the organization of each event, so that
 account service reads all of one, and the time, to let go of events after two years.
 
 Write an event in the transaction of the change it is about, and let the change
-fail if the event cannot be written. Today's `event()` ignores the error.
+fail if the event cannot be written. Write it once it is known whose a new member is,
+and before that is forgotten with a core: the event names the account.
 
 | Handler | Event | `refused` |
 | --- | --- | --- |
 | `create` | `CoreCreate`, with the grant's account | the grant is not valid, the name is taken |
-| `invite`, `revoke` | `MemberAdd`, `MemberRemove` | not the owner |
-| `rotate` | `KeyChange` | not the owner, not the next number |
+| `join`, `token` | `SignIn`: with an invite, or with a proof and the rules that allowed it | the invite is used or taken back, the rules say no |
+| `invite`, `co_owner` | `MemberAdd`, `MemberOwner` | not the owner |
+| `add_writer` | `WriterAdd` | the key is not proven |
+| a change of the team | `KeyChange`, and a `MemberRemove` for whoever is out with it | not the owner |
 | `push` | `Push` | over the quota, an old key |
 | `pull` | `Pull`, when it gave entries: devices ask all the time | |
 | `forget` | `EntriesDelete` | a hold |
@@ -228,9 +231,9 @@ fail if the event cannot be written. Today's `event()` ignores the error.
   that exists, and at most a few a minute.
 - A refusal because of a hold is `Refused::held`, with what `holding` gave. Any
   other is `Refused::Because`, and the core's owner reads its words.
-- `erase_core` deletes the core's events today. Leave them: they are what the
-  admin's collector has not pulled yet, and the only trace of who had been in it.
-  The next owner of the name does not get them, because the core has another id.
+- A core's events outlive it: they are what the admin's collector has not pulled yet,
+  and the only trace of who had been in it. The next owner of the name does not get
+  them, because the core has another id.
 - `Actor::Member` takes the key the member registered. `Actor::Granted` takes the
   chain of a `Grant` and the label of the member with that key, and
   `Event::policies` its policies. When the rules refuse,

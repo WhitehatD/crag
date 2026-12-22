@@ -224,6 +224,42 @@ fn a_computer_that_was_taken_out_comes_back_with_a_new_line() {
     assert_eq!(seen(&laptop, "laptop").person.also, ["desktop"]);
 }
 
+/// The line was in a message somebody else can read later. With what the server has it
+/// opens nothing: a computer that owns the core wraps the core's keys for itself with a
+/// secret nobody was ever sent.
+#[test]
+fn a_line_that_was_used_opens_nothing() {
+    let bed = Bed::new("used-line");
+    let laptop = bed.owner();
+    laptop.save("prices.tax", "prices include tax");
+    let desktop = bed.machine("desktop", "work-on-backend");
+    desktop.clone_of(&laptop);
+    let added = add(&laptop.conn, &laptop.install, "desktop").unwrap();
+    done(join(&desktop.conn, &desktop.install, &added.line).unwrap());
+    let text = unbase64url(added.line.strip_prefix(PREFIX).unwrap()).unwrap();
+    let line: Line = serde_json::from_slice(&text).unwrap();
+    let sent = Invite::read(&line.cores[0].invite).unwrap().member;
+    let mut in_line = line.cores[0].members.values();
+    let hers = hex(&laptop.remote().member);
+    assert!(
+        in_line.all(|secret| *secret != hers),
+        "nor that of the laptop"
+    );
+
+    for m in [&laptop, &desktop, &laptop, &desktop] {
+        m.synced();
+    }
+    let r = desktop.remote();
+    let given: crate::wire::Keys = r.get_json("/v2/keys", &[]).unwrap();
+    assert_eq!(given.envelopes.len(), desktop.keys().len());
+    for kept in given.envelopes {
+        let open = |secret: &[u8; 32]| {
+            crag_record::seal::open_epoch(secret, &r.id, "desktop", kept.epoch, &kept.key)
+        };
+        assert!(open(&sent).is_err() && open(&r.member).is_ok());
+    }
+}
+
 /// A reply was lost, so nobody has the line. The same command goes on.
 #[test]
 fn adding_goes_on_where_it_was_cut_short() {

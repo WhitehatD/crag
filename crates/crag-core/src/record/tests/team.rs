@@ -129,6 +129,18 @@ fn the_computer_that_made_a_core_is_taken_out_by_another_of_the_same_person() {
     assert!(why(take_out(&sarah)).contains("Another computer of the same person can"));
     let none = |m: &Machine| of(m).iter().all(|seat| seat.until.is_none());
     assert!(none(&sarah) && none(&desktop));
+    // Nor when their programs say it all the same: nobody takes it from them.
+    for m in [&sarah, &ben] {
+        let says = "INSERT INTO core_said (core_id, kind, name) VALUES (?1, 'out', ?2)";
+        let out = format!("ed25519:{} 4 {core}", hex(&public(1)));
+        m.conn.execute(says, params![core.0, out]).unwrap();
+        m.open();
+        desktop.pull(m);
+        ben.pull(m);
+        let mut own = writers(&m.conn, m.core).unwrap().seats.into_iter();
+        assert!(own.all(|seat| !seat.is_out) && none(m));
+    }
+    assert!(none(&desktop) && none(&ben));
 
     assert_eq!(take_out(&desktop).unwrap(), 1);
     assert_eq!(take_out(&desktop).unwrap(), 0, "it is out");
