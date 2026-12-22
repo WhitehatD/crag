@@ -5,12 +5,16 @@
 //! to neither. No daemon has to run. The rules are in [`crag_core::check`], what
 //! git knows is asked in `compare`, and `print` says what came of it. `github` does
 //! the same for the pull requests of a repository on GitHub, with the calls in
-//! `api`, and reads the record from the team's server.
+//! `api`, and reads the record from the team's server. `setup` gets a repository
+//! ready for that, and `page` writes what was decided for somebody who opens a file
+//! and types nothing.
 
 mod api;
 mod compare;
 mod github;
+mod page;
 mod print;
+mod setup;
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +25,7 @@ use crag_core::check::{
     judge, Change, Changed, How, Review, Said, Saw, Settings, SETTINGS, UNREADABLE,
 };
 use crag_core::cores::{self, Named, CORE_FILE};
-use crag_core::record::{self, Id, Install, Meant};
+use crag_core::record::{self, Decision, Id, Install, Meant};
 use crag_core::store::{schema, stamp, DeviceRoots, Store};
 use print::Shown;
 use rusqlite::Connection;
@@ -56,6 +60,13 @@ Who has answered, by their names on GitHub:
                                    Who approves it, and the version they looked at.
                                    Once for each of them
 
+To read everything that was decided:
+    --page [<file>]                Write every decision about files of this repository
+                                   as one page to open in a browser, each with what
+                                   stood before it. Without a name it goes to your home
+                                   folder. Only --repo, --db, --record and --core go
+                                   with it
+
 What to print:
     --warn                         Show the decisions and hold nothing back
     --json                         For a program
@@ -67,6 +78,12 @@ is always 2.
 
 On GitHub, where it answers with one comment and one status on each pull request:
 
+    crag check setup [--core <owner/name>]
+                                   Get this repository ready. It writes the workflows
+                                   and .crag/check.toml, and says what is left to do.
+                                   A file that is there stays as it is. A name on
+                                   GitHub that it guessed counts for nothing until
+                                   you take the line guess = true out
     crag check key <owner/name> [--label <name>]
                                    Make a key that reads a shared core and can do
                                    nothing else, for the repository's secret
@@ -107,6 +124,10 @@ pub fn command(args: &[String]) -> i32 {
             return Ok((String::new(), github::run(&asked, &env, &mut log)));
         }
         let here = std::env::current_dir().context("reading the current folder")?;
+        if let Some(file) = &asked.page {
+            let home = crate::home_dir();
+            return Ok(asked.write_page(file.as_deref(), &here, &home, crate::default_db));
+        }
         Ok(asked.answer(&here, crate::default_db))
     });
     match done {
@@ -121,10 +142,38 @@ pub fn command(args: &[String]) -> i32 {
     }
 }
 
-/// `crag check key`, for the ledger `db`. Returns the exit code.
-pub fn make_key(args: &[String], db: &Path, install: &Install) -> i32 {
+/// What gets a repository on GitHub ready, for the ledger `db`: `crag check setup`
+/// and `crag check key`. Returns the exit code.
+pub fn prepare(args: &[String], db: &Path, install: &Install) -> i32 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (core, label) = match words[..] {
+    match words[..] {
+        ["setup"] => set_up(None, db, install),
+        ["setup", "--core", core] if !core.is_empty() => set_up(Some(core), db, install),
+        ["setup", ..] => {
+            eprintln!("crag check setup [--core <owner/name>]\n\n{USAGE}");
+            UNSEEN
+        }
+        ["key", ref rest @ ..] => make_key(rest, db, install),
+        _ => unreachable!("main asks for these two only"),
+    }
+}
+
+fn set_up(core: Option<&str>, db: &Path, install: &Install) -> i32 {
+    let here = std::env::current_dir().context("reading the current folder");
+    match here.and_then(|here| setup::run(core, &here, db, install)) {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(why) => {
+            eprint!("{}", print::failed_text("Nothing was set up", &why));
+            1
+        }
+    }
+}
+
+fn make_key(words: &[&str], db: &Path, install: &Install) -> i32 {
+    let (core, label) = match *words {
         [core] => (core, "github"),
         [core, "--label", label] | ["--label", label, core] => (core, label),
         _ => ("", ""),
@@ -167,6 +216,9 @@ struct Asked {
     form: Form,
     on_github: bool,
     show_words: bool,
+    /// Everything that was decided is written as a page, to this file when one was
+    /// named.
+    page: Option<Option<PathBuf>>,
 }
 
 /// Why the check could not look.
@@ -205,6 +257,13 @@ struct Merged {
     named: Option<Named>,
 }
 
+/// What a check in a folder looks into.
+struct Basis {
+    merged: Merged,
+    record: Record,
+    project: Option<String>,
+}
+
 /// One change, and what is known of it that git does not know.
 struct Asks {
     /// The commit it goes into.
@@ -228,9 +287,14 @@ struct Reviewed {
 impl Asked {
     fn read(args: &[String]) -> Result<Asked> {
         let mut asked = Asked::default();
-        let mut args = args.iter();
+        let mut args = args.iter().peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--page" => {
+                    let file = args.next_if(|next| !next.starts_with("--"));
+                    asked.page = Some(file.map(PathBuf::from));
+                    continue;
+                }
                 "--warn" => {
                     asked.warn = true;
                     continue;
@@ -305,6 +369,19 @@ impl Asked {
             "--github reads from GitHub what else there is to know. It goes with --record, \
              --warn and --show-words"
         );
+        let with_page = Asked {
+            repo: asked.repo.clone(),
+            db: asked.db.clone(),
+            record: asked.record.clone(),
+            core: asked.core,
+            page: asked.page.clone(),
+            ..Asked::default()
+        };
+        ensure!(
+            asked.page.is_none() || asked == with_page,
+            "--page is about no change, only about what was decided. It goes with --repo, --db, \
+             --record and --core"
+        );
         Ok(asked)
     }
 
@@ -336,10 +413,7 @@ impl Asked {
         here: &Path,
         default_db: impl FnOnce() -> PathBuf,
     ) -> std::result::Result<Shown, Failed> {
-        let repo = match &self.repo {
-            Some(repo) => Repo::open(&here.join(repo))?,
-            None => Repo::open(here)?,
-        };
+        let repo = self.repo(here)?;
         let default = repo.default_branch();
         let base = self.base.as_ref().or(default.as_ref()).context(
             "crag cannot tell which branch is the default one here. Name what the change goes \
@@ -357,24 +431,7 @@ impl Asked {
         // yet, is it shown what a new file would do.
         let trusted = default.map(|name| repo.commit(&name)).transpose()?;
         let trusted = trusted.as_ref().unwrap_or(&base);
-        let setting = |path: &str| {
-            let here = || std::fs::read_to_string(repo.folder.join(path)).ok();
-            let merged = repo.text(trusted, path)?;
-            Ok(merged.or_else(|| head.is_none().then(here).flatten()))
-        };
-        let merged = Merged::read(setting)?;
-        let named = merged.named.as_ref();
-        let record = match &self.record {
-            Some(file) => self.read_file(&here.join(file), named),
-            None => {
-                let db = self.db.as_ref().map(|db| here.join(db));
-                self.read_ledger(&db.unwrap_or_else(default_db), named)
-            }
-        };
-        let record = record.map_err(unreadable)?;
-        let project = merged.project().or_else(|| {
-            crate::hook::project_at(&repo.folder, &record.store, &DeviceRoots::load(None))
-        });
+        let basis = self.basis(here, &repo, Some(trusted), head.is_none(), default_db)?;
         let reviews = self.approved_by.iter().map(|(by, commit)| Reviewed {
             by: by.clone(),
             said: Said::Approved,
@@ -388,7 +445,104 @@ impl Asked {
             reviews: reviews.collect(),
             warn: self.warn,
         };
-        asks.answer(&repo, &merged, &record, project.as_deref())
+        let project = basis.project.as_deref();
+        asks.answer(&repo, &basis.merged, &basis.record, project)
+    }
+
+    fn repo(&self, here: &Path) -> Result<Repo> {
+        match &self.repo {
+            Some(repo) => Repo::open(&here.join(repo)),
+            None => Repo::open(here),
+        }
+    }
+
+    /// What is said in commit `trusted`, or where it is not said there and `with_new`
+    /// in the files here, and the record that names.
+    fn basis(
+        &self,
+        here: &Path,
+        repo: &Repo,
+        trusted: Option<&str>,
+        with_new: bool,
+        default_db: impl FnOnce() -> PathBuf,
+    ) -> std::result::Result<Basis, Failed> {
+        let merged = Merged::read(|path| {
+            let merged = trusted.map(|commit| repo.text(commit, path)).transpose()?;
+            let new = || std::fs::read_to_string(repo.folder.join(path)).ok();
+            Ok(merged.flatten().or_else(|| with_new.then(new).flatten()))
+        })?;
+        let named = merged.named.as_ref();
+        let record = match &self.record {
+            Some(file) => self.read_file(&here.join(file), named),
+            None => {
+                let db = self.db.as_ref().map(|db| here.join(db));
+                self.read_ledger(&db.unwrap_or_else(default_db), named)
+            }
+        };
+        let record = record.map_err(unreadable)?;
+        let project = merged.project().or_else(|| {
+            crate::hook::project_at(&repo.folder, &record.store, &DeviceRoots::load(None))
+        });
+        Ok(Basis {
+            merged,
+            record,
+            project,
+        })
+    }
+
+    /// Writes everything that was decided as a page, and says where it is.
+    fn write_page(
+        &self,
+        file: Option<&Path>,
+        here: &Path,
+        home: &Path,
+        default_db: impl FnOnce() -> PathBuf,
+    ) -> (String, i32) {
+        let file = file.map(|file| here.join(file));
+        match self.page(file, here, home, default_db) {
+            Ok(text) => (text, 0),
+            Err(Failed { says, why }) => (print::failed_text(says, &why), UNSEEN),
+        }
+    }
+
+    fn page(
+        &self,
+        file: Option<PathBuf>,
+        here: &Path,
+        home: &Path,
+        default_db: impl FnOnce() -> PathBuf,
+    ) -> std::result::Result<String, Failed> {
+        let no_page = |why| Failed {
+            says: "crag could not write the page",
+            why,
+        };
+        let repo = self.repo(here).map_err(no_page)?;
+        let base = repo.default_branch().and_then(|name| repo.find(&name));
+        let basis = self.basis(here, &repo, base.as_deref(), true, default_db)?;
+        let record = &basis.record;
+        let (conn, project) = (record.store.conn(), basis.project.as_deref());
+        let mut topics = record::topics(conn, record.core, project).map_err(unreadable)?;
+        if let Some(base) = &base {
+            let answers = topics.all.iter_mut().flat_map(|topic| &mut topic.answers);
+            let answers: Vec<&mut Decision> = answers.collect();
+            let names = answers.iter().flat_map(|decision| &decision.files);
+            let names: Vec<String> = names.map(|file| file.path.clone()).collect();
+            // A copy without the older commits cannot say what became of a file. Then
+            // it has the name the note gives it.
+            let moved = repo.moved(base, &names).unwrap_or_default();
+            name_now(&repo, &moved, answers.into_iter());
+        }
+        let core = cores::name_of(conn, record.core).map_err(unreadable)?;
+        let page = page::Page {
+            topics: &topics,
+            settings: &basis.merged.settings,
+            core: crate::core_cmd::plain(&core),
+            project: project.unwrap_or("this repository"),
+            is_numbered: record.is_ledger,
+            remarks: &record.remarks,
+            made: stamp::now_micros(),
+        };
+        page.write(file, home).map_err(no_page)
     }
 
     /// A core out of a file, in a ledger that is only in memory.
@@ -638,13 +792,21 @@ impl Names {
     /// Says what the files of each decision are called now.
     fn name_now(&self, repo: &Repo, found: &mut record::Decisions) {
         let replaced = found.replaced.iter_mut().map(|old| &mut old.decision);
-        for decision in found.current.iter_mut().chain(replaced) {
-            let saved_at = decision.saved_at;
-            for file in &mut decision.files {
-                let moved = self.moved.get(&file.path);
-                let moved = moved.filter(|moved| repo.is_after(moved, file, saved_at));
-                file.now = moved.map(|moved| moved.to.clone());
-            }
+        name_now(repo, &self.moved, found.current.iter_mut().chain(replaced));
+    }
+}
+
+fn name_now<'d>(
+    repo: &Repo,
+    moved: &HashMap<String, Moved>,
+    decisions: impl Iterator<Item = &'d mut Decision>,
+) {
+    for decision in decisions {
+        let saved_at = decision.saved_at;
+        for file in &mut decision.files {
+            let moved = moved.get(&file.path);
+            let moved = moved.filter(|moved| repo.is_after(moved, file, saved_at));
+            file.now = moved.map(|moved| moved.to.clone());
         }
     }
 }

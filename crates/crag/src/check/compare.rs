@@ -18,7 +18,7 @@ use std::process::Output;
 pub struct Repo {
     /// The top of its files, or its git folder when it has none.
     pub folder: PathBuf,
-    has_files: bool,
+    pub has_files: bool,
     /// What git is told in its environment ([`git::run_with`]).
     env: Vec<(String, Option<String>)>,
 }
@@ -299,6 +299,35 @@ impl Repo {
             began = began.min(if side == "-" { made } else { written - SITTING });
         }
         Ok(began.max(0) as u64 * 1_000_000)
+    }
+
+    /// Who wrote the newest commits, each as a name and an address, the last first.
+    pub fn authors(&self) -> Vec<(String, String)> {
+        let log = [
+            "log",
+            "-n",
+            "5000",
+            "--no-show-signature",
+            "-z",
+            "--format=%aN%x01%aE",
+        ];
+        // Where nothing is committed yet there is nobody.
+        let log = self.git(&log).unwrap_or_default();
+        let pair = |line: String| {
+            let (name, address) = line.split_once('\u{1}')?;
+            Some((name.to_string(), address.to_string()))
+        };
+        split(&log).filter_map(pair).collect()
+    }
+
+    /// Where the repository came from, as git was told.
+    pub fn origin(&self) -> Option<String> {
+        self.line(&["remote", "get-url", "origin"]).ok()
+    }
+
+    /// Whether git leaves a file out of commits. One it knows already is not.
+    pub fn ignores(&self, path: &str) -> bool {
+        self.git(&["check-ignore", "-q", "--", path]).is_ok()
     }
 
     fn is_shallow(&self) -> bool {

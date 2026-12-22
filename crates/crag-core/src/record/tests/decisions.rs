@@ -332,6 +332,81 @@ fn a_decision_only_this_machine_treats_as_replaced_stands() {
     assert_eq!(m.replaced(0), []);
 }
 
+/// The entries of each topic: what stands, and what stood before.
+fn entries(found: &Topics) -> Vec<(Vec<Id>, Vec<Id>)> {
+    let ids = |notes: &[Decision]| notes.iter().filter_map(|note| note.entry).collect();
+    let all = found.all.iter();
+    all.map(|topic| (ids(&topic.answers), ids(&topic.earlier)))
+        .collect()
+}
+
+#[test]
+fn a_topic_has_every_answer_and_all_that_stood_before() {
+    let m = team();
+    let first = m.decide(EMILY, day(1), on("tax", "a.rs"));
+    let second = m.decide(JOSH, day(2), on("tax", "b.rs"));
+    // One more on the subject that nobody saw, about no file at all.
+    let mut other = on("tax", "a.rs");
+    other.files.clear();
+    let other = m.put(SARAH, day(3), other, &[first]);
+    // Three without a subject, each said to replace the one before.
+    let over = |at, over: &[Id]| {
+        let mut note = on("", "a.rs");
+        note.refs = over.iter().map(|_| (Rel::Replaces, 0)).collect();
+        m.put(EMILY, day(at), note, over)
+    };
+    let was = over(1, &[]);
+    let round = over(4, &[was]);
+    let totals = over(5, &[round]);
+    // Two that name no file, and one is history.
+    for at in [6, 7] {
+        let mut plain = on("names", "a.rs");
+        plain.files.clear();
+        m.decide(SARAH, day(at), plain);
+    }
+    let mut elsewhere = on("tax", "a.rs");
+    elsewhere.project = Some("q".into());
+    m.put(JOSH, day(8), elsewhere, &[]);
+
+    let found = topics(&m.conn, m.core, Some("p")).unwrap();
+    let expected = [
+        (vec![totals], vec![round, was]),
+        (vec![other, second], vec![first]),
+    ];
+    assert_eq!(entries(&found), expected);
+    assert_eq!(found.without_files, 1);
+    assert_eq!(Vec::from_iter(&found.members), ["emily", "josh", "sarah"]);
+
+    let settled = m.decide(EMILY, day(9), on("tax", "a.rs"));
+    let found = topics(&m.conn, m.core, Some("p")).unwrap();
+    assert_eq!(
+        entries(&found)[0],
+        (vec![settled], vec![other, second, first])
+    );
+}
+
+/// Words that were erased, and what only this machine says of a note, are in no
+/// topic.
+#[test]
+fn a_topic_has_only_what_its_core_says() {
+    let m = team();
+    let gone = m.decide(EMILY, day(1), on("tax", "a.rs"));
+    let kept = m.decide(EMILY, day(2), on("tax", "a.rs"));
+    let stands = m.decide(JOSH, day(3), on("tax", "a.rs"));
+    m.delete(gone);
+    let refs = [Ref {
+        relation: Relation::Supersedes,
+        id: m.number(stands),
+    }];
+    let own = NewNote {
+        refs: &refs,
+        ..note_on("mine", "I do it otherwise")
+    };
+    save(&m.conn, &m.install, &own).unwrap();
+    let found = topics(&m.conn, m.core, Some("p")).unwrap();
+    assert_eq!(entries(&found), [(vec![stands], vec![kept])]);
+}
+
 #[test]
 fn an_export_says_the_same_as_the_ledger_it_came_from() {
     let m = team();

@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests from forks, and checks nothing of them out. In a public repository the
   comment leaves out what was decided, unless `show-words` is on. `check/README.md`
   has the guide and the two workflows to copy.
+- `crag check setup` gets a repository ready for that. It writes the two workflows
+  and `.crag/check.toml` with everybody who writes in the core, changes no file that
+  is there, and says what is left to do with the addresses of the repository. It
+  guesses names on GitHub from the commits and marks each with `guess = true`. A
+  guess counts for nothing until somebody takes that line out.
+- `crag check --page` writes every decision about the files of a repository as one
+  page to open in a browser: who decided, when, whether it is signed, what is still
+  open and what stood before. It has no script and loads nothing, and only this
+  account can read the file.
 - `crag check key <owner/name>` makes a key that reads a shared core and can do
   nothing else, for the secret of a repository. `crag core log` shows it, and
   `crag core remove-member` takes it back.

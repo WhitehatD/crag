@@ -107,6 +107,18 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
     done.map(|text| shown(&text, 0))
 }
 
+/// `crag core use`: the repository of `folder` saves to core `name`. Returns what
+/// there is to say about it.
+pub fn use_core(name: &str, folder: &Path, db: &Path, install: &Install) -> Result<String> {
+    let here = Here {
+        folder: folder.to_path_buf(),
+        home: crate::home_dir(),
+        db,
+        install,
+    };
+    here.name_it(&[name.to_string()])
+}
+
 /// `crag check key`: a key called `label` that reads core `name`. The line alone
 /// goes to stdout, so that it can be handed on without anybody seeing it.
 pub fn read_key(name: &str, label: &str, db: &Path, install: &Install) -> Result<()> {

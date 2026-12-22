@@ -45,8 +45,8 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
-pub use decisions::{decisions, named_files};
-pub use decisions::{Decision, Decisions, NamedFile, Newer, Replaced};
+pub use decisions::{decisions, named_files, topics};
+pub use decisions::{Decision, Decisions, NamedFile, Newer, Replaced, Topic, Topics};
 pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
 pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};

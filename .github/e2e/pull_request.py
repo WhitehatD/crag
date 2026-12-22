@@ -170,7 +170,8 @@ class Team:
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(self.home), "CRAG_TELEMETRY": "off",
             "CRAG_DB": str(folder / "team.db"), "CRAG_SERVE_ADMIN_TOKEN": ADMIN,
-            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "HOSTNAME": "Emilys-MacBook", "GIT_AUTHOR_NAME": "Emily Carter",
+            "GIT_AUTHOR_EMAIL": "1234567+emilycarter@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
         }
         self.git("init", "-q", "-b", "main")
@@ -363,9 +364,14 @@ def main(crag):
         wait_for(crag, f"{url}/health", serve)
         team.run("core", "share", CORE, "--server", url, "--admin-token", ADMIN)
         key = team.run("check", "key", CORE).strip()
-        writer = team.run("core", "writers", CORE).splitlines()[1].split()[0]
-        team.write(".crag/check.toml",
-                   f'[people.emilycarter]\nname = "Emily Carter"\nwriters = ["{writer}"]\n')
+        said = team.run("check", "setup")
+        print("".join(f"    {line}\n" for line in said.splitlines()[:8]), end="")
+        settings = (team.shop / ".crag/check.toml").read_text()
+        expect("setup guesses who she is, and says that it is a guess",
+               "[people.emilycarter]" in settings and "\nguess = true\n" in settings, settings)
+        for name in ("crag.yml", "crag-asks.yml"):
+            there = (team.shop / ".github/workflows" / name).read_text()
+            expect(f"{name} is the one of the guide", there == (ACTION / "workflows" / name).read_text())
         team.commit()
 
         there = folder / "github" / f"{REPO}.git"
@@ -396,6 +402,21 @@ def main(crag):
         runner = Runner(crag, folder / "runner", hub, key, secrets)
         runner.can_see()
 
+        # The files of setup as they are, with an approval from whoever it guessed.
+        approved = [{"user": {"login": "emilycarter"}, "state": "APPROVED", "commit_id": sha}]
+        hub.reviews[214] = approved
+        code, log = runner.woken(214, "pull_request_review")
+        print("".join(f"    {line}\n" for line in log.splitlines()), end="")
+        guess = "crag only guesses that Emilys-MacBook is emilycarter on GitHub."
+        expect("a guess answers for nobody", code == 0 and guess in log and
+               hub.statuses[sha][0]["state"] == "failure", log)
+        hub.reviews.clear()
+        team.git("checkout", "-q", "main")
+        team.write(".crag/check.toml", settings.replace("\nguess = true\n", "\n"))
+        team.commit()
+        team.git("push", "-q", str(there), "main")
+        team.git("checkout", "-q", "rework")
+
         code, log = runner.woken(214, "pull_request")
         print("".join(f"    {line}\n" for line in log.splitlines()), end="")
         expect("the check looks and says so", code == 0 and WAITS in log, log)
@@ -414,7 +435,7 @@ def main(crag):
         expect(f"{OLD} renames of long ago are not {OLD} questions", hub.fetches < OLD, hub.fetches)
         print(f"    git asked {hub.fetches} times")
 
-        hub.reviews[214] = [{"user": {"login": "emilycarter"}, "state": "APPROVED", "commit_id": sha}]
+        hub.reviews[214] = approved
         code, log = runner.woken(214, "pull_request_review")
         status = hub.statuses[sha][0]
         expect("the approval turns it green", status["state"] == "success", log)

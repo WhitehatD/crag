@@ -12,36 +12,29 @@ when that person approves the pull request or replaces the decision with a newer
 
 ## Turn it on
 
-You need a [shared core](https://crag.sh/docs/teams), and `.crag/core` in the
-repository. `crag core use acme/backend` writes that file.
+You need a [shared core](https://crag.sh/docs/teams). In your copy of the repository,
+on a machine that has the core, run
 
-1. **Make a key.** On the machine that shared the core, run
+```
+crag check setup --core acme/backend
+```
 
-   ```
-   crag check key acme/backend
-   ```
+It writes the two workflows, `.crag/core` and `.crag/check.toml`, and then says the same
+steps as here with the addresses of your repository in them. A file that is there already
+stays as it is. Run it again when somebody joins, and it shows the part to add for them.
 
-   It prints one line. The line reads your team's decisions and can do nothing else.
-
-2. **Save it on GitHub.** Under Settings, Environments, make an environment called
-   `crag`, allow only your default branch to use it, and add the line there as the
-   secret `CRAG_CHECK_KEY`.
-
-   Private repositories on GitHub's free plan have no environments. There, add it under
-   Settings, Secrets and variables, Actions, and take the part called `environment` out
-   of `crag.yml`. Anybody who can push to the repository can then read the key.
-
-3. **Say who is who.** Put this on your default branch as `.crag/check.toml`, with a
-   part for each person. `crag core writers acme/backend` lists the names of the
-   writers.
+1. **See who is who.** `.crag/check.toml` has a part for each person who writes in the
+   core. `crag check setup` guesses their names on GitHub from the commits, and marks each
+   guess.
 
    ```toml
    stand_in = []                          # who may answer for anybody
 
    [people.emilycarter]                   # her name on GitHub
    name = "Emily Carter"
-   writers = ["emily", "emily-desktop"]
+   writers = ["emily", "emily-desktop"]   # as `crag core writers` lists them
    stand_in = ["joshmiller"]              # who may answer while she is away
+   guess = true                           # take this line out when it is her
 
    [files]
    ignore = ["**/*.lock"]                 # files that bring no decision up
@@ -50,16 +43,51 @@ repository. `crag core use acme/backend` writes that file.
    wait_for = ["*"]                       # subjects that wait, the others are shown
    ```
 
-4. **Add the two workflows.** Copy [`crag-asks.yml`](workflows/crag-asks.yml) and
-   [`crag.yml`](workflows/crag.yml) to `.github/workflows/` on your default branch.
-   Then start the workflow `crag` once by hand, and every open pull request gets its
-   answer.
+   A guess counts for nothing. Anybody on GitHub could have that name, and would answer
+   for her.
 
-5. **Make it required.** In the rules for your default branch, require the status check
+2. **Make a key.** On the machine that shared the core, run
+
+   ```
+   crag check key acme/backend
+   ```
+
+   It prints one line. The line reads your team's decisions and can do nothing else.
+
+3. **Save it on GitHub.** Under Settings, Environments, make an environment called
+   `crag`, allow only your default branch to use it, and add the line there as the
+   secret `CRAG_CHECK_KEY`.
+
+   Private repositories on GitHub's free plan have no environments. There, add it under
+   Settings, Secrets and variables, Actions, and take the part called `environment` out
+   of `crag.yml`. Anybody who can push to the repository can then read the key.
+
+4. **Merge the files** into your default branch. Without crag at hand, copy
+   [`crag-asks.yml`](workflows/crag-asks.yml) and [`crag.yml`](workflows/crag.yml) to
+   `.github/workflows/`.
+
+5. **Start it once.** Under Actions, run the workflow `crag` by hand. Every open pull
+   request gets its answer.
+
+6. **Make it required.** In the rules for your default branch, require the status check
    `crag / decisions`. Now the merge button waits too.
 
 To try it first, set `warn: true` in `crag.yml`. It shows the decisions and holds nothing
 back.
+
+## Read everything that was decided
+
+```
+crag check --page
+```
+
+writes one page with every decision about the files of the repository. It shows who
+decided, when, whether it is signed, what is still open, and what stood before. It opens
+with a double click and needs no internet, so your agent can make one for somebody who
+never opens a terminal.
+
+The page is a file because no server can read your notes. Only your account can read it
+where it is written. Whoever you give it to can read everything in it.
 
 ## When it waits for too long
 

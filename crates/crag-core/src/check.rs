@@ -10,9 +10,9 @@
 //! opens a file, runs git, uses the network or looks at a clock.
 
 use crate::record::{Decision, Decisions, Newer};
-use crate::words::{clip, many, printable};
+use crate::words::{clip, many, printable, quote};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // --- What changed, and who has looked at it
 
@@ -98,6 +98,9 @@ pub const SETTINGS: &str = ".crag/check.toml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     people: Vec<Person>,
+    /// Those `crag check setup` guessed and nobody has confirmed. A guess could be
+    /// anybody on GitHub, so nobody in here is known by it.
+    guesses: Vec<Person>,
     /// Who may answer for anybody.
     stand_in: Vec<String>,
     /// Paths that never bring a decision up, as git's path patterns.
@@ -113,10 +116,22 @@ struct Person {
     stand_in: Vec<String>,
 }
 
+impl Person {
+    /// By a name on GitHub, where upper and lower case are one.
+    fn is(&self, github: &str) -> bool {
+        self.github.eq_ignore_ascii_case(github)
+    }
+
+    fn wrote_as(&self, writer: &str) -> bool {
+        self.writers.iter().any(|label| label == writer)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
             people: Vec::new(),
+            guesses: Vec::new(),
             stand_in: Vec::new(),
             ignore: Vec::new(),
             wait_for: vec!["*".into()],
@@ -147,6 +162,9 @@ struct WrittenPerson {
     writers: Vec<String>,
     #[serde(default)]
     stand_in: Vec<String>,
+    /// Whether nobody has confirmed the name yet.
+    #[serde(default)]
+    guess: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -160,6 +178,14 @@ struct WrittenFiles {
 #[serde(deny_unknown_fields)]
 struct WrittenDecisions {
     wait_for: Option<Vec<String>>,
+}
+
+/// Whether GitHub could call somebody this. One that has another form, such as a
+/// whole name or an `@` before it, would be waited for without end.
+pub fn is_github_name(name: &str) -> bool {
+    let person = name.strip_suffix("[bot]").unwrap_or(name);
+    let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    (1..=39).contains(&person.len()) && person.chars().all(is_part) && !person.starts_with('-')
 }
 
 impl Settings {
@@ -181,13 +207,23 @@ impl Settings {
             ignore: written.files.ignore,
             ..Settings::default()
         };
+        let for_all = settings.stand_in.iter();
+        let for_one = written.people.values().flat_map(|person| &person.stand_in);
+        let mut named = written.people.keys().chain(for_all).chain(for_one);
+        if let Some(odd) = named.find(|name| !is_github_name(name)) {
+            return Err(format!(
+                "{SETTINGS} has {} where a name on GitHub belongs. Such a name has only letters, \
+                 digits and hyphens.",
+                quote(odd)
+            ));
+        }
         for (github, person) in written.people {
-            let known = settings.person(&github);
-            if known.is_some() {
+            let listed = || settings.people.iter().chain(&settings.guesses);
+            if listed().any(|other| other.is(&github)) {
                 return Err(format!("{SETTINGS} has {github} twice. Keep one."));
             }
             for writer in &person.writers {
-                let taken = settings.people.iter().find(|p| p.writers.contains(writer));
+                let taken = listed().find(|other| other.writers.contains(writer));
                 if let Some(taken) = taken {
                     return Err(format!(
                         "{SETTINGS} says that {writer} is {} and also {github}. Keep one.",
@@ -195,7 +231,11 @@ impl Settings {
                     ));
                 }
             }
-            settings.people.push(Person {
+            let kept = match person.guess {
+                true => &mut settings.guesses,
+                false => &mut settings.people,
+            };
+            kept.push(Person {
                 name: person.name.unwrap_or_else(|| github.clone()),
                 github,
                 writers: person.writers,
@@ -219,15 +259,40 @@ impl Settings {
         Ok(settings)
     }
 
-    /// The person with this name on GitHub, where upper and lower case are one.
     fn person(&self, github: &str) -> Option<&Person> {
-        let is = |person: &&Person| person.github.eq_ignore_ascii_case(github);
-        self.people.iter().find(is)
+        self.people.iter().find(|person| person.is(github))
     }
 
     fn person_of(&self, writer: &str) -> Option<&Person> {
-        let is = |person: &&Person| person.writers.iter().any(|label| label == writer);
-        self.people.iter().find(is)
+        self.people.iter().find(|person| person.wrote_as(writer))
+    }
+
+    /// Who a writer is, by the name the settings give them or else by the one the
+    /// owner of the core gave.
+    pub fn who(&self, writer: &str) -> Who {
+        if let Some(person) = self.person_of(writer) {
+            return person.into();
+        }
+        let guess = self.guesses.iter().find(|person| person.wrote_as(writer));
+        Who {
+            guess: guess.map(|person| person.github.clone()),
+            ..Who::new(writer, None)
+        }
+    }
+
+    /// Whether the settings say who a writer is, if only as a guess.
+    pub fn names(&self, writer: &str) -> bool {
+        let who = self.who(writer);
+        who.github.is_some() || who.guess.is_some()
+    }
+
+    /// Whether nothing is left in the core of whoever a writer is. `members` are the
+    /// writers that have not been removed.
+    pub fn has_left(&self, writer: &str, members: &BTreeSet<String>) -> bool {
+        match self.person_of(writer) {
+            Some(person) => !person.writers.iter().any(|label| members.contains(label)),
+            None => !members.contains(writer),
+        }
     }
 
     /// Whether decisions on this subject wait. Those without one do when every
@@ -252,6 +317,8 @@ pub struct Who {
     pub name: String,
     /// `None` for a writer [`SETTINGS`] has nobody for.
     pub github: Option<String>,
+    /// Their name on GitHub as far as it is only guessed. It counts for nothing.
+    pub guess: Option<String>,
 }
 
 /// The longest name that is shown. GitHub cuts the line beside a check at 140
@@ -263,6 +330,7 @@ impl Who {
         Who {
             name: clip(&printable(name), NAME_CHARS),
             github: github.map(String::from),
+            guess: None,
         }
     }
 }
@@ -516,11 +584,7 @@ struct Rules<'a> {
 
 impl Rules<'_> {
     fn who(&self, writer: Option<&str>) -> Option<Who> {
-        let writer = writer?;
-        Some(match self.settings.person_of(writer) {
-            Some(person) => person.into(),
-            None => Who::new(writer, None),
-        })
+        writer.map(|writer| self.settings.who(writer))
     }
 
     fn is_author(&self, github: &str) -> bool {
@@ -541,11 +605,8 @@ impl Rules<'_> {
         }
         let writer = decision.writer.as_deref();
         let person = writer.and_then(|writer| self.settings.person_of(writer));
-        let is_member = |writer: &str| self.found.members.contains(writer);
-        let has_left = match person {
-            Some(person) => !person.writers.iter().any(|label| is_member(label)),
-            None => writer.is_some_and(|writer| !is_member(writer)),
-        };
+        let members = &self.found.members;
+        let has_left = writer.is_some_and(|writer| self.settings.has_left(writer, members));
         let mut judged = Judged {
             decision: decision.clone(),
             files,
@@ -691,11 +752,16 @@ fn remarks(decisions: &[Judged]) -> Vec<String> {
         }
         let newer = judged.newer.as_ref().and_then(|(who, _)| who.as_ref());
         for who in [judged.by.as_ref(), newer].into_iter().flatten() {
-            if who.github.is_none() {
-                let name = &who.name;
-                say(format!(
+            let name = &who.name;
+            match (&who.github, &who.guess) {
+                (Some(_), _) => {}
+                (None, Some(guess)) => say(format!(
+                    "crag only guesses that {name} is {guess} on GitHub. If that is right, take \
+                     the line guess = true out of {SETTINGS}."
+                )),
+                (None, None) => say(format!(
                     "crag does not know who {name} is on GitHub. Add them to {SETTINGS}."
-                ));
+                )),
             }
         }
         for (who, is_lost) in &judged.unseen {
@@ -1143,6 +1209,57 @@ mod tests {
         assert!(gone.decisions[0].has_left && gone.is_waiting());
     }
 
+    /// Anybody on GitHub can have the name that was guessed.
+    #[test]
+    fn a_guess_counts_for_nothing_until_somebody_confirms_it() {
+        let guess = "[people.emily]\nname = 'Emily Carter'\nwriters = ['emily']\nguess = true";
+        let guessed = Settings::read(guess).unwrap();
+        let one = found(vec![decision(1, "emily")]);
+        let approved = reviewed(&[("emily", Said::Approved)]);
+        let report = judge(&one, &approved, &guessed);
+        assert_eq!(report.says(), "Waiting for emily to review 1 decision");
+        assert_eq!(
+            report.remarks,
+            [
+                "crag only guesses that emily is emily on GitHub. If that is right, take the line \
+              guess = true out of .crag/check.toml."
+            ]
+        );
+        assert_eq!(report.waiting_for()[0].github, None);
+
+        // Nor is it the word of whoever opened the change, or of somebody they are not.
+        let own = Change {
+            author: Some("emily".into()),
+            ..change()
+        };
+        assert!(judge(&one, &own, &guessed).is_waiting());
+        let newer = decision(OPENED as i64 + 1, "emily");
+        let over_josh = Decisions {
+            replaced: vec![replaced(decision(1, "josh"), vec![newer.clone()])],
+            ..found(vec![newer])
+        };
+        let says_josh = says(&over_josh, &change(), &guessed);
+        assert_eq!(
+            says_josh,
+            "Waiting for emily and josh to review 2 decisions"
+        );
+
+        for confirmed in ["", "guess = false"] {
+            let settings = Settings::read(&guess.replace("guess = true", confirmed)).unwrap();
+            let said = says(&one, &approved, &settings);
+            assert_eq!(said, "1 decision reviewed by Emily Carter");
+        }
+        assert!(guessed.names("emily") && !guessed.names("josh"));
+        let twice = Settings::read(&format!("{guess}\n[people.josh]\nwriters = ['emily']"));
+        let twice = twice.unwrap_err();
+        assert!(
+            twice.contains("says that emily is emily and also josh"),
+            "{twice}"
+        );
+        let twice = Settings::read(&format!("{guess}\n[people.EMILY]")).unwrap_err();
+        assert!(twice.contains("twice. Keep one."), "{twice}");
+    }
+
     #[test]
     fn only_the_subjects_a_repository_names_wait() {
         let mut other = decision(2, "josh");
@@ -1316,6 +1433,24 @@ mod tests {
             "{typo}"
         );
         assert!(why("stand_in = ").starts_with("crag cannot read"));
+        let odd = [
+            "[people.'@emily']",
+            "[people.'NAME ON GITHUB']\nguess = true",
+            "stand_in = ['Emily Carter']",
+            "[people.josh]\nstand_in = ['-x']",
+        ];
+        for text in odd {
+            let odd = why(text);
+            assert!(odd.contains("\" where a name on GitHub belongs."), "{odd}");
+        }
+        for name in [
+            "emilycarter",
+            "Emily-Carter9",
+            "emily_acme",
+            "renovate[bot]",
+        ] {
+            assert!(is_github_name(name), "{name}");
+        }
         assert!(why("[files]\nignore = ['']").contains("every file"));
         let star = why("[decisions]\nwait_for = ['a*b']");
         assert!(star.ends_with("A star can only be at the end."), "{star}");

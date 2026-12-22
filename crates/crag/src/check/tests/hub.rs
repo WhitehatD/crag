@@ -224,8 +224,8 @@ fn answer_one(mut client: TcpStream, state: &Mutex<State>) -> Option<()> {
 // --- A repository on it
 
 /// A team whose record is on a server, and its repository.
-struct Hub {
-    bed: Bed,
+pub struct Hub {
+    pub bed: Bed,
     api: String,
     github: Arc<Mutex<State>>,
     /// The line that reads the record.
@@ -236,16 +236,16 @@ struct Hub {
 
 /// What one run did.
 #[derive(Debug)]
-struct Ran {
-    log: String,
-    code: i32,
+pub struct Ran {
+    pub log: String,
+    pub code: i32,
     summary: String,
     outputs: String,
     writes: Vec<String>,
 }
 
 impl Hub {
-    fn new(bed: Bed) -> Hub {
+    pub fn new(bed: Bed) -> Hub {
         let url = serve::for_test(&bed.dir.join("cores.db"));
         let grant = Grant::Admin(serve::ADMIN.into());
         sync::share(&bed.conn, &installed(EMILY), bed.core, &url, &grant).unwrap();
@@ -282,7 +282,7 @@ impl Hub {
     }
 
     /// Changes something on main, and comes back to the branch.
-    fn on_main(&self, day: u32, change: impl FnOnce(&Bed)) {
+    pub fn on_main(&self, day: u32, change: impl FnOnce(&Bed)) {
         let branch = self.bed.git(1, &["rev-parse", "--abbrev-ref", "HEAD"]);
         self.bed.git(day, &["checkout", "-q", "main"]);
         change(&self.bed);
@@ -303,7 +303,7 @@ impl Hub {
 
     /// Opens a pull request from what is checked out, or puts that in one that is
     /// open. Gives the id of its commit.
-    fn pull(&self, number: u64, by: &str, from: &str) -> String {
+    pub fn pull(&self, number: u64, by: &str, from: &str) -> String {
         let sha = self.bed.git(1, &["rev-parse", "HEAD"]);
         self.push("HEAD", &format!("refs/pull/{number}/head"));
         let repo =
@@ -324,7 +324,7 @@ impl Hub {
         change(github.pulls.get_mut(&number).unwrap());
     }
 
-    fn review(&self, number: u64, by: &str, state: &str, sha: &str) {
+    pub fn review(&self, number: u64, by: &str, state: &str, sha: &str) {
         let review = json!({
             "user": { "login": by, "type": "User" }, "state": state, "commit_id": sha,
         });
@@ -357,7 +357,7 @@ impl Hub {
         self.woken(number, "pull_request")
     }
 
-    fn reviewed(&self, number: u64) -> Ran {
+    pub fn reviewed(&self, number: u64) -> Ran {
         self.woken(number, "pull_request_review")
     }
 
@@ -436,7 +436,7 @@ impl Hub {
     }
 
     /// The state of a commit and what it says.
-    fn says(&self, sha: &str) -> (String, String) {
+    pub fn says(&self, sha: &str) -> (String, String) {
         let (state, says, _) = self.status(sha);
         (state, says)
     }
@@ -457,7 +457,7 @@ impl Hub {
         own.map(read).collect()
     }
 
-    fn comment(&self, number: u64) -> String {
+    pub fn comment(&self, number: u64) -> String {
         let [(_, body)] = &self.comments(number)[..] else {
             panic!("not one comment: {:?}", self.comments(number));
         };

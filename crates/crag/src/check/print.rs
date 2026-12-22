@@ -64,7 +64,7 @@ fn words_of(decision: &Decision) -> String {
     })
 }
 
-fn date_of(decision: &Decision) -> Option<u64> {
+pub fn date_of(decision: &Decision) -> Option<u64> {
     decision.saved_at.or(decision.at)
 }
 
@@ -72,7 +72,7 @@ fn day_of(decision: &Decision) -> String {
     date_of(decision).map_or("No date".into(), long_date)
 }
 
-fn signed(decision: &Decision) -> &'static str {
+pub fn signed(decision: &Decision) -> &'static str {
     match (decision.entry, decision.entered) {
         (None, _) => "Not signed",
         (_, Some(_)) => "Signed later",
@@ -111,24 +111,27 @@ fn about(file: &Touched, show: &dyn Fn(&str) -> String) -> String {
     }
 }
 
+/// Who wrote the words of a note that `by` put in this core.
+pub fn put_here(decision: &Decision, by: Option<&Who>) -> Option<String> {
+    let all = &decision.written_by;
+    let (kind, writer) = all.first()?;
+    let writer = match all.iter().find(|(kind, _)| kind == "person") {
+        Some((_, person)) => printable(person),
+        None => format!("{} {}", printable(kind), printable(writer)),
+    };
+    let by = name(by);
+    Some(format!(
+        "{by} put this note here and says {writer} wrote it."
+    ))
+}
+
 /// What is said about a note itself. Without `with_words` nothing that only stands
 /// in it.
 fn about_note(judged: &Judged, with_words: bool) -> Vec<String> {
     let mut said = Vec::new();
     let decision = &judged.decision;
-    if let ([(kind, writer), ..], true) = (&decision.written_by[..], with_words) {
-        let person = decision
-            .written_by
-            .iter()
-            .find(|(kind, _)| kind == "person");
-        let writer = match person {
-            Some((_, person)) => printable(person),
-            None => format!("{} {}", printable(kind), printable(writer)),
-        };
-        said.push(format!(
-            "{} put this note here and says {writer} wrote it.",
-            name(judged.by.as_ref())
-        ));
+    if with_words {
+        said.extend(put_here(decision, judged.by.as_ref()));
     }
     let answers = decision.open_with.len() + 1;
     if answers > 1 {
@@ -171,7 +174,7 @@ fn about_answer(judged: &Judged, is_only: bool) -> Vec<String> {
     }
     if let Some((who, _)) = &judged.newer {
         said.push(match who {
-            Some(Who { name, github }) if github.is_some() => format!(
+            Some(Who { name, github, .. }) if github.is_some() => format!(
                 "{name} opened this change and saved that something newer holds. {by} is still \
                  asked."
             ),

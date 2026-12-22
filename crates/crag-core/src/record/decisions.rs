@@ -7,6 +7,9 @@
 //!
 //! One that was replaced after a moment the caller gives comes with what was
 //! said over it since. Whether that settles it is for [`crate::check`].
+//!
+//! [`topics`] is the same for somebody who reads them all: each decision with what
+//! stood before it.
 
 use super::place::{self, placed, Placed, Places, PLACED};
 use super::{header_of, id_of, one_moment, payload_of, rest_of, view};
@@ -77,6 +80,26 @@ pub struct Newer {
     pub note: Decision,
 }
 
+/// Something that was decided, as it stands now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topic {
+    /// The note that is current. Several while nobody has said which of them holds.
+    pub answers: Vec<Decision>,
+    /// The notes they stand over, all the way down, the newest first.
+    pub earlier: Vec<Decision>,
+}
+
+/// Everything a project has decided about its files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Topics {
+    /// The one with the newest answer first.
+    pub all: Vec<Topic>,
+    /// How many current notes are not here, because they name no file.
+    pub without_files: usize,
+    /// What the seats are called that have not ended.
+    pub members: BTreeSet<String>,
+}
+
 /// What the record has about some files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decisions {
@@ -98,12 +121,7 @@ pub fn decisions(
     meets: &dyn Fn(&str) -> bool,
 ) -> Result<Decisions> {
     let _one_moment = one_moment(conn)?;
-    let mut subjects = Subjects {
-        conn,
-        places: Places::new(conn),
-        heads: HashMap::new(),
-        only_here: view::only_here(conn)?,
-    };
+    let mut subjects = Subjects::new(conn)?;
     let mut found = Decisions {
         members: members(conn, core)?,
         ..Decisions::default()
@@ -134,19 +152,66 @@ pub fn decisions(
     Ok(found)
 }
 
+/// The current notes of a project that name a file, each with what it replaced. A
+/// subject nobody has settled is one topic, with every answer it has.
+pub fn topics(conn: &Connection, core: i64, project: Option<&str>) -> Result<Topics> {
+    let _one_moment = one_moment(conn)?;
+    let mut subjects = Subjects::new(conn)?;
+    let mut found = Topics {
+        members: members(conn, core)?,
+        ..Topics::default()
+    };
+    let mut seen: HashSet<i64> = HashSet::new();
+    for note in about_files(conn, core, project, &|_| true)? {
+        if seen.contains(&note.placed.id) {
+            continue;
+        }
+        let Some(others) = subjects.others(&note)? else {
+            continue;
+        };
+        let mut answers = vec![note.clone()];
+        answers.extend(others.into_iter().map(|placed| note.with(placed)));
+        seen.extend(answers.iter().map(|answer| answer.placed.id));
+        let earlier = subjects.under(&answers)?;
+        found.all.push(Topic {
+            answers: read_all(conn, &answers)?,
+            earlier: read_all(conn, &earlier)?,
+        });
+    }
+    found
+        .all
+        .sort_by_key(|topic| topic.answers[0].newest_first());
+    for note in without_files(conn, core, project)? {
+        if !seen.contains(&note.placed.id) && subjects.others(&note)?.is_some() {
+            found.without_files += 1;
+        }
+    }
+    Ok(found)
+}
+
+fn read_all(conn: &Connection, notes: &[Spot]) -> Result<Vec<Decision>> {
+    let read = notes.iter().map(|note| read(conn, &note.placed));
+    let mut found = read.collect::<Result<Vec<_>>>()?;
+    found.sort_by_key(Decision::newest_first);
+    Ok(found)
+}
+
 /// The files the notes of a project name, current or not.
 pub fn named_files(conn: &Connection, core: i64, project: Option<&str>) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(&format!("SELECT DISTINCT f.rel {ABOUT_FILES} ORDER BY 1"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT f.rel {OF_PROJECT} AND f.rel IS NOT NULL ORDER BY 1"
+    ))?;
     let files = stmt.query_map(params![core, project], |r| r.get(0))?;
     Ok(files.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The notes of a project that are live or were, each with every file it names.
-const ABOUT_FILES: &str = "FROM insights i
+/// The notes of a project that are live or were, each with every file it names, or
+/// once with none.
+const OF_PROJECT: &str = "FROM insights i
    LEFT JOIN note_origin o ON o.note_id = i.id
-   JOIN note_files f ON f.note_id = i.id
+   LEFT JOIN note_files f ON f.note_id = i.id
   WHERE COALESCE(o.core, 1) = ?1 AND COALESCE(i.project, '') = COALESCE(?2, '')
-    AND i.origin = 'ledger' AND i.status IN ('active', 'superseded') AND f.rel IS NOT NULL";
+    AND i.origin = 'ledger' AND i.status IN ('active', 'superseded')";
 
 /// Where a note is, as far as its subject needs it.
 #[derive(Debug, Clone)]
@@ -157,6 +222,16 @@ struct Spot {
     subject: Option<String>,
 }
 
+impl Spot {
+    /// Another note on the same subject.
+    fn with(&self, placed: Placed) -> Spot {
+        Spot {
+            placed,
+            ..self.clone()
+        }
+    }
+}
+
 fn about_files(
     conn: &Connection,
     core: i64,
@@ -164,7 +239,7 @@ fn about_files(
     meets: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Spot>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {PLACED}, i.subject, f.rel {ABOUT_FILES} ORDER BY i.id"
+        "SELECT {PLACED}, i.subject, f.rel {OF_PROJECT} AND f.rel IS NOT NULL ORDER BY i.id"
     ))?;
     let mut rows = stmt.query(params![core, project])?;
     let mut found: Vec<Spot> = Vec::new();
@@ -181,6 +256,21 @@ fn about_files(
         }
     }
     Ok(found)
+}
+
+fn without_files(conn: &Connection, core: i64, project: Option<&str>) -> Result<Vec<Spot>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PLACED}, i.subject {OF_PROJECT} GROUP BY i.id HAVING COUNT(f.rel) = 0"
+    ))?;
+    let found = stmt.query_map(params![core, project], |r| {
+        Ok(Spot {
+            placed: placed(r)?,
+            core,
+            project: project.unwrap_or_default().into(),
+            subject: r.get(4)?,
+        })
+    })?;
+    Ok(found.collect::<rusqlite::Result<_>>()?)
 }
 
 fn members(conn: &Connection, core: i64) -> Result<BTreeSet<String>> {
@@ -206,7 +296,16 @@ struct Subjects<'c> {
     only_here: HashSet<i64>,
 }
 
-impl Subjects<'_> {
+impl<'c> Subjects<'c> {
+    fn new(conn: &'c Connection) -> Result<Subjects<'c>> {
+        Ok(Subjects {
+            conn,
+            places: Places::new(conn),
+            heads: HashMap::new(),
+            only_here: view::only_here(conn)?,
+        })
+    }
+
     /// The other answers of the note's subject, when the note is one itself by the
     /// record of its core. `None` for a note that is not current.
     fn others(&mut self, note: &Spot) -> Result<Option<Vec<Placed>>> {
@@ -289,6 +388,36 @@ impl Subjects<'_> {
             });
         }
         Ok(Some(found))
+    }
+
+    /// What these notes stand over, all the way down: the earlier notes of their
+    /// subject, and what they or those were said to replace.
+    ///
+    /// A note is over all that is under one it stands over. So a subject is walked
+    /// from the top once, and not again for each earlier note of it.
+    fn under(&mut self, notes: &[Spot]) -> Result<Vec<Spot>> {
+        let mut seen: HashSet<i64> = notes.iter().map(|note| note.placed.id).collect();
+        let mut found: Vec<Spot> = Vec::new();
+        // Each with whether its subject was walked from above it.
+        let mut next: Vec<(Spot, bool)> = notes.iter().map(|note| (note.clone(), false)).collect();
+        while let Some((note, is_walked)) = next.pop() {
+            let mut lower: Vec<(Spot, bool)> = Vec::new();
+            if let (Some(subject), false) = (&note.subject, is_walked) {
+                let all = place::live_or_replaced(self.conn, note.core, &note.project, subject)?;
+                let all = self.places.under(note.placed.at(), &all)?;
+                lower.extend(all.into_iter().map(|placed| (note.with(placed), true)));
+            }
+            for id in view::replaced_in_its_core(self.conn, note.placed.id)? {
+                lower.push((self.spot(id)?, false));
+            }
+            for (note, is_walked) in lower {
+                if seen.insert(note.placed.id) {
+                    found.push(note.clone());
+                    next.push((note, is_walked));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// The entry that says that `upper` replaces `lower`, and since when it does.

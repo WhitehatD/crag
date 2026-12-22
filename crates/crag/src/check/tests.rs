@@ -6,6 +6,8 @@
 //! says otherwise. Notes are signed by the keys of three people in one ledger.
 
 mod hub;
+mod page_file;
+mod set_up;
 
 use super::*;
 use crag_core::record::Next;

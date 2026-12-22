@@ -481,6 +481,24 @@ pub(super) fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i6
     replacing_and(conn, id, known)
 }
 
+/// The other way round: the notes this one replaces directly and that have words.
+pub(super) fn replaced_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.ref_id FROM note_refs r JOIN insights i ON i.id = r.ref_id
+          WHERE r.note_id = ?1 AND r.ref_id != ?1 AND r.relation = 'supersedes'
+            AND i.origin = 'ledger' AND i.status IN ('active', 'superseded')
+          ORDER BY r.ref_id",
+    )?;
+    let lower = stmt.query_map([id], |r| r.get(0))?;
+    let mut found = Vec::new();
+    for lower in lower.collect::<rusqlite::Result<Vec<i64>>>()? {
+        if replacing_in_its_core(conn, lower)?.contains(&id) {
+            found.push(lower);
+        }
+    }
+    Ok(found)
+}
+
 fn replacing_and(conn: &Connection, id: i64, known: &str) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.note_id FROM note_refs r

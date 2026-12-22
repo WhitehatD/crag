@@ -74,6 +74,13 @@ crag runs on a developer's machine, as the user who installed it.
   is merged. The key reads every note of the core: keep it in a GitHub environment
   that only the default branch can use. Whoever may push to the repository can set
   a status of the same name by hand.
+- **`crag check setup`** guesses who is who on GitHub from the commits and from what
+  each writer says of itself, and anybody can make up both. A guess is written with
+  `guess = true` and lets nobody answer until a person takes that line out.
+- **`crag check --page`** writes notes in plain text into one HTML file, which only
+  this account can read (mode 0600, or an access list of its own on Windows). The
+  words of a note are shown as text. The page has no script, and its policy lets the
+  browser load nothing. Whoever the file is given to can read all of it.
 - **What the installers check, and what you can check.** `install.sh`,
   `install.ps1` and the npm shim download one release asset and compare it
   with the checksum published in the same release. That catches a corrupted

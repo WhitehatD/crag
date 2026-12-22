@@ -21,6 +21,8 @@ FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# `crag check setup` has these in it.
+COPY check/workflows ./check/workflows
 RUN cargo build --release --locked -p crag --no-default-features
 RUN strip target/release/crag && mkdir /data
 

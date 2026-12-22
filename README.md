@@ -90,6 +90,27 @@ update is out. Your notes stay on the machine.
 | Grok Build | | ✓ | ✓ |
 | Cursor | | | ✓ |
 
+## Pull requests wait for whoever decided
+
+When a pull request changes a file your team made a decision about, crag shows the
+decision there and waits for the person who made it.
+
+> **Emily Carter**, December 18, 2026. Signed
+>
+> Prices include tax. Don't add it at checkout.
+
+It passes once she approves the change or replaces the decision. It never says that
+the change is wrong, and no AI reads your pull request. It is a GitHub Action, and it
+needs a core your team shares.
+
+```bash
+crag check                              # what a pull request from here would wait for
+crag check setup --core acme/backend    # get this repository ready, and see what is left to do
+crag check --page                       # everything that was decided, as a page to open
+```
+
+The guide is in [`check/`](./check/README.md).
+
 ## Results
 
 ### Real coding work, graded blind
@@ -182,6 +203,8 @@ crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
 crag index                     embed every note now, at idle priority
+crag core                      named memories, sharing them, and who wrote what
+crag check                     the decisions about the files a change touches
 crag daemon | mcp | hook       what the agent attachments run
 ```
 
