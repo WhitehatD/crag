@@ -432,6 +432,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crag-audit"
+version = "1.0.8"
+dependencies = [
+ "crag-crypto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "crag-aws"
 version = "1.0.8"
 dependencies = [

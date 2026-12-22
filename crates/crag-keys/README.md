@@ -206,7 +206,7 @@ after the other: open a page of them on several threads, which can share the
 **Forget.** `destroy` for every row of the entry, instead of deleting its key.
 It needs a `DekStore`, two functions over the table of keys, and the server's
 Ed25519 key. Then set the payload to `NULL` as today. A legal hold has to be
-checked before.
+checked before: `Policy::holding` in crag-audit gives the ones on an entry.
 
 ```rust
 use crag_crypto::ed25519::SigningKey;
