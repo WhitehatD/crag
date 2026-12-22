@@ -151,7 +151,7 @@ def turn(cfg, t, marks, prompt, transcript, row, second=False):
             time.sleep(1.5)  # a memory's own Stop hook may send the agent on; then there is a newer Stop later
             call = mark("PreToolUse")
             if mark("Stop")["at"] == end_["at"] and not (call and call["at"] > end_["at"]):
-                row["seconds"], row["questions"] = round(end_["at"] - sent, 1), asked
+                row["seconds"], row["questions"], row["_said"] = round(end_["at"] - sent, 1), asked, end_.get("last_assistant_message")
                 return
         if question and question["at"] > (asked and row["_last_question"]):
             asked, row["_last_question"] = asked + 1, question["at"]
@@ -245,7 +245,7 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 try:
                     turn(cfg, t, marks, case["questions"], transcript, second, second=True)
                 finally:
-                    row["second_seconds"], row["_sent"] = second.get("seconds"), second.get("_sent", row["_sent"])
+                    row["second_seconds"], row["_sent"], row["_answers"] = second.get("seconds"), second.get("_sent", row["_sent"]), second.get("_said")
         except LimitReached as e:
             row["limit"], row["void"], over = str(e), "the usage limit was reached", True
         except Ended as e:
@@ -268,7 +268,7 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 both = {**seen(path), "records_opened": opened_in(path, records_of(cfg))}
                 row["both"] = {k: both[k] for k in ("once", "processed", "usd", "calls", "memory_calls", "requests", "handed_chars", "looked_chars")}
                 row["both"]["records_opened"] = both["records_opened"]
-                private["answers"] = both["private"]["reply"] if row.get("second_seconds") else ""
+                private["answers"] = row.get("_answers") or ""  # as the program gave it: the record alone would run the first reply into it when no tool was used between
                 private.update({k: both["private"][k] for k in ("handed", "looked", "names")})
                 r["unread_hooks"], r["own_hooks_failed"] = both["unread_hooks"], both["own_hooks_failed"]
             row.update(r)
@@ -297,7 +297,7 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
                 mem.close()
         finally:
             left = end(strays(home))
-            for k in ("_last_question", "_sent"):
+            for k in ("_last_question", "_sent", "_said", "_answers"):
                 row.pop(k, None)
             if left:
                 raise RuntimeError(f"processes {left} of {name} could not be ended")

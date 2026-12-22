@@ -437,7 +437,7 @@ def one_session(out):
                 write(marks + "/calls/start-1.json", json.dumps({"when": "start", "tool": "mcp__mem__find", "id": "t", "at": time.time() - 200}))
             if end:
                 raise end
-            row["seconds"], row["_sent"] = 1.0, 0
+            row["seconds"], row["_sent"], row["_said"] = 1.0, 0, "1. euros" if second else "so far"
 
         def start(mem, case, cwd):
             if starts:
