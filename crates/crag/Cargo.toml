@@ -56,6 +56,9 @@ axum.workspace = true
 tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# The tokenizer bench/perf counts with: `say` holds its words to a number of
+# tokens. For tests only, it is no part of the program.
+tiktoken-rs = { version = "0.12", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

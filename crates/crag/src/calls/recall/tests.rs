@@ -48,11 +48,13 @@ fn the_newest_note_of_a_subject_is_delivered_with_the_older_said_under_it() {
     );
     let text = crag_core::text::recall_hits(&found);
     assert!(
-        text.contains("subject user.wearable_device: current, shown for"),
+        text.contains(" [user.wearable_device]: wears a ring tracker now
+"),
         "{text}"
     );
     assert!(
-        text.contains(&format!("earlier on this subject: #{old} (")),
+        text.contains(&format!("
+  was #{old} (")),
         "{text}"
     );
 }
