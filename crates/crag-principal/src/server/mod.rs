@@ -75,7 +75,7 @@ mod trust;
 mod verify;
 mod x509;
 
-pub use devices::{join_token, Device, DeviceStore, JoinGrant, Scope, StoreError};
+pub use devices::{join_token, Device, DeviceStore, JoinGrant, Person, Scope, StoreError};
 pub use exchange::{Grant, Target};
 pub use fetch::Fetch;
 pub use policy::{Core, Decision, Policies};

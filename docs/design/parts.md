@@ -57,7 +57,7 @@ Read them in `open` of your module with `Setup::setting`, and make a key with
 | | Settings | Keys |
 |---|---|---|
 | **A** | `CRAG_SERVE_WITNESSES`, a file with a key and a URL on each line; `CRAG_SERVE_QUORUM`. No list without `CRAG_SERVE_URL` | `list` |
-| **B** | `CRAG_SERVE_TRUST`, a TOML file, for a server without an account service; `CRAG_SERVE_RULES`, a Cedar file | `passes` |
+| **B** | `CRAG_SERVE_TRUST`, a TOML file, for a server without an account service; `CRAG_SERVE_RULES`, a Cedar file | `passes`, and `people` for whose a computer is |
 | **D** | `CRAG_SERVE_ACCOUNTS_URL` (built); `CRAG_SERVE_COMPANY_KEYS`, a TOML file | `destroyed` |
 
 ## What calls what
@@ -141,16 +141,20 @@ Change one only with a reason, and say so.
    and after a hand-over another key, in each. A ledger that hands over to a new key is
    a new member of the team, and the old one is taken out.
 8. **A person is one link, the same on every computer of theirs,** vouched for by
-   their company's login or by the account service; the device is the next link, with
-   the key as its name. `crag core writers` groups by the first.
-9. **What a link says beside its name goes in `proof`,** as canonical JSON
-   `{"digest": "...", "said": {"email": "..."}}`. So format 2 stays as it is, and the
-   branch of a job or an address is not lost.
+   their company's login or by the account service. Without either, two computers are
+   one person's when each names the other's key in a `device` link: that takes no
+   server's word, and no server can make it up. The device's own key is in the header
+   of what it signs, so its identity does not repeat it. `crag core writers` groups by
+   person, and says on whose word.
+9. **What a link says beside its name goes in `proof`,** as canonical JSON, with a
+   signature: `{"by", "digest", "of", "said": [["login", "emily"]], "signature"}`. The
+   server signs it for the core and the key, because anybody can write an issuer into a
+   link, and the server cannot see what is written. So format 2 stays as it is.
 10. **A member's own token is not asked the rules.** Joining proves the key, and is
     what enrolls it. Only whoever signs in with a proof is asked.
-11. **crag.sh writes whom a company trusts as JSON.** crag-principal gets a second
-    reader for that, `Organisation::from_document`; TOML stays for those who run their
-    own server.
+11. **crag.sh writes whom a company trusts as JSON.** Nothing reads that yet: a job that
+    signs in gets what the server has, sealed, and has no key to open it with. TOML is
+    for those who run their own server.
 12. **Who is taken out of their company loses the token at once**
     (`POST /v1/admin/revoke-account`, D). The core gets a new key when an owner's
     computer syncs next: it asks `wire::team::OUT` who that was and removes them (C).
@@ -192,11 +196,15 @@ They stop syncing."
 Report these; its repository is not ours to change. Until they exist the part does
 without, and nobody is stopped by it.
 
-- `POST /v1/machine/core-seat { core }` for a linked machine, answered with
+- `POST /v1/machine/core-seat { core, key }` for a linked machine, answered with
   `{ seat }`: `payload.signature` like a grant, by the same key, over
-  `{ aud: "crag-cores", seat: true, core, account, org?, iat, exp }`. It is what
-  `wire::Join::account` carries. Without it an account is known for the member that
-  made a core and for nobody who joined, and `revoke-account` finds only the first.
+  `{ aud: "crag-cores", seat: true, core, key, account, login, iat, exp }`. `core` is
+  the core's id and `key` the machine's, as they were sent: whoever sees a seat can do
+  nothing with it. A machine brings one when it joins (`wire::Join::account`) and when
+  it signs in (`wire::identity::SignIn::account`), so members from before get their
+  account too. Without it an account is known for the member that made a core and for
+  nobody who joined, and `revoke-account` finds only the first.
+- `login` in a grant, beside `account`: what people call it.
 - `GET /v1/cores/covered/<core id>` with the admin token, answered with
   `{ covered, error? }`. Its `may-sync` takes calls from its proxy alone, and asks
   this server again with the caller's token, which would never end. 404 or no answer

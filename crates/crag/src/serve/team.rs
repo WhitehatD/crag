@@ -6,9 +6,9 @@
 //! `cores.epoch` stays the number of the key a core's entries are sealed with. A team
 //! counts from 0, and `team_cores.first` says which of the core's keys was its first.
 //!
-//! Whoever is not on the team gets the core's keys wrapped: an open invite, a member no
-//! owner has let in yet, and always the owner, who makes the keys and could not get one
-//! back from anybody.
+//! Whoever is not on the team gets the core's keys wrapped: an open invite and a member no
+//! owner has let in yet. An owner leaves them for itself as well, wherever it is: it makes
+//! the keys, and when it is the only one it could not get one back from anybody.
 
 use super::{
     bad, begin, drop_keys, end_member, epoch, failed, refuse, registered, within_quota, Answer,
@@ -387,16 +387,10 @@ fn taken(
     let number = number.and_then(|epoch| first.checked_add(epoch));
     let number = number.ok_or_else(|| bad("the core has had every key it can have"))?;
     match &commit.op {
-        Op::Add(device) => {
-            let owns = "SELECT 1 FROM members WHERE core = ?1 AND label = ?2 AND owner
-                                                AND revoked_at IS NULL";
-            if !tx
-                .prepare_cached(owns)?
-                .exists(params![core, device.name])?
-            {
-                drop_keys(tx, core, &device.name)?;
-            }
-        }
+        // What another owner has here was wrapped for its invite too, until it leaves its
+        // own. The one who asks lets in a key it has besides.
+        Op::Add(device) if device.name != owner.label => drop_keys(tx, core, &device.name)?,
+        Op::Add(_) => {}
         Op::Remove(device) => {
             let sql = "UPDATE team_lost SET open = 0 WHERE core = ?1 AND key = ?2";
             tx.execute(sql, params![core, device.key.as_bytes()])?;
@@ -404,13 +398,17 @@ fn taken(
         Op::Renew(_) => {}
     }
     for Device { name, key } in ends {
+        // Any owner may end another one, whoever made the core among them: that one can be
+        // lost. Nobody ends itself.
         let live = "SELECT m.token_hash FROM members m JOIN member_keys k
                         ON k.token_hash = m.token_hash
                      WHERE k.core = ?1 AND k.key = ?2 AND m.label = ?3
-                       AND NOT m.owner AND m.revoked_at IS NULL";
+                       AND m.token_hash != ?4 AND m.revoked_at IS NULL";
         let live = tx
             .prepare_cached(live)?
-            .query_row(params![core, key.as_bytes(), name], |r| r.get(0))
+            .query_row(params![core, key.as_bytes(), name, owner.who.token], |r| {
+                r.get(0)
+            })
             .optional()?;
         if let Some(token) = live {
             end_member(tx, owner.core(), By::Member(owner), &token, name)?;
@@ -508,30 +506,26 @@ fn waits(db: &Connection, owner: &Member) -> Answer<Out> {
     }
 
     let mut stmt = db.prepare_cached(
-        "SELECT h.label, h.owner, (SELECT MAX(k.epoch) FROM key_envelopes k
-                                    WHERE k.core = ?1 AND k.label = h.label)
-           FROM (SELECT label, owner FROM members WHERE core = ?1 AND revoked_at IS NULL
+        "SELECT h.label, (SELECT MAX(k.epoch) FROM key_envelopes k
+                           WHERE k.core = ?1 AND k.label = h.label)
+           FROM (SELECT label FROM members WHERE core = ?1 AND revoked_at IS NULL
                  UNION
-                 SELECT label, 0 FROM invites
+                 SELECT label FROM invites
                   WHERE core = ?1 AND used_by IS NULL AND expires_at > ?2) h
           ORDER BY h.label",
     )?;
     let holders = stmt.query_map(params![core, stamp::utcnow_iso()], |r| {
-        let label = r.get(0)?;
-        Ok((
-            r.get::<_, bool>(1)?,
-            Without {
-                label,
-                has: r.get(2)?,
-            },
-        ))
+        Ok(Without {
+            label: r.get(0)?,
+            has: r.get(1)?,
+        })
     })?;
     let current = epoch(db, core)?;
     let mut without = Vec::new();
     for holder in holders {
-        let (owns, holder) = holder?;
-        let is_on = !owns && inside.iter().any(|device| device.name == holder.label);
-        if !is_on && holder.has < Some(current) {
+        let holder = holder?;
+        let is_on = inside.iter().any(|device| device.name == holder.label);
+        if (!is_on || holder.label == owner.label) && holder.has < Some(current) {
             without.push(holder);
         }
     }
@@ -1057,6 +1051,38 @@ pub(super) mod tests {
         let left = "SELECT COUNT(*) FROM mls_key_packages WHERE name = 'ben'";
         assert_eq!(bed.one(left), 0);
         bed.assert_counted();
+    }
+
+    /// A person's second computer owns the core too, and the one that made it is lost.
+    #[test]
+    fn another_owner_ends_the_one_that_made_the_core_and_never_itself() {
+        let bed = Bed::new("team-owners");
+        let desktop = bed.member("desktop", 2);
+        let own = "UPDATE members SET owner = 1 WHERE label = 'desktop'";
+        assert_eq!(bed.db.execute(own, []).unwrap(), 1);
+        let desktops = Raw::new(&bed, "desktop", "desktop", &desktop);
+        let ana = Raw::ana(&bed);
+        assert_eq!(ana.starts(0).0, 200);
+        let left = "SELECT COUNT(*) FROM key_envelopes WHERE label = 'desktop'";
+        assert_eq!(bed.one(left), 1);
+        ana.lets_in(&desktops);
+        assert_eq!(bed.one(left), 0, "it was wrapped for an invite");
+
+        // Each owner is asked to leave the new key for itself, and not for the other.
+        let asked = |token: &str| {
+            let out: Out = serde_json::from_value(bed.get(said::OUT, token, &[]).1).unwrap();
+            let without = out.without.into_iter();
+            without.map(|w| (w.label, w.has)).collect::<Vec<_>>()
+        };
+        assert_eq!(asked("desktop"), [("desktop".into(), None)]);
+        assert_eq!(asked(OWNER), [("laptop".into(), None)]);
+
+        let (laptop, itself) = (ana.keys.member(), desktops.keys.member());
+        desktops.ends.replace(vec![itself, laptop.clone()]);
+        desktops.changes(Op::Remove(laptop)).unwrap();
+        assert_eq!(bed.get("/v2/keys", OWNER, &[]).0, 401);
+        assert_eq!(bed.get("/v2/keys", "desktop", &[]).0, 200);
+        assert_eq!(on_it(&bed.db, 1, &bed.ana.id.0).ok().unwrap().len(), 1);
     }
 
     /// The account service took somebody out of their company.

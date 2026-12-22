@@ -160,10 +160,10 @@ A writer leaves an empty list out with its key. A reader takes one as canonical:
 A **link** says who acted, outermost first, in the sense of an RFC 8693 actor
 chain. A writer's own claim is `[kind, name]`. One an issuer vouches for is
 `[kind, name, issuer, proof kind, proof]`. The kinds crag writes are
-`person`, `machine`, `agent`, `session`, `repository`, `workflow`, `job` and
-`service`; any other string is kept and shown as it is. This version checks no
-proof, so every link is the writer's own claim, including one that carries a
-proof.
+`person`, `machine`, `agent`, `session`, `repository`, `workflow`, `job`,
+`service`, `device`, `shows` and `out`; any other string is kept and shown as it is. No
+rule of section 3 checks a proof. Without that check every link is the writer's
+own claim, including one that carries a proof.
 
 **genesis**: makes the core and the creator's seat.
 
@@ -200,6 +200,41 @@ it.
 
 A key's identity is its newest `identity` entry that counts and has its words.
 Repeating one renews it. No rule of section 3 reads it.
+
+Three of its links are not about the writer alone:
+
+- `["device", "ed25519:<64 hex>"]` says that a key of another seat is the same
+  person's. It means something when the identity in that seat says the same of a
+  key of this one. Both are signed, so neither can be made up by anybody else, and
+  one without the other is a claim.
+- `["shows", "people"]` or `["shows", "agents"]` from an owner says what agents are
+  told of who wrote a note: the person and the computer as well, or the agent
+  alone. They are told of people when an owner says `people` and none says `agents`.
+- `["out", "ed25519:<64 hex> <number> <64 hex>"]` from an owner takes the computer that
+  made the core off its team (5.4), which no removal can do (3.2). It names the key that
+  made the core, the number of the first core key that one does not get, and the last
+  entry of its seat that the owner had. It has effect when an identity that counts in the
+  creator's seat has ever said `device` of a key of this owner's seat, so only another
+  computer of the same person can say it. Once said it stays, whatever that key says
+  later. A seat the creator's made with an entry that is not reached from the one named,
+  by following `prev` back, is not on the team either. No rule of section 3 reads it: what
+  the creator's seat signs still counts.
+
+A link that the core's server vouches for has as its proof canonical JSON with these
+keys, and as its proof kind how the server knows it: `account` for the account
+service's word, `oidc` for a login of the company.
+
+| Key | Type | |
+|---|---|---|
+| `by` | string | the key that made the signature, `ed25519:<64 hex>` |
+| `of` | string | a key of the seat it is about |
+| `digest` | 64 hex | finds what the server knows it from |
+| `said` | list of `[name, value]` | what it says besides the name, such as `login`. Left out when there is nothing |
+| `signature` | 128 hex | Ed25519 over the message (2.1) of domain `crag-record/says/v1` with the parts: the core's id, kind, name, issuer, proof kind, and this JSON without `signature` |
+
+A reader believes it when the signature holds, `of` is a key of the seat that signed
+the identity, and `by` is the key that the server showed this reader itself. It is
+that server's word then, and no more: a server can lie about whose a key is.
 
 **note**
 
@@ -398,7 +433,9 @@ entries that look older: the right to remove goes by rank, which was fixed
 when the seat was made.
 
 If the creator's key is stolen, the core cannot be repaired from inside. Make
-a new core and move the notes.
+a new core and move the notes. If the creator's computer is only lost, another
+computer of the same person can take it off the core's team (`out`, 2.4). The server
+then takes nothing from it and gives it nothing, and it has no later key.
 
 ### 3.3 Removal, and what "after removal" proves
 
@@ -725,7 +762,8 @@ core.
 **A signature** does not show:
 
 - **Who a key belongs to.** The label is the owner's word and the identity the
-  writer's own. No proof of either is checked in this version.
+  writer's own, or with a proof that holds, a server's (2.4). That two keys are one
+  person's is shown when each says so of the other.
 - **That the key was not stolen or copied.** Two entries with one number show
   that two holders of a key went on from one place, and not which of them was
   meant to (3.4).

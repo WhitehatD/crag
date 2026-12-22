@@ -36,7 +36,7 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
 - The kinds are `person`, `agent`, `harness`, `session`, `workload`, `job`,
   `repository`, `organisation`, `device` and `sub_agent`.
 - The methods are `oidc`, `jwt_svid`, `aws_sts`, `x509_svid`, `enrolled_key`,
-  `biscuit`, and `prior_actor` for an actor that a token names as an earlier
+  `account`, `biscuit`, and `prior_actor` for an actor that a token names as an earlier
   one. The rules do not see those.
 - `evidence_digest` is the SHA-256, under a crag domain, of what was signed. It
   finds the evidence in an audit store. The chain never carries it.
@@ -46,6 +46,7 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
   | a token | its header and claims: the text before the last dot |
   | an AWS role | the presigned URL that was sent |
   | a certificate, an enrolled key | the message the login signs |
+  | an account | its id, which the server's store has with the device |
   | a sub-agent's pass | the Biscuit up to that sub-agent's block, without the secret at its end |
 
 - A chain has 1 to 32 links and at most 16 KiB of text, and none of the text
@@ -211,6 +212,11 @@ A workload with an RSA key signs in with a JWT-SVID. ML-DSA is not read at all.
    the device shows, and stores the device with `approved` set.
 5. For each session: a challenge, `DeviceLogin::new`, and
    `Verifier::verify_device`.
+
+A server that knows whose a device is says so in the store, as `Device::person`:
+the id of an account and what people call it. The chain then has a `person` link
+before the device's, the same on every device of that person, and the rules see
+it. It is not for the device to say.
 
 The key is the one the device has already: the Ed25519 key its ledger signs with.
 This crate makes no key and keeps none. So whoever signs in, whoever wrote an
@@ -501,14 +507,16 @@ grant has the right `append`, is for this core, and
 granted links, and all it adds is self-asserted. Where the rules speak of
 `claimed` links, ask them again with the entry's chain.
 
-A member who has only a bearer token, as crag serve gives out today, has a chain
-nobody vouches for. The first rules let it do nothing in a team's core. Until
-members sign in with a proof, either do not ask the rules about them, or add a
-`permit`.
+A member who has only a bearer token has a chain nobody vouches for. The first
+rules let it do nothing in a team's core. crag serve does not ask them about such
+a token: joining proved the key, and is what enrolls a device there.
 
-**The record.** A chain is the same for a whole session. Store its JSON once
-under `chain.digest()` and put those 32 bytes in each entry's signed header. A
-reader hashes the chain it is given and compares.
+**The record.** crag signs a chain once, as the identity of a key, and the notes
+of that key do not repeat it. The server signs each link that says whose the
+device is, for the core and the device's key, so that every member can check who
+said it (crag-record's README, 2.4). A program with a record of its own can store
+a chain's JSON once under `chain.digest()` and put those 32 bytes in each entry's
+signed header. A reader hashes the chain it is given and compares.
 
 What a reader may believe: the entry's signature proves which key wrote the
 chain. That an issuer vouched for a link is the word of the server that took

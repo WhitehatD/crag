@@ -1,0 +1,314 @@
+//! Whose a computer is said to be, from the login to what the others are shown, and
+//! what a server or a member gets by lying about it.
+
+use super::super::tests::{Bed, Machine};
+use super::*;
+use crate::account::{Linked, FOR_TEST};
+use crate::serve::signs_in_for_test;
+use crate::sync::devices;
+use crag_core::record::WriterSeen;
+use crag_crypto::encoding::base64url;
+use crag_crypto::Message;
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+fn service() -> SigningKey {
+    SigningKey::from_seed(&[90; 32]).unwrap()
+}
+
+/// A server that signs people in and works with the account service.
+fn signs_in(name: &str) -> Bed {
+    let dir = std::env::temp_dir().join(format!("crag-who-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let accounts = Some(service().verifying_key());
+    let url = signs_in_for_test(&dir.join("cores.db"), accounts, "", "");
+    Bed { dir, url }
+}
+
+/// An account service that says of every computer that it is the one account's.
+struct Accounts {
+    url: String,
+    asked: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Accounts {
+    fn new(account: &str, login: &str) -> Accounts {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<Value>>> = Default::default();
+        let (seen, account, login) = (asked.clone(), account.to_string(), login.to_string());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut said = Vec::new();
+                let body = loop {
+                    let mut part = [0; 4096];
+                    let n = stream.read(&mut part).unwrap();
+                    said.extend_from_slice(&part[..n]);
+                    let text = String::from_utf8_lossy(&said).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head.to_ascii_lowercase();
+                    let length = length.split("content-length: ").nth(1).unwrap();
+                    let length: usize = length.lines().next().unwrap().trim().parse().unwrap();
+                    if body.len() >= length {
+                        assert!(head.starts_with("POST /v1/machine/core-seat "), "{head}");
+                        assert!(head.contains("Bearer crag_m_test"), "{head}");
+                        break serde_json::from_str::<Value>(body).unwrap();
+                    }
+                };
+                let now = stamp::now_micros() / 1_000_000;
+                let payload = json!({
+                    "aud": "crag-cores", "seat": true, "core": body["core"], "key": body["key"],
+                    "account": account, "login": login, "iat": now, "exp": now + 300,
+                });
+                seen.lock().unwrap().push(body);
+                let payload = payload.to_string().into_bytes();
+                let signature = service().sign(Message::external(&payload));
+                let seat = format!("{}.{}", base64url(&payload), base64url(&signature));
+                let reply = json!({ "seat": seat }).to_string();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
+                stream.write_all((head + &reply).as_bytes()).unwrap();
+            }
+        });
+        Accounts { url, asked }
+    }
+
+    /// Runs `f` on a machine that is linked to it, as `crag login` leaves one.
+    fn linked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let linked = Linked {
+            api: self.url.clone(),
+            token: "crag_m_test".into(),
+            ..Linked::default()
+        };
+        FOR_TEST.set(Some(linked));
+        let done = f();
+        FOR_TEST.set(None);
+        done
+    }
+}
+
+/// Syncs as if the hour since the last sign-in was over.
+fn sync_later(m: &Machine) {
+    identity::ask_again(&m.conn).unwrap();
+    m.synced();
+}
+
+fn identities(m: &Machine) -> i64 {
+    m.one(
+        "SELECT COUNT(*) FROM record_entries WHERE core = ?1 AND kind = 6",
+        m.core(),
+    )
+}
+
+/// What the holder of a seat is shown as.
+pub(in crate::sync) fn seen(m: &Machine, label: &str) -> WriterSeen {
+    let seats = crag_core::record::writers(&m.conn, m.core()).unwrap().seats;
+    let mut called = seats.into_iter().filter(|seat| seat.label == label);
+    called
+        .next()
+        .unwrap_or_else(|| panic!("nobody is called {label}"))
+}
+
+fn links(m: &Machine) -> Vec<Link> {
+    let last = identity::sign_in_of(&m.conn, m.core(), &m.remote().url);
+    last.unwrap().unwrap().links
+}
+
+#[test]
+fn a_ledger_from_before_says_whose_it_is_by_itself_and_only_once() {
+    let bed = signs_in("before");
+    let mut laptop = bed.owner();
+    let desktop = bed.member(&laptop, "desktop");
+    laptop.synced();
+    let before = seen(&desktop, "laptop");
+    assert_eq!((before.person.name, before.person.known_by), (None, None));
+    let said = identities(&laptop);
+
+    // Emily runs `crag login`, and that is all she does.
+    let service = Accounts::new("a7", "emily-c");
+    laptop.install.person = Some("emily-c".into());
+    service.linked(|| sync_later(&laptop));
+    desktop.synced();
+    let person = seen(&desktop, "laptop").person;
+    assert_eq!(person.name.as_deref(), Some("emily-c"));
+    assert_eq!(person.named_by.as_deref(), Some(bed.url.as_str()));
+    assert_eq!(person.known_by.as_deref(), Some(bed.url.as_str()));
+    assert_eq!(identities(&laptop), said + 1);
+    // The service was asked about this core and this key.
+    let asked = service.asked.lock().unwrap().clone();
+    let key = laptop.remote().key.unwrap();
+    let key = format!("ed25519:{}", crag_crypto::encoding::hex(&key));
+    assert_eq!(
+        asked,
+        [json!({ "core": laptop.remote().id.to_string(), "key": key })]
+    );
+
+    // Each sign-in proves it anew, and the record says it once.
+    for _ in 0..3 {
+        service.linked(|| sync_later(&laptop));
+    }
+    assert_eq!(service.asked.lock().unwrap().len(), 4);
+    assert_eq!(identities(&laptop), said + 1);
+
+    // Her other computer is linked to the same account: the server says so of both.
+    service.linked(|| sync_later(&desktop));
+    laptop.synced();
+    let person = seen(&laptop, "desktop").person;
+    assert_eq!(person.also_says_server, ["laptop"]);
+    assert_eq!(
+        person.also,
+        [] as [String; 0],
+        "neither said so of the other"
+    );
+
+    // Somebody else gets the desktop.
+    let other = Accounts::new("s1", "sarah");
+    other.linked(|| sync_later(&desktop));
+    laptop.synced();
+    let person = seen(&laptop, "desktop").person;
+    assert_eq!(person.name.as_deref(), Some("sarah"));
+    assert_eq!(person.also_says_server, [] as [String; 0]);
+    laptop.assert_verifies();
+}
+
+#[test]
+fn between_two_sign_ins_a_sync_asks_nobody() {
+    let bed = signs_in("hour");
+    let laptop = bed.owner();
+    let service = Accounts::new("a7", "emily-c");
+    service.linked(|| {
+        for _ in 0..4 {
+            laptop.synced();
+        }
+    });
+    assert_eq!(service.asked.lock().unwrap().len(), 1);
+    let last = identity::sign_in_of(&laptop.conn, laptop.core(), &bed.url);
+    let last = last.unwrap().unwrap();
+    let key = laptop.remote().key.unwrap();
+    assert!(!last.is_due(&key) && last.is_due(&[0; 32]));
+}
+
+/// A company runs a server that signs nobody in. Everything else works, and it is not
+/// asked at every sync.
+#[test]
+fn a_server_that_signs_nobody_in_takes_nothing_away() {
+    let bed = Bed::new("nobody");
+    let laptop = bed.owner();
+    laptop.synced();
+    let last = identity::sign_in_of(&laptop.conn, laptop.core(), &bed.url);
+    let last = last.unwrap().unwrap();
+    assert_eq!((last.links.len(), last.why), (0, None));
+    let in_20_hours = stamp::iso_of_micros(stamp::now_micros() + 20 * 3_600_000_000);
+    assert!(last.next_at > in_20_hours);
+}
+
+// --- What is not believed
+
+#[test]
+fn a_server_that_changes_its_key_is_not_believed() {
+    let bed = signs_in("pinned");
+    let laptop = bed.owner();
+    let service = Accounts::new("a7", "emily-c");
+    service.linked(|| laptop.synced());
+    let before = links(&laptop);
+    assert_eq!(before.len(), 1);
+    // The laptop saw another key first: whoever answers now is not that server.
+    let sql = "UPDATE core_sign_ins SET server_key = ?1";
+    laptop.conn.execute(sql, [[7u8; 32]]).unwrap();
+    service.linked(|| sync_later(&laptop));
+    assert_eq!(links(&laptop), before, "what it had stays");
+    let why = devices::trouble(&laptop.conn, &laptop.remote())
+        .unwrap()
+        .unwrap();
+    assert!(
+        why.contains("vouches with another key than before"),
+        "{why}"
+    );
+}
+
+/// A member signs what it likes as its identity. Only what it can show counts.
+#[test]
+fn a_member_cannot_say_that_a_server_vouches_for_it() {
+    let bed = signs_in("forged");
+    let laptop = bed.owner();
+    let josh = bed.member(&laptop, "josh");
+    let service = Accounts::new("a7", "emily-c");
+    service.linked(|| sync_later(&laptop));
+    let id = laptop.remote().id;
+
+    // The proof is of a key josh made and calls the server's.
+    let forger = SigningKey::generate().unwrap();
+    let claim = identity::Claim {
+        kind: "person",
+        name: "a7",
+        issuer: &bed.url,
+        how: identity::ACCOUNT,
+        said: &BTreeMap::from([("login".into(), "emily-c".into())]),
+        digest: [0; 32],
+    };
+    let forged = identity::vouch(&id, &josh.remote().key.unwrap(), &claim, &forger).unwrap();
+    // The other is the real one of emily's laptop.
+    let hers = links(&laptop).remove(0);
+    for link in [forged, hers] {
+        let texts = serde_json::to_string(&[identity::as_texts(&link)]).unwrap();
+        let sql = "UPDATE core_sign_ins SET links = ?1, next_at = '9999'";
+        josh.conn.execute(sql, [texts]).unwrap();
+        josh.synced();
+        laptop.synced();
+        let shown = seen(&laptop, "josh");
+        assert_eq!(shown.unproven, [link]);
+        assert_eq!((shown.person.name, shown.person.known_by), (None, None));
+        assert_eq!(shown.person.also_says_server, [] as [String; 0]);
+        assert_eq!(
+            seen(&laptop, "laptop").person.also_says_server,
+            [] as [String; 0]
+        );
+    }
+}
+
+/// The server cannot be kept from lying about whose a computer is. It is shown as its
+/// word, beside the name the owner gave, and never as what the computers say themselves.
+#[test]
+fn a_server_that_lies_is_shown_as_the_one_who_says_it() {
+    let bed = signs_in("lies");
+    let laptop = bed.owner();
+    let josh = bed.member(&laptop, "josh");
+    let service = Accounts::new("a7", "emily-c");
+    service.linked(|| sync_later(&laptop));
+    let sql = "INSERT INTO member_accounts (token_hash, core, account, since, login)
+               SELECT token_hash, core, 'a7', '', 'emily-c' FROM members WHERE label = ?1";
+    bed.db().execute(sql, params!["josh"]).unwrap();
+    sync_later(&josh);
+    laptop.synced();
+    let shown = seen(&laptop, "josh");
+    assert_eq!(shown.label, "josh");
+    assert_eq!(shown.person.named_by.as_deref(), Some(bed.url.as_str()));
+    assert_eq!(shown.person.also, [] as [String; 0]);
+    assert_eq!(shown.person.also_says_server, ["laptop"]);
+}
+
+/// Whoever was removed keeps what they had and says nothing new.
+#[test]
+fn a_removed_member_is_vouched_for_no_more() {
+    let bed = signs_in("gone");
+    let laptop = bed.owner();
+    let josh = bed.member(&laptop, "josh");
+    laptop.remove("josh").unwrap();
+    let service = Accounts::new("a7", "emily-c");
+    identity::ask_again(&josh.conn).unwrap();
+    assert!(service.linked(|| josh.sync()).is_err());
+    laptop.synced();
+    assert!(seen(&laptop, "josh").is_removed);
+    assert_eq!(seen(&laptop, "josh").person.known_by, None);
+    let sessions = "SELECT COUNT(*) FROM sessions s JOIN members m ON m.token_hash = s.member
+                     WHERE m.label = 'josh'";
+    let sessions: i64 = bed.db().query_row(sessions, [], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 0);
+}

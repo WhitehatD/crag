@@ -1,6 +1,7 @@
 //! Who has a seat in a core, as every device has to read it from the record.
 
-use super::super::team::{called, folder, is_unsent, own_keys, remove_key, seats, Seat};
+use super::super::identity;
+use super::super::team::{called, folder, has_seat, is_unsent, own_keys, remove_key, seats, Seat};
 use super::enter::assert_verifies;
 use super::*;
 use crag_crypto::ed25519::SigningKey;
@@ -96,6 +97,87 @@ fn a_seat_is_every_key_it_had_and_outlives_its_end() {
     for m in [&ana, &ben] {
         assert_verifies(m);
     }
+}
+
+/// No removal can name the seat of whoever made a core. The computer it was made on can
+/// be lost all the same, and then another one of the same person takes it off the team.
+#[test]
+fn the_computer_that_made_a_core_is_taken_out_by_another_of_the_same_person() {
+    let ana = Machine::new("laptop", 1);
+    ana.open();
+    ana.let_in(public(2), "desktop", Role::Owner);
+    ana.let_in(public(3), "sarah", Role::Owner);
+    ana.let_in(public(4), "ben", Role::Writer);
+    let [desktop, sarah, ben] = [("desktop", 2), ("sarah", 3), ("ben", 4)].map(|(name, key)| {
+        let m = Machine::new(name, key);
+        m.pull(&ana);
+        m.open();
+        m
+    });
+    let take_out = |m: &Machine| remove(&m.conn, &m.install, m.core, "laptop", 4, &[]);
+    let why = |done: Result<usize>| format!("{:#}", done.unwrap_err());
+
+    // That it is theirs is for the laptop to say. A desktop that says it alone is nobody's.
+    let core = ana.id();
+    identity::same_person(&desktop.conn, &core, &public(1)).unwrap();
+    assert!(why(take_out(&desktop)).contains("nobody can remove whoever made a core"));
+    identity::same_person(&ana.conn, &core, &public(2)).unwrap();
+    ana.open();
+    for m in [&desktop, &sarah, &ben] {
+        m.pull(&ana);
+    }
+    assert!(why(take_out(&sarah)).contains("Another computer of the same person can"));
+    assert!(!remove_key(&sarah.conn, &sarah.install, sarah.core, &public(1), 4).unwrap());
+    let none = |m: &Machine| of(m).iter().all(|seat| seat.until.is_none());
+    assert!(none(&sarah) && none(&desktop));
+
+    assert_eq!(take_out(&desktop).unwrap(), 1);
+    assert_eq!(take_out(&desktop).unwrap(), 0, "it is out");
+    assert!(!remove_key(&desktop.conn, &desktop.install, desktop.core, &public(1), 5).unwrap());
+    assert!(!has_seat(&desktop.conn, desktop.core, "laptop").unwrap());
+    assert!(has_seat(&desktop.conn, desktop.core, "ben").unwrap());
+    let laptop = |m: &Machine| of(m).into_iter().find(|seat| seat.key == public(1));
+    let out = laptop(&desktop).unwrap();
+    assert_eq!((out.until, out.is_owner), (Some(4), true));
+    assert!(is_unsent(&desktop.conn, out.removed.unwrap()).unwrap());
+
+    // Whoever has it lets somebody in, and the desktop had not seen that. They are not on
+    // the team either, on any copy. Whom it let in before stays.
+    ana.let_in(public(5), "thief", Role::Writer);
+    for m in [&desktop, &sarah, &ben] {
+        m.pull(&ana);
+        m.pull(&desktop);
+        let until: Vec<Option<u32>> = of(m).iter().map(|seat| seat.until).collect();
+        assert_eq!(until, [Some(4), None, None, None, Some(0)]);
+        assert_eq!(agreed(m), agreed(&desktop));
+        let seats = writers(&m.conn, m.core).unwrap().seats;
+        let out: Vec<bool> = seats.iter().map(|seat| seat.is_out).collect();
+        assert_eq!(out, [true, false, false, false, true]);
+        assert!(seats.iter().all(|seat| !seat.is_removed));
+        assert_verifies(m);
+    }
+
+    // It is found again, and comes back with a seat of its own.
+    desktop.let_in(public(6), "laptop", Role::Owner);
+    assert!(has_seat(&desktop.conn, desktop.core, "laptop").unwrap());
+    assert_eq!(laptop(&desktop).unwrap().until, Some(4));
+    assert_eq!(
+        remove(
+            &desktop.conn,
+            &desktop.install,
+            desktop.core,
+            "laptop",
+            9,
+            &[]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        laptop(&desktop).unwrap().until,
+        Some(4),
+        "only the new seat ends"
+    );
 }
 
 /// A ledger that hands over to a new key is another member of the team, and the old one

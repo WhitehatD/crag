@@ -18,6 +18,7 @@
 //! fixed places: who this machine is to the server ([`identity`]), the keys of a core
 //! from its team ([`team`]), and the public list ([`public_log`]).
 
+pub mod devices;
 pub mod identity;
 pub mod public_log;
 pub mod team;
@@ -438,6 +439,9 @@ fn run<'a>(
     let (mut keys, said) = take_keys(conn, r, done)?;
     let mut reading = Reading::after(r.pulled);
     pull(conn, r, &mut reading, &keys, done)?;
+    // Before anything is signed, so that what the server says of whose this machine is goes
+    // into the first identity its key signs.
+    identity::sign_in(conn, install, r)?;
     // The server and the team know this machine by the key it seals with.
     let sealer = sits(conn, install, r.core)?;
     let known = sealer.key();
@@ -459,7 +463,6 @@ fn run<'a>(
         bail!(no_key(r, epoch));
     }
 
-    identity::sign_in(conn, install, r)?;
     let sealer = ready(conn, install, r.core)?;
     if known != sealer.key() {
         register(conn, r, &sealer)?;
@@ -1157,7 +1160,7 @@ pub struct Joined {
 /// short.
 pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> {
     let invite = Invite::read(line)?;
-    let r = begin_join(conn, &invite)?;
+    let r = begin_join(conn, install, &invite)?;
     let mut synced = Synced::default();
     let mut wanted = record::Wanted::default();
     if !r.is_ready() {
@@ -1212,27 +1215,35 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
 
 /// Stores what is needed to join, with a token of this machine's own, unless a
 /// run with the same line did already.
-fn begin_join(conn: &Connection, invite: &Invite) -> Result<Remote> {
+fn begin_join(conn: &Connection, install: &Install, invite: &Invite) -> Result<Remote> {
     let id = Id(invite.id);
     if let Some(core) = cores::with_id(conn, &id)? {
         if let Some(r) = Remote::of(conn, core)? {
-            if r.member == invite.member && r.label == invite.label && r.url == invite.url {
+            let key = SigningKey::from_seed(&invite.seed)?;
+            let key = key.verifying_key();
+            // An owner that came by an invite has made itself another secret since.
+            let is_same = r.member == invite.member
+                || record::team::came_by(conn, install, core, key.as_bytes())?;
+            if is_same && r.label == invite.label && r.url == invite.url {
                 return Ok(r);
             }
-            ensure!(
-                !r.is_owner,
-                "{} was shared from this machine: it needs no invite",
-                r.name
-            );
+            let is_in = match r.is_owner {
+                true => format!(
+                    "{} was shared from this machine: it needs no invite",
+                    r.name
+                ),
+                false => format!("this machine is in {} already, as {}", r.name, r.label),
+            };
             // A machine that was removed is not told so by the core: its token
             // ends before the removal goes out. So the server is asked.
             if r.is_ready() {
                 match r.get_json::<wire::Keys>("/v2/keys", &[]) {
-                    Ok(_) => bail!("this machine is in {} already, as {}", r.name, r.label),
+                    Ok(_) => bail!(is_in),
                     Err(e) if status(&e) == Some(401) => {}
                     Err(e) => return Err(e),
                 }
             }
+            ensure!(r.is_ready() || !r.is_owner, is_in);
         }
     }
     let change = record::begin(conn)?;
@@ -1270,7 +1281,7 @@ fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Invite) -
         token_hash: hash,
         key: sealer.key(),
         proof: sealer.prove(&hash),
-        account: identity::account(&r.name, &sealer)?,
+        account: identity::account(r, &sealer)?,
     };
     let bearer = format!("Bearer {}", invite.token);
     if let Err(e) = post::<Value>(&r.url, "/v2/join", &bearer, &body) {

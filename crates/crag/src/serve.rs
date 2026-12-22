@@ -188,7 +188,6 @@ struct Parts {
 }
 
 /// What a part is made from when the server starts.
-#[allow(dead_code)] // Until the first part has an address or a key of its own.
 struct Setup<'a> {
     /// The folder the database is in. A part keeps its files there too.
     data: &'a Path,
@@ -211,7 +210,6 @@ impl Setup<'_> {
     /// The key this server signs with for one purpose, made the first time and kept
     /// in `<name>.key` beside the database. A key that is there and cannot be read is
     /// never replaced: somebody holds what it signed.
-    #[cfg_attr(not(test), allow(dead_code))] // Until the first part signs.
     fn key(&self, name: &str) -> Result<SigningKey> {
         let path = self.data.join(format!("{name}.key"));
         match private_file::read(&path) {
@@ -1311,23 +1309,20 @@ struct Grant {
     #[allow(dead_code)] // For `account::takes`.
     iat: Option<i64>,
     exp: i64,
+    /// What people call the account, when the service says so.
+    login: Option<String>,
+    /// The same key signs who joins a core ([`identity::Seat`]), which makes none.
+    #[serde(default)]
+    seat: bool,
 }
 
 impl Server {
-    /// The grant in `Authorization: Grant <payload>.<signature>` (both base64url,
-    /// the signature Ed25519 over the payload's bytes), when it verifies and has
-    /// not expired. Which core it is for is still to be compared.
-    fn grant(&self, headers: &HeaderMap) -> std::result::Result<Grant, String> {
-        let key = self
-            .grant_key
-            .as_ref()
-            .ok_or("this server takes no grants")?;
-        let raw = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Grant "))
-            .ok_or("no grant")?;
-        let (payload, sig) = raw
+    /// What the account service said in `<payload>.<signature>`, both base64url, when
+    /// its Ed25519 signature over the payload's bytes verifies.
+    fn of_the_accounts(&self, said: &str) -> std::result::Result<Vec<u8>, &'static str> {
+        let key = self.grant_key.as_ref();
+        let key = key.ok_or("this server takes no grants")?;
+        let (payload, sig) = said
             .trim()
             .split_once('.')
             .ok_or("a grant is payload.signature")?;
@@ -1335,17 +1330,37 @@ impl Server {
         let sig = unbase64url(sig).map_err(|_| "the grant's signature is not base64url")?;
         key.verify(Message::external(&payload), &sig)
             .map_err(|_| "the grant's signature does not verify")?;
+        Ok(payload)
+    }
+
+    /// The grant in `Authorization: Grant ...`, when it verifies and has not expired.
+    /// Which core it is for is still to be compared.
+    fn grant(&self, headers: &HeaderMap) -> std::result::Result<Grant, String> {
+        if self.grant_key.is_none() {
+            return Err("this server takes no grants".into());
+        }
+        let raw = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Grant "))
+            .ok_or("no grant")?;
+        let payload = self.of_the_accounts(raw)?;
         let g: Grant = serde_json::from_slice(&payload)
             .map_err(|_| "the grant is not one this server reads")?;
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        if g.aud != "crag-cores" {
+        if g.aud != "crag-cores" || g.seat {
             return Err("the grant is for another service".into());
         }
-        if g.exp < now || g.exp > now + GRANT_MAX_SECS {
+        if !is_fresh(g.exp) {
             return Err("the grant has expired or lives too long".into());
         }
         Ok(g)
     }
+}
+
+/// Whether what the account service signed until then is good now.
+fn is_fresh(exp: i64) -> bool {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    (now..=now + GRANT_MAX_SECS).contains(&exp)
 }
 
 async fn create(
@@ -1647,7 +1662,7 @@ async fn join(
         return no_invite();
     }
     prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
-    let account = identity::account_of(&s, b.account.as_deref(), &b.core)?;
+    let account = identity::account_of(&s, b.account.as_deref(), &b.core, &b.key)?;
     s.on_db(move |db| {
         let tx = begin(db)?;
         let invite: Option<(String, Option<[u8; 32]>)> = tx
@@ -1783,17 +1798,20 @@ async fn rotate(
         let tx = begin(db)?;
         let core = owner.core;
         let current = epoch(&tx, core)?;
-        let holders: Vec<([u8; 32], String, bool)> = tx
+        let holders: Vec<([u8; 32], String)> = tx
             .prepare(
-                "SELECT token_hash, label, owner FROM members
+                "SELECT token_hash, label FROM members
                   WHERE core = ?1 AND revoked_at IS NULL
                  UNION ALL
-                 SELECT token_hash, label, 0 FROM invites WHERE core = ?1 AND used_by IS NULL",
+                 SELECT token_hash, label FROM invites WHERE core = ?1 AND used_by IS NULL",
             )?
-            .query_map([core], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([core], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut removed: Vec<String> = Vec::new();
-        for (token, label, _) in holders.iter().filter(|(.., owns)| !owns) {
+        for (token, label) in holders
+            .iter()
+            .filter(|(token, _)| *token != owner.who.token)
+        {
             if b.end.contains(label) {
                 end_member(&tx, owner.core(), By::Member(&owner), token, label)?;
                 removed.push(label.clone());
@@ -1804,10 +1822,12 @@ async fn rotate(
             if *epoch > current {
                 return Err(bad(format!("{} has no key number {epoch}", owner.name)));
             }
-            // Another command of this owner can have let them in since it looked.
+            // Another command of this owner can have let them in since it looked. An owner
+            // leaves its own in any case.
             let is_on = || team.iter().any(|device| device.name == *label);
-            let needs = |(_, held, owns): &(_, String, bool)| held == label && (*owns || !is_on());
-            if !removed.contains(label) && holders.iter().any(needs) {
+            let is_here = holders.iter().any(|(_, held)| held == label);
+            let needs = is_here && (*label == owner.label || !is_on());
+            if !removed.contains(label) && needs {
                 leave_key(&tx, core, label, *epoch, key)?;
             }
         }
@@ -2371,6 +2391,10 @@ async fn delete_account(
 pub(crate) fn for_test(db: &Path) -> String {
     start(test_server(db))
 }
+
+/// The same, and it signs people in.
+#[cfg(test)]
+pub(crate) use identity::for_test as signs_in_for_test;
 
 #[cfg(test)]
 pub(crate) use public_log::{for_test as for_test_with_list, Nearby};

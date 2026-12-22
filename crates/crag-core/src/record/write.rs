@@ -992,10 +992,23 @@ pub fn remove(
             .collect::<rusqlite::Result<Vec<(i64, Id, bool)>>>()?
             .into_iter()
             .partition(|(.., made)| *made);
-        ensure!(
-            !seats.is_empty() || made.is_empty(),
-            "{label} made {name}, and nobody can remove whoever made a core"
-        );
+        if let ([(maker, ..)], []) = (&made[..], &seats[..]) {
+            let mut out = identity::left_out(conn, core)?.into_iter();
+            if out.any(|(seat, ..)| seat == *maker) {
+                return Ok(0);
+            }
+            ensure!(
+                last.is_empty(),
+                "{label} made {name}: what it signed counts, all of it"
+            );
+            ensure!(
+                identity::leave_out(conn, install, core, epoch)?,
+                "{label} made {name}, and nobody can remove whoever made a core. Another \
+                 computer of the same person can take it out: `crag device add` on {label} lets \
+                 one in"
+            );
+            return Ok(1);
+        }
         let mut of = Vec::new();
         for id in last {
             let seat: Option<i64> = conn
@@ -1053,7 +1066,7 @@ pub(super) fn end(
 }
 
 /// The last entry of every branch of a seat, through every key it had.
-fn branches(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Id>> {
+pub(super) fn branches(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Id>> {
     let mut stmt = conn.prepare(
         "SELECT id FROM record_entries
           WHERE core = ?1 AND seat = ?2

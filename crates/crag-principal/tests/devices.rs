@@ -99,6 +99,7 @@ fn a_device_enrolls_once_and_signs_in_from_then_on() {
             name: "alice-laptop".into(),
             scope: scope(),
             approved: true,
+            person: None,
         };
         assert_eq!(device, expected);
         assert_eq!(s.store.count(), (0, 1));

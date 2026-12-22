@@ -14,7 +14,7 @@
 //! Between the two nobody else sends anything. A device that knows somebody was removed
 //! seals nothing for a team they are still on.
 
-use super::{floor_of, keep_key, no_key, raise_floor, secret, status};
+use super::{floor_of, keep_key, no_key, raise_floor, random, secret, status};
 use super::{Keys, Reading, Remote, Sending, Synced};
 use crate::wire::team::{self as wire, Fetch, Fetched, Out, Package, Without};
 use crate::wire::{ForMember, Rotate, Rotated};
@@ -889,7 +889,12 @@ impl Work<'_> {
     fn pass_on(&mut self, out: &Out) -> Result<()> {
         let (mut envelopes, mut end, mut without) = (Vec::new(), Vec::new(), Vec::new());
         for Without { label, has } in &out.without {
-            let Some(secret) = self.secret_of(label)? else {
+            let own = *label == self.r.label;
+            let secret = match own {
+                true => Some(self.own_secret(has.is_none())?),
+                false => self.secret_of(label)?,
+            };
+            let Some(secret) = secret else {
                 let has_seat = |seat: &Seat| seat.label == *label && seat.until.is_none();
                 if !self.seats.iter().any(has_seat) {
                     end.push(label.clone());
@@ -922,12 +927,27 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// The secret an owner wraps keys with for whoever has this label. For the owner it is
-    /// one that was never sent, and is in every backup of this ledger.
-    fn secret_of(&self, label: &str) -> Result<Option<[u8; 32]>> {
-        if *label == self.r.label {
-            return Ok(Some(self.r.member));
+    /// The secret an owner wraps keys with for itself. It is never sent, and is in every
+    /// backup of this ledger from then on. `is_first` when nothing is wrapped with it yet:
+    /// an owner that came by an invite has only the one that was in there, which others
+    /// can have read since.
+    fn own_secret(&self, is_first: bool) -> Result<[u8; 32]> {
+        let core = self.r.core;
+        if is_first {
+            let new = hex(&random()?);
+            let sql = "UPDATE core_remotes SET member = ?2 WHERE core = ?1";
+            self.conn.execute(sql, params![core, new])?;
         }
+        let sql = "SELECT member FROM core_remotes WHERE core = ?1";
+        secret(
+            &self
+                .conn
+                .query_row(sql, [core], |r| r.get::<_, String>(0))?,
+        )
+    }
+
+    /// The secret an owner wraps keys with for somebody who is not on the team.
+    fn secret_of(&self, label: &str) -> Result<Option<[u8; 32]>> {
         let sql = "SELECT secret FROM core_members WHERE core = ?1 AND label = ?2";
         let kept: Option<String> = self
             .conn

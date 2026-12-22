@@ -62,6 +62,20 @@ pub struct Device {
     pub scope: Scope,
     /// Until this is true the device cannot sign in.
     pub approved: bool,
+    /// Whose it is, when the server knows. Every device of one person has the
+    /// same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<Person>,
+}
+
+/// The person behind a device, as an account service says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    /// The account's id. Never a name, which somebody else can have next.
+    pub account: String,
+    /// What people call it, when the service said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 /// What went wrong in the caller's store. It is for the server's log.
@@ -130,6 +144,7 @@ impl Verifier {
             name: request.name.clone(),
             scope: grant.scope,
             approved: !grant.needs_approval,
+            person: None,
         };
         // What no chain can hold is refused here and not at each login. That
         // goes for the name too: the device may add a link with it.
@@ -192,19 +207,22 @@ impl Verifier {
 
 impl Device {
     fn chain(&self, iss: &str, evidence_digest: [u8; 32]) -> Result<PrincipalChain, Error> {
-        let vouch = Vouch::Issuer {
+        let vouch = |method, evidence_digest| Vouch::Issuer {
             iss: iss.into(),
-            method: Method::EnrolledKey,
+            method,
             evidence_digest,
         };
-        let link = |kind, subject: String, attributes: &[(&str, &String)]| ChainLink {
-            kind,
-            subject,
-            attributes: attributes
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect::<BTreeMap<_, _>>(),
-            vouch: vouch.clone(),
+        let enrolled = vouch(Method::EnrolledKey, evidence_digest);
+        let link = |kind, subject: String, attributes: &[(&str, &String)], vouch: &Vouch| {
+            let attributes = attributes.iter();
+            ChainLink {
+                kind,
+                subject,
+                attributes: attributes
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect::<BTreeMap<_, _>>(),
+                vouch: vouch.clone(),
+            }
         };
         let Scope {
             organisation,
@@ -212,9 +230,20 @@ impl Device {
             role,
         } = &self.scope;
         let device = [("core", core), ("role", role)];
-        Ok(PrincipalChain::new(vec![
-            link(Kind::Organisation, organisation.clone(), &[]),
-            link(Kind::Device, self.key.to_string(), &device),
-        ])?)
+        let mut links = vec![link(
+            Kind::Organisation,
+            organisation.clone(),
+            &[],
+            &enrolled,
+        )];
+        if let Some(Person { account, login }) = &self.person {
+            // The account is the evidence: the server's store has it with the device.
+            let known = vouch(Method::Account, crate::evidence_digest(account.as_bytes()));
+            let login: Vec<_> = login.iter().map(|login| ("login", login)).collect();
+            links.push(link(Kind::Person, account.clone(), &login, &known));
+        }
+        let key = self.key.to_string();
+        links.push(link(Kind::Device, key, &device, &enrolled));
+        Ok(PrincipalChain::new(links)?)
     }
 }

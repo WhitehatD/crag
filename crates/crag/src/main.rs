@@ -65,6 +65,10 @@ USAGE:
                                             a repository saves to, who wrote what,
                                             and checking all of it. `crag core -h`
                                             lists the commands
+    crag device    <command> [--db <path>]  Your computers in the cores they share:
+                                            adding one, taking out one that is lost,
+                                            a new key for this one. `crag device -h`
+                                            lists the commands
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
@@ -92,6 +96,7 @@ fn main() -> Result<()> {
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         let usage = match args[0].as_str() {
             "core" => core_cmd::USAGE,
+            "device" => core_cmd::device::USAGE,
             "import" => import::USAGE,
             _ => USAGE,
         };
@@ -176,6 +181,13 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
+        }
+        Some("device") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            let rest: Vec<String> = strip_flag(&args[1..], "--db");
+            std::process::exit(core_cmd::device::command(&rest, &db, &install(&db))?)
         }
         #[cfg(not(any(feature = "server", test)))]
         Some("serve" | "serve-health") => {

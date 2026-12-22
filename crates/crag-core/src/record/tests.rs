@@ -20,6 +20,8 @@ mod cost;
 mod enter;
 /// Cores as files, the full check, and what a person is shown.
 mod files;
+/// Whose computers are whose, and what an agent is told of who wrote a note.
+mod people;
 /// Saving a note, and the notes that do not count.
 mod save;
 /// Letting machines in and ending their seats, and what a server has.

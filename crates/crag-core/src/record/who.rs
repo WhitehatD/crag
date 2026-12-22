@@ -2,12 +2,14 @@
 //! note and over what, and which notes are not signed yet. Nothing here writes.
 
 use super::accept::words;
+use super::identity::{self, Identity};
 use super::write::is_failure;
 use super::{core_name, header_of, id_of, may_write, note_named, rest_of, state_of, view, Install};
 use anyhow::{bail, Context, Result};
 use crag_crypto::encoding::hex;
 use crag_record::{json, Header, Id, Kind, Late, LetIn, Link, Payload, State};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeSet;
 
 // --- Keys and seats
 
@@ -22,12 +24,14 @@ pub(super) fn label_of(conn: &Connection, n: i64) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Who the key that signed entry `n` says it is: its newest identity that counts
-/// and has its words.
+/// Who the key that signed entry `n` says it is, as a note that is moved to another core
+/// names it: its person and its machine, in its own words. That it is one person with
+/// some other key says nothing there.
 pub(super) fn identity_of(conn: &Connection, n: i64) -> Result<Vec<Link>> {
-    let writer = "SELECT writer FROM record_entries WHERE n = ?1";
-    let writer = conn.prepare_cached(writer)?.query_row([n], |r| r.get(0))?;
-    said_by(conn, writer)
+    let (writer, core) = conn
+        .prepare_cached("SELECT writer, core FROM record_entries WHERE n = ?1")?
+        .query_row([n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(Identity::of(conn, core, &[], said_by(conn, writer)?)?.own)
 }
 
 fn said_by(conn: &Connection, writer: i64) -> Result<Vec<Link>> {
@@ -39,15 +43,164 @@ fn said_by(conn: &Connection, writer: i64) -> Result<Vec<Link>> {
         )?
         .query_row([writer], |r| r.get(0))
         .optional()?;
-    let Some(said) = said else {
-        return Ok(Vec::new());
-    };
+    said.map_or(Ok(Vec::new()), |said| links_in(&said))
+}
+
+/// The links in the words of an identity.
+pub(super) fn links_in(said: &[u8]) -> Result<Vec<Link>> {
     Ok(
-        match Payload::read(Kind::Identity, &json::decode(&said)?, 0)? {
+        match Payload::read(Kind::Identity, &json::decode(said)?, 0)? {
             Payload::Identity(chain) => chain,
             _ => Vec::new(),
         },
     )
+}
+
+/// A place an owner gave somebody in a core.
+pub(super) struct Seat {
+    /// The entry that made it.
+    pub(super) n: i64,
+    pub(super) label: String,
+    pub(super) is_owner: bool,
+    pub(super) is_removed: bool,
+}
+
+impl Seat {
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<Seat> {
+        Ok(Seat {
+            n: r.get(0)?,
+            label: r.get(1)?,
+            is_owner: r.get(2)?,
+            is_removed: r.get(3)?,
+        })
+    }
+}
+
+/// The seats of a core, in the order they were made.
+pub(super) fn seats(conn: &Connection, core: i64) -> Result<Vec<Seat>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.n, s.label, s.owner, s.cut FROM record_seats s
+           JOIN record_entries e ON e.n = s.n WHERE s.core = ?1 ORDER BY e.height, e.id",
+    )?;
+    let seats = stmt.query_map([core], Seat::read)?;
+    Ok(seats.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The seat a key has, or had before it handed over.
+pub(super) fn seat_with(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<Option<Seat>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT s.n, s.label, s.owner, s.cut FROM record_writers w
+               JOIN record_entries l ON l.n = w.let_in
+               JOIN record_seats s
+                 ON s.n = CASE WHEN EXISTS (SELECT 1 FROM record_seats WHERE n = l.n)
+                               THEN l.n ELSE l.seat END
+              WHERE w.core = ?1 AND w.key = ?2",
+        )?
+        .query_row(params![core, key], Seat::read)
+        .optional()?)
+}
+
+/// What the holder of a seat says of itself, and who else says so: the newest identity
+/// of the key it signs with, or while that has none, of the one before it.
+pub(super) fn identity_in(conn: &Connection, core: i64, seat: i64) -> Result<Identity> {
+    let keys = keys_of(conn, core, seat)?;
+    let all: Vec<[u8; 32]> = keys.iter().map(|key| key.key).collect();
+    for key in keys.iter().rev() {
+        let said = said_by(conn, key.w)?;
+        if !said.is_empty() {
+            return Identity::of(conn, core, &all, said);
+        }
+    }
+    Ok(Identity::default())
+}
+
+/// The person a writer works for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Person {
+    /// `None` when nobody said a name.
+    pub name: Option<String>,
+    /// The server that says the name is theirs. `None` when only the writer does.
+    pub named_by: Option<String>,
+    /// The server that knows their account or their company's login. It can know that
+    /// without a name.
+    pub known_by: Option<String>,
+    /// The other seats of the core that are the same person's, by label: each says so of
+    /// the other, and nobody else can.
+    pub also: Vec<String>,
+    /// Those that are on the word of a server alone, which knows one account or login
+    /// behind them.
+    pub also_says_server: Vec<String>,
+}
+
+/// Which of `n` things belong together, when `pairs` says so of any two: the first of the
+/// group each is in.
+fn groups(n: usize, pairs: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut first: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for j in 0..i {
+            if pairs(i, j) {
+                let (from, to) = (first[i].max(first[j]), first[i].min(first[j]));
+                let of_it = first.iter_mut().filter(|at| **at == from);
+                of_it.for_each(|at| *at = to);
+            }
+        }
+    }
+    first
+}
+
+/// Whose seats those of a core are, in the order they were made. Two are one person's
+/// when each says so of the other, or when one server knows the same account or login
+/// behind both. A name alone makes nobody the same: anyone can write any name.
+fn people(conn: &Connection, core: i64) -> Result<Vec<(Seat, Identity, Person)>> {
+    let mut all = Vec::new();
+    for seat in seats(conn, core)? {
+        let identity = identity_in(conn, core, seat.n)?;
+        let keys = keys_of(conn, core, seat.n)?;
+        let keys: BTreeSet<[u8; 32]> = keys.into_iter().map(|key| key.key).collect();
+        all.push((seat, identity, keys));
+    }
+    let names = |i: usize, j: usize| all[i].1.devices.iter().any(|key| all[j].2.contains(key));
+    let each_says = |i: usize, j: usize| names(i, j) && names(j, i);
+    let one_account = |i: usize, j: usize| {
+        let of = |i: usize| all[i].1.account();
+        of(i).is_some() && of(i) == of(j)
+    };
+    let sure = groups(all.len(), each_says);
+    let first = groups(all.len(), |i, j| each_says(i, j) || one_account(i, j));
+    let mut people = Vec::new();
+    for (i, (_, identity, _)) in all.iter().enumerate() {
+        // What a server calls them, else their own name here, else the one on another
+        // computer that is theirs for sure.
+        let theirs = (0..all.len()).filter(|j| sure[*j] == sure[i] && *j != i);
+        let names = [i].into_iter().chain(theirs.clone());
+        let names: Vec<_> = names.filter_map(|j| all[j].1.name()).collect();
+        let vouched = names.iter().find(|(_, by)| by.is_some());
+        let (name, named_by) = vouched.or(names.first()).cloned().unzip();
+        // A computer that was taken out and came back has two seats with one name.
+        let labels = |seats: &mut dyn Iterator<Item = usize>| {
+            let mut labels: Vec<String> = Vec::new();
+            for label in seats.map(|j| &all[j].0.label) {
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+            }
+            labels
+        };
+        let mut theirs = theirs;
+        let mut on_word = (0..all.len()).filter(|j| first[*j] == first[i] && sure[*j] != sure[i]);
+        people.push(Person {
+            name,
+            named_by: named_by.flatten(),
+            known_by: identity.account().map(|(server, ..)| server.into()),
+            also: labels(&mut theirs),
+            also_says_server: labels(&mut on_word),
+        });
+    }
+    let all = all.into_iter().zip(people);
+    Ok(all
+        .map(|((seat, identity, _), person)| (seat, identity, person))
+        .collect())
 }
 
 /// The keys of a core that signed two entries with one number: the first
@@ -100,9 +253,15 @@ pub struct WriterSeen {
     pub uncounted: usize,
     /// When it signed its last entry, by its own clock, in microseconds.
     pub last: Option<u64>,
-    /// Who it says it is.
+    /// Who it says it is, in its own words.
     pub says: Vec<Link>,
+    /// What it says that somebody else vouches for, and nothing here shows.
+    pub unproven: Vec<Link>,
+    pub person: Person,
     pub is_removed: bool,
+    /// It made the core, and another computer of the same person took it off the core's
+    /// team: it gets nothing any more, and what it signs still counts for whoever has it.
+    pub is_out: bool,
     /// A removal of it waits for an entry that is not here, and does not apply
     /// until that comes.
     pub removal_waits: bool,
@@ -150,15 +309,10 @@ pub struct Writers {
 /// Who may write in a core, and who else tried.
 pub fn writers(conn: &Connection, core: i64) -> Result<Writers> {
     let ending = removals_waiting(conn, core)?;
-    let mut stmt = conn.prepare(
-        "SELECT s.n, s.label, s.owner, s.cut, e.id FROM record_seats s
-           JOIN record_entries e ON e.n = s.n
-          WHERE s.core = ?1 ORDER BY e.height, e.id",
-    )?;
-    let mut rows = stmt.query([core])?;
+    let out = identity::left_out(conn, core)?;
     let mut seats = Vec::new();
-    while let Some(row) = rows.next()? {
-        let n: i64 = row.get(0)?;
+    for (seat, identity, person) in people(conn, core)? {
+        let n = seat.n;
         let keys = keys_of(conn, core, n)?;
         let current = keys.last();
         // Beside MAX, SQLite gives the other columns of the row that has it.
@@ -175,18 +329,18 @@ pub fn writers(conn: &Connection, core: i64) -> Result<Writers> {
             twice.extend(key.twice(conn)?);
         }
         seats.push(WriterSeen {
-            label: row.get(1)?,
-            is_owner: row.get(2)?,
+            label: seat.label,
+            is_owner: seat.is_owner,
             key: current.filter(|_| !invited).map(|key| short(&key.key)),
             entries,
             uncounted: uncounted.unwrap_or(0),
             last: last.map(|header| header.created_at),
-            says: match current {
-                Some(key) => said_by(conn, key.w)?,
-                None => Vec::new(),
-            },
-            is_removed: row.get(3)?,
-            removal_waits: ending.contains(&Id(row.get(4)?)),
+            says: identity.own,
+            unproven: identity.unproven,
+            person,
+            is_removed: seat.is_removed,
+            is_out: !seat.is_removed && out.iter().any(|(seat, ..)| *seat == n),
+            removal_waits: ending.contains(&id_of(conn, n)?),
             twice,
         });
     }
@@ -218,9 +372,9 @@ fn removals_waiting(conn: &Connection, core: i64) -> Result<Vec<Id>> {
 }
 
 /// A key that has, or had, a seat.
-struct Key {
+pub(super) struct Key {
     w: i64,
-    key: [u8; 32],
+    pub(super) key: [u8; 32],
     /// Whether an owner let it in, and not the key that had the seat before.
     is_first: bool,
     fork: Option<u32>,
@@ -228,7 +382,7 @@ struct Key {
 }
 
 /// The keys of a seat, in the order they got it.
-fn keys_of(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Key>> {
+pub(super) fn keys_of(conn: &Connection, core: i64, seat: i64) -> Result<Vec<Key>> {
     let mut stmt = conn.prepare_cached(
         "SELECT w.w, w.key, l.n = ?2, w.fork, w.elsewhere
            FROM record_writers w JOIN record_entries l ON l.n = w.let_in
@@ -360,6 +514,8 @@ pub struct Signed {
     pub key: String,
     /// Who its writer says acted: the writer, and what followed.
     pub says: Vec<Link>,
+    /// The person it was written for. `None` when nobody let its key in.
+    pub person: Option<Person>,
     /// Who wrote the words of a note that somebody else moved.
     pub written_by: Vec<(String, String)>,
     /// The notes it was written over and the one it is behind: `#12`, or the
@@ -386,12 +542,15 @@ pub fn about(conn: &Connection, id: i64) -> Result<About> {
         return Ok(About { core, signed: None });
     };
     let header = header_of(conn, n)?;
-    let (state, owner, stored): (i64, Option<bool>, Option<Vec<u8>>) = conn.query_row(
-        "SELECT e.state, s.owner, e.payload FROM record_entries e
+    type Row = (i64, Option<bool>, Option<Vec<u8>>, i64, Option<i64>);
+    let (state, owner, stored, in_core, seat): Row = conn.query_row(
+        "SELECT e.state, s.owner, e.payload, e.core, s.n FROM record_entries e
            LEFT JOIN record_seats s ON s.n = e.seat WHERE e.n = ?1",
         [n],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    let mut people = people(conn, in_core)?.into_iter();
+    let person = people.find(|(of, ..)| Some(of.n) == seat);
     let named = |id: Id| -> Result<String> {
         Ok(match note_named(conn, &id)? {
             Some(note) => format!("#{note}"),
@@ -422,12 +581,103 @@ pub fn about(conn: &Connection, id: i64) -> Result<About> {
             is_owner: owner.unwrap_or(false),
             key: short(&header.writer),
             says,
+            person: person.map(|(.., person)| person),
             written_by,
             over: over.into_iter().map(named).collect::<Result<_>>()?,
             behind: behind.map(named).transpose()?,
             words,
         }),
     })
+}
+
+/// The most characters of a name an agent is told.
+const NAME_MAX: usize = 40;
+
+/// What an agent is told of who wrote note `id`: `written by codex`. The person behind
+/// it, and their computer, are named only when the owners of its core ask for that
+/// ([`identity::shows_people`]): `written by codex for Emily on emily-laptop`. `None` when
+/// nobody knows which agent it was, and nobody else may be named.
+///
+/// All of it is the word of whoever wrote it, and goes to an agent. So the name of an
+/// agent is one word, as `claude-code` is, or it is left out, and the name of a person is
+/// short and on one line.
+pub fn told(conn: &Connection, id: i64) -> Result<Option<String>> {
+    type Row = (
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<Vec<u8>>,
+    );
+    let row: Option<Row> = conn
+        .prepare_cached(
+            "SELECT o.entry, o.core, s.n, o.harness, e.payload
+               FROM note_origin o LEFT JOIN record_entries e ON e.n = o.entry
+               LEFT JOIN record_seats s ON s.n = e.seat WHERE o.note_id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((entry, core, seat, harness, stored)) = row else {
+        return Ok(None);
+    };
+    let note = match (entry, stored) {
+        (Some(n), Some(stored)) => Some(rest_of(&stored, &header_of(conn, n)?)?),
+        _ => None,
+    };
+    let chain = note.iter().flat_map(|note| &note.chain);
+    let mut chain = chain.map(|link| (link.kind.as_str(), link.name.as_str()));
+    let moved = note.iter().flat_map(|note| &note.written_by);
+    let moved = moved.map(|(kind, name)| (kind.as_str(), name.as_str()));
+    // Whoever moved a note from somebody else did not write it.
+    let is_moved = note
+        .as_ref()
+        .is_some_and(|note| !note.written_by.is_empty());
+    let agent = match is_moved {
+        true => moved.clone().find(|(kind, _)| *kind == "agent"),
+        false => chain.find(|(kind, _)| *kind == "agent"),
+    };
+    let agent = agent.map(|(_, name)| name).or(harness.as_deref());
+    let agent = agent.filter(|name| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        !name.is_empty() && name.len() <= NAME_MAX && name.chars().all(plain)
+    });
+    let mut said = agent.map(|name| format!("written by {name}"));
+    if identity::shows_people(conn, core)? {
+        let (person, computer) = match (is_moved, seat) {
+            (true, _) => {
+                let of = |kind| {
+                    moved
+                        .clone()
+                        .find(|(k, _)| *k == kind)
+                        .map(|(_, n)| n.into())
+                };
+                (of("person"), of("writer"))
+            }
+            (false, Some(seat)) => {
+                let mut people = people(conn, core)?.into_iter();
+                let found = people.find(|(of, ..)| of.n == seat);
+                found.map_or((None, None), |(of, _, person)| {
+                    (person.name, Some(of.label))
+                })
+            }
+            (false, None) => (None, None),
+        };
+        let name = |name: String| {
+            let name = crate::words::clip(&crate::words::printable(&name), NAME_MAX);
+            (!name.is_empty()).then_some(name)
+        };
+        let mut say = |what: &str, who: Option<String>| {
+            if let Some(who) = who.and_then(name) {
+                let said = said.get_or_insert_with(|| "written".into());
+                said.push_str(&format!(" {what} {who}"));
+            }
+        };
+        say("for", person);
+        say("on", computer);
+    }
+    Ok(said)
 }
 
 /// Why an entry has no words.

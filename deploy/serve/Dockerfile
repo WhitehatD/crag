@@ -25,6 +25,11 @@
 #                           this server's word, and every device says so
 #   CRAG_SERVE_QUORUM       how many of them have to sign (more than half;
 #                           that is also what is taken when it is not set)
+#   CRAG_SERVE_TRUST        a TOML file: whose tokens sign people and jobs in,
+#                           such as the company's login. crates/crag-principal
+#                           has the settings. Needs CRAG_SERVE_URL
+#   CRAG_SERVE_RULES        a Cedar file: what whoever signs in may do, besides
+#                           the rules every core starts with
 #
 # With CRAG_SERVE_URL set the server keeps a public list: a code for every
 # entry, never its words. Its files are list/, list.key and list.pub in /data,
