@@ -1,0 +1,39 @@
+[package]
+name = "crag-mls"
+description = "Team keys for a crag core: a new key at every change of members, over MLS (RFC 9420)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Every operation runs in the AWS-LC FIPS module (see crag-crypto).
+fips = ["crag-crypto/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto", features = ["mls"] }
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+openmls = "0.9.2"
+openmls_traits = "0.6"
+# OpenMLS works on rayon's threads, one per processor for as long as the
+# process lives. Named here to give it a single one for as long as a call.
+rayon = "1.12"
+# The state on disk (see storage.rs).
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"

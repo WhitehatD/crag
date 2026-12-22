@@ -23,4 +23,7 @@ regexes = [
 paths = [
   '''crates/crag-crypto/tests/vectors/''',
   '''crates/crag-aws/tests/aws-signing-test-suite/''',
+  # The MLS working group's vectors, and the saved file of a member that exists
+  # only in a test.
+  '''crates/crag-mls/tests/vectors/''',
 ]

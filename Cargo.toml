@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag", "crates/crag-crypto", "crates/crag-aws"]
+members = ["crates/crag-core", "crates/crag", "crates/crag-crypto", "crates/crag-aws", "crates/crag-mls"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -66,6 +66,13 @@ strip = true
 # serving (`daemon::catch_panic`). Under `abort` both catches are inert and
 # the panic ends the process.
 panic = "unwind"
+
+# Team keys are used when a team changes, not on every call, and OpenMLS is a
+# lot of code: compiled for size it takes some 400 KB less.
+[profile.release.package.openmls]
+opt-level = "z"
+[profile.release.package.crag-mls]
+opt-level = "z"
 
 # The app optimised without the release profile's fat LTO, so a look can be
 # judged at real speed in a minute rather than a full release build.
