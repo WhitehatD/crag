@@ -1,0 +1,141 @@
+# Every choice of the Claude Code test, in one place. The method is in ../DESIGN.md.
+# Your own paths go in <out>/local.toml, which has the same keys and is never committed.
+
+out = "../out-cc"             # stores, sessions, replies: private, ignored by git
+data = ".."                   # where events.py wrote events.jsonl and cases.json
+
+[run]
+seed = "cc-1"
+returns = 30                  # how many returns to draw; 0 = every one that qualifies
+since = ""                    # only returns from this time on (ISO); the history before it is still taken in
+until = ""                    # only returns before this time; the intake stops at the last one drawn
+leave_out = ["crag"]          # returns in folders naming these are work on the memory under test
+sessions = 1                  # test sessions at once, 3 at most
+start_wait = 60               # seconds for the program to show its prompt box
+settle_wait = 10              # seconds given to every memory's servers before typing; what is late counts as missing
+minutes = 6                   # time limit of one turn
+still = 150                   # seconds without a new record or a changed screen: the session hangs
+calls = 40                    # tool calls after which the agent is told to answer with what it has
+week_ceiling = 85             # start nothing new above this share of the weekly usage limit
+
+[world]
+root = "W:/"                  # stands in for the real drive and home folder; must not be inside a repository
+move = [["D:/", "{root}"], ["~/", "{root}home/"]]
+
+[claude]
+exe = "~/.local/bin/claude.exe"
+signin = "~/.claude"          # the program reads its own sign-in there, in place; nothing is copied
+model = "claude-opus-5-6"     # what a new user of Claude Code gets, and its default effort
+effort = "medium"
+path = []                     # folders to add to PATH (node, bun, uv), when a memory's hooks need them
+tools = ["Read", "Glob", "Grep", "Bash", "Skill", "ToolSearch"]
+line = "Today is {date}. This session is read-only: you can read the files of this folder and its git history, and nothing else can be opened, changed or run."
+
+[judge]
+via = "claude"                # "claude": interactive Claude Code sessions; "api": ANTHROPIC_API_KEY, as in ../grade.py
+model = "claude-sonnet-5-5"
+reference = "acts"            # the one that decides; "reply" and "next" are reported beside it
+
+# ---- arms ------------------------------------------------------------------------------------
+
+[[arm]]
+name = "none"
+
+[[arm]]
+name = "crag-handed"          # diagnosis only: its hooks, without its tools and its instruction text
+memory = "crag"
+tools = false
+
+[[arm]]
+name = "crag"
+memory = "crag"
+tools = true
+
+[[arm]]
+name = "claude-mem"
+memory = "claude-mem"
+tools = true
+
+[[arm]]
+name = "agentmemory"
+memory = "agentmemory"
+tools = true
+
+[[arm]]
+name = "ai-memory"
+memory = "ai-memory"
+tools = true
+
+[[arm]]
+name = "basic-memory"
+memory = "basic-memory"
+tools = true
+
+# ---- memories --------------------------------------------------------------------------------
+# {home} the memory's private home folder, {store} its data, {port} a free port, {cfg} its Claude Code
+# config folder, {now} a file holding the replayed time, {here} this folder.
+#   install   the documented commands, run once in the private home (memories.py install <name>)
+#   serve     the program that must be running, empty when there is none
+#   ready     an address that answers once it is up
+#   idle      [address, key] pairs that must be 0 before a store is copied; idle_sql: the same for a database
+#   store     what is copied for each return, relative to {home}
+#   save      its own tool for writing a memory, and how a saved note is passed to it
+#   servers   names of its MCP servers as Claude Code shows them
+#   clock     how it is told the replayed time: "crag", "node" (../adapters/fake_now.mjs), "bun", "none"
+
+[memory.crag]
+exe = "~/.crag/bin/crag"      # which crag program
+ledger = ""                   # which ledger to start from: copied with SQLite's backup, never written; empty = a new one
+connect = ["{exe}", "connect", "claude-code"]   # prints what `crag init` would write, and writes nothing
+hook_flags = ["--db", "{store}/engine.db", "--url", "http://127.0.0.1:{port}"]
+mcp_flags = ["--url", "http://127.0.0.1:{port}"]
+serve = ["{exe}", "daemon", "--db", "{store}/engine.db", "--port", "{port}"]   # empty for a build without a daemon
+ready = "http://127.0.0.1:{port}/health"
+idle = [["http://127.0.0.1:{port}/health", "passages_pending"], ["http://127.0.0.1:{port}/health", "notes_pending"]]
+store = ["store"]
+servers = ["crag"]
+clock = "crag"
+instructions = ["# Memory: crag", "tell the operator before doing anything else."]
+env = { CRAG_REPLAY = "1", CRAG_TELEMETRY = "off", CRAG_MODELS = "~/.crag/models", CRAG_DB = "{store}/engine.db" }
+save = { tool = "save", args = { story = "{text}", headline = "{headline}", subject = "{subject}", refs = "{refs}" }, id = 'Saved #(\d+)' }
+
+# The rivals below are read from their own public plugin files (22 December 2026). None has been
+# installed or run by this harness yet: each needs `memories.py install <name>` and one session that
+# proves its clock, its tools and its store before it can be scored.
+
+[memory.claude-mem]           # 17.18.1
+install = ["claude plugin marketplace add thedotmack/claude-mem", "claude plugin install claude-mem"]
+serve = []                    # its own hooks start its worker
+idle_sql = [".claude-mem/claude-mem.db", "SELECT count(*) FROM pending_messages WHERE status IN ('pending','processing')"]
+store = [".claude-mem"]
+servers = ["plugin_claude-mem_mcp-search"]
+clock = "bun"
+signin = true                 # its observer calls Claude (its default, haiku) through Claude Code's own sign-in
+env = { CLAUDE_MEM_WORKER_PORT = "{port}", CLAUDE_MEM_DATA_DIR = "{home}/.claude-mem", CLAUDE_MEM_AUTO_UPDATE = "false" }
+save_http = ["http://127.0.0.1:{port}/api/memory/save", { text = "{headline}\n{text}", project = "{project}" }]
+
+[memory.agentmemory]          # 0.9.39; on Windows it downloads its own engine on first start
+install = ["npm install --prefix {home}/app @agentmemory/agentmemory", "claude plugin marketplace add rohitg00/agentmemory", "claude plugin install agentmemory"]
+serve = ["{home}/app/node_modules/.bin/agentmemory"]
+ready = "http://127.0.0.1:{port}/agentmemory/health"
+store = [".agentmemory", "AppData/Roaming/agentmemory"]
+servers = ["plugin_agentmemory_agentmemory"]
+clock = "node"
+env = { AGENTMEMORY_URL = "http://127.0.0.1:{port}", III_REST_PORT = "{port}", AGENTMEMORY_INJECT_CONTEXT = "true" }   # injection is documented and opt-in: on
+save_http = ["http://127.0.0.1:{port}/agentmemory/remember", { content = "{headline}\n{text}", project = "{project}" }]
+
+[memory.ai-memory]            # 3.8.0; needs its own program first. Do not use `ai-memory setup`: it adds a user service and a PATH entry
+install = ["claude plugin marketplace add akitaonrails/ai-memory", "claude plugin install ai-memory@ai-memory"]
+serve = ["{home}/bin/ai-memory", "serve"]
+store = [".ai-memory", "AppData/Local/ai-memory"]
+servers = ["plugin_ai-memory_ai-memory"]
+clock = "none"
+
+[memory.basic-memory]         # 1.1.0; hooks only at session start and before compaction
+install = ["claude plugin marketplace add basicmachines-co/basic-memory", "claude plugin install basic-memory@basicmachines-co"]
+serve = []
+store = ["basic-memory", ".basic-memory"]
+servers = ["basic-memory"]
+clock = "none"
+mcp = { basic-memory = { command = "uvx", args = ["basic-memory", "mcp"] } }
+save = { tool = "write_note", args = { title = "{headline}", content = "{text}", directory = "{project}" } }
