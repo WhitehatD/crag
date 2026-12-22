@@ -8,31 +8,17 @@
 //! notes as they are, so an answer never waits for a write.
 
 pub mod notes;
+pub mod seen;
 
+pub(crate) use crate::store::together;
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::Connection;
 
 /// Index what changed since this was last called, in the transaction the
 /// caller has open or in one of its own. A note that is gone leaves every list
 /// in that same transaction. Returns how many notes had changed.
 pub fn settle(conn: &Connection) -> Result<usize> {
     together(conn, notes::settle)
-}
-
-/// Do `f` whole or not at all: in the transaction the caller has open, or in
-/// one that takes the writer's place at once, so it cannot fail half way for
-/// want of it.
-pub(crate) fn together<T>(
-    conn: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    if !conn.is_autocommit() {
-        return f(conn);
-    }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let out = f(&tx)?;
-    tx.commit()?;
-    Ok(out)
 }
 
 /// Read with `f` from one state of the ledger, whatever is written meanwhile.
@@ -42,4 +28,39 @@ fn at_one_moment<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>)
     }
     let tx = conn.unchecked_transaction()?;
     f(&tx)
+}
+
+/// One bounded piece of what the notes wait for: index what is marked, have the
+/// encoder read at most `most` notes it has not read, newest first, on `hands`
+/// threads, and fold those it has read once there are enough. Returns how many
+/// it read; 0 when none is left. The writer's place is taken only to put down
+/// what is ready.
+pub fn read_some(
+    conn: &Connection,
+    encoder: &notes::Encoder,
+    most: usize,
+    hands: usize,
+) -> Result<usize> {
+    if notes::waits(conn)? {
+        settle(conn)?;
+    }
+    let mut unread = notes::unread(conn, most)?;
+    let count = unread.len();
+    let each = count.div_ceil(hands.max(1)).max(1);
+    let read = std::thread::scope(|s| {
+        let mut work = Vec::new();
+        while !unread.is_empty() {
+            let mine = unread.split_off(unread.len().saturating_sub(each));
+            work.push(s.spawn(move || -> Vec<notes::Read> {
+                mine.into_iter().map(|n| n.read(encoder)).collect()
+            }));
+        }
+        let read = work.into_iter().map(|w| w.join().expect("a reader ran"));
+        read.flatten().collect()
+    });
+    notes::keep(conn, read)?;
+    if let Some(fold) = notes::fold(conn, notes::WAITING)? {
+        fold.put(conn)?;
+    }
+    Ok(count)
 }

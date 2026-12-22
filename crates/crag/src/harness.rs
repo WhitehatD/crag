@@ -1511,7 +1511,7 @@ pub fn normalize_with(
         // Only crag's own tools: another server whose name starts the same
         // way (`crag_dev_save`) keeps its name.
         Some(rest)
-            if d.mcp_tool_prefix != CRAG_TOOL_PREFIX && crate::mcp::AGENT_TOOLS.contains(&rest) =>
+            if d.mcp_tool_prefix != CRAG_TOOL_PREFIX && crate::say::AGENT_TOOLS.contains(&rest) =>
         {
             format!("{CRAG_TOOL_PREFIX}{rest}")
         }

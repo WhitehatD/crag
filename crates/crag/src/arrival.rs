@@ -2,8 +2,8 @@
 //! conversation is linked to the one it continues. Nothing else is decided
 //! here: a note carries no checks, so nothing is reconciled on arrival.
 
+use crate::calls::Caller;
 use anyhow::Result;
-use crag_core::store::stamp::Session;
 
 /// What the prompt hook sends when a session's first prompt arrives.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -30,15 +30,14 @@ const RESUME_WINDOW_SECS: u64 = 30;
 /// conversation it continues when its payload says it resumed one. Recorded
 /// once: a second call for the same session changes nothing.
 pub fn first_prompt(
-    app: &crate::daemon::Engine,
-    caller: &Session,
+    conn: &rusqlite::Connection,
+    caller: &Caller,
     body: &FirstPrompt,
 ) -> Result<()> {
     let Some(project) = body.projects.first() else {
         return Ok(());
     };
     let now = crag_core::store::stamp::utcnow_iso();
-    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
     let inserted = conn.execute(
         "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at, source)
          VALUES (?1, ?2, ?3, ?4, ?4, ?5)
@@ -52,7 +51,7 @@ pub fn first_prompt(
         ],
     )?;
     if inserted > 0 && body.source.as_deref() == Some("resume") {
-        link_resumed(&conn, &body.session, project, caller.harness.as_deref())?;
+        link_resumed(conn, &body.session, project, caller.harness.as_deref())?;
     }
     Ok(())
 }

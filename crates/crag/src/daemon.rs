@@ -23,6 +23,11 @@
 //! reconciled, sessions gone quiet are answered, and checks that never read
 //! anything are retired ([`crate::arrival`]).
 
+use crate::calls::moments;
+use crate::calls::recall::*;
+use crate::calls::save::*;
+use crate::calls::{self, past, sanitise_provenance, Caller};
+use crate::standing::roots_file;
 use anyhow::Result;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
@@ -37,6 +42,18 @@ use crag_core::store::{DeviceRoots, Store};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+
+// Whose is what in this file (docs/design/footprint.md, "Who builds what"):
+//
+// * Step 4 owns it. It becomes a thin shell over [`crate::calls`]: `save`,
+//   `declare_on_note`, `recall`, `search`, `whole_note` and `session_record` move
+//   there, and their tests with them.
+// * Step 3 takes the model out: `Engine::semantic`, `Registry::embed`, `attach`,
+//   the loading in `serve`, and what is between the two marks below. In `recall`
+//   and `search` it changes only what it must to compile; where both changed them,
+//   step 4's text stands.
+// * Step 5 takes `settle_sessions`, `settle_authors`, `sync_cores` and `maintain`
+//   to [`crate::tidy`] and the bridge, once hooks no longer come here.
 
 pub struct Engine {
     pub(crate) db: PathBuf,
@@ -568,37 +585,14 @@ fn project_or_standing(
     store: &Store,
     roots: &DeviceRoots,
 ) -> Option<String> {
-    if let Some(p) = named.filter(|p| !p.trim().is_empty()) {
-        return Some(p.to_string());
-    }
-    let cwd = headers.get(CWD_HEADER)?.to_str().ok()?;
-    crate::hook::project_at(std::path::Path::new(cwd), store, roots)
+    let conn = store.conn();
+    calls::Ledger { conn, roots }.project(named, &caller_of(headers))
 }
 
-/// Longest a caller-declared harness or session value is stored at. Anything
-/// longer is cut here rather than refused: the value is provenance, and a
-/// clipped provenance is still more than none.
-pub const PROVENANCE_MAX_CHARS: usize = 64;
-
-/// A caller-declared provenance value: trimmed, at most
-/// [`PROVENANCE_MAX_CHARS`] characters, and every character outside printable
-/// ASCII replaced by `?` so the value survives as an HTTP header. Empty is
-/// absent.
-pub fn sanitise_provenance(raw: &str) -> Option<String> {
-    let v: String = raw
-        .trim()
-        .chars()
-        .take(PROVENANCE_MAX_CHARS)
-        .map(|c| {
-            if c == ' ' || c.is_ascii_graphic() {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    let v = v.trim_end().to_string();
-    (!v.is_empty()).then_some(v)
+/// Who calls, as the headers say.
+fn caller_of(headers: &HeaderMap) -> Caller {
+    let read = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    Caller::new(read(HARNESS_HEADER), read(SESSION_HEADER), read(CWD_HEADER))
 }
 
 /// Who is asking, as the caller's transport declared it.
@@ -648,15 +642,16 @@ fn folder_of(headers: &HeaderMap) -> Option<&str> {
 /// Record `notes` as put in front of the agent calling from where `headers`
 /// say. A call that names no folder records nothing.
 fn mark_shown(app: &Engine, headers: &HeaderMap, notes: &[i64]) {
-    let Some(folder) = folder_of(headers) else {
-        return;
-    };
-    if notes.is_empty() {
+    let by = caller_of(headers);
+    if by.folder.is_none() || notes.is_empty() {
         return;
     }
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = crag_core::refs::mark_shown(&conn, folder, notes) {
-        eprintln!("crag: recording notes shown in {folder} failed: {e:#}");
+    if let Err(e) = moments::shown(&conn, &by, notes) {
+        eprintln!(
+            "crag: recording notes shown in {:?} failed: {e:#}",
+            by.folder
+        );
     }
 }
 
@@ -703,6 +698,16 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
         Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     )
 }
+
+/// A call's answer as a reply: an error is a refusal, in its own words.
+fn answered(r: Result<serde_json::Value>) -> axum::response::Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => fail(format!("{e:#}")).into_response(),
+    }
+}
+
+// ==== step 3 owns from here to the next mark ====
 
 /// Keep one ledger's index complete for as long as it is served: the encoder
 /// reads the notes saved since ([`read_notes`]), and what was said gets its
@@ -918,6 +923,8 @@ async fn embedded(
         .ok()
 }
 
+// ==== the end of what step 3 owns ====
+
 async fn health(Ledger(app): Ledger) -> impl IntoResponse {
     Json(health_body(&app))
 }
@@ -949,75 +956,10 @@ fn health_body(app: &Engine) -> serde_json::Value {
 
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct SaveIn {
-    /// The story of a new note. Required when `source_id` is absent.
-    #[serde(default)]
-    story: Option<String>,
-    /// What the note says, in one line the saving agent writes: what was
-    /// decided, approved or found. Delivered first, and every sentence of the
-    /// note is read in its light. Required with `refs`.
-    #[serde(default)]
-    headline: Option<String>,
-    /// What the note is about, as a short key the saving agent names
-    /// ([`crag_core::subject`]). Required with `refs`.
-    #[serde(default)]
-    subject: Option<String>,
-    /// An existing note to add `checks` to, instead of writing a new one.
-    #[serde(default)]
-    source_id: Option<i64>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default = "default_type")]
-    r#type: String,
-    #[serde(default)]
-    tags: Option<String>,
-    #[serde(default)]
-    supersedes: Option<i64>,
-    /// The note's relations as a field, `[{note, rel}]` ([`crag_core::refs::structured`]):
-    /// given, the story is never read for a refs line, and `files` is required.
-    #[serde(default)]
-    refs: Option<serde_json::Value>,
-    /// The files the note is about, the way git names them ([`crag_core::files::declare`]).
-    #[serde(default)]
-    files: Option<Vec<String>>,
-    /// An existing note to declare `refs` on, instead of writing a new one.
-    #[serde(default)]
-    note: Option<i64>,
-}
-
-/// Longest headline a note carries, in characters.
-const HEADLINE_CHARS: usize = 200;
-
-/// Why a headline is refused, or `None`: it is there, one line, not longer
-/// than [`HEADLINE_CHARS`].
-fn headline_refusal(headline: Option<&str>) -> Option<String> {
-    let h = headline.map(str::trim).unwrap_or_default();
-    if h.is_empty() {
-        return Some(
-            "headline is missing: say in one line what this note decides, approves or finds".into(),
-        );
-    }
-    if h.contains('\n') {
-        return Some("headline is one line: no line breaks".into());
-    }
-    if h.chars().count() > HEADLINE_CHARS {
-        return Some(format!(
-            "headline is {} characters; keep it to {HEADLINE_CHARS}: the full account is the story",
-            h.chars().count()
-        ));
-    }
-    None
-}
-
-fn default_type() -> String {
-    "decision".into()
-}
-
 /// `save(note, refs)`: declare relations on a note that already exists. The
 /// note's story is never touched; each ref is an edge dated now, and a
 /// `replaces` replaces the named note exactly as at save.
-fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde_json::Value>) {
+fn declare_on_note(app: &App, id: i64, body: &Save) -> (StatusCode, Json<serde_json::Value>) {
     use crag_core::refs::Relation;
     if body.story.is_some() || body.source_id.is_some() || body.files.is_some() {
         return fail(
@@ -1112,7 +1054,7 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
 async fn save(
     Ledger(app): Ledger,
     headers: HeaderMap,
-    Json(body): Json<SaveIn>,
+    Json(body): Json<Save>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
     if let Some(id) = body.note {
@@ -1309,7 +1251,7 @@ async fn save(
             let note = crag_core::recall::New {
                 story,
                 project: project.as_deref(),
-                note_type: &body.r#type,
+                note_type: body.note_type(),
                 tags: body.tags.as_deref(),
                 supersedes: superseded.first().copied(),
                 headline,
@@ -1449,70 +1391,6 @@ async fn save(
     Json(reply).into_response()
 }
 
-#[derive(Deserialize)]
-struct RecallIn {
-    /// What to search for. Required when `check_id` is absent.
-    #[serde(default)]
-    query: Option<String>,
-    /// The query with the agent's last reply after it, when it answers one
-    /// ("yes, do it"): what the prompt hook sends beside the prompt.
-    #[serde(default)]
-    with_reply: Option<String>,
-    /// What the session has been doing: the files its agent touched last and
-    /// the searches it ran.
-    #[serde(default)]
-    record: Option<String>,
-    /// Return the ranked notes as they are, without answering an older note
-    /// of a subject by its newest: what plain search would return, for a
-    /// comparison.
-    #[serde(default)]
-    as_ranked: bool,
-    /// How many of the hits are shown whole, with their fragment and what is
-    /// said under them; the rest carry their headline and subject only.
-    /// Absent, every hit.
-    #[serde(default)]
-    full: Option<usize>,
-    /// Notes only, without what was seen: the prompt hook delivers notes.
-    #[serde(default)]
-    notes_only: bool,
-    /// How many passages of what was said come back beside the notes, at
-    /// most [`PASSAGES_MAX`]. Absent, [`PASSAGES`], or none for a caller
-    /// asking for notes only.
-    #[serde(default)]
-    said: Option<usize>,
-    /// One note whole, instead of searching.
-    #[serde(default)]
-    source_id: Option<i64>,
-    /// One session's record whole, instead of searching: what was said in it,
-    /// by whom its harness recorded, and what it last did.
-    #[serde(default)]
-    session: Option<String>,
-    /// One project to search in. Absent, the project of the repository the
-    /// caller stands in; blank or unknown, every project.
-    #[serde(default)]
-    project: Option<String>,
-    /// Several projects to search in at once, one ranking across them: what
-    /// the prompt hook sends for the chain the agent stands in and the
-    /// projects its conversation touched. Takes precedence over `project`.
-    #[serde(default)]
-    projects: Vec<String>,
-    #[serde(default = "default_limit")]
-    limit: usize,
-    /// How many milliseconds the caller waits for the reply. The reply is
-    /// sent within it: a check not read again in time is delivered with its
-    /// last reading, dated. Absent, or more than [`RECALL_WAIT`], that.
-    #[serde(default)]
-    wait_ms: Option<u64>,
-    /// The caller shows only some hits and says which through `/delivered`
-    /// (the prompt hook), so this recall records none as shown.
-    #[serde(default)]
-    reports_shown: bool,
-}
-
-fn default_limit() -> usize {
-    5
-}
-
 /// Ask what is known — and, in the same breath, ask that knowledge's checks.
 ///
 /// REFRESH ON DELIVERY. A story is never handed over without its checks'
@@ -1536,7 +1414,7 @@ fn default_limit() -> usize {
 async fn recall(
     Ledger(app): Ledger,
     headers: HeaderMap,
-    Json(body): Json<RecallIn>,
+    Json(body): Json<Recall>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
     if let Some(id) = body.session.as_deref() {
@@ -1612,7 +1490,7 @@ async fn recall(
 fn search(
     app: &App,
     headers: &HeaderMap,
-    body: &RecallIn,
+    body: &Recall,
     asked: &str,
     query_vector: Option<Vec<f32>>,
     started: std::time::Instant,
@@ -1659,7 +1537,7 @@ fn search(
         here: &near,
         as_ranked: body.as_ranked,
     };
-    let hits = match crag_core::recall(store.conn(), &ask, body.limit) {
+    let hits = match crag_core::recall(store.conn(), &ask, body.limit()) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
@@ -1686,7 +1564,7 @@ fn search(
     }
     // The first `full` hits a caller can still show: one this session was
     // shown, or that a newer note replaced, is passed over and not counted.
-    let full = body.full.unwrap_or(body.limit);
+    let full = body.full.unwrap_or(body.limit());
     let mut detailed = 0;
     for hit in out.iter_mut() {
         if detailed == full {
@@ -1724,87 +1602,26 @@ fn search(
         recall_log_line(query, &scope, &hits, elapsed_ms),
         elapsed_ms.saturating_sub(embed_ms + rank_ms)
     );
-    // What was seen, from any folder, ranked nearest the caller first: the
-    // record the notes were made from, and everything no note was made of.
-    let near = headers
-        .get(CWD_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let seen: Vec<serde_json::Value> = if body.notes_only {
-        Vec::new()
-    } else {
-        crag_core::observe::search(store.conn(), asked, near.as_deref(), body.limit)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| {
-                let mut seen = serde_json::json!({
-                    "id": f.observation.id,
-                    "seen_at": f.observation.seen_at,
-                    "folder": f.observation.folder,
-                    "seen": f.observation.seen,
-                    "tool": f.observation.tool,
-                    "subject": f.observation.subject,
-                    "snippet": f.snippet,
-                });
-                // A file read then may hold something else now: said from
-                // the disk and git, so an old value is not taken as current.
-                if let Some(since) = f
-                    .observation
-                    .tool
-                    .as_ref()
-                    .and(f.observation.subject.as_deref())
-                    .and_then(|path| crag_core::files::seen_since(path, &f.observation.seen_at))
-                {
-                    seen["since"] = serde_json::json!(since);
-                }
-                seen
-            })
-            .collect()
+    let by = caller_of(headers);
+    // A caller asking for notes only gets what was said when it names how much.
+    let said = match body.said {
+        None if body.notes_only => 0,
+        n => n.unwrap_or(past::PASSAGES).min(past::PASSAGES_MAX),
     };
-    // What was said, by meaning and words, ranked like the notes: what no
-    // note kept is still found.
-    // A caller asking for notes only gets passages when it names how many.
-    let said: Vec<serde_json::Value> = if body.notes_only && body.said.is_none() {
-        Vec::new()
-    } else {
-        // The notes ranked first lead to the passages near them.
-        let leading: Vec<Vec<f32>> = meaning
-            .map(|(sem, _)| {
-                hits.iter()
-                    .filter_map(|h| sem.note_vector(h.id))
-                    .take(crag_core::observe::passages::LEADING_NOTES)
-                    .collect()
-            })
-            .unwrap_or_default();
-        crag_core::observe::passages::recall(
-            store.conn(),
-            meaning,
-            &leading,
-            asked,
-            scope.projects(),
-            body.said.unwrap_or(PASSAGES).min(PASSAGES_MAX),
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| {
-            serde_json::json!({
-                "id": p.id,
-                "session_id": p.session_id,
-                "folder": p.folder,
-                "project": p.project,
-                "first_at": p.first_at,
-                "last_at": p.last_at,
-                "text": p.text,
-                "similarity": p.similarity,
-            })
-        })
-        .collect()
+    let ask = past::Ask {
+        asked,
+        folder: by.folder.as_deref(),
+        here: scope.projects(),
+        hits: &hits,
+        seen: if body.notes_only { 0 } else { body.limit() },
+        said,
     };
+    let past = past::find(store.conn(), &ask, meaning);
     let reply = serde_json::json!({
         "ok": true,
         "query": query,
         "project": project,
-        "said": said,
+        "said": past.said,
         "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
         // How what was said was found; notes are always found the same way.
@@ -1812,120 +1629,10 @@ fn search(
         "degraded": degraded,
         "elapsed_ms": elapsed_ms,
         "hits": out,
-        "seen": seen,
+        "seen": past.seen,
     });
     Json(reply).into_response()
 }
-
-/// How many passages of what was said one recall returns beside the notes.
-const PASSAGES: usize = 10;
-
-/// The most passages one recall may ask for.
-const PASSAGES_MAX: usize = 50;
-
-/// The longest a recall takes to reply, embedding, ranking and re-reading
-/// together; a caller may ask for less.
-const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Why a note is historical, whatever its checks say: it names a tool that
-/// no longer exists, or a newer handoff of its project replaced it.
-fn historical_of(h: &crag_core::Hit) -> Option<&'static str> {
-    if h.superseded_by_newer.is_some() {
-        return Some("a newer handoff is current");
-    }
-    crag_core::recall::retired_tool_named(&h.content).map(|_| "names tools that no longer exist")
-}
-
-/// How much of an earlier note a later one carries: the window of it the
-/// query is most in, never the whole note, which `recall(source_id=N)`
-/// returns.
-const EARLIER_CHARS: usize = 240;
-
-/// The most notes a recall hit names under it in each direction. A relation
-/// that says something about a fact (`replaces`, `builds on`) is named before
-/// one that only says the subject is shared (`see`), so a hit's own words are
-/// not buried under its neighbours.
-const RELATIONS_PER_HIT: usize = 2;
-
-/// One recall hit without its words: what it is called, when it was saved, and
-/// its place on its subject. [`detail_hit`] adds what it says.
-fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde_json::Value {
-    let headline: Option<String> = conn
-        .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
-            r.get(0)
-        })
-        .ok()
-        .flatten();
-    let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
-    let mut hit = serde_json::json!({
-        "subject": slot.as_ref().map(|s| s.subject.clone()),
-        "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
-        "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
-        "unresolved_on_subject": slot.as_ref().map(|s| s.unresolved.clone()).unwrap_or_default(),
-        "headline": headline,
-        "id": h.id,
-        "project": h.project,
-        "type": h.note_type,
-        "saved": h.created_at.as_deref().map(crag_core::clock::date),
-        "story": "",
-        "chars": h.content.chars().count(),
-        "whole": format!("recall(source_id={})", h.id),
-        "relevance": { "score": h.score },
-    });
-    if let Some(old) = h.stood_in_for {
-        hit["stood_in_for"] = serde_json::json!(old);
-    }
-    if let Some(why) = historical_of(h) {
-        hit["historical"] = serde_json::json!(why);
-    }
-    if let Some(current) = h.superseded_by_newer {
-        hit["superseded_by_newer"] = serde_json::json!(current);
-    }
-    hit
-}
-
-/// Fill in what a hit shows in full: its fragment, what was declared about
-/// it since, what it named, and what git did to its declared files. Only for
-/// the hits a reply shows whole; the rest go by headline and subject.
-fn detail_hit(hit: &mut serde_json::Value, conn: &rusqlite::Connection, query: &str) {
-    let Some(id) = hit["id"].as_i64() else {
-        return;
-    };
-    if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
-        r.get::<_, String>(0)
-    }) {
-        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
-        hit["story"] = serde_json::json!(story);
-    }
-    // What was saved after this note about the same things: said with the
-    // note, never as a verdict on it.
-    if let Ok(later) = crag_core::later::later(conn, id, RELATIONS_PER_HIT) {
-        if !later.is_empty() {
-            hit["later"] = serde_json::json!(later);
-        }
-    }
-    // What this note named in its refs line, in those notes' own words: a
-    // replaced note is not searched, so its old value travels here.
-    if let Ok(earlier) =
-        crag_core::later::earlier(conn, id, RELATIONS_PER_HIT, EARLIER_CHARS, Some(query))
-    {
-        if !earlier.is_empty() {
-            hit["earlier"] = serde_json::json!(earlier);
-        }
-    }
-    let since: Vec<String> = crag_core::files::of_note(conn, id)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(crag_core::files::since)
-        .collect();
-    if !since.is_empty() {
-        hit["files_since"] = serde_json::json!(since);
-    }
-}
-
-/// How much of a note's story a recall hit carries: the fragment around
-/// the query's words.
-const STORY_CHARS: usize = 320;
 
 /// `recall(source_id=N)`: one note whole (its story, what it stands as,
 /// every statement as a hit carries it, the coverage of its lines) or, for
@@ -2091,47 +1798,10 @@ async fn first_prompt(
     headers: HeaderMap,
     Json(body): Json<crate::arrival::FirstPrompt>,
 ) -> impl IntoResponse {
-    let caller = session_of(&headers);
-    match crate::arrival::first_prompt(&app, &caller, &body) {
-        Ok(()) => {
-            {
-                let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crag_core::usage::session_started(&conn);
-            }
-            // Where the last session left off: the newest session record of
-            // the projects the prompt stands in, opened, never whole.
-            let handoff = app
-                .reader()
-                .ok()
-                .and_then(|s| crag_core::recall::latest_handoff(s.conn(), &body.projects).ok())
-                .flatten()
-                // A handoff older than this is history, not where the last
-                // session left off: it is found by asking, never handed over.
-                .filter(|(_, _, created, _)| {
-                    crag_core::clock::unix_seconds(created).is_some_and(|t| {
-                        crag_core::clock::unix_seconds(&crag_core::store::stamp::utcnow_iso())
-                            .is_some_and(|now| now - t <= HANDOFF_MAX_AGE_DAYS * 86_400)
-                    })
-                })
-                .map(|(id, project, created, content)| {
-                    serde_json::json!({
-                        "id": id,
-                        "project": project,
-                        "saved": crag_core::clock::date(&created),
-                        "opens": crate::hook::excerpt(&content, HANDOFF_CHARS),
-                    })
-                });
-            Json(serde_json::json!({ "ok": true, "handoff": handoff })).into_response()
-        }
-        Err(e) => fail(e).into_response(),
-    }
+    let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
+    let handoff = moments::first_prompt(&conn, &caller_of(&headers), &body);
+    answered(handoff.map(|h| serde_json::json!({ "ok": true, "handoff": h })))
 }
-
-/// The oldest handoff a first prompt still hands over, in days.
-const HANDOFF_MAX_AGE_DAYS: i64 = 14;
-
-/// How much of the last session's handoff a first prompt carries.
-const HANDOFF_CHARS: usize = 600;
 
 /// A call arrived. When the daemon maintains its ledger, the work no caller
 /// waits for runs beside it, on a blocking thread: the checkout the call
@@ -2139,167 +1809,28 @@ const HANDOFF_CHARS: usize = 600;
 /// have their `session` checks answered ([`crate::arrival::arrived`]).
 fn on_arrival(_app: &App, _headers: &HeaderMap) {}
 
-#[derive(Deserialize)]
-struct DeliveredIn {
-    session_id: String,
-    /// The notes the prompt block showed.
-    #[serde(default)]
-    notes: Vec<i64>,
-    /// `prompt` when a prompt's block showed them: counted as a prompt that
-    /// carried memory ([`crag_core::usage`]).
-    #[serde(default)]
-    moment: Option<String>,
-    /// The session's first prompt, which opened with memory (a handoff,
-    /// where work stopped, or notes): counted as a session with memory.
-    #[serde(default)]
-    first_with_memory: bool,
-}
-
-/// Whether a note `saver` saved, delivered to `reader`, crossed between
-/// agents. MCP clients name themselves loosely (`codex-mcp-client` for
-/// Codex), so names are compared by their first word.
-fn crossed(saver: &str, reader: &str) -> bool {
-    let word = |s: &str| {
-        s.split(['-', '_', ' '])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
-    !saver.is_empty() && !reader.is_empty() && word(saver) != word(reader)
-}
-
 /// `/delivered`: record what a prompt block put in front of a session, so
 /// the same note is not shown to it again.
 async fn delivered(
     Ledger(app): Ledger,
     headers: HeaderMap,
-    Json(body): Json<DeliveredIn>,
+    Json(body): Json<moments::Delivered>,
 ) -> impl IntoResponse {
-    mark_shown(&app, &headers, &body.notes);
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let now = crag_core::store::stamp::utcnow_iso();
-    let wrote = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        for note in &body.notes {
-            tx.execute(
-                "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![body.session_id, note, now],
-            )?;
-        }
-        let usage = |e: anyhow::Error| rusqlite::Error::ToSqlConversionFailure(e.into());
-        if body.moment.as_deref() == Some("prompt") && !body.notes.is_empty() {
-            crag_core::usage::prompt_with_memory(&tx).map_err(usage)?;
-        }
-        if body.first_with_memory {
-            crag_core::usage::session_with_memory(&tx).map_err(usage)?;
-        }
-        // Notes another agent saved, now in front of this one.
-        if let Some(reader) = session_of(&headers).harness {
-            let mut n = 0;
-            for note in &body.notes {
-                let saver: Option<String> = tx
-                    .query_row(
-                        "SELECT harness FROM save_attempts
-                          WHERE note_id = ?1 AND harness IS NOT NULL
-                          ORDER BY at LIMIT 1",
-                        [note],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                if saver.is_some_and(|s| crossed(&s, &reader)) {
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                crag_core::usage::notes_crossed(&tx, n).map_err(usage)?;
-            }
-        }
-        tx.commit()
-    })();
-    match wrote {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
-}
-
-/// `/touch`: record what one tool call left behind — the call in the
-/// session's tool log, each touched path in the working set — under the
-/// write mutex, in one transaction.
-/// One hook run's tally, sent by the hook when the run ends.
-#[derive(Deserialize)]
-struct SightingIn {
-    harness: String,
-    event: String,
-    /// `understood`, `not_understood` or `subjectless`; `None` when the
-    /// payload never parsed.
-    #[serde(default)]
-    reading: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    session: Option<String>,
-    #[serde(default)]
-    failed: bool,
-    /// Why it failed, one of [`crag_core::usage::FAIL_REASONS`].
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    elapsed_ms: Option<i64>,
+    let kept = moments::delivered(&conn, &caller_of(&headers), &body);
+    answered(kept.map(|()| serde_json::json!({ "ok": true })))
 }
 
 /// `/sighting`: record one hook run in `harness_sightings`. The hook is a
 /// relay and writes nothing itself; this is where its run is counted.
-async fn sighting(Ledger(app): Ledger, Json(body): Json<SightingIn>) -> impl IntoResponse {
-    use crag_core::harness::Reading;
-    let reading = match body.reading.as_deref() {
-        Some("understood") => Some(Reading::Understood),
-        Some("subjectless") => Some(Reading::Subjectless),
-        Some("not_understood") => Some(Reading::NotUnderstood),
-        _ => None,
-    };
-    let now = crag_core::store::stamp::utcnow_iso();
+async fn sighting(Ledger(app): Ledger, Json(body): Json<moments::Sighting>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    let recorded = (|| -> anyhow::Result<()> {
-        if let Some(r) = reading {
-            crag_core::harness::record(
-                &conn,
-                &body.harness,
-                &body.event,
-                r,
-                body.cwd.as_deref(),
-                body.session.as_deref(),
-                &now,
-            )?;
-        }
-        if body.failed {
-            crag_core::harness::record_error(
-                &conn,
-                &body.harness,
-                &body.event,
-                reading.is_none(),
-                &now,
-            )?;
-        }
-        if let Some(ms) = body.elapsed_ms {
-            crag_core::harness::record_elapsed(&conn, &body.harness, &body.event, ms)?;
-        }
-        crag_core::usage::hook_run(
-            &conn,
-            &body.harness,
-            &body.event,
-            body.failed
-                .then(|| body.reason.as_deref().unwrap_or("other")),
-            body.elapsed_ms,
-        )?;
-        app.recalls.flush(&conn)?;
-        Ok(())
-    })();
-    match recorded {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    let kept = moments::sighting(&conn, &body).and_then(|()| app.recalls.flush(&conn));
+    answered(kept.map(|()| serde_json::json!({ "ok": true })))
 }
 
+/// `/touch`: record what one tool call left behind, the call in the session's
+/// tool log, each touched path in the working set.
 async fn touch(
     Ledger(app): Ledger,
     headers: HeaderMap,
@@ -2307,10 +1838,7 @@ async fn touch(
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::read::tool_log::record_touch(&conn, &body) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    answered(moments::touch(&conn, &body).map(|()| serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -2319,56 +1847,18 @@ struct BeforeIn {
     paths: Vec<String>,
 }
 
-/// The most notes one pre-tool answer names.
-const BEFORE_NOTES: usize = 2;
-
 /// `/before`: a tool is about to act on `paths`. Each live note that
 /// declared one of those files, and whose file git says changed since the
 /// note was saved, is said before the action, with what changed. Matched by
 /// path, exactly; nothing is read from any note's words. Answers
 /// `{"say": "..."}`, empty when nothing changed.
 async fn before(Ledger(app): Ledger, Json(body): Json<BeforeIn>) -> impl IntoResponse {
-    let app2 = app.clone();
-    let said = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let store = app2.reader()?;
-        let mut lines: Vec<String> = Vec::new();
-        for path in body.paths.iter().take(8) {
-            let abs = std::path::Path::new(path);
-            for note in crag_core::files::notes_declaring(store.conn(), abs, BEFORE_NOTES)? {
-                if lines.len() == BEFORE_NOTES {
-                    break;
-                }
-                let declared = crag_core::files::of_note(store.conn(), note)?;
-                let Some(changed) = declared
-                    .iter()
-                    .filter(|f| {
-                        f.repo.as_ref().zip(f.rel.as_ref()).is_some_and(|(r, rel)| {
-                            crag_core::paths::slash(r.join(rel)).eq_ignore_ascii_case(
-                                &crag_core::paths::slash(
-                                    crag_core::observe::anchored(&crag_core::paths::slash(abs))
-                                        .map(|a| a.path())
-                                        .unwrap_or_default(),
-                                ),
-                            )
-                        })
-                    })
-                    .find_map(crag_core::files::since)
-                else {
-                    continue;
-                };
-                lines.push(format!(
-                    "crag, before this runs: note #{note} is about this file, and {changed}"
-                ));
-            }
-        }
-        Ok(lines.join("\n"))
+    let said = on_ledger(&app, move |a| {
+        let until = crag_core::Deadline::within(RECALL_WAIT);
+        moments::before(a.reader()?.conn(), &body.paths, until)
     })
     .await;
-    match said {
-        Ok(Ok(say)) => Json(serde_json::json!({ "ok": true, "say": say })).into_response(),
-        Ok(Err(e)) => fail(e).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    answered(said.map(|c| serde_json::json!({ "ok": true, "say": crate::say::before_tool(&c) })))
 }
 
 #[derive(Deserialize)]
@@ -2385,35 +1875,11 @@ struct AfterIn {
 /// newest note of its subject when it has a newer one. Matched by project and
 /// path, exactly; no search, nothing read from any note's words.
 async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoResponse {
-    let app2 = app.clone();
-    let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
-        let store = app2.reader()?;
-        for t in &body.touched {
-            let Some(project) = t.project.as_deref() else {
-                continue;
-            };
-            let Some(id) =
-                crag_core::files::note_edited(store.conn(), project, &t.path, &body.session_id)?
-            else {
-                continue;
-            };
-            let Some(id) = crag_core::subject::current(store.conn(), id)? else {
-                continue;
-            };
-            if let Some(h) = crag_core::recall::by_id(store.conn(), id)? {
-                let mut hit = hit_json(&h, store.conn());
-                detail_hit(&mut hit, store.conn(), &t.path);
-                return Ok(Some(hit));
-            }
-        }
-        Ok(None)
+    let hit = on_ledger(&app, move |a| {
+        moments::after(a.reader()?.conn(), &body.session_id, &body.touched)
     })
     .await;
-    match hit {
-        Ok(Ok(hit)) => Json(serde_json::json!({ "ok": true, "hit": hit })).into_response(),
-        Ok(Err(e)) => fail(e).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    answered(hit.map(|hit| serde_json::json!({ "ok": true, "hit": hit })))
 }
 
 #[derive(Deserialize)]
@@ -2426,15 +1892,8 @@ struct EditedIn {
 /// are recorded as what the note is about ([`crag_core::files::record_edits`]).
 async fn edited(Ledger(app): Ledger, Json(body): Json<EditedIn>) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    // The hook says which session saved the note: the save itself, made
-    // through the MCP bridge, does not know.
-    if let Err(e) = crag_core::origin::record_session(&conn, body.note, &body.session_id) {
-        eprintln!("crag: recording note {}'s session failed: {e:#}", body.note);
-    }
-    match crag_core::files::record_edits(&conn, body.note, &body.session_id) {
-        Ok(n) => Json(serde_json::json!({ "ok": true, "files": n })).into_response(),
-        Err(e) => fail(e).into_response(),
-    }
+    let files = moments::edited(&conn, &body.session_id, body.note);
+    answered(files.map(|n| serde_json::json!({ "ok": true, "files": n })))
 }
 
 /// Append one observation to the stream ([`crag_core::observe`]), under the
@@ -2444,13 +1903,9 @@ async fn observe(
     Json(body): Json<crag_core::observe::Observation>,
 ) -> impl IntoResponse {
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-    match crag_core::observe::record(&conn, &body) {
-        Ok(id) => {
-            app.work.notify_one();
-            Json(serde_json::json!({ "ok": true, "id": id })).into_response()
-        }
-        Err(e) => fail(e).into_response(),
-    }
+    let id = moments::observe(&conn, &body);
+    app.work.notify_one();
+    answered(id.map(|id| serde_json::json!({ "ok": true, "id": id })))
 }
 
 /// Give every note saved before notes recorded their session the session
@@ -2532,39 +1987,27 @@ pub(crate) fn settle_authors(app: &Engine, home: &std::path::Path) {
     }
 }
 
-/// What a turn's end asks of `/authors`.
-#[derive(serde::Deserialize)]
-struct AuthorsIn {
-    harness: String,
-    session_id: String,
-    transcript_path: String,
-}
-
 /// `/authors`: give the session's messages that have no author yet the one
 /// its harness's transcript now records ([`crag_core::observe::backfill`]).
 /// Sent at a turn's end, when every harness has written the turn; answered
 /// at once, the transcript read off the caller's clock.
-async fn authors(Ledger(app): Ledger, Json(body): Json<AuthorsIn>) -> impl IntoResponse {
-    let Some(harness) = crate::harness::Harness::parse(&body.harness) else {
-        return fail(format!("no harness {:?}", body.harness)).into_response();
-    };
-    let crate::harness::Author::Recorded(record) = harness.dialect().author else {
-        return Json(serde_json::json!({ "ok": true, "recorded": false })).into_response();
+async fn authors(Ledger(app): Ledger, Json(body): Json<moments::Authors>) -> impl IntoResponse {
+    let record = match body.record() {
+        Ok(Some(record)) => record,
+        Ok(None) => return answered(Ok(serde_json::json!({ "ok": true, "recorded": false }))),
+        Err(e) => return answered(Err(e)),
     };
     tokio::task::spawn_blocking(move || {
-        let path = std::path::Path::new(&body.transcript_path);
-        let turns = crag_core::observe::author::recent_turns(path, &record, &body.session_id);
+        let turns = body.read(&record);
         if turns.is_empty() {
             return;
         }
         let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
-        if crag_core::observe::backfill::of_session(&conn, &body.harness, &body.session_id, &turns)
-            .is_ok()
-        {
+        if body.keep(&conn, &turns).is_ok() {
             app.work.notify_one();
         }
     });
-    Json(serde_json::json!({ "ok": true, "recorded": true })).into_response()
+    answered(Ok(serde_json::json!({ "ok": true, "recorded": true })))
 }
 
 /// `/clock` (replay daemons only): `{"at": "<ISO-8601 instant>"}` sets the
@@ -2592,14 +2035,10 @@ async fn close(State(reg): State<Arc<Registry>>, headers: HeaderMap) -> impl Int
     }
 }
 
-fn roots_file(db: &std::path::Path) -> Option<PathBuf> {
-    let f = db.parent()?.join(".project-roots.toml");
-    f.exists().then_some(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::{moments::crossed, PROVENANCE_MAX_CHARS};
 
     #[test]
     fn a_note_crosses_only_between_different_agents() {

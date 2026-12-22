@@ -18,7 +18,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
-caseless = "0.2"
 toml = "0.8"
 # For editing a TOML file crag does NOT own the rest of (Codex's
 # ~/.codex/config.toml, which also holds other MCP servers, comments and
@@ -28,6 +27,8 @@ toml = "0.8"
 toml_edit = "0.22"
 ureq = { version = "2", features = ["tls", "json"], default-features = false }
 url = "2"
+# What was seen, and what retired tables held, is kept packed (`store::pack`).
+zstd = { version = "0.13", default-features = false }
 # Local time for the minute a hook or recall says it checked, and the clock
 # time a session rule names a call at.
 time = { version = "0.3", features = ["local-offset"] }

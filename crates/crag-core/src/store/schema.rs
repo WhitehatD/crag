@@ -114,7 +114,11 @@ const MIGRATIONS: &[Migration] = &[
     (61, "note_follows", note_follows),
     (62, "jobs_done", jobs_done),
     // 63 and 64 are reserved for concurrent changes; 65 keeps its number.
+    // From here on a migration's tables are declared in the module that owns them.
     (65, "note_index", note_index),
+    (66, "seen_index", crate::index::seen::ensure),
+    (67, "session_now", crate::session::ensure),
+    (68, "attic", crate::moving::ensure),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -1731,6 +1735,7 @@ mod tests {
         assert_eq!(
             tables(&conn),
             vec![
+                "attic",
                 "check_lanes",
                 "check_results",
                 "check_sites",
@@ -1769,7 +1774,13 @@ mod tests {
                 "passages",
                 "passages_fts",
                 "save_attempts",
+                "seen_block",
+                "seen_folder",
+                "seen_list",
+                "seen_new",
+                "seen_part",
                 "session_meta",
+                "session_now",
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",

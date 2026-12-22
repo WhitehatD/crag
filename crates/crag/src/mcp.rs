@@ -7,6 +7,7 @@
 //! the tool returns a loud structured error; there is no direct-SQLite
 //! fallback, because a second write path is a second ledger.
 
+use crate::say::*;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -88,13 +89,13 @@ fn handle(req: &Value, daemon_url: &str, harness: &mut Option<String>) -> Option
 ///
 /// A name in crag's harness table is recorded as that harness's canonical
 /// name. Any other name is recorded as the client gave it, sanitised by
-/// [`crate::daemon::sanitise_provenance`] — an unrecognised client is
+/// [`crate::calls::sanitise_provenance`] — an unrecognised client is
 /// reported, never mapped onto a harness it might be.
 fn client_harness(req: &Value) -> Option<String> {
     let raw = req
         .pointer("/params/clientInfo/name")
         .and_then(Value::as_str)?;
-    let name = crate::daemon::sanitise_provenance(raw)?;
+    let name = crate::calls::sanitise_provenance(raw)?;
     Some(
         crate::harness::Harness::ALL
             .into_iter()
@@ -103,9 +104,6 @@ fn client_harness(req: &Value) -> Option<String> {
     )
 }
 
-/// What the server tells a client about itself at `initialize`.
-const INSTRUCTIONS: &str = "crag is the memory every agent on this machine shares: what each session saw, in every folder, and the notes agents saved from it. It is a tool you work with, not the subject of the operator's work: a question about an add-on, a plugin or a tool is about the one named, never crag unless crag is named. `recall` before non-trivial work, on any error, and whenever the operator refers to something you do not see: it searches every project's notes and everything seen, nearest folder first. `save` a decision, a conclusion or a preference with a `headline` (one line: what it decides) and a `subject` (a short stable key; reuse the one shown for the same thing). The newest note on a subject is its current value, and older ones are delivered under it as `earlier on this subject`. What crag delivers is dated, never a verdict: `replaces #N` and `replaced by #N` are what an agent declared, `git since saved:` is what git did to a file.";
-
 fn initialize() -> Value {
     json!({
         "protocolVersion": "2024-11-05",
@@ -113,75 +111,6 @@ fn initialize() -> Value {
         "serverInfo": { "name": "crag", "version": env!("CARGO_PKG_VERSION") },
         "instructions": INSTRUCTIONS,
     })
-}
-
-/// Asks a client that defers tools behind a search step to load this one
-/// with the session instead. Claude Code defers every MCP tool by default and
-/// reads this key (`_meta` of a `tools/list` entry, v2.1.285 or later;
-/// code.claude.com/docs/en/mcp, "Mark a tool to load upfront"); other
-/// clients ignore `_meta` keys they do not know. Without it an agent spends
-/// a turn loading crag's schemas before its first call: about half a tool
-/// search per question in an outside adoption test (Dec 2026). Two short
-/// tools are the case the key exists for.
-const LOAD_UPFRONT: &str = "anthropic/alwaysLoad";
-
-/// What an agent may call: the two calls of the memory, described for the
-/// model reading the schema. The daemon serves more (the operator CLI's and
-/// the hooks' routes); none of them is an agent's to call.
-pub const AGENT_TOOLS: [&str; 2] = ["save", "recall"];
-
-fn tool_defs() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "save",
-            "_meta": { LOAD_UPFRONT: true },
-            "description": "Keep a decision, conclusion or preference in plain prose, about this note only. Required: `headline`, `subject`. The newest note on a subject is its current value; earlier ones are delivered under it. Optional: `files` (repo-root paths), `refs` (replaces, builds_on, see). `note` + `refs` alone declares how two notes relate.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
-                    "headline": { "type": "string", "description": "One line (<=200 chars): what it decides, approves or finds; shown first." },
-                    "subject": { "type": "string", "description": "Short stable key for what it is about, e.g. deploy.restart-procedure; reuse the existing key." },
-                    "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
-                    "refs": {
-                        "type": "array",
-                        "description": "How this note relates to each note it is about, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "note": { "type": "integer" },
-                                "rel": { "type": "string", "enum": ["replaces", "builds_on", "see", "unrelated"] }
-                            },
-                            "required": ["note", "rel"]
-                        }
-                    },
-                    "files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Files the note is about, from the repository root as `git status` shows them (or absolute); [] when none."
-                    },
-                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." }
-                },
-                "required": []
-            }
-        }),
-        json!({
-            "name": "recall",
-            "_meta": { LOAD_UPFRONT: true },
-            "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Name what is in play: people, files, projects, numbers. Each note comes dated, with what replaced it, what it replaced and what changed since it was saved. `source_id` opens one note whole. Replies in plain text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "What to search for, with its names." },
-                    "source_id": { "type": "integer", "description": "One note whole." },
-                    "session": { "type": "string", "description": "One session's record whole." },
-                    "project": { "type": "string", "description": "Ranked first (default: where you stand); all are searched." },
-                    "limit": { "type": "integer", "description": "Default 5." }
-                },
-                "required": []
-            }
-        }),
-    ]
 }
 
 fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Value> {
@@ -426,7 +355,7 @@ mod tests {
         let long = "x".repeat(200);
         assert_eq!(
             declared_after_initialize(Some(&long)).map(|h| h.len()),
-            Some(crate::daemon::PROVENANCE_MAX_CHARS)
+            Some(crate::calls::PROVENANCE_MAX_CHARS)
         );
         // A client that never named itself declares nothing.
         assert_eq!(declared_after_initialize(None), None);
@@ -444,31 +373,6 @@ mod tests {
         let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         handle(&list, "http://127.0.0.1:1", &mut harness).unwrap();
         assert_eq!(harness.as_deref(), Some("codex"));
-    }
-
-    #[test]
-    fn every_tool_declares_an_object_schema_and_says_what_its_switch_does() {
-        for t in tool_defs() {
-            assert!(t["inputSchema"]["type"] == "object");
-            assert!(t["inputSchema"]["required"].is_array());
-            assert!(t["description"].as_str().is_some_and(|d| d.len() > 20));
-        }
-        let by_name = |name: &str| tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
-        let save = by_name("save");
-        assert!(save["description"].as_str().unwrap().contains("replaces"));
-        assert!(
-            save["inputSchema"]["properties"].get("checks").is_none(),
-            "no checks to author"
-        );
-        let recall = by_name("recall");
-        assert!(recall["description"]
-            .as_str()
-            .unwrap()
-            .contains("source_id"));
-        for tool in AGENT_TOOLS {
-            let said = by_name(tool)["description"].as_str().unwrap().to_string();
-            assert!(said.contains("plain"), "{tool}: {said}");
-        }
     }
 
     #[test]
@@ -522,30 +426,5 @@ refs: none", "checks": [{}], "source_id": 3 }),
             None
         );
         assert!(unknown_arguments("recall", &json!({ "check_id": 9 })).is_some());
-    }
-
-    #[test]
-    fn every_tool_asks_to_load_with_the_session() {
-        // Deferred behind a tool search, the first call to crag costs the
-        // agent a turn; both tools ask the client to load them upfront.
-        for t in tool_defs() {
-            assert_eq!(t["_meta"][LOAD_UPFRONT], true, "{}", t["name"]);
-        }
-    }
-
-    #[test]
-    fn the_tools_every_session_pays_for_fit_their_budget() {
-        // Every session carries the tool list. The rules for answering a
-        // section are fetched with the listing, when they are needed.
-        let all = serde_json::to_string(&tool_defs()).unwrap();
-        assert!(all.len() < 2_400, "the tool list is {} chars", all.len());
-        for t in tool_defs() {
-            let d = t["description"].as_str().unwrap();
-            assert!(d.len() <= 420, "{}: {} chars", t["name"], d.len());
-        }
-        assert!(initialize()["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("recall"));
     }
 }

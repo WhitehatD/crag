@@ -110,10 +110,13 @@ impl Touch {
 /// its project, all stamped now. A touched path with no project is dropped:
 /// no check and no recall can ever key on it.
 pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    crate::store::together(conn, |conn| put_touch(conn, touch))
+}
+
+fn put_touch(conn: &Connection, touch: &Touch) -> Result<()> {
     if let Some(call) = &touch.call {
         record_call(
-            &tx,
+            conn,
             &touch.session_id,
             call.project.as_deref(),
             &call.tool,
@@ -127,13 +130,12 @@ pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
         .iter()
         .filter(|t| t.project.as_deref().is_some_and(|p| !p.is_empty()))
     {
-        tx.execute(
+        conn.execute(
             "INSERT INTO working_set (session_id, project, path, tool, touched_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![touch.session_id, t.project, t.path, t.tool, now],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 

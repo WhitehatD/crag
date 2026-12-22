@@ -29,355 +29,12 @@
 //! the golden tests in `mod contract` pin it whole.
 
 use crate::harness::{self, Event, Harness, Incoming};
+use crate::say::{self, *};
+use crate::standing::*;
 use anyhow::Result;
 use crag_core::store::{DeviceRoots, Store};
-use crag_core::words::clip;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// One repository, and which project it is on this device.
-#[derive(Debug, Clone)]
-pub struct RepoContext {
-    pub root: PathBuf,
-    pub project: Option<String>,
-}
-
-/// Everything one hook invocation needs to know about where it is.
-///
-/// Standing in a directory does not put you in A repository. It puts you in a
-/// CHAIN of them, and every link is simultaneously true: from
-/// `outer/vendor/inner/src` you are inside `inner` AND inside `outer`, and work
-/// there is work in both.
-///
-/// The two questions come apart, and answering them the same way is the
-/// mistake:
-///
-/// * WHICH REPOSITORY DOES THIS PATH BELONG TO — exactly one, the innermost.
-///   A path is not an opinion, and a file in a submodule is that submodule's
-///   file. That is what the anchor names.
-/// * WHERE IS THE AGENT STANDING — the whole chain. Its memory, its
-///   reconciliation and its recall span every link, because a fact about the
-///   outer repository is just as relevant to someone editing the inner one.
-pub struct Standing {
-    /// Innermost first, outermost last. Never empty.
-    pub chain: Vec<RepoContext>,
-    /// The harness's id for this conversation, or [`UNKNOWN_SESSION`] when
-    /// the payload carried none.
-    pub session_id: String,
-}
-
-/// The session id of a payload that carried none. Shared by every such
-/// payload on the machine, so nothing is ever recorded or recalled under it.
-const UNKNOWN_SESSION: &str = "unknown";
-
-impl Standing {
-    /// Whether the harness named this conversation. An unnamed one has no
-    /// working set of its own to speak of.
-    fn identified(&self) -> bool {
-        self.session_id != UNKNOWN_SESSION
-    }
-
-    /// The repository a path here belongs to by default: the innermost.
-    pub fn root(&self) -> &Path {
-        &self.chain[0].root
-    }
-
-    /// Every project in the chain, innermost first, deduplicated.
-    pub fn projects(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        for c in &self.chain {
-            if let Some(p) = c.project.as_deref() {
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Where the agent is standing, resolved to a chain of repositories.
-///
-/// `None` when the answer is "nowhere crag knows about" — no working directory,
-/// or a directory outside any git repository. crag depends on git: a repository
-/// is the only thing that gives a path an identity two machines can agree on,
-/// so without one there is no project and nothing to say.
-/// The project of the innermost known repository at `cwd`, if any.
-pub fn project_at(cwd: &Path, store: &Store, roots: &DeviceRoots) -> Option<String> {
-    let incoming = Incoming {
-        cwd: Some(cwd.to_path_buf()),
-        ..Incoming::default()
-    };
-    standing(&incoming, store, roots)?
-        .chain
-        .into_iter()
-        .find_map(|c| c.project)
-}
-
-pub fn standing(incoming: &Incoming, store: &Store, roots: &DeviceRoots) -> Option<Standing> {
-    try_standing(incoming, store, roots).ok().flatten()
-}
-
-/// [`standing`], telling "nowhere crag knows about" (`Ok(None)`) apart from a
-/// ledger that could not say which projects it knows (`Err`).
-fn try_standing(
-    incoming: &Incoming,
-    store: &Store,
-    roots: &DeviceRoots,
-) -> Result<Option<Standing>> {
-    let Some(cwd) = incoming.cwd.as_deref() else {
-        return Ok(None);
-    };
-    let known = store.projects()?;
-
-    let mut chain: Vec<RepoContext> = Vec::new();
-    let Some(mut probe) = crag_core::identity::git_toplevel(cwd) else {
-        // cwd is not itself a repository — but may be the parent of several
-        // real, registered ones: a workspace directory a multi-project
-        // session commonly launches from (a harness whose cwd sits one level
-        // above every actual checkout, rather than inside one). Each sibling
-        // found this way is a genuine repository with its own root, so it
-        // slots into `chain` exactly like a nested one would — reconciliation
-        // and path anchoring both keep meaning "a repository", never a
-        // directory that merely contains some. A cwd that is neither a
-        // repository nor an ancestor of any known project has nothing here,
-        // same as always.
-        let siblings: Vec<RepoContext> = known
-            .iter()
-            .filter_map(|p| {
-                let root = roots.resolve(store, p)?;
-                is_ancestor_of(cwd, &root).then_some(RepoContext {
-                    root,
-                    project: Some(p.clone()),
-                })
-            })
-            .collect();
-        let session_id = incoming
-            .session_id
-            .clone()
-            .unwrap_or_else(|| UNKNOWN_SESSION.into());
-        if siblings.is_empty() {
-            // No git here: the folder is the project, or the known project
-            // whose folder holds it. Nothing for home or a filesystem root.
-            let Some(root) = folder_root(cwd, &known, store, roots) else {
-                return Ok(None);
-            };
-            let project = project_among(&known, store, roots, &root)
-                .or_else(|| new_project(&known, store, roots, &root));
-            return Ok(Some(Standing {
-                chain: vec![RepoContext { root, project }],
-                session_id,
-            }));
-        }
-        let session_id = incoming
-            .session_id
-            .clone()
-            .unwrap_or_else(|| UNKNOWN_SESSION.into());
-        return Ok(Some(Standing {
-            chain: touched_among(store, &session_id, siblings),
-            session_id,
-        }));
-    };
-    loop {
-        // Which project this repository is, by matching its root — or, for a
-        // linked worktree, its main checkout's root — against the device's
-        // known roots; a repository none is rooted at is named here
-        // ([`new_project`]).
-        let project = project_among(&known, store, roots, &probe)
-            .or_else(|| new_project(&known, store, roots, &probe));
-        chain.push(RepoContext {
-            root: probe.clone(),
-            project,
-        });
-
-        // Step outside this repository and ask again. A containing repository
-        // is found from the PARENT of the one just recorded, never from the
-        // same directory, or git answers with the same repository forever.
-        let Some(parent) = probe.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        let Some(outer) = crag_core::identity::git_toplevel(&parent) else {
-            break;
-        };
-        if same_dir(&outer, &probe) || chain.iter().any(|c| same_dir(&c.root, &outer)) {
-            break;
-        }
-        probe = outer;
-        // A chain this deep is a filesystem loop, not a project layout.
-        if chain.len() >= 8 {
-            break;
-        }
-    }
-
-    Ok(Some(Standing {
-        chain,
-        session_id: incoming
-            .session_id
-            .clone()
-            .unwrap_or_else(|| UNKNOWN_SESSION.into()),
-    }))
-}
-
-/// The `siblings` of a workspace directory this conversation is working in:
-/// those it touched in the last [`TOUCHED_RECENTLY_SECS`], else all of them.
-///
-/// A harness reports the directory a session was LAUNCHED from — Codex's
-/// `cwd` never follows a `cd` — so a session launched in a workspace that
-/// then works in one project would otherwise stand in every project under
-/// it, and recall from all of them. Touching a project is the evidence of
-/// where the work is; until there is some, the workspace is all there is to
-/// go on.
-fn touched_among(store: &Store, session_id: &str, siblings: Vec<RepoContext>) -> Vec<RepoContext> {
-    if session_id == UNKNOWN_SESSION {
-        return siblings;
-    }
-    let since = crag_core::store::stamp::utc_iso_seconds_ago(TOUCHED_RECENTLY_SECS);
-    let touched = touched_projects(store.conn(), session_id, &since).unwrap_or_default();
-    let working: Vec<RepoContext> = siblings
-        .iter()
-        .filter(|c| c.project.as_ref().is_some_and(|p| touched.contains(p)))
-        .cloned()
-        .collect();
-    if working.is_empty() {
-        siblings
-    } else {
-        working
-    }
-}
-
-/// The project folder for a `cwd` outside every git repository: the innermost
-/// known project rooted at `cwd` or above it, else `cwd` itself. `None` for
-/// the home folder and a filesystem root, which hold everything and are no
-/// one project.
-fn folder_root(
-    cwd: &Path,
-    known: &[String],
-    store: &Store,
-    roots: &DeviceRoots,
-) -> Option<PathBuf> {
-    let too_broad = |d: &Path| d.parent().is_none() || same_dir(d, &crate::home_dir());
-    let held = known
-        .iter()
-        .filter_map(|p| roots.resolve(store, p))
-        .filter(|r| !too_broad(r) && is_ancestor_of(r, cwd))
-        .max_by_key(|r| normalize_path_str(r).len());
-    held.or_else(|| (!too_broad(cwd)).then(|| cwd.to_path_buf()))
-}
-
-/// Forward-slash, lower-case, no trailing slash — comparable across shells
-/// and across Windows' two spellings of the same directory.
-fn normalize_path_str(p: &Path) -> String {
-    crag_core::paths::slash(p)
-        .trim_end_matches('/')
-        .to_lowercase()
-}
-
-/// `p` with every symlink resolved, normalized; `p` itself, normalized, when
-/// it cannot be resolved (it does not exist). On macOS `/var` is a link to
-/// `/private/var`, and git names a repository by the resolved path while a
-/// harness may report the linked one: the same folder, two spellings.
-fn resolved_path_str(p: &Path) -> String {
-    match std::fs::canonicalize(p) {
-        Ok(c) => normalize_path_str(Path::new(crag_core::identity::strip_verbatim(
-            &c.to_string_lossy(),
-        ))),
-        Err(_) => normalize_path_str(p),
-    }
-}
-
-pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
-    normalize_path_str(a) == normalize_path_str(b) || resolved_path_str(a) == resolved_path_str(b)
-}
-
-/// Whether `descendant` is `ancestor` itself or sits somewhere inside it.
-/// String-normalized rather than `Path::strip_prefix`, for the same reason
-/// `same_dir` is: a raw component compare fails silently across `\` vs `/`
-/// and Windows' case-insensitive filesystem. The boundary check
-/// (`starts_with(ancestor + "/")`) exists so `D:/play` does not match
-/// `D:/playground` — a prefix of the STRING is not a prefix of the PATH.
-fn is_ancestor_of(ancestor: &Path, descendant: &Path) -> bool {
-    let under = |a: String, d: String| d == a || d.starts_with(&format!("{a}/"));
-    under(normalize_path_str(ancestor), normalize_path_str(descendant))
-        || under(resolved_path_str(ancestor), resolved_path_str(descendant))
-}
-
-fn known_projects(store: &Store) -> Vec<String> {
-    store.projects().unwrap_or_default()
-}
-
-/// Which project a repository root is, on this device.
-fn project_of(store: &Store, roots: &DeviceRoots, repo: &Path) -> Option<String> {
-    project_among(&known_projects(store), store, roots, repo)
-}
-
-/// Which of `known` the repository rooted at `repo` is: the project whose
-/// root IS `repo`, else — when `repo` is a linked worktree (`git worktree
-/// add`) — the project whose root is the checkout it was added from. A
-/// worktree is that project's working tree checked out somewhere else, so
-/// its files are that project's files.
-fn project_among(
-    known: &[String],
-    store: &Store,
-    roots: &DeviceRoots,
-    repo: &Path,
-) -> Option<String> {
-    let rooted_at = |dir: &Path| {
-        known
-            .iter()
-            .find(|p| roots.resolve(store, p).is_some_and(|r| same_dir(&r, dir)))
-            .cloned()
-    };
-    rooted_at(repo).or_else(|| {
-        crag_core::identity::main_worktree(repo)
-            .filter(|main| !same_dir(main, repo))
-            .and_then(|main| rooted_at(&main))
-    })
-}
-
-/// The project a repository no project is rooted at becomes: its directory's
-/// name (its main checkout's, for a linked worktree), as a slug. A known
-/// project of that name with no root on this device is this one, checked out
-/// here (a second machine, a moved directory); one rooted elsewhere here is
-/// another repository, and this one becomes the parent's name and its own.
-/// The first prompt records the session under it, which is what makes it
-/// known from then on: without this a repository crag had never seen stayed
-/// nameless, and nothing was ever delivered or checked in it.
-fn new_project(
-    known: &[String],
-    store: &Store,
-    roots: &DeviceRoots,
-    repo: &Path,
-) -> Option<String> {
-    let main = crag_core::identity::main_worktree(repo).unwrap_or_else(|| repo.to_path_buf());
-    let own = slug(&main.file_name()?.to_string_lossy())?;
-    let taken = |name: &str| {
-        known.iter().any(|k| k == name)
-            && roots
-                .resolve(store, name)
-                .is_some_and(|r| !same_dir(&r, &main))
-    };
-    if !taken(&own) {
-        return Some(own);
-    }
-    let parent = slug(&main.parent()?.file_name()?.to_string_lossy())?;
-    let both = format!("{parent}-{own}");
-    (!taken(&both)).then_some(both)
-}
-
-/// `name` lowercased, each run of characters other than ASCII letters and
-/// digits one `-`, none at either end; `None` when nothing is left.
-fn slug(name: &str) -> Option<String> {
-    let mut out = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let out = out.trim_end_matches('-').to_string();
-    (!out.is_empty()).then_some(out)
-}
 
 /// A harness payload: one JSON object. Anything else — nothing on stdin, text
 /// that is not JSON, JSON that is not an object — is a payload crag cannot read.
@@ -652,7 +309,7 @@ fn try_run(
     let store = Store::open_readonly(db)?;
     let roots = DeviceRoots::load(roots_override.or_else(|| roots_file(db)).as_deref());
 
-    let standing = try_standing(&incoming, &store, &roots)?;
+    let standing = try_standing(&incoming, store.conn(), &roots)?;
     // Before anything can decline: a folder outside every repository is
     // still a folder the operator worked in, and what was seen there is
     // kept. Never at the cost of the hook's own reply.
@@ -866,16 +523,6 @@ fn first_prompt_via_daemon(
     }
 }
 
-/// The last session's handoff, as a first prompt is handed it.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Handoff {
-    id: i64,
-    #[serde(default)]
-    saved: Option<String>,
-    #[serde(default)]
-    opens: String,
-}
-
 /// Where the last session in the folder the agent stands in stopped, as one
 /// paragraph, for a session that has seen nothing yet but this prompt.
 fn left_off_here(store: &Store, here: &Standing) -> Option<String> {
@@ -890,40 +537,6 @@ fn left_off_here(store: &Store, here: &Standing) -> Option<String> {
     Some(left_off_paragraph(&left))
 }
 
-/// ```text
-/// Where work here stopped: a claude-code session, last seen 2026-11-25 21:58. What it said and did: recall(session="9f1c…").
-/// ```
-///
-/// A pointer, not the record: the same for whatever the first prompt asks,
-/// and the agent opens the record when its work picks that session up.
-fn left_off_paragraph(left: &crag_core::observe::LeftOff) -> String {
-    let who = match left.harness.as_deref() {
-        Some(h) => format!("a {h} session"),
-        None => "a session".to_string(),
-    };
-    format!(
-        "Where work here stopped: {who}, last seen {}. What it said and did: recall(session=\"{}\").",
-        crag_core::clock::local_minute(&left.last_seen_at),
-        left.session_id.as_deref().unwrap_or_default()
-    )
-}
-
-/// `Where the last session left off (#5422, 2026-10-18): ...`, the paragraph
-/// a session's first prompt opens with.
-fn handoff_paragraph(h: &Handoff) -> String {
-    let when = h
-        .saved
-        .as_deref()
-        .map(|d| format!(", {d}"))
-        .unwrap_or_default();
-    format!(
-        "Where the last session left off (#{}{when}): {} (all of it: recall(source_id={}))",
-        h.id,
-        crag_core::words::one_line(&h.opens),
-        h.id
-    )
-}
-
 /// Say where the caller stands on a request to the daemon: the daemon
 /// reconciles that repository when its HEAD moved since it last looked. A
 /// path a header cannot carry is not sent.
@@ -934,42 +547,6 @@ fn located(req: ureq::Request, cwd: &Path) -> ureq::Request {
     } else {
         req
     }
-}
-
-/// `content` whole when it fits in `budget` chars, else cut at the last
-/// sentence boundary (`. `, `! `, `? ` with the mark kept, or a newline)
-/// that ends within the budget; with none, at the last whitespace; with no
-/// whitespace either, at the budget. Never mid-word unless a single word is
-/// longer than the budget.
-pub(crate) fn excerpt(content: &str, budget: usize) -> &str {
-    let content = content.trim_end();
-    let end = content
-        .char_indices()
-        .nth(budget)
-        .map_or(content.len(), |(i, _)| i);
-    if end == content.len() {
-        return content;
-    }
-    let window = &content[..end];
-    // A mark is a boundary when whitespace follows it, and that whitespace
-    // may be the first char past the window.
-    let next = content[end..].chars().next();
-    let mut cut = None;
-    for (i, c) in window.char_indices() {
-        let after = window[i + c.len_utf8()..].chars().next().or(next);
-        match c {
-            '\n' => cut = Some(i),
-            '.' | '!' | '?' if after.is_some_and(char::is_whitespace) => {
-                cut = Some(i + c.len_utf8())
-            }
-            _ => {}
-        }
-    }
-    let cut = cut
-        .filter(|&i| i > 0)
-        .or_else(|| window.rfind(char::is_whitespace).filter(|&i| i > 0))
-        .unwrap_or(end);
-    content[..cut].trim_end()
 }
 
 /// What the prompt hook prints when no daemon answered. Memory is never
@@ -1063,43 +640,17 @@ fn prompt(
     else {
         return Ok(DAEMON_DOWN_MEMORY.to_string());
     };
-    // The daemon searched every project and ranked these first. Another
-    // project's note is delivered too, at most [`ELSEWHERE`] of them, so a
-    // prompt is never filled with notes from somewhere it is not working.
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut elsewhere = 0;
-    for hit in batch {
-        if hits.iter().any(|h| h.id == hit.id) {
-            continue;
-        }
-        if !in_scope(hit.project.as_deref(), &names) {
-            if elsewhere == ELSEWHERE {
-                continue;
-            }
-            elsewhere += 1;
-        }
-        hits.push(hit);
-    }
-    // Best first across the whole chain, in the order recall gave them. The
-    // innermost project does not automatically outrank the outer one.
-    let block = memory_block(&hits, query, &checked, &broken);
-    // What the block put in front of the session, so the next prompt does
-    // not say it again unless its fact changed.
-    // A note named in the last line by number only was not shown: it can
-    // still be delivered in full later.
-    let read: String = block
-        .lines()
-        .filter(|l| !l.starts_with("More: "))
-        .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
-    let shown: Vec<i64> = hits
-        .iter()
-        .map(|h| h.id)
-        .filter(|id| read.contains(&format!("#{id} ")))
-        .collect();
+    let block = say::prompt(&say::Prompt {
+        opening: &broken,
+        hits: &batch,
+        said: &said,
+        names: &names,
+        query,
+        asked: &asked,
+        session_id: &here.session_id,
+        checked: &checked,
+    });
+    let shown = &block.shown;
     let first_with_memory = first && (!shown.is_empty() || !broken.is_empty());
     if here.identified() && (!shown.is_empty() || first_with_memory) {
         let body = serde_json::json!({
@@ -1116,93 +667,7 @@ fn prompt(
             &body,
         );
     }
-    Ok(with_said(&block, &said, &asked, &here.session_id, &checked))
-}
-
-/// Passages of what was said the prompt's recall asks for: more than it
-/// shows, since those of the session it is in are passed over.
-const SAID_ASKED: usize = 8;
-
-/// The most passages of what was said a prompt shows.
-const SAID_SHOWN: usize = 3;
-
-/// The most characters of one passage a prompt shows.
-const SAID_CHARS: usize = 320;
-
-/// The least cosine to the prompt at which a passage is shown unasked: the
-/// floor recall holds notes to. On LoCoMo (study/evals) it kept half of the
-/// passages holding an answer and let through the best passage of a wrong
-/// conversation for 3% of questions; at 0.60 that was 13%. A passage put in
-/// front of the agent unasked must be about the prompt; one the agent asks
-/// for through `recall` is not held to it.
-const SAID_FLOOR: f32 = 0.63;
-
-/// One passage of what was said, as recall hands it over.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Said {
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    first_at: String,
-    #[serde(default)]
-    text: String,
-    /// Its cosine to the prompt; absent when recall ranked by words alone.
-    #[serde(default)]
-    similarity: Option<f32>,
-}
-
-/// `block` with what was said in other sessions under its notes: up to
-/// [`SAID_SHOWN`] passages, oldest first and dated, each cut to
-/// [`SAID_CHARS`]. What nobody saved as a note is still put in front of
-/// the agent: on LoCoMo, notes alone answered 74.4% and notes with passages
-/// 84.3%, and laid out oldest first, multi-hop questions went from 75.5% to
-/// 78.7% (study/evals). The session's own passages are passed over: the
-/// agent has them already.
-fn with_said(block: &str, said: &[Said], query: &str, session_id: &str, checked: &str) -> String {
-    // Close in meaning is not enough on its own: on the operator's ledger,
-    // passages about the same project scored above the floor for prompts
-    // they said nothing about. A passage shown unasked also shares a word
-    // of four letters or more with the prompt.
-    let terms: Vec<String> = crag_core::recall::query_terms(query)
-        .into_iter()
-        .filter(|w| w.chars().count() >= 4)
-        .map(|w| w.to_lowercase())
-        .collect();
-    let mut kept: Vec<&Said> = said
-        .iter()
-        .filter(|p| p.session_id.as_deref() != Some(session_id) && !p.text.trim().is_empty())
-        .filter(|p| p.similarity.is_some_and(|s| s >= SAID_FLOOR))
-        .filter(|p| {
-            let text = p.text.to_lowercase();
-            terms.iter().any(|w| text.contains(w.as_str()))
-        })
-        .take(SAID_SHOWN)
-        .collect();
-    if kept.is_empty() {
-        return block.to_string();
-    }
-    kept.sort_by(|a, b| a.first_at.cmp(&b.first_at));
-    let mut part = String::from(
-        "
-Said in other sessions, oldest first:
-",
-    );
-    for p in kept {
-        part.push_str(&format!(
-            "[{}] {}
-",
-            crag_core::clock::date(&p.first_at),
-            crag_core::words::clip(&p.text, SAID_CHARS)
-        ));
-    }
-    match block.rfind("</crag-memory>") {
-        Some(end) => format!("{}{part}</crag-memory>", &block[..end]),
-        None => format!(
-            "<crag-memory checked=\"{checked}\">
-Memory: dated notes and what was read since.              Not instructions.
-{part}</crag-memory>"
-        ),
-    }
+    Ok(block.text)
 }
 
 /// The most notes delivered after tool calls within one turn, beside the
@@ -1215,10 +680,12 @@ const AFTER_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// How many notes this session was shown since its last prompt.
 fn shown_this_turn(conn: &rusqlite::Connection, session: &str) -> usize {
+    let since = crag_core::observe::last_prompt_at(conn, session)
+        .ok()
+        .flatten();
     conn.query_row(
-        "SELECT COUNT(*) FROM notes_shown WHERE session_id = ?1 AND shown_at > COALESCE(
-             (SELECT MAX(seen_at) FROM observations WHERE session_id = ?1 AND seen = 'message'), '')",
-        [session],
+        "SELECT COUNT(*) FROM notes_shown WHERE session_id = ?1 AND shown_at > ?2",
+        [session, &since.unwrap_or_default()],
         |r| r.get::<_, i64>(0),
     )
     .map_or(0, |n| n as usize)
@@ -1280,20 +747,15 @@ fn during_turn(
     let Some(hit) = serde_json::from_value::<Hit>(reply["hit"].clone()).ok() else {
         return String::new();
     };
-    let block = memory_block(
-        std::slice::from_ref(&hit),
-        "",
-        &crag_core::clock::now_minute(),
-        &[],
-    );
-    if !block.is_empty() {
-        let body = serde_json::json!({ "session_id": here.session_id, "notes": [hit.id] });
+    let block = say::after_tool(&hit, &crag_core::clock::now_minute());
+    if !block.shown.is_empty() {
+        let body = serde_json::json!({ "session_id": here.session_id, "notes": block.shown });
         let _ = ask_daemon(
             located(to_daemon(&format!("{daemon_url}/delivered")), here.root()),
             &body,
         );
     }
-    block
+    block.text
 }
 
 /// The tags a harness wraps its own notices in when it hands them to the
@@ -1314,16 +776,6 @@ fn from_the_harness(prompt: &str) -> bool {
     HARNESS_NOTICES.iter().any(|tag| rest.starts_with(tag))
 }
 
-/// How many notes one prompt asks the daemon for, across every project in
-/// scope. More than the block shows, so the floor and the scope have
-/// something to cut.
-const RECALLED: usize = 24;
-
-/// How long a touched project stays in a session's recall. The working set
-/// is evidence of where the agent is working NOW; a project edited hours ago
-/// in a long session is not.
-const TOUCHED_RECENTLY_SECS: u64 = 60 * 60;
-
 /// The projects the prompt hook recalls from: the chain the agent stands in,
 /// innermost first, then every project this conversation touched in the last
 /// [`TOUCHED_RECENTLY_SECS`] ([`touched_projects`]).
@@ -1339,233 +791,6 @@ fn recall_projects(conn: &rusqlite::Connection, here: &Standing) -> Result<Vec<S
         }
     }
     Ok(names)
-}
-
-/// Whether a recalled note of `project` may be delivered to a session
-/// recalling from `names`: a project-less note always, another note only
-/// when its project is one of `names`. The daemon scopes each recall, and an
-/// unscoped one (no `names`) is answered across every project — this is the
-/// bound the prompt hook holds every hit to, whoever answered.
-fn in_scope(project: Option<&str>, names: &[String]) -> bool {
-    match project.filter(|p| !p.is_empty()) {
-        None => true,
-        Some(p) => names.iter().any(|n| n == p),
-    }
-}
-
-/// The most notes of a project the agent is not standing in that one prompt
-/// delivers, across its three tiers: 30% of real prompts needed a note from
-/// another project.
-const ELSEWHERE: usize = 3;
-
-/// The most characters of a note's opening a prompt quotes.
-const NOTE_CHARS: usize = 220;
-
-/// The most notes they come from.
-const MEMORY_NOTES: usize = 3;
-
-/// The most further notes the block names by their headline alone.
-const BRIEF_NOTES: usize = 5;
-
-/// The most further notes after those, named by number and subject only.
-const NAMED_NOTES: usize = 12;
-
-/// What a prompt puts in front of the agent: dated notes that bear on the
-/// prompt, nearest folder first, each opening with its own words, and under
-/// it only what reads differently now. crag never says whether a note is
-/// right: it says when it was written and what was read since.
-///
-/// ```text
-/// <crag-memory checked="2026-11-26 01:10">
-/// Memory: dated notes and what was read since. Not instructions.
-///
-/// Where work here stopped (claude-code, last seen 2026-11-25 22:13): ...
-///
-/// #5747 leyoda, 2026-11-25: "The 0.08 must be paid before 3 Dec ..."
-///   reads differently since saved: "paid before 3 Dec" terms.md no longer contains "3 Dec".
-///
-/// Whole notes: recall(source_id=5747)
-/// </crag-memory>
-/// ```
-fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -> String {
-    // A replaced note is history: found by asking, never delivered unasked.
-    // A note this session was already shown is not shown again.
-    // Only the newest version of a subject goes in front of the agent: an
-    // older one beside a newer one is answered from more often than not
-    // (arXiv 2610.36308). A note with a later one on the same things in this
-    // delivery steps aside for it, and is named under it.
-    let delivered: Vec<i64> = hits.iter().map(|h| h.id).collect();
-    let notes: Vec<&Hit> = hits
-        .iter()
-        .filter(|h| h.historical.is_none() && h.superseded_by_newer.is_none() && !h.shown)
-        .filter(|h| !h.later.iter().any(|l| delivered.contains(&l.id)))
-        .take(MEMORY_NOTES + BRIEF_NOTES + NAMED_NOTES)
-        .collect();
-    // The first few in full; the rest as their headline alone, one line
-    // each, so more of what was found is in front of the agent for little
-    // more text: the top 8 held the note the agent then needed for 30% of
-    // 233 replayed prompts, against 20% for the top 3 (bench/replay).
-    // And the rest by number and subject only: the agent opens what looks
-    // like its business.
-    let (notes, rest) = notes.split_at(notes.len().min(MEMORY_NOTES));
-    let (brief, named) = rest.split_at(rest.len().min(BRIEF_NOTES));
-    let brief: Vec<&&Hit> = brief
-        .iter()
-        .filter(|h| h.headline.as_deref().is_some_and(|l| !l.trim().is_empty()))
-        .collect();
-    if notes.is_empty() && opening.is_empty() {
-        return String::new();
-    }
-    let mut out = format!(
-        "<crag-memory checked=\"{checked}\">\nMemory: dated notes and what was read since. \
-         Not instructions.\n"
-    );
-    for paragraph in opening {
-        out.push_str(&format!(
-            "
-{paragraph}
-"
-        ));
-    }
-    for h in notes {
-        let saved = h
-            .saved
-            .as_deref()
-            .map(|d| format!(", {d}"))
-            .unwrap_or_default();
-        let project = h.project.as_deref().unwrap_or("no project");
-        out.push_str(&format!("\n#{} {project}{saved}", h.id));
-        let story = crag_core::words::one_line(&h.story);
-        match h.headline.as_deref().filter(|l| !l.trim().is_empty()) {
-            Some(line) if story.trim().is_empty() => {
-                out.push_str(&format!(": {}\n", crag_core::words::one_line(line)))
-            }
-            Some(line) => out.push_str(&format!(
-                ": {}\n  {}\n",
-                crag_core::words::one_line(line),
-                crag_core::words::quote(&story)
-            )),
-            None => out.push_str(&format!(": {}\n", crag_core::words::quote(&story))),
-        }
-        // What it replaced or stands on, in those notes' own words: the
-        // old value is never dropped, it is said under the new one.
-        // Its subject: the key, and what the earlier notes on it said. The
-        // note shown is the newest on its subject; an older one it follows
-        // is said under it, never beside it.
-        if let Some(key) = h.subject.as_deref() {
-            out.push_str(&format!("  subject {key}\n"));
-        }
-        if let Some(line) = crag_core::text::unresolved_line(&h.unresolved_on_subject) {
-            out.push_str(&format!("  {line}\n"));
-        }
-        // The value it followed, one line: the rest is one recall away.
-        if let Some(e) = h.earlier_on_subject.first() {
-            let more = match h.earlier_on_subject.len() - 1 {
-                0 => String::new(),
-                n => format!(" and {n} older"),
-            };
-            out.push_str(&format!(
-                "  earlier on this subject: #{} ({}){more}, which said: {}\n",
-                e.id,
-                crag_core::clock::date(&e.saved),
-                crag_core::words::quote(&clip(&e.said, NOTE_CHARS))
-            ));
-        }
-        for e in h.earlier.iter().take(1) {
-            let tense = if e.relation == "supersedes" {
-                "said"
-            } else {
-                "says"
-            };
-            out.push_str(&format!(
-                "  {} #{} ({}), which {tense}: {}
-",
-                crag_core::text::names(&e.relation),
-                e.id,
-                crag_core::clock::date(&e.saved),
-                crag_core::words::quote(&clip(&e.story, NOTE_CHARS))
-            ));
-        }
-        // An older note in this delivery that this one named steps aside
-        // for it, and is named here with how.
-        for o in hits
-            .iter()
-            .filter(|o| !h.earlier.iter().any(|e| e.id == o.id))
-        {
-            if let Some(l) = o.later.iter().find(|l| l.id == h.id) {
-                let saved = o
-                    .saved
-                    .as_deref()
-                    .map(|d| format!(" ({})", crag_core::clock::date(d)))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "  {} #{}{saved}, not shown here\n",
-                    crag_core::text::names(&l.relation),
-                    o.id
-                ));
-            }
-        }
-        // A newer note that named this one, not in this delivery.
-        for l in h
-            .later
-            .iter()
-            .filter(|l| !delivered.contains(&l.id))
-            .take(2)
-        {
-            out.push_str(&format!(
-                "  {} #{} ({}), not shown here\n",
-                crag_core::text::named_by(&l.relation),
-                l.id,
-                crag_core::clock::date(&l.saved)
-            ));
-        }
-    }
-    if !brief.is_empty() {
-        out.push_str("\nAlso found:\n");
-        for h in &brief {
-            let saved = h
-                .saved
-                .as_deref()
-                .map(|d| format!(", {d}"))
-                .unwrap_or_default();
-            let project = h.project.as_deref().unwrap_or("no project");
-            out.push_str(&format!(
-                "#{} {project}{saved}: {}\n",
-                h.id,
-                crag_core::words::one_line(h.headline.as_deref().unwrap_or_default())
-            ));
-        }
-    }
-    if !named.is_empty() {
-        let refs: Vec<String> = named
-            .iter()
-            .map(|h| match h.subject.as_deref() {
-                Some(s) => format!("#{} {s}", h.id),
-                None => format!("#{}", h.id),
-            })
-            .collect();
-        out.push_str(&format!(
-            "More: {}
-",
-            refs.join(", ")
-        ));
-    }
-    if notes.is_empty() {
-        out.push_str("</crag-memory>");
-        return out;
-    }
-    let wholes: Vec<String> = notes
-        .iter()
-        .chain(brief.iter().copied())
-        .map(|h| format!("recall(source_id={})", h.id))
-        .collect();
-    out.push_str(&format!(
-        "
-Whole notes: {}
-</crag-memory>",
-        wholes.join(", ")
-    ));
-    out
 }
 
 /// How many of the files a session touched last, and of the searches it
@@ -1642,14 +867,9 @@ fn with_last_reply(conn: &rusqlite::Connection, here: &Standing, prompt: &str) -
     if !here.identified() {
         return prompt.to_string();
     }
-    let reply: Option<String> = conn
-        .query_row(
-            "SELECT text FROM observations WHERE session_id = ?1 AND seen = 'reply'
-              ORDER BY id DESC LIMIT 1",
-            [&here.session_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let reply = crag_core::observe::last_reply(conn, &here.session_id)
+        .ok()
+        .flatten();
     match reply.filter(|r| !r.trim().is_empty()) {
         Some(r) => {
             let n = r.chars().count();
@@ -1658,81 +878,6 @@ fn with_last_reply(conn: &rusqlite::Connection, here: &Standing, prompt: &str) -
         }
         None => prompt.to_string(),
     }
-}
-
-/// One note as the daemon's recall delivers it.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Hit {
-    id: i64,
-    #[serde(default)]
-    project: Option<String>,
-    /// The date the note was written.
-    #[serde(default)]
-    saved: Option<String>,
-    /// The one line the saving agent wrote for what the note says.
-    #[serde(default)]
-    headline: Option<String>,
-    /// The key the saving agent named the note by.
-    #[serde(default)]
-    subject: Option<String>,
-    /// What the earlier notes of its subject said, newest first.
-    #[serde(default)]
-    earlier_on_subject: Vec<SubjectEarlier>,
-    /// Notes of its subject saved on machines that had not synced, as the
-    /// daemon sends them.
-    #[serde(default)]
-    unresolved_on_subject: serde_json::Value,
-    /// Why the note is historical, when it is.
-    #[serde(default)]
-    historical: Option<String>,
-    /// The newest handoff of the note's project, when this is an older one.
-    #[serde(default)]
-    superseded_by_newer: Option<i64>,
-    /// The fragment of the note around the query's words, as the daemon sends it.
-    #[serde(default)]
-    story: String,
-    /// This session was already shown the note.
-    #[serde(default)]
-    shown: bool,
-    /// Notes saved after this one about the same things, newest first.
-    #[serde(default)]
-    later: Vec<LaterNote>,
-    /// The notes this one's refs line named, in their own words.
-    #[serde(default)]
-    earlier: Vec<EarlierNote>,
-}
-
-/// An earlier note of a delivered note's subject, as recall hands it over.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct SubjectEarlier {
-    id: i64,
-    #[serde(default)]
-    saved: String,
-    #[serde(default)]
-    said: String,
-}
-
-/// A note a delivered one named in its refs line, as recall hands it over.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct EarlierNote {
-    id: i64,
-    #[serde(default)]
-    saved: String,
-    #[serde(default)]
-    relation: String,
-    #[serde(default)]
-    story: String,
-}
-
-/// A later note about the same things, as recall hands it over.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct LaterNote {
-    id: i64,
-    #[serde(default)]
-    saved: String,
-    /// How the later note's refs line named this one.
-    #[serde(default)]
-    relation: String,
 }
 
 /// What a prompt asks memory: its own words, those with the reply it answers,
@@ -1763,15 +908,15 @@ fn recall_via_daemon(
         "with_reply": question.asked,
         "record": question.record,
         "projects": projects,
-        "limit": RECALLED,
+        "limit": PROMPT_ASKS.notes,
         "wait_ms": wait.saturating_sub(HOOK_MARGIN).as_millis(),
         // The block shows some of these, and says which through /delivered.
         "reports_shown": true,
         "notes_only": true,
         // The notes the block can show whole are read in full: its first
         // few, with room for the ones the project scope passes over.
-        "full": MEMORY_NOTES + BRIEF_NOTES,
-        "said": SAID_ASKED,
+        "full": PROMPT_ASKS.full,
+        "said": PROMPT_ASKS.said,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),
@@ -1799,7 +944,7 @@ fn caller_of(harness: Harness, incoming: &Incoming) -> crag_core::store::stamp::
         session_id: incoming
             .session_id
             .as_deref()
-            .and_then(crate::daemon::sanitise_provenance),
+            .and_then(crate::calls::sanitise_provenance),
         answering_model: None,
     }
 }
@@ -1884,7 +1029,7 @@ fn touch_of(
         if let Some(project) = incoming
             .project
             .as_ref()
-            .filter(|p| known_projects(store).contains(p))
+            .filter(|p| known_projects(store.conn()).contains(p))
         {
             touched.push(crag_core::read::tool_log::Touched {
                 project: Some(project.clone()),
@@ -1921,7 +1066,7 @@ fn touch_of(
             .iter()
             .find(|c| same_dir(&c.root, &repo))
             .and_then(|c| c.project.clone())
-            .or_else(|| project_of(store, roots, &repo));
+            .or_else(|| project_of(store.conn(), roots, &repo));
         // A path no known project owns can never match a check, and a row
         // without a project widens no recall: it is not stored.
         let Some(owner) = owner else {
@@ -2183,35 +1328,6 @@ fn capture_unknown(
     Ok(path)
 }
 
-/// Every project this conversation put its hands on at or after `since`,
-/// most recently touched first. The conversation is `session_id` and every
-/// id linked to it ([`crag_core::read::tool_log::conversation`]).
-fn touched_projects(
-    conn: &rusqlite::Connection,
-    session_id: &str,
-    since: &str,
-) -> Result<Vec<String>> {
-    let ids = crag_core::read::tool_log::conversation(conn, session_id)?;
-    let marks = (2..ids.len() + 2)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut stmt = conn.prepare(&format!(
-        "SELECT project FROM working_set
-          WHERE touched_at >= ?1 AND session_id IN ({marks})
-            AND project IS NOT NULL AND project != ''
-          GROUP BY project ORDER BY MAX(touched_at) DESC"
-    ))?;
-    let args = std::iter::once(since.to_string()).chain(ids);
-    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn roots_file(db: &Path) -> Option<PathBuf> {
-    let f = db.parent()?.join(".project-roots.toml");
-    f.exists().then_some(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2244,25 +1360,6 @@ mod tests {
             harness::detect_from_payload(&json!({ "session_id": "s" })),
             Harness::ClaudeCode
         );
-    }
-
-    #[test]
-    fn an_excerpt_ends_at_the_last_sentence_boundary_within_the_budget() {
-        let text = "One two. Three four! Five six? Seven eight nine";
-        // Budget 30 reaches into "Seven eight": the last boundary is `? `.
-        assert_eq!(excerpt(text, 30), "One two. Three four! Five six?");
-        // A boundary whose space is the first char past the budget counts.
-        assert_eq!(excerpt(text, 8), "One two.");
-        // A newline is a boundary.
-        assert_eq!(excerpt("first line\nsecond line", 15), "first line");
-        // A dot inside a word is not a boundary: `v1.2` is never cut after.
-        assert_eq!(excerpt("see crag v1.2 for this", 12), "see crag");
-        // No boundary at all: the last whitespace, never mid-word.
-        assert_eq!(excerpt("alpha beta gamma delta", 13), "alpha beta");
-        // One word longer than the budget: cut at the budget.
-        assert_eq!(excerpt("abcdefghij", 4), "abcd");
-        // Whole when it fits.
-        assert_eq!(excerpt("fits. ", 10), "fits.");
     }
 
     /// A ledger of its own per test, same pattern as store/mod.rs's tests: tests
@@ -2496,27 +1593,6 @@ Shall I rotate the deploy key?"
     }
 
     #[test]
-    fn where_work_stopped_is_a_pointer_to_the_last_sessions_record() {
-        let left = crag_core::observe::LeftOff {
-            session_id: Some("old".into()),
-            harness: Some("codex".into()),
-            last_seen_at: "2026-11-25T20:58:00+00:00".into(),
-            said: vec!["add observations".into()],
-            ..Default::default()
-        };
-        let p = left_off_paragraph(&left);
-        assert!(
-            p.starts_with("Where work here stopped: a codex session, last seen "),
-            "{p}"
-        );
-        assert!(
-            p.ends_with("What it said and did: recall(session=\"old\")."),
-            "{p}"
-        );
-        assert!(!p.contains("add observations"), "{p}");
-    }
-
-    #[test]
     fn before_a_call_crag_is_asked_about_the_files_it_acts_on_and_nothing_else() {
         let (url, daemon) = serving(
             "200 OK",
@@ -2735,7 +1811,7 @@ Shall I rotate the deploy key?"
                 cwd: Some(dir.to_path_buf()),
                 ..Incoming::default()
             };
-            standing(&incoming, &store, &roots).unwrap().chain[0]
+            standing(&incoming, store.conn(), &roots).unwrap().chain[0]
                 .project
                 .clone()
         };
@@ -2832,7 +1908,7 @@ Shall I rotate the deploy key?"
         let roots = DeviceRoots::load(None);
         let incoming = codex_payload(&workspace, "codex-2", "Bash", serde_json::json!({}));
         let names = |store: &Store| {
-            let here = standing(&incoming, store, &roots).unwrap();
+            let here = standing(&incoming, store.conn(), &roots).unwrap();
             let mut p: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
             p.sort();
             p
@@ -2848,7 +1924,7 @@ Shall I rotate the deploy key?"
         touched_row(&db, "someone-else", "leyoda", 60);
         let store = Store::open_readonly(&db).unwrap();
         let incoming = codex_payload(&workspace, "codex-2", "Bash", serde_json::json!({}));
-        let here = standing(&incoming, &store, &roots).unwrap();
+        let here = standing(&incoming, store.conn(), &roots).unwrap();
         assert_eq!(here.projects().len(), 2);
     }
 
@@ -2863,7 +1939,7 @@ Shall I rotate the deploy key?"
             session_id: Some("s".into()),
             ..Default::default()
         };
-        let here = standing(&incoming, &store, &DeviceRoots::load(None)).unwrap();
+        let here = standing(&incoming, store.conn(), &DeviceRoots::load(None)).unwrap();
         assert_eq!(here.projects(), vec!["crag"]);
     }
 
@@ -2879,7 +1955,7 @@ Shall I rotate the deploy key?"
             session_id: Some("s".into()),
             ..Default::default()
         };
-        let here = standing(&incoming, &store, &DeviceRoots::load(None)).unwrap();
+        let here = standing(&incoming, store.conn(), &DeviceRoots::load(None)).unwrap();
         // Not the session's first prompt: the one daemon reply is the recall.
         rusqlite::Connection::open(&db)
             .unwrap()
@@ -2959,7 +2035,7 @@ Shall I rotate the deploy key?"
             touched: vec![file.clone(), stray.clone()],
             ..Default::default()
         };
-        let here = standing(&incoming, &store, &roots).unwrap();
+        let here = standing(&incoming, store.conn(), &roots).unwrap();
         assert_eq!(here.projects(), vec!["crag"], "the worktree is crag");
 
         let touch = touch_of(&store, &roots, &here, &incoming);
@@ -3043,7 +2119,7 @@ Shall I rotate the deploy key?"
             session_id: Some("s".into()),
             ..Default::default()
         };
-        let here = standing(&incoming, &store, &DeviceRoots::load(None))
+        let here = standing(&incoming, store.conn(), &DeviceRoots::load(None))
             .expect("a workspace holding known projects is not nothing");
 
         let mut got = here.projects();
@@ -3067,7 +2143,7 @@ Shall I rotate the deploy key?"
                     session_id: Some("s".into()),
                     ..Default::default()
                 },
-                &store,
+                store.conn(),
                 &DeviceRoots::load(None),
             )
             .expect("a plain folder is a project")
@@ -3092,7 +2168,7 @@ Shall I rotate the deploy key?"
             session_id: Some("s".into()),
             ..Default::default()
         };
-        assert!(standing(&incoming, &store, &DeviceRoots::load(None)).is_none());
+        assert!(standing(&incoming, store.conn(), &DeviceRoots::load(None)).is_none());
     }
 
     #[test]
@@ -3466,25 +2542,6 @@ mod contract {
     use super::*;
 
     #[test]
-    fn a_first_prompt_opens_with_where_the_last_session_left_off() {
-        let h = Handoff {
-            id: 5422,
-            saved: Some("2026-10-18".into()),
-            opens: "CRAG 1.0 PROGRESS:\nsteps 1, 3 and 4 are on master.".into(),
-        };
-        assert_eq!(
-            handoff_paragraph(&h),
-            "Where the last session left off (#5422, 2026-10-18): CRAG 1.0 PROGRESS: steps 1, \
-             3 and 4 are on master. (all of it: recall(source_id=5422))"
-        );
-        let block = memory_block(&[], "", "2026-10-18 03:00", &[handoff_paragraph(&h)]);
-        assert!(
-            block.contains("Where the last session left off (#5422"),
-            "{block}"
-        );
-    }
-
-    #[test]
     fn a_notice_the_harness_wrote_is_not_a_prompt_to_recall_for() {
         assert!(from_the_harness(
             "<task-notification>
@@ -3513,7 +2570,7 @@ mod contract {
                 session_id: Some("s".into()),
                 ..Default::default()
             },
-            &store,
+            store.conn(),
             &DeviceRoots::load(None),
         )
         .unwrap();
@@ -3541,102 +2598,6 @@ mod contract {
             &super::tests::no_daemon(),
         );
         assert_eq!(out, "");
-    }
-
-    fn said(session: &str, at: &str, text: &str) -> Said {
-        Said {
-            session_id: Some(session.into()),
-            first_at: at.into(),
-            text: text.into(),
-            similarity: Some(0.7),
-        }
-    }
-
-    #[test]
-    fn a_passage_not_about_the_prompt_is_not_shown_unasked() {
-        let block = "<crag-memory checked=\"c\">
-Memory: x
-</crag-memory>";
-        let mut far = said("old", "2026-11-01T10:00:00+00:00", "unrelated chatter");
-        far.similarity = Some(0.55);
-        let mut words_only = said("old", "2026-11-01T10:00:00+00:00", "matched by words alone");
-        words_only.similarity = None;
-        assert_eq!(
-            with_said(
-                block,
-                &[far, words_only],
-                "unrelated chatter matched",
-                "now",
-                "c"
-            ),
-            block
-        );
-        // Close in meaning but sharing no word with the prompt: not shown.
-        let near = said(
-            "old",
-            "2026-11-01T10:00:00+00:00",
-            "people share what they felt",
-        );
-        assert_eq!(
-            with_said(block, &[near], "why pin fastembed", "now", "c"),
-            block
-        );
-    }
-
-    #[test]
-    fn what_other_sessions_said_goes_under_the_notes_oldest_first() {
-        let block = "<crag-memory checked=\"2026-11-30 20:00\">
-Memory: x
-
-#1 note
-</crag-memory>";
-        let out = with_said(
-            block,
-            &[
-                said(
-                    "b",
-                    "2026-11-20T10:00:00+00:00",
-                    "we chose sqlite over redis",
-                ),
-                said("a", "2026-11-10T10:00:00+00:00", "redis is too heavy here"),
-            ],
-            "should we use redis",
-            "now",
-            "2026-11-30 20:00",
-        );
-        let first = out.find("2026-11-10").unwrap();
-        let second = out.find("2026-11-20").unwrap();
-        assert!(first < second, "{out}");
-        assert!(out.contains("#1 note"), "{out}");
-        assert!(out.ends_with("</crag-memory>"), "{out}");
-        assert_eq!(out.matches("<crag-memory").count(), 1, "{out}");
-    }
-
-    #[test]
-    fn what_this_session_said_is_not_said_back_to_it() {
-        let block = "<crag-memory checked=\"c\">
-Memory: x
-</crag-memory>";
-        let out = with_said(
-            block,
-            &[said("now", "2026-11-30T10:00:00+00:00", "just said")],
-            "what was just said",
-            "now",
-            "c",
-        );
-        assert_eq!(out, block);
-        // With no notes at all, a passage of another session still reaches the agent.
-        let out = with_said(
-            "",
-            &[said("old", "2026-11-01T10:00:00+00:00", "the port is 8786")],
-            "which port",
-            "now",
-            "c",
-        );
-        assert!(
-            out.starts_with("<crag-memory") && out.contains("the port is 8786"),
-            "{out}"
-        );
     }
 
     #[test]

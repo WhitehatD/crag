@@ -8,6 +8,7 @@
 mod account;
 mod arrival;
 mod auth;
+mod calls;
 mod core_cmd;
 mod daemon;
 mod gates;
@@ -15,11 +16,15 @@ mod harness;
 mod hook;
 mod instructions;
 mod mcp;
+mod moving;
+mod say;
 mod serve;
 mod service;
+mod standing;
 mod status;
 mod sync;
 mod telemetry;
+mod tidy;
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -121,6 +126,7 @@ fn main() -> Result<()> {
                 &flag(&args[2..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )
         }
+        // Step 6 turns this into `moving::end_service`; its flags are then ignored.
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
             daemon::serve(
@@ -135,7 +141,19 @@ fn main() -> Result<()> {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
-            index(&db)
+            tidy::index(&db)
+        }
+        Some("tidy") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            tidy::command(&db)
+        }
+        Some("unpack") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            moving::unpack(&db, args.get(1).map(String::as_str))
         }
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
         Some("login") => account::login(&args[1..]),
@@ -345,72 +363,6 @@ fn models_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| crag_home().join("models"))
 }
-
-/// `crag index`: have the encoder read every note it has not read yet, at idle
-/// priority, so it takes only what no other program on the machine wants. The
-/// daemon does the same slowly, and either may run. Writes only the index, which
-/// is worked out from the notes.
-fn index(db: &std::path::Path) -> Result<()> {
-    use crag_core::index::{self, notes};
-    /// Notes put down together: a few seconds' reading.
-    const BATCH: usize = 64;
-    idle_priority();
-    let conn = rusqlite::Connection::open(db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(30))?;
-    crag_core::store::schema::ensure(&conn)?;
-    index::settle(&conn)?;
-    println!(
-        "{} notes to read at idle priority",
-        notes::unread_count(&conn)?
-    );
-    let started = std::time::Instant::now();
-    let encoder = notes::Encoder::open();
-    let hands = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(4));
-    let mut done = 0usize;
-    loop {
-        let mut batch = notes::unread(&conn, BATCH)?;
-        if batch.is_empty() {
-            break;
-        }
-        done += batch.len();
-        let read = std::thread::scope(|s| {
-            let each = batch.len().div_ceil(hands);
-            let mut work = Vec::new();
-            while !batch.is_empty() {
-                let mine = batch.split_off(batch.len().saturating_sub(each));
-                let encoder = &encoder;
-                work.push(s.spawn(move || -> Vec<notes::Read> {
-                    mine.into_iter().map(|n| n.read(encoder)).collect()
-                }));
-            }
-            let read = work.into_iter().map(|w| w.join().expect("a reader ran"));
-            read.flatten().collect()
-        });
-        notes::keep(&conn, read)?;
-        if let Some(fold) = notes::fold(&conn, notes::WAITING)? {
-            fold.put(&conn)?;
-        }
-        println!("  {done} read, {} s", started.elapsed().as_secs());
-    }
-    println!("done: {done} notes in {} s", started.elapsed().as_secs());
-    Ok(())
-}
-
-/// Run this process at the lowest priority Windows schedules.
-#[cfg(windows)]
-fn idle_priority() {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
-    }
-    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
-    // SAFETY: the pseudo-handle of this process, which is always valid.
-    unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
-}
-
-#[cfg(not(windows))]
-fn idle_priority() {}
 
 /// Where the ledger lives when nobody says otherwise.
 ///

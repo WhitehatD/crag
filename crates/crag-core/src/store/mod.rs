@@ -4,12 +4,27 @@
 //! connection the caller owns (the daemon's single writer, or a CLI's own),
 //! which keeps the single-writer discipline visible at each call site.
 
+pub mod open;
+pub mod pack;
 pub mod schema;
 pub mod stamp;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
+
+/// Do `f` whole or not at all: in the transaction the caller has open, or in
+/// one that takes the writer's place at once, so it cannot fail half way for
+/// want of it.
+pub fn together<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
 
 pub struct Store {
     conn: Connection,
@@ -42,14 +57,19 @@ impl Store {
 
     /// Every project slug the ledger has seen.
     pub fn projects(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT project FROM insights WHERE project IS NOT NULL AND project != ''
-             UNION
-             SELECT DISTINCT project FROM session_meta WHERE project IS NOT NULL AND project != ''",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        projects(&self.conn)
     }
+}
+
+/// Every project slug the ledger has seen.
+pub fn projects(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT project FROM insights WHERE project IS NOT NULL AND project != ''
+         UNION
+         SELECT DISTINCT project FROM session_meta WHERE project IS NOT NULL AND project != ''",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The most recently seen working directories for a project, newest first.

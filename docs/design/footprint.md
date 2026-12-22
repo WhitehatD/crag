@@ -1,7 +1,8 @@
 # crag with almost no footprint
 
 The design that replaces the daemon and the neural model, the measurements that decided it, and how
-it is built. Status: decided on 22 December 2026; step 1 of 8 is built, and nothing in crag uses it yet.
+it is built. Status: decided on 22 December 2026. Step 1 of 8 is built, step 2 is in the
+code but not judged yet, and steps 2 to 8 are built at the same time ("Who builds what").
 What is measured here comes from throwaway prototypes, except where it says "built".
 
 ## The decision
@@ -145,8 +146,10 @@ moved out of older tables.
 | `note_list` | for each part and term, the notes it is in, with a weight. A term is the hash of a stemmed word (top bit set) or a word piece of the encoder (top bit clear) |
 | `note_new` | notes not yet folded into a part, each with its terms and whether the encoder has read it |
 | `note_changed` | numbers of notes added, changed or deleted, written by triggers on `insights` |
+| `note_project` | the number each project goes by in a part |
 | `seen_block` | rows of `observations`, packed 128 KB at a time |
 | `seen_part`, `seen_list` | the word index of those rows, and the learned terms of what was said |
+| `seen_new`, `seen_folder` | what was said and is not in a part yet, with its terms; the number each folder goes by |
 | `session_now` | one row a session: files touched, last reply, searches, notes already shown |
 | `attic` | rows of tables only the retired engine read, packed whole |
 
@@ -267,8 +270,7 @@ For the same order everywhere it uses no system mathematics and no fused multipl
 are made in one fixed order.
 
 Built: the crate splits a note into sentences and picks a question's words itself, since a browser needs
-both. crag-core still has its own copy of each, and `crates/crag-core/tests/one_answer.rs` holds the two
-to one answer until steps 2 and 3 remove the old ones.
+both. crag-core has no copy of either any more.
 
 ## Where it runs, and how that is checked
 
@@ -312,7 +314,7 @@ It already works in processes that live for one call and does not know the daemo
 
 `ring`, which the record uses, builds for every target above. Its FIPS option (AWS-LC) is for the
 server and is not part of the size limit. Migrations 63 (record) and 64 (history import) are taken on
-other branches; this work starts at 65 and is renumbered at the merge.
+other branches; this work has 65 to 68 and is renumbered at the merge.
 
 ## What is given up
 
@@ -384,7 +386,8 @@ memory, takes 0.6 ms (p95 1.0).
 
 ## The steps
 
-Each leaves crag working with every gate green, and is one engineer's work. Quality is judged by
+Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
+time; the next section says how. Quality is judged by
 `bench/perf/perf.py` after steps 2, 3, 5 and 7.
 
 1. **`crag-find`** (built): the finder as a crate of its own, with the encoder's training tools. Nothing
@@ -397,3 +400,93 @@ Each leaves crag working with every gate green, and is one engineer's work. Qual
 6. **Moving over**: the old service ended, retired tables packed, space given back, `unpack`.
 7. **Tokens**: the prompt block, the recall reply and the fixed text.
 8. **Everywhere**: targets, CI, installers, benchmarks and documentation.
+
+## Who builds what
+
+Steps 2 to 8 are built at the same time, each on a branch of its own from the commit that added this
+section. What one step needs of another is in the code already: the module, the signatures and the types.
+A body that is not there yet returns `crag_core::not_built(step, what)`. **Code against the signature,
+never around it.** Whoever has to change one says so in their result, and changes it on both sides.
+
+| Step | Owns these files | Migration and tables |
+|---|---|---|
+| 2 | `crates/crag-find/`, `crag-core/src/index/mod.rs`, `index/notes*`, `recall/mod.rs`, `recall/sentences.rs`, `subject.rs`, `bench/perf/` | 65: `note_part`, `note_list`, `note_new`, `note_changed`, `note_project` |
+| 3 | `crag-core/src/index/seen.rs`, `observe/`, `store/pack.rs`, `recall/embed.rs` and `recall/engine.rs` (deletes both), `crag/src/calls/past.rs` | 66: `seen_*` |
+| 4 | `crag/src/calls/` but for `past.rs`, `crag/src/arrival.rs`, `daemon.rs`, `serve.rs`, `auth.rs` | none |
+| 5 | `crag-core/src/session.rs`, `store/open.rs`, `deadline.rs`, `crag/src/hook.rs`, `standing.rs`, `mcp.rs`, `tidy.rs`, `status.rs`, `telemetry.rs`, `account.rs`, `sync.rs`, `core_cmd.rs` | 67: `session_now` |
+| 6 | `crag-core/src/moving.rs`, `crag/src/moving.rs`, `service.rs`, `harness.rs`, `gates.rs`, and `init` and `uninstall` in `main.rs` | 68: `attic` |
+| 7 | `crag/src/say.rs`, `crag-core/src/text.rs`, `crag/src/instructions.rs` | none |
+| 8 | `.github/`, `install.*`, `npm/`, `deploy/`, `tools/`, build profiles, the allocator, `README.md`, `AGENTS.md`, `CHANGELOG.md`, the rest of `bench/` | none |
+
+`crag-core` and `crag` stand for `crates/crag-core` and `crates/crag`. In `main.rs`, `store/schema.rs` and
+`lib.rs` everything the steps add is there already; nobody owns them, and nobody should need to edit more
+than the arm of a command of theirs.
+
+### The seams
+
+| Whoever needs | calls | provided by |
+|---|---|---|
+| notes about a question | `crag_core::recall(conn, &Ask, most)` | 2, built |
+| the encoder to read notes | `crag_core::index::read_some(conn, &encoder, most, hands)` | 2, built |
+| what changed indexed, in the same transaction | `crag_core::index::settle(conn)` | 2, built |
+| what was seen, what was said | `index::seen::search`, `index::seen::said` | 3 |
+| the encoder to read what was said; rows packed | `index::seen::read_some`, `index::seen::fold(conn, waiting)` | 3 |
+| every row seen, packed or not | `index::seen::each(conn, after, f)` | 3; built while nothing is packed |
+| bytes packed | `store::pack::{pack, unpack}` | 3, built |
+| the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
+| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4 |
+| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4 |
+| the past beside a recall's notes | `calls::past::find(conn, &Ask, meaning)` | 3; built on today's index |
+| a moment read or recorded | `calls::moments::{first_prompt, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
+| the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
+| a session's row | `crag_core::session::{read, before, write}` | 5, built |
+| background work | `tidy::JOBS` runs one function of each step | 5 runs it; 2, 3 and 6 fill it |
+| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5 |
+| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6 |
+| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6 |
+| the words of a block | `say::{prompt, after_tool, before_tool, left_off_paragraph, handoff_paragraph}` | 7; built with today's words |
+| how much a prompt asks for | `say::PROMPT_ASKS` | 7 |
+| what the server says of itself | `say::{INSTRUCTIONS, tool_defs}` | 7 |
+
+### Rules at the seams
+
+1. **Reading and writing are apart.** A function that reads writes nothing. One that writes joins the
+   transaction its caller has open (`crag_core::store::together`), so a hook prints, then does all its
+   writing in one transaction. Nothing below a call may use `unchecked_transaction` for itself.
+2. **Only `observe` and `index::seen` name the table `observations`,** or any `seen_` table. A row may be in
+   either place.
+3. **A recall and a save answer in the JSON they answer in today.** `say::Hit`, `say::Said` and
+   `crag_core::text` read it. A field may be added; one is taken away only with its reader. One is
+   agreed on: step 3 adds `part` to each of `said`, the up to 200 characters that answer, and drops
+   `similarity`. Step 7 quotes `part` where it is there, the start of `text` where it is not, and reads
+   `similarity` no more.
+4. **What is shown is decided in `say` alone:** how many notes, how long, which are passed over, and which
+   count as shown. A hook hands over everything that was found.
+5. **`calls` never prints words for an agent**, and never knows of HTTP or of a model. Step 4 passes `None`
+   for `past::Meaning`, and step 3 removes the parameter.
+6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
+   `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
+   its own tables, in place: no ledger outside a temp folder has them.
+7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. Step 4 adds the feature
+   `server` with `axum`, `tokio` and `futures-util`; step 5 takes the last use of them out of the device's
+   program. A conflict in `Cargo.lock` is settled by building again, never by hand.
+8. **Documents.** Only step 8 edits `README.md`, `AGENTS.md` and `CHANGELOG.md`. The others put the lines
+   they want there in their result, and report their numbers here, under a heading of their own.
+9. An `#[allow(dead_code)]` with a reason goes with the call it waits for.
+
+### In what order they are merged
+
+**2, 3, 4, 7, 5, 6, 8.** Each is brought up to the branch before it is merged, and the four gates run again.
+
+- 2 first: it is in the code, and what is left of it is judging and whatever that turns up.
+- 3 before 4: the model is gone before recall leaves the daemon. In `daemon.rs`, where both changed
+  `recall` or `search`, step 4's text stands.
+- 7 before 5: it touches nothing 5 does, and 5's timings are then taken with the final blocks. It may go
+  in at any time after this section.
+- 5 needs 3 and 4 merged to be tried end to end. Until then it can be built and tested against the
+  functions marked built.
+- 6 needs 5: an old service may only be ended once nothing asks it anything.
+- 8 can put its build and CI work in early, and finishes last, with the final scoreboard.
+
+The branch `fix/daemon-hang` also rewrites `daemon.rs`. If it reaches this branch first, step 4 takes its
+deadlines and load test over and drops the rest. The failure it repairs cannot happen once step 5 is in.

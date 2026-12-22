@@ -14,18 +14,21 @@ are the daemon's only calls.
 - One Cargo workspace, three crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
-- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), and the ranking (`rank.rs`). Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` holds it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V. Nothing in crag uses this crate yet: `docs/design/footprint.md` has the steps.
+- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), and the ranking (`rank.rs`). Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` holds it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V. crag is being moved onto it, and off the daemon: `docs/design/footprint.md` has the steps, and "Who builds what" there says whose each file is.
 - `tools/encoder/`: trains, exports and judges that encoder. Its README lists every text it was trained on with the licence, and `sources.json` pins them; nothing else may be trained on. LoCoMo judges and is never fitted to.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
 - `crates/crag-core/src/files.rs`: the files a note declares, resolved to a repository and a path in it at save and recorded with their hash and commit; what git did to them since is computed at delivery, never stored.
 - `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names; the newest live note on a (project, subject) is current, and what it follows is said under it.
-- `crates/crag-core/src/recall/sentences.rs`: each note's sentences, embedded with its headline; a hit is delivered by the sentence nearest the query.
+- `crates/crag-core/src/index/`: what notes (`notes.rs`), and what was seen and said (`seen.rs`), are found by, kept in the ledger and worked out from it. Triggers on `insights` mark what changed; `settle` indexes it in the same transaction.
+- `crates/crag-core/src/recall/sentences.rs`: what of a note is shown: the sentence that has the most of the query, with those around it.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
+- `crates/crag/src/calls/`: what the daemon's routes do, as plain functions on an open ledger.
+- `crates/crag/src/say.rs`: the words of every block a hook prints, and what the MCP server says of itself.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
 - `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.

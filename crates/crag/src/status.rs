@@ -189,17 +189,9 @@ fn last_save(conn: &rusqlite::Connection, harness: &str) -> Option<String> {
 /// recent first, at most five: where per-folder trust matters.
 fn recent_folders(conn: &rusqlite::Connection, harness: &str) -> Vec<String> {
     let since = crag_core::store::stamp::utc_iso_days_ago(14);
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT folder FROM observations
-          WHERE harness = ?1 AND folder IS NOT NULL AND seen_at > ?2
-          GROUP BY folder ORDER BY max(seen_at) DESC LIMIT 5",
-    ) else {
-        return Vec::new();
-    };
-    stmt.query_map(rusqlite::params![harness, since], |r| r.get::<_, String>(0))
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+    crag_core::observe::folders_of(conn, harness, &since, 5).unwrap_or_default()
 }
+
 fn daemon_health(url: &str) -> Option<serde_json::Value> {
     ureq::get(&format!("{url}/health"))
         .timeout(std::time::Duration::from_secs(2))

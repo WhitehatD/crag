@@ -58,8 +58,17 @@ pub mod files;
 // story is refused for.
 pub mod recall;
 
-// What notes are found by, kept in the ledger beside them.
+// What notes, and what was seen and said, are found by, kept beside them.
 pub mod index;
+
+// What a session is doing now, in one row.
+pub mod session;
+
+// A ledger of an older crag, moved to this one and back.
+pub mod moving;
+
+// When an answer is due.
+pub mod deadline;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
 // the status block, and the manifest CI reads.
@@ -79,6 +88,13 @@ pub mod clock;
 // Counts per day, what an opt-in usage report is made of.
 pub mod usage;
 
+/// The error of a part whose step of `docs/design/footprint.md` is not built
+/// yet. The last step to land takes this function with it.
+pub fn not_built(step: u8, what: &str) -> anyhow::Error {
+    anyhow::anyhow!("{what}: not built yet (step {step})")
+}
+
+pub use deadline::Deadline;
 pub use index::notes::Ask;
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};

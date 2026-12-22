@@ -145,10 +145,7 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// before crag was attached is brought into the stream at the time it was
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
-    let tx = conn.unchecked_transaction()?;
-    let id = insert(&tx, o, seen_at)?;
-    tx.commit()?;
-    Ok(id)
+    crate::store::together(conn, |conn| insert(conn, o, seen_at))
 }
 
 /// The two inserts of one observation, inside the caller's transaction.
@@ -203,6 +200,44 @@ pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recor
     )?;
     let below = format!("{}/%", escape_like(folder));
     let rows = stmt.query_map(params![folder, below, limit as i64], row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What the agent of `session` last replied, when it has.
+pub fn last_reply(conn: &Connection, session: &str) -> Result<Option<String>> {
+    let text = conn
+        .prepare_cached(
+            "SELECT text FROM observations WHERE session_id = ?1 AND seen = 'reply'
+              ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0));
+    Ok(text.optional()?)
+}
+
+/// When `session` was last given a prompt, when it has been.
+pub fn last_prompt_at(conn: &Connection, session: &str) -> Result<Option<String>> {
+    let at = conn
+        .prepare_cached(
+            "SELECT MAX(seen_at) FROM observations WHERE session_id = ?1 AND seen = 'message'",
+        )?
+        .query_row([session], |r| r.get(0))?;
+    Ok(at)
+}
+
+/// The folders `harness` was seen in since `since`, the last first, at most
+/// `most`.
+pub fn folders_of(
+    conn: &Connection,
+    harness: &str,
+    since: &str,
+    most: usize,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT folder FROM observations
+          WHERE harness = ?1 AND folder IS NOT NULL AND seen_at > ?2
+          GROUP BY folder ORDER BY max(seen_at) DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![harness, since, most as i64], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

@@ -135,7 +135,11 @@ fn of_sessions(
     }
     let mut out = Backfilled::default();
     let mut changed: HashSet<String> = HashSet::new();
-    let tx = conn.unchecked_transaction()?;
+    // In the caller's transaction when it has one open.
+    let own = match conn.is_autocommit() {
+        true => Some(conn.unchecked_transaction()?),
+        false => None,
+    };
     for (id, session, text, seen_at) in rows {
         out.messages += 1;
         let Some(session) = session.filter(|s| sessions.contains(s.as_str())) else {
@@ -157,7 +161,7 @@ fn of_sessions(
                     *out.given.entry(DRAFT.to_string()).or_default() += 1;
                     changed.insert(session.clone());
                     if write {
-                        tx.execute(
+                        conn.execute(
                             "UPDATE observations SET said_by = ?1 WHERE id = ?2",
                             params![DRAFT, id],
                         )?;
@@ -203,7 +207,7 @@ fn of_sessions(
             changed.insert(session.clone());
         }
         if write {
-            tx.execute(
+            conn.execute(
                 "UPDATE observations SET said_by = ?1 WHERE id = ?2",
                 params![by, id],
             )?;
@@ -212,9 +216,11 @@ fn of_sessions(
     out.sessions_changed = changed.into_iter().collect();
     out.sessions_changed.sort();
     if write {
-        super::passages::rebuild_sessions(&tx, &out.sessions_changed)?;
+        super::passages::rebuild_sessions(conn, &out.sessions_changed)?;
     }
-    tx.commit()?;
+    if let Some(tx) = own {
+        tx.commit()?;
+    }
     Ok(out)
 }
 
