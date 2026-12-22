@@ -2,24 +2,16 @@
 newer one makes the older one out of date, since the newest note on a subject is delivered in place of
 the others. A model reads each subject's notes, oldest first, and keeps or splits the key; the
 result is declared through `save(note: N, subject)`, as any agent reading memory would.
-Usage: python split.py [daemon url]   (ANTHROPIC_API_KEY in env; CRAG_DB, read only)"""
-import concurrent.futures as cf, json, os, re, sqlite3, sys, threading, urllib.request
+Usage: python split.py   (ANTHROPIC_API_KEY in env; CRAG_DB, your ledger)"""
+import concurrent.futures as cf, json, os, re, sqlite3, sys, threading
 import anthropic
 
-
-def crag_auth(url):
-    """The token the crag daemon at `url` wrote for this account."""
-    import os as _os
-    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
-    path = _os.path.join(_os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
-    try:
-        return {"authorization": "Bearer " + open(path).read().strip()}
-    except OSError:
-        return {}
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from crag import Ledger  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
-URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8786"
 DB = os.environ.get("CRAG_DB", os.path.expanduser("~/.crag/engine.db"))
+LEDGER = Ledger(DB, own=True)
 MODEL = os.environ.get("BACKFILL_MODEL", "claude-haiku-5-5")
 NOTE_CHARS = 700
 client = anthropic.Anthropic(timeout=120, max_retries=4)
@@ -32,12 +24,6 @@ Give every note the key it belongs under. Keep `{subject}` for the notes that ar
 {notes}
 
 Answer with JSON only: {{"notes": [{{"id": N, "subject": "..."}}, ...]}}, one entry per note."""
-
-
-def post(body):
-    req = urllib.request.Request(URL + "/save", data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json", **crag_auth(URL)})
-    return json.load(urllib.request.urlopen(req, timeout=30))
 
 
 db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
@@ -79,7 +65,7 @@ def run(key):
                 with lock: stat["kept"] += 1
                 continue
             try:
-                if post({"note": i, "subject": s}).get("ok"):
+                if LEDGER.save({"note": i, "subject": s}).get("ok"):
                     with lock: stat["moved"] += 1
             except Exception as e:
                 print(f"#{i}: {e!r}"[:200], flush=True)
@@ -92,3 +78,4 @@ def run(key):
 with cf.ThreadPoolExecutor(int(os.getenv("BACKFILL_PARALLEL", "16"))) as pool:
     list(pool.map(run, sorted(groups, key=lambda k: -len(groups[k]))))
 print("done", stat)
+LEDGER.close()

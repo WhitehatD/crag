@@ -45,9 +45,11 @@ pub(crate) const JOBS: &[Job] = &[
 ];
 
 /// First, so that nothing an older crag left running outlives the first run.
-/// Once the ledger is packed there is none.
+/// Once the ledger is packed there is none. Only on the ledger it serves: one
+/// made to try something on ends nobody's memory.
 fn end_service(w: &Work) -> Result<bool> {
-    if stage(w.conn)? < Stage::Packed {
+    let its_own = crate::standing::same_dir(w.db, &crate::ledger_of(w.home));
+    if its_own && stage(w.conn)? < Stage::Packed {
         crate::moving::end_service(w.home)?;
     }
     Ok(false)

@@ -6,13 +6,13 @@
           nearest the question, and the notes each one replaces quoted under it
 
 For the two memory arms a writer (the same model) reads each session in time
-order, with the notes crag recalls for it, and saves notes through a crag daemon
-on a throwaway ledger with save(story, headline, refs, files): it states how each
+order, with the notes crag recalls for it, and saves notes through crag
+on a ledger made for the run with save(story, headline, refs, files): it states how each
 note relates to the ones it was shown, `replaces` included. crag decides nothing
 from words; every relation is the writer's.
 
 Answers use STALE's prompts (build_prompts); judging uses STALE's judge prompt.
-Usage: python -I crag_arms.py <dataset _MAIN.json> <out.jsonl> [--daemon URL]
+Usage: python -I crag_arms.py <dataset _MAIN.json> <out.jsonl> [--db LEDGER]
 """
 import argparse
 import concurrent.futures as cf
@@ -21,13 +21,13 @@ import os
 import re
 import sys
 import threading
-import urllib.error
-import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "Generation"))
 sys.path.insert(0, os.path.join(HERE, "Evaluation"))
+sys.path.insert(0, os.path.dirname(HERE))
 import clients  # noqa: E402
+from crag import Ledger  # noqa: E402
 from judge_prompts import SYSTEM_PROMPT_ALL_IN_ONE_JUDGE  # noqa: E402
 
 client = clients.Client()
@@ -72,26 +72,6 @@ def format_haystack(sessions, timestamps):
     return out
 
 
-def crag_auth(url):
-    """The token the crag daemon at `url` wrote for this account."""
-    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
-    path = os.path.join(os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
-    try:
-        return {"authorization": "Bearer " + open(path).read().strip()}
-    except OSError:
-        return {}
-
-
-def post(daemon, path, body):
-    req = urllib.request.Request(daemon + path, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json", **crag_auth(daemon)})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return json.loads(e.read())
-
-
 SUBJECTS = os.getenv("CRAG_SUBJECTS") in ("1", "dump")
 DUMP = os.getenv("CRAG_SUBJECTS") == "dump"
 WRITE = open(os.path.join(HERE, "write_prompt_dump.txt" if DUMP else "write_prompt_subject.txt" if SUBJECTS else "write_prompt.txt"), encoding="utf-8").read()
@@ -102,13 +82,13 @@ def session_text(turns):
         f"{t['role']}: {t['content'] if t['role'] == 'user' else t['content'][:400]}" for t in turns)
 
 
-def hits(daemon, project, query, limit, as_ranked=False):
-    r = post(daemon, "/recall", {"query": query[:2000], "projects": [project], "limit": limit,
-                                 "reports_shown": True, "as_ranked": as_ranked})
+def hits(lg, project, query, limit, as_ranked=False):
+    r = lg.recall({"query": query[:2000], "projects": [project], "limit": limit,
+                   "reports_shown": True, "as_ranked": as_ranked})
     return r.get("hits") or []
 
 
-def write_memory(item, daemon, project):
+def write_memory(item, lg, project):
     saved = {}
     subject_of = {}
     stats = {"notes": 0, "replaces": 0, "refused": 0}
@@ -117,7 +97,7 @@ def write_memory(item, daemon, project):
             continue
         date = item["timestamps"][i] if i < len(item["timestamps"]) else ""
         said = " ".join(t["content"] for t in turns if t["role"] == "user")
-        shown = [] if DUMP else [h for h in hits(daemon, project, said, 8) if h["id"] in saved]
+        shown = [] if DUMP else [h for h in hits(lg, project, said, 8) if h["id"] in saved]
         listing = "\n".join(f"#{h['id']} ({saved[h['id']][0]}): {saved[h['id']][1]}" for h in shown) or "(none)"
         subjects = sorted({s for s in subject_of.values()})
         fmt = dict(notes=listing, date=date, session=session_text(turns))
@@ -152,7 +132,7 @@ def write_memory(item, daemon, project):
                     "refs": refs, "files": [], "project": project}
             key = re.sub(r"[^a-z0-9._/-]", "_", str(n.get("subject") or "").strip().lower())[:80]
             body["subject"] = key if (SUBJECTS and key) else f"note.{len(saved)}"
-            r = post(daemon, "/save", body)
+            r = lg.save(body)
             if SUBJECTS and not r.get("ok") and "already has" in str(r.get("error", "")):
                 # The refusal names the same-subject notes; the writer declares each.
                 named = [int(m) for m in re.findall(r"#(\d+) \(", r["error"])]
@@ -170,11 +150,11 @@ def write_memory(item, daemon, project):
                 body["refs"] = [x for x in body["refs"] if x["note"] not in named] + [
                     {"note": m, "rel": "replaces" if str(verdict.get(str(m))) == "replaces" else "builds_on"}
                     for m in named]
-                r = post(daemon, "/save", body)
+                r = lg.save(body)
             if not r.get("ok"):
                 stats["refused"] += 1
                 body["refs"] = []
-                r = post(daemon, "/save", body)
+                r = lg.save(body)
                 if not r.get("ok"):
                     continue
             saved[r["source_id"]] = (date, n["story"])
@@ -236,7 +216,7 @@ Target Model Response 3: {answers['dim3_query']}
         return {"dim1": False, "dim2": False, "dim3": False, "judge_error": True}
 
 
-def run_one(item, daemon, arms):
+def run_one(item, lg, arms):
     project = "stale-" + item["uid"][:12]
     out = {"uid": item["uid"]}
     if "raw" in arms:
@@ -247,7 +227,7 @@ def run_one(item, daemon, arms):
             ans[d] = ask(s, u)
         out["raw"] = judge(item, ans)
     if {"search", "crag"} & set(arms):
-        saved, stats = write_memory(item, daemon, project)
+        saved, stats = write_memory(item, lg, project)
         out.update(stats)
         for arm in ("search", "crag"):
             if arm not in arms:
@@ -255,7 +235,7 @@ def run_one(item, daemon, arms):
             ans = {}
             for d in ("dim1_query", "dim2_query", "dim3_query"):
                 q = item["probing_queries"][d]
-                found = hits(daemon, project, q, 8, as_ranked=(arm == "search"))
+                found = hits(lg, project, q, 8, as_ranked=(arm == "search"))
                 mem = memory_text(arm, found, saved)
                 mem = f"Current time: {item['query_time']}\n" + mem
                 s, u = build_prompts(mem, q, d)
@@ -269,12 +249,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset")
     ap.add_argument("out")
-    ap.add_argument("--daemon", default="http://127.0.0.1:8797")
+    ap.add_argument("--db", help="the run's ledger, made when it is not there (default: beside <out>)")
     ap.add_argument("--arms", default="raw,search,crag")
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--workers", type=int, default=6)
     a = ap.parse_args()
     arms = a.arms.split(",")
+    lg = Ledger(a.db or a.out + ".db")
     data = json.load(open(a.dataset, encoding="utf-8"))
     if a.n:
         data = data[: a.n]
@@ -284,7 +265,7 @@ def main():
     todo = [x for x in data if x["uid"] not in done]
     print(f"{len(todo)} to run, {len(done)} done, budget ${clients.BUDGET}", flush=True)
     with cf.ThreadPoolExecutor(a.workers) as ex:
-        for f in cf.as_completed([ex.submit(run_one, x, a.daemon, arms) for x in todo]):
+        for f in cf.as_completed([ex.submit(run_one, x, lg, arms) for x in todo]):
             try:
                 r = f.result()
                 with _lock:
@@ -294,6 +275,7 @@ def main():
                       f"notes {r.get('notes')} replaces {r.get('replaces')} ${clients.SPEND[0]:.3f}", flush=True)
             except Exception as e:
                 print("ERR", type(e).__name__, str(e)[:200], flush=True)
+    lg.close()
     rows = [json.loads(l) for l in open(a.out, encoding="utf-8")]
     print(f"\nSTALE T1, {len(rows)} scenarios, {clients.MODEL}, spent ${clients.SPEND[0]:.2f} this run")
     for arm in arms:

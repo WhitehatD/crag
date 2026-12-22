@@ -2,7 +2,7 @@
 
 Each question has ~48 past sessions. For each session in date order, crag's
 recall is asked with what the user said, and a writer saves notes through
-crag's real save path (story, headline, subject, refs) on a throwaway daemon:
+crag's real save path (story, headline, subject, refs) on a ledger of its own:
 what an agent using crag does. Then the question is answered from what crag
 recalls for it, and judged with LongMemEval's judge prompts.
 
@@ -13,7 +13,7 @@ Arms, answered and judged by the same model:
   flat  every note saved, oldest first (the memory-is-everything reference)
 
 Light on the machine: idle priority, a resumable jsonl, a running score.
-Needs ANTHROPIC_API_KEY and a crag daemon on a throwaway ledger at --daemon.
+Needs ANTHROPIC_API_KEY and a crag program (`CRAG_EXE`).
 Run:  python -I lme_all.py --n 10       (pilot)
       python -I lme_all.py              (all 500)
 """
@@ -23,11 +23,11 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime
 
 import anthropic
@@ -36,6 +36,8 @@ if os.name == "nt":
     ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from crag import Ledger  # noqa: E402
 DATA = os.getenv("LME_DATA") or os.path.join(HERE, "data", "longmemeval_s_cleaned.json")
 OUT = os.path.join(HERE, "runs", os.getenv("LME_OUT", "lme_all.jsonl"))
 SAID = int(os.getenv("LME_SAID", "0"))  # passages of what was said per answer; 0 = notes only (the first run)
@@ -93,8 +95,6 @@ GUIDE = ("How this memory wants things saved: save one note per distinct event o
          "their own.\n\n") if os.getenv("LME_GUIDE") else ""
 
 _lock = threading.Lock()
-import collections
-RANKING = collections.Counter()  # how each recall was ranked: words+meaning, or words alone
 spent = [0.0]
 budget = [10.0]
 client = anthropic.Anthropic()
@@ -127,19 +127,6 @@ def llm(prompt, max_tokens, model=None):
     raise RuntimeError("model call failed")
 
 
-def post(daemon, path, body):
-    url, ledger = daemon if isinstance(daemon, tuple) else (daemon, None)
-    headers = {"content-type": "application/json"}
-    if ledger:
-        headers["x-crag-ledger"] = ledger
-    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=600) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return json.loads(e.read())
-
-
 def session_text(turns):
     return "\n".join(f"{t['role']}: {t['content'] if t['role'] == 'user' else t['content'][:REPLY_CHARS]}" for t in turns)
 
@@ -164,43 +151,17 @@ def ago(d, today):
     return "the same day" if days == 0 else f"{days} days before today"
 
 
-class Degraded(Exception):
-    """crag could not rank by meaning: the machine is overloaded. The run stops; no score from it counts."""
-
-
-STOP = threading.Event()
-
-
-def recalled(daemon, project, query, saved, limit, said=None):
-    # Other questions' notes share the ledger; only this question's are kept.
+def recalled(lg, project, query, saved, limit, said=None):
     body = {"query": query[:2000], "projects": [project], "limit": limit * 3}
     if limit == 20:
         body["said"] = SAID
-    if STOP.is_set():
-        raise Degraded("run stopped")
-    r = post(daemon, "/recall", body)
-    # Every recall, the writer's and the answer's, must rank by meaning. A
-    # recall that fell back to words alone means the machine is too loaded to
-    # measure crag: retry briefly, then stop the WHOLE run. A benchmark of an
-    # overloaded crag is not a benchmark (2026-11-30: 124 daemons on the box
-    # sent 76% of recalls to words alone and the score fell from 69% to 50%).
-    # An empty ledger has nothing to rank by meaning and always answers
-    # "words": only a ledger holding notes must rank by meaning.
-    if not saved:
-        return []
-    # crag waits for meaning itself and says "degraded" when it could not get
-    # it. No retries here: one degraded recall invalidates the run.
-    with _lock:
-        RANKING[r.get("ranking", "?")] += 1
-    if r.get("degraded") or r.get("ranking") != "words+meaning":
-        STOP.set()
-        raise Degraded(f"recall degraded ({r.get('degraded') or r.get('ranking')}): run stopped")
+    r = lg.recall(body)
     if said is not None:
         said.extend(p["text"] for p in (r.get("said") or []) if p.get("project") == project)
     return [h for h in (r.get("hits") or []) if h["id"] in saved][:limit]
 
 
-def run_one(x, daemon):
+def run_one(x, lg):
     qid = x["question_id"]
     project = f"lme-{qid}"
     sid_of = {id(t): i for t, i in zip(x["haystack_sessions"], x["haystack_session_ids"])}
@@ -210,12 +171,12 @@ def run_one(x, daemon):
     for si, (date, turns) in enumerate(sessions):
         if SAID:  # every turn reaches crag as what was said, replies whole, as the hooks record them
             for t_ in turns:
-                post(daemon, "/observe", {"folder": f"lme/{qid}", "project": project,
-                                          "session_id": f"{project}-{si}",
-                                          "seen": "message" if t_["role"] == "user" else "reply",
-                                          "text": f"({date}) {t_['role']}: {t_['content']}"})
+                lg.observe({"folder": f"lme/{qid}", "project": project,
+                            "session_id": f"{project}-{si}",
+                            "seen": "message" if t_["role"] == "user" else "reply",
+                            "text": f"({date}) {t_['role']}: {t_['content']}"})
         said = " ".join(t["content"] for t in turns if t["role"] == "user")
-        shown = recalled(daemon, project, said, saved, 8)
+        shown = recalled(lg, project, said, saved, 8)
         listing = "\n".join(f"#{h['id']} ({saved[h['id']]['date']}) [{saved[h['id']]['subject']}] {saved[h['id']]['story']}"
                             for h in shown) or "(none)"
         for note in parse_notes(llm(WRITE.format(date=date, notes=listing, session=session_text(turns), guide=GUIDE), 1500)):
@@ -223,10 +184,10 @@ def run_one(x, daemon):
                     and e.get("rel") in ("replaces", "builds_on", "see")]
             body = {"story": note["story"], "headline": note["headline"][:200].replace("\n", " "),
                     "subject": note["subject"], "refs": refs, "files": [], "project": project}
-            r = post(daemon, "/save", body)
+            r = lg.save(body)
             if not r.get("ok"):
                 body["refs"] = []
-                r = post(daemon, "/save", body)
+                r = lg.save(body)
                 if not r.get("ok"):
                     stats["refused"] += 1
                     continue
@@ -237,19 +198,10 @@ def run_one(x, daemon):
             stats["replaces"] += sum(1 for e in refs if e["rel"] == "replaces")
 
     q, today, qtype = x["question"], x["question_date"], x["question_type"]
-    if SAID:  # passages are embedded in the background: wait until every one is
-        url, ledger = daemon
-        req = urllib.request.Request(url + "/health", headers={"x-crag-ledger": ledger})
-        for _ in range(900):
-            # This question's ledger: /health answers for the ledger the header names.
-            with urllib.request.urlopen(req, timeout=10) as h_:
-                if not json.loads(h_.read()).get("passages_pending"):
-                    break
-            time.sleep(1)
-        else:
-            raise RuntimeError(f"{ledger}: passages still pending after 15 minutes")
+    if SAID:
+        lg.index()  # the encoder has read all that was said
     passages = []
-    found = recalled(daemon, project, q, saved, 20, passages)
+    found = recalled(lg, project, q, saved, 20, passages)
     lines = []
     for h in found:
         s = saved[h["id"]]
@@ -287,55 +239,19 @@ def run_one(x, daemon):
     return out
 
 
-EXE = os.getenv("CRAG_EXE") or os.path.join(HERE, "runs", "crag-lme.exe")
 KEEP = os.getenv("LME_KEEP", "")  # a folder: each question's ledger and its notes' sessions are kept there
-_ports = [int(os.getenv("LME_PORT_BASE", "8850")) + i for i in range(int(os.getenv("LME_PORTS", "64")))]
-
-
-DAEMON = [None]  # the one shared daemon: (process, url, ledgers dir)
-
-
-def start_daemon():
-    """One crag daemon for the whole run, serving every question's ledger
-    (--ledgers), the way a hosted crag serves many users: one model, one
-    priority engine. It loads the model before it opens its port, so it never
-    answers without one."""
-    import subprocess, tempfile
-    tmp = tempfile.mkdtemp(prefix="lme-", dir=os.path.join(HERE, "runs"))
-    port = int(os.getenv("LME_PORT_BASE", "8850"))
-    p = subprocess.Popen([EXE, "daemon", "--db", os.path.join(tmp, "own.db"), "--port", str(port),
-                          "--ledgers", os.path.join(tmp, "ledgers")],
-                         stdout=subprocess.DEVNULL, stderr=open(os.path.join(tmp, "daemon.err"), "w"))
-    url = f"http://127.0.0.1:{port}"
-    for _ in range(600):
-        try:
-            h = json.loads(urllib.request.urlopen(url + "/health", timeout=2).read())
-            break
-        except Exception:
-            if p.poll() is not None:
-                raise RuntimeError(f"crag daemon exited: see {tmp}/daemon.err")
-            time.sleep(0.2)
-    if not h.get("embedding"):
-        raise RuntimeError("crag daemon has no embedding model: refusing to benchmark words-only")
-    print(f"crag daemon {url}, {h['embedding']['workers']} embedding workers, ledgers in {tmp}/ledgers", flush=True)
-    DAEMON[0] = (p, url, os.path.join(tmp, "ledgers"))
-
 
 def isolated(x):
-    """One question on its own ledger, as a real user's memory holds one user,
-    served by the run's shared daemon."""
-    _, url, ledgers = DAEMON[0]
-    ledger = "q-" + x["question_id"]
+    """One question on its own ledger, as a real user's memory holds one user."""
+    tmp = tempfile.mkdtemp(prefix="lme-", dir=os.path.join(HERE, "runs"))
+    lg = Ledger(os.path.join(tmp, "q.db"))
     try:
-        return run_one(x, (url, ledger))
+        return run_one(x, lg)
     finally:
-        post((url, ledger), "/close", {})
+        lg.close()
         if KEEP:
-            import shutil
-            os.makedirs(KEEP, exist_ok=True)
-            for f in os.listdir(ledgers):
-                if f.startswith(ledger + ".db"):
-                    shutil.copy(os.path.join(ledgers, f), os.path.join(KEEP, x["question_id"] + f[len(ledger):]))
+            lg.keep(os.path.join(KEEP, x["question_id"] + ".db"))
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
@@ -343,10 +259,8 @@ def main():
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--budget", type=float, default=10.0)
-    ap.add_argument("--daemon", default="http://127.0.0.1:8831")
     a = ap.parse_args()
     budget[0] = a.budget
-    start_daemon()
     data = json.load(open(DATA, encoding="utf-8"))
     if os.getenv("LME_IDS"):
         keep_ids = set(open(os.getenv("LME_IDS")).read().split())
@@ -369,16 +283,9 @@ def main():
                 print(f"{len(rows)}/{len(todo)} | crag {k/len(rows):.1%} | flat {fl/len(rows):.1%} | "
                       f"{r['type']} {'ok' if r['crag']['correct'] else 'miss'} | notes {r['notes']} | "
                       + (f"omni {sum(x['omni']['correct'] for x in rows if 'omni' in x) / len(rows):.1%} | " if SAID else "") +
-                      f"answer recalls by meaning {RANKING['words+meaning'] / max(1, sum(RANKING.values())):.0%} | ${spent[0]:.2f}", flush=True)
-            except Degraded as e:
-                print("DEGRADED", str(e)[:200], flush=True)
+                      f"${spent[0]:.2f}", flush=True)
             except Exception as e:
                 print("ERR", type(e).__name__, str(e)[:200], flush=True)
-    if STOP.is_set():
-        print("RUN INVALID: a recall came back without meaning. No score from this run counts.", flush=True)
-        DAEMON[0][0].kill()
-        sys.exit(3)
-    DAEMON[0][0].kill()
     rows = [json.loads(l) for l in open(OUT, encoding="utf-8")] if os.path.exists(OUT) else []
     ids = {x["question_id"] for x in data}
     rows = [r for r in rows if r["question_id"] in ids]

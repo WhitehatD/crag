@@ -4,25 +4,17 @@ them through crag's own `save(note: N, headline, subject)`; crag reads nothing i
 
 Notes go project by project, oldest first, 20 to a call, each call shown the subjects the project
 already has so the same thing gets the same key. A note done is never asked again.
-Usage: python subjects.py [daemon url]   (ANTHROPIC_API_KEY in env; CRAG_DB, read only)"""
-import concurrent.futures as cf, json, os, re, sqlite3, sys, threading, urllib.request
+Usage: python subjects.py   (ANTHROPIC_API_KEY in env; CRAG_DB, your ledger)"""
+import concurrent.futures as cf, json, os, re, sqlite3, sys, threading
 from collections import defaultdict
 import anthropic
 
-
-def crag_auth(url):
-    """The token the crag daemon at `url` wrote for this account."""
-    import os as _os
-    port = url.rstrip("/").rsplit(":", 1)[-1].split("/")[0]
-    path = _os.path.join(_os.path.expanduser("~"), ".crag", f"daemon-{port}.token")
-    try:
-        return {"authorization": "Bearer " + open(path).read().strip()}
-    except OSError:
-        return {}
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from crag import Ledger  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
-URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8786"
 DB = os.environ.get("CRAG_DB", os.path.expanduser("~/.crag/engine.db"))
+LEDGER = Ledger(DB, own=True)
 MODEL = os.environ.get("BACKFILL_MODEL", "claude-haiku-5-5")
 BATCH = 20
 NOTE_CHARS = 2500
@@ -41,12 +33,6 @@ Subjects in use: {subjects}
 Answer with JSON only: {{"notes": [{{"id": N, "headline": "...", "subject": "..."}}, ...]}}, one entry per note."""
 
 SUBJECT = re.compile(r"^[a-z0-9][a-z0-9._/\-]{0,79}$")
-
-
-def post(body):
-    req = urllib.request.Request(URL + "/save", data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json", **crag_auth(URL)})
-    return json.load(urllib.request.urlopen(req, timeout=30))
 
 
 def ask(project, subjects, batch):
@@ -92,7 +78,7 @@ def project_run(project):
             if i not in ids or not head or not SUBJECT.match(subj):
                 continue
             try:
-                r = post({"note": i, "headline": head[:200], "subject": subj})
+                r = LEDGER.save({"note": i, "headline": head[:200], "subject": subj})
             except Exception as e:
                 print(f"#{i}: {e!r}"[:200], flush=True)
                 continue
@@ -111,3 +97,4 @@ def project_run(project):
 with cf.ThreadPoolExecutor(int(os.getenv("BACKFILL_PARALLEL", "12"))) as pool:
     list(pool.map(project_run, sorted(todo, key=lambda p: -len(todo[p]))))
 print(f"done: {done[0]}/{total} notes, ${done[1] / 1e6 * 0.10 + done[2] / 1e6 * 0.50:.2f}")
+LEDGER.close()

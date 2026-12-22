@@ -391,8 +391,12 @@ fn whoever_writes_meanwhile_is_not_held_up_and_nothing_of_theirs_is_lost() {
             while !ended.load(std::sync::atomic::Ordering::Relaxed) {
                 let began = std::time::Instant::now();
                 let story = format!("the lantern hangs at place {}", saved.len());
-                saved
-                    .push(crate::save_note(&conn, &story, None, "decision", None, None).unwrap());
+                // As every save is made: in one transaction, which no change of the
+                // tables can come into.
+                let id = crate::store::together(&conn, |conn| {
+                    crate::save_note(conn, &story, None, "decision", None, None)
+                });
+                saved.push(id.unwrap());
                 // What a hook of today still writes, for as long as it can.
                 calls += conn
                     .execute(

@@ -17,6 +17,7 @@ use crate::calls::{moments, Caller, Ledger};
 use crate::say::*;
 use crate::sync::InStep;
 use anyhow::Result;
+use crag_core::observe::Observation;
 use crag_core::store::open::{self, Opened, Who};
 use crag_core::store::DeviceRoots;
 use crag_core::{index, usage, Deadline};
@@ -29,9 +30,10 @@ use std::time::Duration;
 const CALL: Duration = Duration::from_secs(10);
 
 /// Serve the ledger at `db` to the one client on stdin and stdout, until it
-/// closes them.
-pub fn run(db: &Path, roots: Option<PathBuf>) -> Result<()> {
+/// closes them. `in_json` it is a script that asks ([`Bridge::in_json`]).
+pub fn run(db: &Path, roots: Option<PathBuf>, in_json: bool) -> Result<()> {
     let mut bridge = Bridge::new(db, roots);
+    bridge.in_json = in_json;
     // A session finds what the others wrote since this machine last looked.
     bridge.cores.catch_up(Duration::ZERO);
     let mut stdin = std::io::stdin().lock();
@@ -61,6 +63,12 @@ pub fn run(db: &Path, roots: Option<PathBuf>) -> Result<()> {
 struct Bridge {
     db: PathBuf,
     roots: Option<PathBuf>,
+    /// For a script (`crag mcp --json`; the benchmarks): a call takes all that
+    /// [`Recall`] and [`Save`] do and answers in their JSON, and [`OBSERVE`] is
+    /// served too, for what a hook would have seen.
+    in_json: bool,
+    /// The folder a script says it asks from (`folder` in a call).
+    folder: Option<String>,
     /// The name the client gave at `initialize`, held for the life of the
     /// connection: every note it saves says which client that was.
     harness: Option<String>,
@@ -70,6 +78,9 @@ struct Bridge {
     cores: InStep,
     after: After,
 }
+
+/// The call only a script may make: one [`Observation`], recorded as a hook does.
+const OBSERVE: &str = "observe";
 
 /// What the call just answered leaves to be done.
 #[derive(Default)]
@@ -87,6 +98,8 @@ impl Bridge {
         Bridge {
             db: db.to_path_buf(),
             roots,
+            in_json: false,
+            folder: None,
             harness: None,
             ledger: None,
             cores: InStep::new(db),
@@ -143,11 +156,11 @@ impl Bridge {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        if !AGENT_TOOLS.contains(&name) {
+        if !AGENT_TOOLS.contains(&name) && !(self.in_json && name == OBSERVE) {
             return tool_error(format!("unknown tool {name:?}"));
         }
-        let refused = unknown_arguments(name, &args).or_else(|| missing_arguments(name, &args));
-        if let Some(refused) = refused {
+        let refused = || unknown_arguments(name, &args).or_else(|| missing_arguments(name, &args));
+        if let Some(refused) = (!self.in_json).then(refused).flatten() {
             return tool_error(refused);
         }
         let body = match self.call(name, &args) {
@@ -164,16 +177,22 @@ impl Bridge {
             }
         };
         let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        let said = match self.in_json {
+            true => body.to_string(),
+            false => render(name, &args, &body, ok),
+        };
         json!({
-            "content": [{ "type": "text", "text": render(name, &args, &body, ok) }],
+            "content": [{ "type": "text", "text": said }],
             "isError": !ok,
         })
     }
 
-    /// Do one of the two calls, and leave what comes after the reply in
+    /// Do one of the calls, and leave what comes after the reply in
     /// [`Bridge::after`].
     fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
         let until = Deadline::within(CALL);
+        let folder = args["folder"].as_str().filter(|_| self.in_json);
+        self.folder = folder.map(str::to_string);
         let by = self.caller();
         // A ledger that could only be read may be writable by now.
         if self.ledger.as_ref().is_some_and(|l| !l.keeps) {
@@ -197,13 +216,20 @@ impl Bridge {
             conn: &ledger.conn,
             roots: &roots,
         };
-        if name == "save" {
+        if name != "recall" {
             anyhow::ensure!(
                 ledger.keeps,
                 "nothing can be saved: {} cannot be written to (a full disk, or a folder that is \
                  only to be read)",
                 self.db.display()
             );
+        }
+        if name == OBSERVE {
+            let seen: Observation = serde_json::from_value(args.clone())?;
+            moments::observe(&ledger.conn, &seen)?;
+            return Ok(json!({ "ok": true }));
+        }
+        if name == "save" {
             let note: Save = serde_json::from_value(args.clone())?;
             let saved = save(on, &by, &note, until)?;
             self.after.wrote = saved["source_id"].as_i64();
@@ -220,8 +246,9 @@ impl Bridge {
     /// which is where the agent works. A call that names no project is about the
     /// repository there.
     fn caller(&self) -> Caller {
-        let folder = std::env::current_dir().ok();
-        let folder = folder.as_ref().map(|d| d.to_string_lossy());
+        let here = std::env::current_dir().ok();
+        let here = here.map(|d| d.to_string_lossy().into_owned());
+        let folder = self.folder.clone().or(here);
         Caller::new(self.harness.as_deref(), None, folder.as_deref())
     }
 

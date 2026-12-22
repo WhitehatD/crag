@@ -34,18 +34,25 @@ axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [profile.release]
-# A device-resident binary is downloaded once and started thousands of times:
-# spend the build time, ship the smaller/faster artifact.
-opt-level = 3
+# Every device downloads it, and it is started thousands of times a day: small
+# comes first. A prompt takes as long as it did at the highest level.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 # Unwind, not abort. A hook catches a panic (`hook::guarded`) and prints
-# `crag: <event> hook failed — panicked` instead of dying with nothing on
-# stdout, and the daemon answers a panicking handler with a 500 and keeps
-# serving (`daemon::catch_panic`). Under `abort` both catches are inert and
-# the panic ends the process.
+# `crag: <event> hook failed: panicked.` instead of dying with nothing on
+# stdout, and the bridge answers a call that panicked and goes on
+# (`mcp::Bridge::guarded_call`). Under `abort` both catches are inert and the
+# panic ends the process.
 panic = "unwind"
+
+# All that is arithmetic, or moves bytes: the encoder and the ranking, and what
+# was seen as it is packed and unpacked.
+[profile.release.package.crag-find]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
 
 # The encoder is all arithmetic: without this its tests take minutes, not a second.
 [profile.dev.package.crag-find]

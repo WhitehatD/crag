@@ -57,6 +57,16 @@ Linux-*-windows-msvc)
     ;;
 esac
 
+# What of SQLite crag never uses stays out: older full-text versions, geometry
+# and whatever else would only make the download larger, 0.3 MB of it. The build of
+# libsqlite3-sys turns all of it on. FTS5 stays: the indexes of an older ledger are
+# read until it is moved over.
+export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_SOUNDEX
+-DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE
+-DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_AUTHORIZATION -DSQLITE_OMIT_TRACE
+-DSQLITE_DEFAULT_MEMSTATUS=0"
+
 rustup target add "$target" >&2
 case "$what" in
 # No optional feature is part of a device's program.

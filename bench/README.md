@@ -24,9 +24,12 @@ same prompt.
 ```sh
 export CRAG_DB=~/.crag/engine.db          # read only; the replay works on a copy
 python replay/dataset.py                  # prompts from your Claude Code transcripts
-crag daemon --db out/ledger.db --port 8799 &
-python replay/hook_rows.py http://127.0.0.1:8799
+# in a folder with dataset.json and ledger.db, a copy of the ledger made with SQLite's backup:
+python path/to/bench/replay/hook_rows.py
 ```
+
+[`crag.py`](./crag.py) is how these scripts reach crag: they run the program itself, as an agent does.
+`CRAG_EXE` names another than this checkout's release build.
 
 `mem0/run_mem0.py` and `zep/run_zep.py` feed the same notes, in save order, into Mem0 and into
 Graphiti (Zep's open-source engine) and score them on the same prompts.

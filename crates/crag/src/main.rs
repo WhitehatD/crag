@@ -111,7 +111,10 @@ fn main() -> Result<()> {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
-            mcp::run(&db, flag(&args[1..], "--roots").map(PathBuf::from))
+            let roots = flag(&args[1..], "--roots").map(PathBuf::from);
+            // For a script, and in no usage text: an agent reads words.
+            let in_json = args.iter().any(|a| a == "--json");
+            mcp::run(&db, roots, in_json)
         }
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
@@ -398,6 +401,13 @@ pub(crate) fn default_db() -> PathBuf {
         return db;
     }
     temporary_home().join("engine.db")
+}
+
+/// The ledger an older `crag init` of the account at `home` put its service on:
+/// the one that machine's config file says, or the one beside it.
+pub(crate) fn ledger_of(home: &Path) -> PathBuf {
+    let own = home.join(".crag");
+    configured_db(&own.join("config.toml")).unwrap_or_else(|| own.join("engine.db"))
 }
 
 /// The `db` key of a config file, if it has one. Never an error: an

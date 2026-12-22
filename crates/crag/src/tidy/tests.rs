@@ -50,12 +50,41 @@ fn one_tidies_at_a_time_and_the_next_begins_where_it_ended() {
     assert!(last_failure(&db).0, "status says that one runs");
     start(&db).unwrap();
     drop(turn);
+    let_go(&db);
     let mut turn = Turn::take(&db).unwrap().expect("it was let go of");
     turn.note("2 of 7 jobs failed");
     drop(turn);
+    let_go(&db);
     assert_eq!(last_failure(&db), (false, "2 of 7 jobs failed".to_string()));
+    let_go(&db);
     Turn::take(&db).unwrap().unwrap().note("");
+    let_go(&db);
     assert_eq!(last_failure(&db), (false, String::new()));
+}
+
+/// Wait until nobody has the turn. On Unix a process another test is just
+/// starting holds a copy of every open file, the lock with it, until it becomes
+/// the program it was started for.
+fn let_go(db: &Path) {
+    for _ in 0..400 {
+        if Turn::take(db).unwrap().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("somebody still has the turn");
+}
+
+#[test]
+fn a_service_is_ended_from_the_ledger_it_serves_and_from_no_other() {
+    let (db, _) = ledger("service");
+    let home = db.parent().unwrap().join("home");
+    let own = home.join(".crag");
+    assert_eq!(crate::ledger_of(&home), own.join("engine.db"));
+    std::fs::create_dir_all(&own).unwrap();
+    let said = format!("db = {:?}\n", crag_core::paths::slash(&db));
+    std::fs::write(own.join("config.toml"), said).unwrap();
+    assert!(crate::standing::same_dir(&crate::ledger_of(&home), &db));
 }
 
 #[test]

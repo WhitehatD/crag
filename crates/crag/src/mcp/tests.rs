@@ -236,3 +236,28 @@ fn a_note_saved_to_a_shared_core_reaches_the_others_without_holding_up_the_reply
     let theirs = Bridge::new(&db, None);
     assert_eq!(notes(&theirs), 2);
 }
+
+#[test]
+fn a_script_is_answered_in_json_and_may_say_what_was_seen() {
+    let mut b = bridge("json");
+    let (said, wrong) = asked(&mut b, OBSERVE, json!({}));
+    assert!(wrong && said.contains("unknown tool"), "an agent may not");
+    b.in_json = true;
+    let mut ask = |tool: &str, args: Value| -> Value {
+        serde_json::from_str(&asked(&mut b, tool, args).0).unwrap()
+    };
+    let note = json!({
+        "story": "The kettle listens on 5433.", "headline": "kettle port", "subject": "lab.kettle",
+    });
+    let id = ask("save", note)["source_id"].as_i64().unwrap();
+    let seen = json!({
+        "folder": "/w", "project": "p", "session_id": "s", "seen": "message",
+        "text": "is the kettle on the lab bench?",
+    });
+    assert_eq!(ask(OBSERVE, seen), json!({ "ok": true }));
+    let found = ask("recall", json!({ "query": "lab kettle", "said": 3, "reports_shown": true }));
+    assert_eq!(found["hits"][0]["id"], id, "{found}");
+    assert_eq!(found["said"][0]["project"], "p", "{found}");
+    let refused = ask("save", json!({ "story": "x" }));
+    assert_eq!(refused["ok"], false);
+}

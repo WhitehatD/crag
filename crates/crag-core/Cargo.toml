@@ -20,7 +20,6 @@ anyhow.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-regex.workspace = true
 zstd.workspace = true
 time.workspace = true
 getrandom = "0.3"
@@ -30,3 +29,7 @@ ring = "0.17"
 # machine's, on macOS and FreeBSD (`files::disk`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# What a credential looks like is held to these patterns (`read::redact`).
+[dev-dependencies]
+regex.workspace = true
