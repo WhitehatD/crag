@@ -59,26 +59,50 @@ not been run yet, so it has no numbers here.
 
 ```sh
 pip install pyte psutil pywinpty        # ptyprocess instead of pywinpty on Linux and macOS
-python -I cc/dry.py                     # checks the harness: no Claude, no memory, nobody's data
+python -I cc/dry.py                     # checks the harness: no Claude, no memory, nobody's data (--light: a few seconds)
 python -I cc/world.py keep              # now: git forgets where you were after 90 days
 python -I cc/world.py choose            # draws the returns
-python -I cc/memories.py install crag   # once per memory, into a private folder
+python -I cc/run.py --plan              # what is ready, what is missing, how much it is; starts nothing
+
+# for every memory in the run, before the first session:
+python -I cc/memories.py install crag   # into a private folder
+python -I cc/memories.py prove crag     # one invented session: does this wiring work at all?
 python -I cc/intake.py crag             # plays your history into it; hours, resumable
-python -I cc/run.py --plan              # what is ready, what is missing
-python -I cc/run.py --shakedown         # one return in every arm
+
+python -I cc/judge.py needs             # which messages need memory, asked before any reply exists
+python -I cc/run.py --shakedown         # one return in every arm, never scored
 python -I cc/run.py                     # the run, resumable
-python -I cc/judge.py needs             # and grade, control, guess, one-reply
+python -I cc/judge.py grade             # then control, guess, one-reply
 python -I cc/report.py
 ```
 
+Leave a memory out with `--arms none,crag-handed,crag`, the same in every `run.py` command. The arms belong to the run: one more
+later means a new `out` folder, because arms run days apart are not a comparison.
+
 Your own choices go in `out-cc/local.toml`, over [`cc/bench.toml`](./cc/bench.toml): which crag program
 (`memory.crag.exe`), which ledger to start from (`memory.crag.ledger`, copied and never written; empty
-for a new one), where the events are, and the stand-in root. For a crag without a background program,
-set `serve`, `ready` and `idle` to empty and drop `--url` from the two flag lists.
+for a new one), where the events are, and the stand-in root (an empty folder: what is in it is rebuilt and
+deleted). A ledger with anything later than your first event is refused, since it would hold the
+answers, and a run that used one cannot be published. For a crag without a background program, empty three settings:
 
-It is heavy: playing 15,000 events into one memory starts 15,000 to 27,000 short programs. Do it when
-nobody needs the machine. Test sessions use your own Claude Code sign-in, read in place, and stop at
-`week_ceiling` percent of your weekly limit.
+```toml
+[memory.crag]
+exe = "D:/builds/crag.exe"
+serve = []
+ready = ""
+idle = []
+```
+
+Leave `--url` in the two flag lists for as long as the program takes it. Without it crag looks for a daemon at
+its usual port, where your own may be listening. The ledger reaches it in `CRAG_DB` too. `memories.py prove crag` says
+whether the note it saved went into the copy.
+
+Another program or another setting is another run: give it its own `out` folder.
+
+It is heavy: playing 15,000 events into one memory starts 15,000 to 27,000 short programs, and grading through Claude
+Code opens about twice as many sessions as the test itself. Do it when nobody needs the machine. Everything uses your own
+Claude Code sign-in, read in place, and stops at `week_ceiling` percent of your weekly limit: the sessions, the judge, and
+the intake of a memory that calls a model. Only one of these commands runs at a time.
 
 ## Variants
 

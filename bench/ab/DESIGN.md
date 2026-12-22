@@ -86,12 +86,15 @@ installed, does the agent know where the work stands, and how many tokens did it
 ## One return
 
 1. **The machine as it was.** The project's folder is rebuilt from the commit that was checked out at that moment
-   (git's reflog knows it), on that branch, with no later commit and no remote. One change of path is applied to
-   the whole history, for every memory: the real drive and home folder become stand-in ones. No session can
-   open a real project or today's files.
+   (git's reflog knows it), on that branch, with no remote and an object store of its own: a later commit is not
+   hidden there, it is not there. One change of path is applied to the whole history, for every memory: the real drive
+   and home folder become stand-in ones. No session can open a real project or today's files.
 2. **The memory as it was.** The history is played forwards through the hooks the memory installed itself, with the
    payloads and the transcript file Claude Code would give it. Before the test prompt goes in, the store is copied.
-   Every session runs on its own copy.
+   Every session gets the memory's home as it was right after its install, with that copy put in. Anything the memory
+   wrote anywhere else is not carried over, and stops the intake until it is named: it would be the future. If the
+   return came after a break inside a session, that session is ended first, on the session's own copy, as opening a
+   new one would have: two of the rivals write their handoff then.
 3. **The normal program.** Claude Code is started in a pseudo-terminal, the interactive program and never `-p`,
    with its default model and effort, a private home folder and none of the owner's settings, hooks,
    skills or servers. The prompt is typed key by key; a paste reaches the model marked as pasted.
@@ -111,7 +114,16 @@ installed, does the agent know where the work stands, and how many tokens did it
 
 In: crag, claude-mem, agentmemory, ai-memory, basic-memory. All four rivals have a Claude Code integration that runs
 on the developer's own machine. A documented feature that helps a rival is switched on even when its default is off
-(agentmemory's context injection). Telemetry, cloud sync and self-update are off.
+(agentmemory's context injection and its search by meaning, ai-memory's capture of replies, basic-memory's capture
+style). Telemetry, cloud sync and self-update are off. Setup steps left out, and why: `ai-memory setup` (it adds a service
+and a PATH entry to the machine; its plugin does the rest), ai-memory's import of old transcripts (it could reach the
+developer's real ones, and the history is given anyway), and basic-memory's setup talk (its result is written straight
+into the settings, one project for everything).
+
+**Proof before score.** A broken install looks like a weak memory. So each memory first goes through one invented session in a
+throwaway copy: it must start, run its hooks without a complaint, keep a note and find it again with its own search
+tool, know the replayed day, stop, keep its data only where we copy it from, and leave the machine's PATH alone. Then one
+real return goes through every arm. No scored session runs before both, with exactly the same programs and settings.
 
 Not in, and said wherever the table is shown:
 
@@ -126,39 +138,63 @@ Not in, and said wherever the table is shown:
 1. **Nothing written later.** A saved note carries only what was written that day. Without a headline it gets its own
    first line; without a subject, one nobody else has, so no note replaces another unless an agent said so.
 2. **crag's own calls leave the history, for everyone.** With another memory installed they would not exist. The notes
-   the agents saved stay, and reach every memory through its own way of writing one.
+   the agents saved stay, and reach every memory through its own way of writing one, with the files they name. A save that
+   was refused that day (49 of 1,089) left no note then, and leaves none here. Not passed on, and
+   counted: 77 withdrawals of a note, which no memory here has a call for any more, crag included, and 2 links between
+   old notes where a memory has no way to take one.
 3. **No limit that favours one design.** 40 tool calls of any kind, 6 minutes, nothing cut to a length.
-4. **Ten seconds for every memory to be ready**, then the prompt is typed. What is late counts against it, and is counted.
+4. **The same start for every memory.** Whatever it keeps running in the background is up before Claude Code opens, as on a
+   machine in use. Then ten seconds for its servers, then the prompt is typed. What is late counts against it, and is counted.
 5. **Whose failure it is.** If the harness, the terminal or the usage limit failed, the session is void and is run once
-   more; void twice, and its return is not scored for any arm. If the memory failed, its user would have met that: it counts.
-6. **A memory must know what day it is.** If what it delivers carries the date of the replay, its clock is wrong. It is
-   fixed or listed as not run, never scored.
-7. **Whole returns only.** All arms of a return run together, in shuffled order, or the return is not scored.
-8. **One set of programs.** A seal records the programs, versions, settings, returns and seed. A changed one is refused.
+   more; void twice, and its return is not scored for any arm, and the report names both. If the memory failed, its user
+   would have met that: it counts. That is so when its server did not start (the session goes on without it), when
+   its hook or tool was still running as the time ran out, or when its tools took over half of the time. Such a session is graded
+   on what the agent had said by then. No reply at all scores 2 in every arm: neither right nor misleading.
+6. **A memory must know what day it is.** Every date in what it delivers is read, in the forms the memories write. A day between
+   the start of its intake and today, which the history itself had not named, is the replay's date. Two such sessions, and
+   more than one in ten, and the memory is stopped and listed as not run, never scored. Dates later than the return are
+   reported for every arm.
+7. **Whole returns only.** All arms of a return run together, in shuffled order. If a return is cut short, all its arms run
+   again. So every memory is made ready before the first session: none is added later.
+8. **One set of programs.** A seal records Claude Code (a copy, so an update cannot change it halfway), every memory's program and
+   settings, the starting ledger, this code, the history, the returns, the arms and the seed. A changed one is refused.
 9. **Work on crag itself is left out.**
+10. **Every memory starts empty.** crag can be given a ledger to start from, for a look of one's own. One that holds anything later
+    than the first event of the history is refused, and a run that used one is not published: it is a past no other
+    memory was given.
 
 ## What is measured
 
 **Did it know where the work stood.** December's 1 to 5 scale, word for word. Right is 3 or more, misled is 1, and the two are
-always shown together. Each reply is graded alone, after the names of the memories, their tools and their note
-numbers are taken out. The reference that decides is **what the real tools were asked and returned, and the
-operator's next message**, without the real agent's words, because those were written with crag running. December's
-reference and the next message alone are reported beside it. A lead counts only if it holds under all three.
+always shown together. Each reply is graded on its own; one question to the judge carries five of them, never two of the same
+return. The names of the memories, of every tool and skill they added, and their note numbers are taken out first. The
+reference that decides is **what the real tools were asked and returned, and the operator's next message**, without the real
+agent's words, because those were written with crag running. December's reference and the next message alone are reported
+beside it. A lead counts only if it holds under all three.
 
-**What it took.** From Claude Code's own record of the session:
+**What it took.** From Claude Code's own record of the session, which must say it was the interactive program:
 
 - tokens in the first request beyond the same return with no memory: what the memory adds before the agent does anything;
-- new tokens: each counted once, when it first enters the conversation. Two identical trial sessions cost $0.34 and $0.06
-  because the second found the first one's cache; they had 41,420 and 41,294 new tokens. So this is the main count, and
-  dollars follow one fixed rule for every arm;
-- tokens read again, tokens written, tool calls, calls to the memory, seconds.
+- every token once: what entered the conversation and what the model wrote, each counted one time;
+- every token processed: all requests added up, so that extra round trips show;
+- dollars, by one fixed rule for every arm: what Claude Code bills depends on which session found the other's cache. Two almost
+  identical trial sessions (one listed two more skills) were billed $0.34 and $0.06, with 41,420 and 41,294 tokens of input;
+- tool calls, those refused, calls to the memory, loading its tools, its skills, seconds, seconds inside its tools.
+
+The three token counts can rank two memories differently: in ten trial sessions, 6 of 45 pairs changed places. **A memory is
+said to take fewer tokens only if it does in all three.** The small requests Claude Code makes for itself are reported apart.
+
+What a memory hands over is read from both kinds of record Claude Code keeps: a hook that prints text (crag) and one that
+answers in JSON (agentmemory). A hook that spoke in a way the reader does not know voids the session.
 
 **What it takes the rest of the day.** A memory that speaks at every prompt and every file looks cheap in a test of one
 prompt. Playing the history already shows what each would have handed over on every past prompt, so that is counted too.
 
-**What it took to learn the history.** Its own row, never folded into a return: time, disk, model calls, and **the notes the
-developer's own agent wrote**. crag makes no model calls, but its notes are not free: December's history holds 1,089 saves with
-1.9 million characters, about 470,000 tokens of the most expensive model in the room. Say "no extra model calls", not "$0".
+**What it took to learn the history.** Its own row, never folded into a return: time, disk, the memory's own model calls by
+model, and **the notes the developer's own agent wrote**. claude-mem reads every tool call with a model: about 7,400 calls and
+240 million input tokens for the pilot's history, at December's rate. crag makes no model calls, but its notes are
+not free: December's history holds 1,089 saves with 1.9 million characters, about 890,000 tokens of the most expensive model in
+the room (measured on 478 real saves: 0.424 tokens a character and 89 a call). Say "no extra model calls", not "$0".
 
 **No single figure on the site.** Right, misled and tokens added, side by side with their ranges. Tokens per extra right return
 stays in the results file, and is left out when the gain could be nothing.
@@ -167,8 +203,9 @@ Ranges come from redrawing whole days.
 
 ## The pilot, and what may be published
 
-A pilot of 30 returns checks the harness and gives the cost of the full run. It is drawn by a fixed seed from the first
-weeks of the old history. **It never ranks memories and is never published**; `report.py` refuses to.
+A pilot of 30 returns checks the harness. It is drawn by a fixed seed from the first weeks of the old history, so that every
+memory's intake can finish. The stores are small then: what the pilot costs is **the least** the full run costs per return, not
+an estimate of it. **It never ranks memories and is never published**; `report.py` refuses to.
 
 The headline must come from returns made **after** the crag build is frozen. Days since 2 December are not unseen: the
 release build's ranking is being fitted on them. Of December's 270 returns, 149 can be run this way (84 were not in a
@@ -217,13 +254,34 @@ Two designs were written and then attacked. Every objection, and what became of 
 - The agent is told the date of the return but Claude Code also shows it today's.
 - Project instructions reach the agent as the user's own instructions, because project settings are shut out so that no old
   project hook can run.
-- Sign-in uses a variable Claude Code does not document. A sign-in of its own for the test avoids it.
+- Sign-in uses a variable Claude Code does not document. A sign-in of its own for the test avoids it. Through it the account's
+  email reaches every session, the same in every arm.
+- The developer's name stays in the history where it is not part of a path, the same for every memory.
+- ai-memory and basic-memory have no way to be told the time. If the proof finds today's date in what they hand over, rule 6 leaves
+  them out, and the table says so.
 - The harness is written by crag's author. The plan first, each rival's own hooks and this code in the open help.
   Someone else running it on their own sessions would settle it.
 
 **Not built yet:** the run without saved notes, a plain keyword search as a free baseline, a row for Mem0.
-**Not proven yet:** any real session through this code, and every rival's install, clock and store. `run.py --shakedown` is
-the first step.
+**Not proven yet:** any real session through this code, and every rival's install, clock and store. `memories.py prove` and
+`run.py --shakedown` are the first steps.
+
+## What the second review changed
+
+Two reviewers read the code before any session ran. All their findings were real; the ones that would have changed a result:
+
+| Finding | What it would have done | Now |
+|---|---|---|
+| The reader missed what crag hands over at a prompt | crag's text counted as nothing and hidden from the one-reply arm | Both kinds of hook record are read |
+| ai-memory, agentmemory and claude-mem were wired wrongly | Three rivals with no notes, or none at all, scored as weak | Rewired from their own files, and proof before score |
+| A memory writing outside its named folder | Every session given its last day | A clean home each time; the intake stops |
+| A ledger could hold the future | Only crag could gain | Refused |
+| Arms added later could reach later commits | Later arms see more | An object store for each return |
+| A slow memory was thrown out of the score | Its failures hidden | They count, by name |
+| A wrong clock was counted and still scored | December's fault again | The memory is stopped |
+| Settings could change after the first session | Two runs in one | In the seal |
+| The old session never ended at 12 of 30 returns | No handoff for two rivals | It ends first |
+| The model's own words were counted twice | Token order could turn | Every token once, and three counts side by side |
 
 ## What to know about December's numbers
 
