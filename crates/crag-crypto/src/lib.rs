@@ -29,6 +29,7 @@ pub mod encoding;
 mod hash;
 mod message;
 pub mod p256;
+pub mod p384;
 pub mod rsa;
 mod secret;
 mod wiped;
