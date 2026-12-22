@@ -480,10 +480,12 @@ name = "crag-mls"
 version = "1.0.8"
 dependencies = [
  "crag-crypto",
+ "crag-mls",
  "openmls",
  "openmls_traits",
  "postcard",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

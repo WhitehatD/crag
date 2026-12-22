@@ -2,7 +2,7 @@
 //! commits in order and is trusted with nothing else.
 
 use crag_crypto::{ed25519, p256};
-use crag_mls::{Change, Commit, Error, GroupKeys, Member, MemberKey, OpenMls};
+use crag_mls::{Change, Commit, Error, GroupKeys, Member, MemberKey, Op, OpenMls};
 use tempfile::TempDir;
 
 const CORE: &str = "acme/notes";
@@ -61,17 +61,17 @@ impl Device {
         let from = self.keys.epoch(CORE).unwrap() as usize;
         let mut changes = Vec::new();
         for commit in &server.commits[from..] {
-            let change = self
-                .keys
-                .process(CORE, &commit.commit, &commit.history, &all);
-            changes.push(change.unwrap());
+            changes.push(self.keys.process(CORE, commit, &all).unwrap());
         }
         changes
     }
 
     fn join(&self, commit: &Commit) -> Result<Change, Error> {
-        let welcome = commit.welcome.as_ref().unwrap();
-        self.keys.join(CORE, welcome, &commit.history, &all)
+        self.keys.join(CORE, commit, &all)
+    }
+
+    fn package(&self) -> Vec<u8> {
+        self.keys.key_packages().unwrap().one_time.remove(0)
     }
 
     /// The core keys of epochs 0 to `last`.
@@ -115,7 +115,7 @@ impl Server {
 
 /// `by` adds `new` and everyone who is there already follows.
 fn add(server: &mut Server, by: &Device, new: &Device, others: &[&Device]) -> Commit {
-    let package = new.keys.key_package().unwrap();
+    let package = new.package();
     let commit = by.keys.add_member(CORE, &new.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(server.accepts(&commit));
@@ -213,9 +213,7 @@ fn a_removed_member_gets_nothing_new() {
         let dan = Device::new(suite, "dan");
         let later = add(&mut server, &ben, &dan, &[&ana]);
         for commit in &server.commits {
-            let processed = cat
-                .keys
-                .process(CORE, &commit.commit, &commit.history, &all);
+            let processed = cat.keys.process(CORE, commit, &all);
             assert!(matches!(processed, Err(Error::Removed)));
         }
         assert!(matches!(cat.join(&later), Err(Error::Invalid(_))));
@@ -260,7 +258,7 @@ fn the_state_survives_a_restart_at_every_step() {
 
         // Ben's process ends between publishing the key package and joining,
         // Ana's between making the commit and hearing about it.
-        let package = ben.keys.key_package().unwrap();
+        let package = ben.package();
         ben.restart();
         let commit = ana.keys.add_member(CORE, &ben.keys.member(), &package);
         let commit = commit.unwrap();
@@ -296,7 +294,7 @@ fn of_two_changes_at_once_the_server_takes_one() {
     in_both_suites(|suite| {
         let (mut server, ana, ben, cat) = three(suite);
         let dan = Device::new(suite, "dan");
-        let package = dan.keys.key_package().unwrap();
+        let package = dan.package();
 
         let removal = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
         let addition = ben.keys.add_member(CORE, &dan.keys.member(), &package);
@@ -326,14 +324,17 @@ fn of_two_changes_at_once_the_server_takes_one() {
 #[test]
 fn one_change_waits_for_the_server_at_a_time() {
     let (mut server, ana, ben, cat) = three(Suite::X25519);
-    ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
+    let first = ana.keys.remove_member(CORE, &cat.keys.member()).unwrap();
     let again = ana.keys.remove_member(CORE, &ben.keys.member());
     assert!(matches!(again, Err(Error::Pending)));
 
     // The server says it will not take it.
-    ana.keys.discard_pending(CORE).unwrap();
+    ana.keys.discard(CORE, &first).unwrap();
     assert_eq!(ana.keys.pending(CORE).unwrap(), None);
-    remove(&mut server, &ana, &ben);
+    let second = remove(&mut server, &ana, &ben);
+    // Another process of hers is late to say the same of the first.
+    ana.keys.discard(CORE, &first).unwrap();
+    assert_eq!(ana.keys.pending(CORE).unwrap(), Some(second));
     ana.sync(&server);
     cat.sync(&server);
     assert_eq!(ana.core_keys(3), cat.core_keys(3));
@@ -344,7 +345,7 @@ fn the_caller_decides_before_anything_changes() {
     in_both_suites(|suite| {
         let (mut server, ana, ben, cat) = three(suite);
         let dan = Device::new(suite, "dan");
-        let package = dan.keys.key_package().unwrap();
+        let package = dan.package();
 
         // A key package from the server that is not Dan's, by key or by name.
         let mut other = dan.keys.member();
@@ -365,7 +366,7 @@ fn the_caller_decides_before_anything_changes() {
             *shown.borrow_mut() = Some(change.clone());
             false
         };
-        let refused = ben.keys.process(CORE, &commit.commit, &commit.history, &no);
+        let refused = ben.keys.process(CORE, &commit, &no);
         assert!(matches!(refused, Err(Error::Refused)));
         let addition = Change {
             epoch: 3,
@@ -377,8 +378,7 @@ fn the_caller_decides_before_anything_changes() {
         assert_eq!(ben.keys.epoch(CORE).unwrap(), 2);
 
         // Dan is shown everyone he would share the core with.
-        let welcome = commit.welcome.as_ref().unwrap();
-        let refused = dan.keys.join(CORE, welcome, &commit.history, &no);
+        let refused = dan.keys.join(CORE, &commit, &no);
         assert!(matches!(refused, Err(Error::Refused)));
         let change = shown.take().unwrap();
         assert_eq!(change.by, ana.keys.member());
@@ -400,10 +400,7 @@ fn a_commit_is_applied_once_and_in_order() {
     remove(&mut server, &ana, &cat);
     ana.sync(&server);
 
-    let process = |commit: &Commit| {
-        ben.keys
-            .process(CORE, &commit.commit, &commit.history, &all)
-    };
+    let process = |commit: &Commit| ben.keys.process(CORE, commit, &all);
     let early = process(&server.commits[3]);
     assert!(matches!(
         early,
@@ -424,7 +421,7 @@ fn what_the_server_changes_is_refused() {
     in_both_suites(|suite| {
         let (mut server, ana, ben, _cat) = three(suite);
         let dan = Device::new(suite, "dan");
-        let package = dan.keys.key_package().unwrap();
+        let package = dan.package();
         let commit = ana.keys.add_member(CORE, &dan.keys.member(), &package);
         let commit = commit.unwrap();
         assert!(server.accepts(&commit));
@@ -440,28 +437,51 @@ fn what_the_server_changes_is_refused() {
             });
             flipped.chain([vec![], bytes[1..].to_vec()]).collect()
         };
+        let process = |commit: &Commit| ben.keys.process(CORE, commit, &all);
         for bad in changed(&commit.commit) {
-            let done = ben.keys.process(CORE, &bad, &commit.history, &all);
-            assert!(done.is_err());
+            let commit = Commit {
+                commit: bad,
+                ..commit.clone()
+            };
+            assert!(process(&commit).is_err());
         }
         for bad in changed(welcome) {
-            assert!(dan.keys.join(CORE, &bad, &commit.history, &all).is_err());
+            let commit = Commit {
+                welcome: Some(bad),
+                ..commit.clone()
+            };
+            assert!(dan.join(&commit).is_err());
         }
         for bad in changed(&commit.history) {
-            let done = ben.keys.process(CORE, &commit.commit, &bad, &all);
-            assert!(matches!(done, Err(Error::History)));
-            let done = dan.keys.join(CORE, welcome, &bad, &all);
-            assert!(matches!(done, Err(Error::History)));
+            let commit = Commit {
+                history: bad,
+                ..commit.clone()
+            };
+            assert!(matches!(process(&commit), Err(Error::History)));
+            assert!(matches!(dan.join(&commit), Err(Error::History)));
         }
         for bad in changed(&package) {
             ana.sync(&server);
             let added = ana.keys.add_member(CORE, &dan.keys.member(), &bad);
             assert!(added.is_err());
         }
+        let commit_of_4 = Commit {
+            epoch: 4,
+            ..commit.clone()
+        };
+        assert!(matches!(dan.join(&commit_of_4), Err(Error::Invalid(_))));
         // An older history is for another epoch.
-        let old = &server.commits[1].history;
-        let done = ben.keys.process(CORE, &commit.commit, old, &all);
-        assert!(matches!(done, Err(Error::History)));
+        let old = Commit {
+            history: server.commits[1].history.clone(),
+            ..commit.clone()
+        };
+        assert!(matches!(process(&old), Err(Error::History)));
+        // It does not do what the server would have been told.
+        let other = Commit {
+            op: Op::Remove(dan.keys.member()),
+            ..commit.clone()
+        };
+        assert!(matches!(process(&other), Err(Error::Invalid(_))));
 
         // After all that both still take the real ones.
         ben.sync(&server);
@@ -478,16 +498,13 @@ fn a_welcome_is_for_the_core_it_names() {
     let (_server, ana, _ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::X25519, "dan");
     ana.keys.create("acme/other").unwrap();
-    let package = dan.keys.key_package().unwrap();
+    let package = dan.package();
     let commit = ana
         .keys
         .add_member("acme/other", &dan.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(matches!(dan.join(&commit), Err(Error::Invalid(_))));
-    let welcome = commit.welcome.as_ref().unwrap();
-    dan.keys
-        .join("acme/other", welcome, &commit.history, &all)
-        .unwrap();
+    dan.keys.join("acme/other", &commit, &all).unwrap();
     assert!(matches!(dan.keys.epoch(CORE), Err(Error::NotAMember)));
 
     // The name goes into the key as well.
@@ -499,28 +516,28 @@ fn a_welcome_is_for_the_core_it_names() {
 fn a_key_package_serves_once() {
     let (mut server, ana, ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::X25519, "dan");
-    let package = dan.keys.key_package().unwrap();
+    let package = dan.package();
     let commit = ana.keys.add_member(CORE, &dan.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(server.accepts(&commit));
     ana.sync(&server);
     ben.sync(&server);
     dan.join(&commit).unwrap();
+    assert!(matches!(dan.join(&commit), Err(Error::AlreadyAMember(3))));
     // The secret half is gone from Dan's device.
+    dan.keys.forget(CORE).unwrap();
     assert!(matches!(dan.join(&commit), Err(Error::Invalid(_))));
-    // And he is in already.
-    let again = dan.keys.key_package().unwrap();
+    // And to the others he is in already.
+    let again = dan.package();
     let added = ana.keys.add_member(CORE, &dan.keys.member(), &again);
     assert!(matches!(added, Err(Error::Invalid(_))));
     // Two published at once do not get in each other's way.
     let eve = Device::new(Suite::X25519, "eve");
-    let packages = [(); 2].map(|_| eve.keys.key_package().unwrap());
+    let packages = [(); 2].map(|_| eve.package());
     ana.keys.create("acme/other").unwrap();
     for (core, package) in [CORE, "acme/other"].into_iter().zip(&packages) {
         let commit = ana.keys.add_member(core, &eve.keys.member(), package);
-        let commit = commit.unwrap();
-        let welcome = commit.welcome.as_ref().unwrap();
-        eve.keys.join(core, welcome, &commit.history, &all).unwrap();
+        eve.keys.join(core, &commit.unwrap(), &all).unwrap();
     }
 }
 
@@ -536,7 +553,7 @@ fn a_device_that_cannot_follow_is_added_again() {
         let commit = add(&mut server, &ana, &ben, &[&cat]);
         assert_eq!(ben.keys.epoch(CORE).unwrap(), 4);
         assert_eq!(ben.core_keys(4), cat.core_keys(4));
-        assert!(matches!(ben.join(&commit), Err(Error::Invalid(_))));
+        assert!(matches!(ben.join(&commit), Err(Error::AlreadyAMember(4))));
 
         // The new member carries on like any other.
         remove(&mut server, &ben, &cat);
@@ -563,7 +580,7 @@ fn a_core_made_again_is_another_core() {
     for name in ["dan", "eve", "fay"] {
         add(&mut server, &ana, &Device::new(Suite::X25519, name), &[]);
     }
-    let package = ben.keys.key_package().unwrap();
+    let package = ben.package();
     let commit = ana.keys.add_member(CORE, &ben.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(matches!(ben.join(&commit), Err(Error::History)));
@@ -589,7 +606,7 @@ fn a_member_cannot_remove_itself_or_a_stranger() {
 fn a_core_has_one_cipher_suite() {
     let (_server, ana, _ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::P256, "dan");
-    let package = dan.keys.key_package().unwrap();
+    let package = dan.package();
     let added = ana.keys.add_member(CORE, &dan.keys.member(), &package);
     assert!(matches!(added, Err(Error::Invalid(_))));
 }
@@ -607,7 +624,7 @@ fn processes_share_a_directory() {
                 let ben = &ben;
                 scope.spawn(move || {
                     let keys = open(&ben.dir, ben.name, ben.suite, &ben.secret);
-                    match keys.process(CORE, &commit.commit, &commit.history, &all) {
+                    match keys.process(CORE, commit, &all) {
                         Ok(_) => 1,
                         Err(Error::OutOfOrder { at: 3, follows: 2 }) => 0,
                         Err(error) => panic!("{error}"),

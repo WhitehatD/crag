@@ -10,6 +10,9 @@ repository.workspace = true
 publish = false
 
 [features]
+# The server's side: the log of commits, the key packages and the welcomes, in
+# SQLite. A program for a device leaves it off.
+server = ["dep:rusqlite"]
 # Every operation runs in the AWS-LC FIPS module (see crag-crypto).
 fips = ["crag-crypto/fips"]
 
@@ -26,6 +29,7 @@ rayon = "1.12"
 # The state on disk (see storage.rs).
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 serde_json.workspace = true
+rusqlite = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -36,4 +40,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Itself, with the server's side: the tests need both, and a plain build stays
+# the device's.
+crag-mls = { path = ".", features = ["server"] }
 tempfile = "3"

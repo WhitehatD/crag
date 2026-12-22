@@ -4,7 +4,7 @@ use crate::disk::{Dir, Lock};
 use crate::history::{self, KEY};
 use crate::provider::{Provider, Signing};
 use crate::storage::{pack, unpack, Store, StoreError};
-use crate::{Change, Commit, Error, GroupKeys, Member, MemberKey};
+use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, MemberKey, Op};
 use crag_crypto::encoding::hex;
 use crag_crypto::{ct_eq, sha256, Domain, Secret};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -36,6 +36,15 @@ const FORMAT: u8 = 1;
 /// made. A device that was off until after that cannot follow and has to be
 /// added again, so the time is long.
 const LIFETIME: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// How old a set of key packages gets before a new one takes its place, and
+/// how long the secret half of a last resort is kept after that at least: one
+/// may be on its way in a welcome (RFC 9750, section 5.1).
+const CURRENT: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// One-time key packages in a set: one for the addition, and one for a member
+/// who asks at the same time and comes second. A set is for one core.
+const ONE_TIME: usize = 2;
 
 /// How far a clock may be behind the one that made a key package. OpenMLS
 /// adds it before the start.
@@ -75,7 +84,14 @@ impl OpenMls {
         }
     }
 
-    fn new_key_package(&self, lifetime: Duration) -> Result<Vec<u8>, Error> {
+    /// Makes a key package of a kind, [`PACKAGE`] or [`LAST_RESORT`], and saves
+    /// its secret half. Returns its reference and itself.
+    fn new_key_package(
+        &self,
+        lock: &Lock,
+        kind: &str,
+        lifetime: Duration,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let provider = Provider::default();
         let package = KeyPackage::builder()
             .key_package_lifetime(Lifetime::new(lifetime.as_secs()))
@@ -92,10 +108,9 @@ impl OpenMls {
         // Each has a file of its own, which joining a core turns into the
         // core's file.
         let reference = package.hash_ref(provider.crypto()).map_err(invalid)?;
-        let lock = self.dir.lock()?;
-        self.dir.remove_older(&lock, PACKAGE, LIFETIME)?;
-        self.write(&lock, &package_file(reference.as_slice()), &provider.store)?;
-        to_bytes(package.into())
+        let reference = reference.as_slice().to_vec();
+        self.write(lock, &package_file(kind, &reference), &provider.store)?;
+        Ok((reference, to_bytes(package.into())?))
     }
 
     fn write(&self, lock: &Lock, file: &str, value: &impl Serialize) -> Result<(), Error> {
@@ -164,6 +179,7 @@ impl OpenMls {
         lock: &Lock,
         core: &str,
         mut state: State,
+        op: Op,
         add: Option<KeyPackage>,
         remove: Option<LeafNodeIndex>,
     ) -> Result<Commit, Error> {
@@ -196,6 +212,8 @@ impl OpenMls {
             core_key(staged.export_secret(state.provider.crypto(), LABEL, core.as_bytes(), KEY))?;
         let commit = Commit {
             epoch,
+            op,
+            fingerprint: history::fingerprint(core, epoch, &key),
             welcome: made.to_welcome_msg().map(to_bytes).transpose()?,
             commit: to_bytes(made.into_commit())?,
             history: history::seal(core, epoch, &key, &state.keys.0)?,
@@ -223,8 +241,26 @@ impl GroupKeys for OpenMls {
         }
     }
 
-    fn key_package(&self) -> Result<Vec<u8>, Error> {
-        self.new_key_package(LIFETIME)
+    fn key_packages(&self) -> Result<KeyPackages, Error> {
+        let lock = self.dir.lock()?;
+        self.dir.remove_older(&lock, PACKAGE, LIFETIME)?;
+        self.dir.remove_older(&lock, LAST_RESORT, CURRENT)?;
+        let one_time = (0..ONE_TIME)
+            .map(|_| Ok(self.new_key_package(&lock, PACKAGE, LIFETIME)?.1))
+            .collect::<Result<_, Error>>()?;
+        // A last resort is a key package like any other. The server is told
+        // which it is, and here its file's name says so.
+        let (set, last_resort) = self.new_key_package(&lock, LAST_RESORT, LIFETIME)?;
+        Ok(KeyPackages {
+            one_time,
+            last_resort,
+            set,
+        })
+    }
+
+    fn is_current(&self, set: &[u8]) -> Result<bool, Error> {
+        let age = self.dir.age(&package_file(LAST_RESORT, set))?;
+        Ok(age.is_some_and(|age| age < CURRENT))
     }
 
     fn create(&self, core: &str) -> Result<(), Error> {
@@ -268,7 +304,14 @@ impl GroupKeys for OpenMls {
         if added_member(&package)? != *member {
             return Err(Error::Refused);
         }
-        self.commit(&lock, core, state, Some(package), None)
+        self.commit(
+            &lock,
+            core,
+            state,
+            Op::Add(member.clone()),
+            Some(package),
+            None,
+        )
     }
 
     fn remove_member(&self, core: &str, member: &Member) -> Result<Commit, Error> {
@@ -280,16 +323,20 @@ impl GroupKeys for OpenMls {
             .find(|m| m.signature_key == member.key)
             .filter(|m| m.credential.serialized_content() == member.name.as_bytes())
             .ok_or_else(|| invalid("no such member"))?;
-        self.commit(&lock, core, state, None, Some(leaf.index))
+        let op = Op::Remove(member.clone());
+        self.commit(&lock, core, state, op, None, Some(leaf.index))
     }
 
     fn pending(&self, core: &str) -> Result<Option<Commit>, Error> {
-        Ok(self.state(core)?.pending)
+        Ok(self.saved(core)?.place.ok_or(Error::Removed)?.pending)
     }
 
-    fn discard_pending(&self, core: &str) -> Result<(), Error> {
+    fn discard(&self, core: &str, commit: &Commit) -> Result<(), Error> {
         let lock = self.dir.lock()?;
         let mut state = self.state(core)?;
+        if state.pending.as_ref() != Some(commit) {
+            return Ok(());
+        }
         state.group.clear_pending_commit(&state.provider.store)?;
         state.pending = None;
         self.save(&lock, core, state)
@@ -298,22 +345,32 @@ impl GroupKeys for OpenMls {
     fn join(
         &self,
         core: &str,
-        welcome: &[u8],
-        history: &[u8],
+        commit: &Commit,
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error> {
         let lock = self.dir.lock()?;
+        let before = match self.saved(core) {
+            Err(Error::NotAMember) => Keys::default(),
+            Err(error) => return Err(error),
+            Ok(saved) if saved.place.is_some() && saved.keys.epochs() > commit.epoch => {
+                return Err(Error::AlreadyAMember(saved.keys.epochs() - 1));
+            }
+            Ok(saved) => saved.keys,
+        };
+        let welcome = commit.welcome.as_deref().unwrap_or_default();
         let MlsMessageBodyIn::Welcome(welcome) = message(welcome)? else {
             return Err(invalid("not a welcome"));
         };
         let mut package = None;
         for secrets in welcome.secrets() {
-            let file = package_file(secrets.new_member().as_slice());
-            if let Some(store) = self.read::<Store>(&file)? {
-                package = Some((file, store));
+            for kind in [PACKAGE, LAST_RESORT] {
+                let file = package_file(kind, secrets.new_member().as_slice());
+                if let Some(store) = self.read::<Store>(&file)? {
+                    package = Some((kind, file, store));
+                }
             }
         }
-        let Some((file, store)) = package else {
+        let Some((kind, file, store)) = package else {
             return Err(invalid("the welcome is for no key package of this device"));
         };
         let provider = Provider { store };
@@ -339,14 +396,9 @@ impl GroupKeys for OpenMls {
             return Err(invalid("the welcome is to another core"));
         }
         let epoch = context.epoch().as_u64();
-        let before = match self.saved(core) {
-            Err(Error::NotAMember) => Keys::default(),
-            Err(error) => return Err(error),
-            Ok(saved) if saved.place.is_some() && saved.keys.epochs() > epoch => {
-                return Err(Error::AlreadyAMember(saved.keys.epochs() - 1));
-            }
-            Ok(saved) => saved.keys,
-        };
+        if epoch != commit.epoch {
+            return Err(invalid("the welcome is to another epoch than it says"));
+        }
         let change = Change {
             epoch,
             by: leaf_member(staged.welcome_sender().map_err(invalid)?)?,
@@ -358,7 +410,7 @@ impl GroupKeys for OpenMls {
         }
 
         let key = core_key(staged.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
-        let earlier = history::open(core, epoch, &key, history)?;
+        let earlier = open_history(core, epoch, &key, commit)?;
         let same = earlier.expose().get(..before.0.len());
         if !same.is_some_and(|same| ct_eq(same, &before.0)) {
             return Err(Error::History);
@@ -370,15 +422,16 @@ impl GroupKeys for OpenMls {
             pending: None,
         };
         self.save(&lock, core, state)?;
-        self.dir.remove(&lock, &file)?;
+        if kind == PACKAGE {
+            self.dir.remove(&lock, &file)?;
+        }
         Ok(change)
     }
 
     fn process(
         &self,
         core: &str,
-        commit: &[u8],
-        history: &[u8],
+        commit: &Commit,
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error> {
         let lock = self.dir.lock()?;
@@ -390,7 +443,10 @@ impl GroupKeys for OpenMls {
 
         // MLS cannot open a commit its own member made, so that one is known
         // by its bytes. It was checked when it was made.
-        let own = state.pending.take().filter(|own| own.commit == commit);
+        let own = state
+            .pending
+            .take()
+            .filter(|own| own.commit == commit.commit);
         if let (Some(_), Some(staged)) = (own, group.pending_commit()) {
             let change = change(group, staged, group.own_leaf_index())?;
             let key = export(staged)?;
@@ -400,7 +456,7 @@ impl GroupKeys for OpenMls {
             return Ok(change);
         }
 
-        let message: ProtocolMessage = match message(commit)? {
+        let message: ProtocolMessage = match message(&commit.commit)? {
             MlsMessageBodyIn::PrivateMessage(message) => message.into(),
             _ => return Err(invalid("not a commit")),
         };
@@ -417,6 +473,14 @@ impl GroupKeys for OpenMls {
             return Err(invalid("not a commit"));
         };
         let change = change(group, &staged, by)?;
+        // The server decided whether to take the commit by what it was told.
+        let (added, removed) = match &commit.op {
+            Op::Add(member) => (std::slice::from_ref(member), &[][..]),
+            Op::Remove(member) => (&[][..], std::slice::from_ref(member)),
+        };
+        if change.added != added || change.removed != removed {
+            return Err(invalid("a commit that does not do what it says"));
+        }
         if !approve(&change) {
             return Err(Error::Refused);
         }
@@ -434,7 +498,7 @@ impl GroupKeys for OpenMls {
         // Every member checks the keys passed on, because the one they are
         // meant for cannot.
         let key = export(&staged)?;
-        let earlier = history::open(core, change.epoch, &key, history)?;
+        let earlier = open_history(core, change.epoch, &key, commit)?;
         if !ct_eq(earlier.expose(), &state.keys.0) {
             return Err(Error::History);
         }
@@ -525,10 +589,12 @@ impl<'de> Deserialize<'de> for Keys {
     }
 }
 
+/// The two kinds of key packages, as their files' names begin.
 const PACKAGE: &str = "package-";
+const LAST_RESORT: &str = "last-resort-";
 
-fn package_file(reference: &[u8]) -> String {
-    format!("{PACKAGE}{}", hex(reference))
+fn package_file(kind: &str, reference: &[u8]) -> String {
+    format!("{kind}{}", hex(reference))
 }
 
 fn core_file(core: &str) -> String {
@@ -570,6 +636,20 @@ fn leaf_member(leaf: &LeafNode) -> Result<Member, Error> {
 fn members(all: impl Iterator<Item = openmls::prelude::Member>) -> Result<Vec<Member>, Error> {
     all.map(|m| member(&m.credential, &m.signature_key))
         .collect()
+}
+
+/// The earlier keys a commit passes on, if all that its author derived from
+/// this epoch's key is right.
+fn open_history(
+    core: &str,
+    epoch: u64,
+    key: &Secret<[u8; KEY]>,
+    commit: &Commit,
+) -> Result<Secret<Vec<u8>>, Error> {
+    match commit.fingerprint == history::fingerprint(core, epoch, key) {
+        true => history::open(core, epoch, key, &commit.history),
+        false => Err(Error::History),
+    }
 }
 
 /// Who a key package adds, if it does not last longer than members accept.
@@ -656,18 +736,22 @@ mod tests {
     }
 
     fn follow(device: &Device, commit: &Commit) -> Result<Change, Error> {
-        let (commit, history) = (&commit.commit, &commit.history);
-        device.keys.process(CORE, commit, history, &all)
+        device.keys.process(CORE, commit, &all)
     }
 
     fn join(device: &Device, commit: &Commit) -> Result<Change, Error> {
-        let welcome = commit.welcome.as_ref().unwrap();
-        device.keys.join(CORE, welcome, &commit.history, &all)
+        device.keys.join(CORE, commit, &all)
+    }
+
+    fn package(device: &Device, lifetime: Duration) -> Vec<u8> {
+        let lock = device.keys.dir.lock().unwrap();
+        let made = device.keys.new_key_package(&lock, PACKAGE, lifetime);
+        made.unwrap().1
     }
 
     /// `by` adds `new` with a key package that lasts for `lifetime`.
     fn add(by: &Device, new: &Device, lifetime: Duration) -> Commit {
-        let package = new.keys.new_key_package(lifetime).unwrap();
+        let package = package(new, lifetime);
         let commit = by.keys.add_member(CORE, &new.keys.member(), &package);
         let commit = commit.unwrap();
         follow(by, &commit).unwrap();
@@ -682,10 +766,11 @@ mod tests {
         (ana, ben)
     }
 
-    /// A commit by `by` with whatever `build` puts in it, and a history that
-    /// is right unless `earlier` says otherwise.
+    /// A commit by `by` that says it does `op`, with whatever `build` puts in
+    /// it, and a history that is right unless `earlier` says otherwise.
     fn forge(
         by: &Device,
+        op: Op,
         earlier: Option<&[u8]>,
         build: impl for<'a> FnOnce(CommitBuilder<'a, Initial>) -> CommitBuilder<'a, Initial>,
     ) -> Commit {
@@ -709,9 +794,11 @@ mod tests {
         let earlier = earlier.unwrap_or(&state.keys.0);
         Commit {
             epoch,
+            op,
             commit: to_bytes(made.into_commit()).unwrap(),
             welcome: None,
             history: history::seal(CORE, epoch, &key, earlier).unwrap(),
+            fingerprint: history::fingerprint(CORE, epoch, &key),
         }
     }
 
@@ -727,7 +814,7 @@ mod tests {
         let (ana, ben) = two();
         let mut credential = ben.keys.credential();
         credential.credential = ana.keys.credential().credential;
-        let commit = forge(&ben, None, |commit| {
+        let commit = forge(&ben, Op::Remove(ana.keys.member()), None, |commit| {
             let leaf = LeafNodeParameters::builder().with_credential_with_key(credential);
             commit.leaf_node_parameters(leaf.build())
         });
@@ -735,20 +822,43 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_only_adds_and_removes() {
+    fn a_commit_does_what_it_says_and_no_more() {
         let (ana, ben) = two();
-        let commit = forge(&ben, None, |commit| {
+        let (cat, dan) = (device("cat"), device("dan"));
+        let says = |device: &Device| Op::Add(device.keys.member());
+        let commit = forge(&ben, says(&cat), None, |commit| {
             let none = Extensions::empty();
             commit.propose_group_context_extensions(none).unwrap()
         });
         refused(follow(&ana, &commit), "more than add and remove");
 
-        // One that does neither is allowed: it renews its author's own keys.
-        let commit = forge(&ben, None, |commit| commit.force_self_update(true));
+        // Nothing but new keys for its author, someone else, and two at once.
+        let [cats, dans] = [&cat, &dan].map(|device| validated(&package(device, LIFETIME)));
+        for adds in [vec![], vec![dans.clone()], vec![cats.clone(), dans]] {
+            let commit = forge(&ben, says(&cat), None, |commit| {
+                commit.propose_adds(adds).force_self_update(true)
+            });
+            refused(follow(&ana, &commit), "does not do what it says");
+        }
+        let removes = Op::Remove(cat.keys.member());
+        let commit = forge(&ben, removes, None, |commit| {
+            commit.propose_adds([cats.clone()])
+        });
+        refused(follow(&ana, &commit), "does not do what it says");
+        assert_eq!(ana.keys.epoch(CORE).unwrap(), 1);
+
+        let commit = forge(&ben, says(&cat), None, |commit| commit.propose_adds([cats]));
         let change = follow(&ana, &commit).unwrap();
         assert_eq!(change.by, ben.keys.member());
-        assert!(change.added.is_empty() && change.removed.is_empty());
-        assert_eq!(ana.keys.epoch(CORE).unwrap(), 2);
+        assert_eq!(change.added, [cat.keys.member()]);
+    }
+
+    fn validated(package: &[u8]) -> KeyPackage {
+        let MlsMessageBodyIn::KeyPackage(package) = message(package).unwrap() else {
+            panic!("a key package is a key package");
+        };
+        let package = package.validate(Provider::default().crypto(), ProtocolVersion::Mls10);
+        package.unwrap()
     }
 
     #[test]
@@ -762,7 +872,8 @@ mod tests {
         let store = &state.provider.store;
         state.group.set_configuration(store, &open).unwrap();
         ben.keys.save(&lock, CORE, state).unwrap();
-        let commit = forge(&ben, None, |commit| commit.force_self_update(true));
+        let op = Op::Remove(ana.keys.member());
+        let commit = forge(&ben, op, None, |commit| commit.force_self_update(true));
         refused(follow(&ana, &commit), "not a commit");
     }
 
@@ -770,12 +881,21 @@ mod tests {
     #[test]
     fn a_member_cannot_pass_on_false_keys() {
         let (ana, ben) = two();
+        let cat = device("cat");
+        let package = validated(&package(&cat, LIFETIME));
+        let forge = |earlier| {
+            forge(&ben, Op::Add(cat.keys.member()), earlier, |commit| {
+                commit.propose_adds([package.clone()])
+            })
+        };
         for false_keys in [&[7; 2 * KEY][..], &[7; KEY], &[]] {
-            let commit = forge(&ben, Some(false_keys), |commit| {
-                commit.force_self_update(true)
-            });
+            let commit = forge(Some(false_keys));
             assert!(matches!(follow(&ana, &commit), Err(Error::History)));
         }
+        // Nor a fingerprint by which everyone would seem to be elsewhere.
+        let mut commit = forge(None);
+        commit.fingerprint[0] ^= 1;
+        assert!(matches!(follow(&ana, &commit), Err(Error::History)));
         assert_eq!(ana.keys.epoch(CORE).unwrap(), 1);
     }
 
@@ -818,17 +938,15 @@ mod tests {
     fn a_key_package_lasts_a_year_at_most() {
         let (ana, ben) = two();
         let dan = device("dan");
-        let package = dan.keys.new_key_package(LIFETIME * 2).unwrap();
+        let package = package(&dan, LIFETIME * 2);
         let added = ana.keys.add_member(CORE, &dan.keys.member(), &package);
         refused(added.map(|_| unreachable!()), "longer than a year");
 
         // Whoever adds it all the same is not followed.
-        let MlsMessageBodyIn::KeyPackage(package) = message(&package).unwrap() else {
-            panic!("a key package is a key package");
-        };
-        let provider = Provider::default();
-        let package = package.validate(provider.crypto(), ProtocolVersion::Mls10);
-        let commit = forge(&ben, None, |commit| commit.propose_adds([package.unwrap()]));
+        let package = validated(&package);
+        let commit = forge(&ben, Op::Add(dan.keys.member()), None, |commit| {
+            commit.propose_adds([package])
+        });
         refused(follow(&ana, &commit), "longer than a year");
     }
 
@@ -842,7 +960,7 @@ mod tests {
         join(&ben, &late).unwrap();
         std::thread::sleep(Duration::from_secs(3));
 
-        let expired = ben.keys.new_key_package(Duration::ZERO).unwrap();
+        let expired = package(&ben, Duration::ZERO);
         let again = ana.keys.add_member(CORE, &ben.keys.member(), &expired);
         assert!(matches!(again, Err(Error::Invalid(_))));
 
@@ -865,10 +983,47 @@ mod tests {
     }
 
     #[test]
+    fn a_last_resort_stays_until_it_is_old() {
+        let (ana, ben) = (device("ana"), device("ben"));
+        assert!(!ben.keys.is_current(b"").unwrap());
+        let first = ben.keys.key_packages().unwrap();
+        assert!(ben.keys.is_current(&first.set).unwrap());
+        assert!(!ana.keys.is_current(&first.set).unwrap());
+
+        // It is good for more than one core.
+        let join = |core: &str| {
+            ana.keys.create(core).unwrap();
+            let package = &first.last_resort;
+            let commit = ana.keys.add_member(core, &ben.keys.member(), package);
+            ben.keys.join(core, &commit.unwrap(), &all)
+        };
+        join("acme/one").unwrap();
+        join("acme/two").unwrap();
+
+        // After three months it is time for another. That one's first day is
+        // the old one's last.
+        let files = || std::fs::read_dir(ben.dir.path()).unwrap().count();
+        let before = files();
+        let file = package_file(LAST_RESORT, &first.set);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(ben.dir.path().join(file));
+        let time = std::time::SystemTime::now() - CURRENT - CLOCK_SKEW;
+        file.unwrap().set_modified(time).unwrap();
+        assert!(!ben.keys.is_current(&first.set).unwrap());
+        join("acme/three").unwrap();
+        let second = ben.keys.key_packages().unwrap();
+        assert!(ben.keys.is_current(&second.set).unwrap());
+        refused(join("acme/four"), "no key package of this device");
+        // One core more and one new set for one last resort.
+        assert_eq!(files(), before + 1 + ONE_TIME);
+    }
+
+    #[test]
     fn a_directory_is_for_one_name_and_key() {
         let (ana, ben) = two();
         let dan = device("dan");
-        let package = ben.keys.key_package().unwrap();
+        let package = package(&ben, LIFETIME);
         let place = |device: &Device| device.dir.path().to_owned();
         let key = |seed| MemberKey::Ed25519(SigningKey::from_seed(&[seed; 32]).unwrap());
         let other = OpenMls::open(&place(&ana), "ana", key(9)).unwrap();
@@ -884,8 +1039,7 @@ mod tests {
         let commit = commit.unwrap();
         ben.keys.forget(CORE).unwrap();
         let other = OpenMls::open(&place(&ben), "ben", key(9)).unwrap();
-        let welcome = commit.welcome.as_ref().unwrap();
-        let joined = other.join(CORE, welcome, &commit.history, &all);
+        let joined = other.join(CORE, &commit, &all);
         assert!(matches!(joined, Err(Error::Storage(_))));
         join(&ben, &commit).unwrap();
     }
@@ -933,10 +1087,16 @@ mod tests {
         drop(lock);
 
         assert_eq!(ben.keys.epoch(CORE).unwrap(), 2);
-        let change = ben
-            .keys
-            .process(CORE, &get("commit"), &get("history"), &all);
-        assert_eq!(change.unwrap().removed[0].name, "cat");
+        let key = Secret::new(get("key").try_into().unwrap());
+        let commit = Commit {
+            epoch: 3,
+            op: Op::Remove(ben.keys.members(CORE).unwrap()[2].clone()),
+            commit: get("commit"),
+            welcome: None,
+            history: get("history"),
+            fingerprint: history::fingerprint(CORE, 3, &key),
+        };
+        assert_eq!(follow(&ben, &commit).unwrap().removed[0].name, "cat");
         let key = ben.keys.core_key(CORE, 3).unwrap();
         assert_eq!(key.expose().to_vec(), get("key"));
     }

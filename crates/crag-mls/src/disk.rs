@@ -42,6 +42,16 @@ impl Dir {
         }
     }
 
+    /// How long ago a file was written, or nothing if it is not there or was
+    /// written in the future.
+    pub fn age(&self, name: &str) -> io::Result<Option<Duration>> {
+        match fs::metadata(self.0.join(name)) {
+            Ok(file) => Ok(SystemTime::now().duration_since(file.modified()?).ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Replaces a file. After a crash or a power cut it is the old one or the
     /// new one, whole.
     pub fn write(&self, _: &Lock, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -68,17 +78,11 @@ impl Dir {
     /// written longer than `age` ago.
     pub fn remove_older(&self, lock: &Lock, prefix: &str, age: Duration) -> io::Result<()> {
         for entry in fs::read_dir(&self.0)? {
-            let entry = entry?;
-            let written = entry.metadata()?.modified()?;
-            let name = entry.file_name();
+            let name = entry?.file_name();
             let Some(name) = name.to_str().filter(|name| name.starts_with(prefix)) else {
                 continue;
             };
-            // A time in the future gives an error, and the file stays.
-            if SystemTime::now()
-                .duration_since(written)
-                .is_ok_and(|a| a > age)
-            {
+            if self.age(name)?.is_some_and(|written| written > age) {
                 self.remove(lock, name)?;
             }
         }

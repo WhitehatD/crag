@@ -1,0 +1,266 @@
+//! A device keeping up with the server: what it has not seen, in order, and
+//! its own changes until they are made.
+
+use crate::{history, Change, Commit, Error, GroupKeys, KeyPackages, Member, News, Op, Posted};
+use std::cell::Cell;
+
+/// What went wrong on the way to the server, or there.
+pub type ServerError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The server, as a device reaches it: MLS's delivery service (RFC 9750,
+/// section 5). Each method is one request, answered by the method of
+/// `server::Session` with the same name. The answers are not trusted with
+/// anything but their order.
+///
+/// An error means that the request may or may not have arrived.
+pub trait DeliveryService {
+    /// What the core has that a device at epoch `at` does not, and how its key
+    /// packages stand. `at` is nothing for a device that is not in the core.
+    fn fetch(&self, core: &str, at: Option<u64>) -> Result<News, ServerError>;
+
+    /// Replaces the key packages this device has there for the core.
+    fn publish(&self, core: &str, packages: &KeyPackages) -> Result<(), ServerError>;
+
+    /// Takes one of another member's key packages, to add it to the core.
+    fn key_package(&self, core: &str, member: &Member) -> Result<Option<Vec<u8>>, ServerError>;
+
+    fn post(&self, core: &str, commit: &Commit) -> Result<Posted, ServerError>;
+}
+
+/// Whose keys are whose, and who may change a core's members: MLS leaves both
+/// to the application, and calls the first the authentication service (RFC
+/// 9420, section 5.3.1; RFC 9750, sections 4 and 6.4).
+///
+/// It is asked on both sides. The server asks it who calls and what they may
+/// do. Every device asks it again about each change, because the server is not
+/// to be trusted with who gets a core's keys: there it answers from what the
+/// core's owner signed, not from what the server says.
+///
+/// All devices must come to the same answer about a change, or some of them
+/// cannot follow the core. One of them may ask a month after the others.
+pub trait AuthenticationService {
+    /// Whoever holds keys: a person, a workload, a device. Two are equal if
+    /// they are the same one, whatever token either came with today.
+    type Principal: PartialEq;
+
+    /// Whose this name and key are in this core, or why they are nobody's.
+    ///
+    /// Those of someone who has left are still theirs. MLS and the server see
+    /// to it that they make no new change.
+    fn validate(&self, core: &str, credential: &Member) -> Result<Self::Principal, String>;
+
+    /// Whether `by` may make the change that starts `epoch`. A right given or
+    /// taken away counts from an epoch on, not from a time.
+    fn may(&self, core: &str, epoch: u64, by: &Self::Principal, op: &Op) -> bool;
+}
+
+/// One member's device, the server it talks to, and what it believes about
+/// the team. Make one whenever it is needed.
+///
+/// Several processes may do this for one device at once.
+pub struct Client<'a, D: ?Sized, A: ?Sized> {
+    pub keys: &'a dyn GroupKeys,
+    pub server: &'a D,
+    pub team: &'a A,
+}
+
+impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, D, A> {
+    /// Brings this device up to date with a core, and returns the changes it
+    /// applied.
+    ///
+    /// It leaves key packages if new ones are due, joins the core if someone
+    /// added this device, applies the commits that came since, and finishes a
+    /// change of its own that a crash or a lost connection left undone. A
+    /// device that nobody has added yet gets no error;
+    /// [`GroupKeys::epoch`] then says [`Error::NotAMember`].
+    ///
+    /// It asks the server once if there is nothing new.
+    pub fn sync(&self, core: &str) -> Result<Vec<Change>, Error> {
+        let left = match self.keys.pending(core) {
+            Err(Error::NotAMember | Error::Removed) => None,
+            pending => pending?,
+        };
+        let changes = self.catch_up(core)?;
+        match left {
+            Some(commit) if self.at(core)?.is_some() => self.settle(core, &commit.op, changes),
+            _ => Ok(changes),
+        }
+    }
+
+    /// Adds a member to a core or removes one, and returns all the changes it
+    /// applied for that.
+    ///
+    /// If another commit comes first, this device applies it and makes its own
+    /// again on top. Each time that happens someone else's change was made, so
+    /// it is not tried a number of times but until the change is made, by
+    /// whomever. After [`Error::Server`] it may be made or not; the next
+    /// [`sync`](Client::sync) finds out and finishes it.
+    pub fn change(&self, core: &str, op: &Op) -> Result<Vec<Change>, Error> {
+        let mut changes = self.sync(core)?;
+        // What the others would refuse is not even made.
+        let added = match op {
+            Op::Add(member) => std::slice::from_ref(member),
+            Op::Remove(_) => &[],
+        };
+        let epoch = self.keys.epoch(core)? + 1;
+        self.allowed(core, epoch, &self.keys.member(), added, op)?;
+        changes.extend(self.settle(core, op, Vec::new())?);
+        Ok(changes)
+    }
+
+    /// Makes a change until it is made. `since` is what others did after it
+    /// was asked for.
+    fn settle(&self, core: &str, op: &Op, mut since: Vec<Change>) -> Result<Vec<Change>, Error> {
+        let member = op.member();
+        let mut package = None;
+        loop {
+            if self.keys.members(core)?.contains(member) == matches!(op, Op::Add(_)) {
+                return Ok(since);
+            }
+            // Someone removed the member this device is adding again, or the
+            // other way round. They may have had a reason.
+            let touched = |c: &Change| c.added.contains(member) || c.removed.contains(member);
+            if since.iter().any(touched) {
+                return Err(Error::Overtaken);
+            }
+            let commit = match self.keys.pending(core)? {
+                Some(commit) => commit,
+                None => match self.make(core, op, &mut package) {
+                    // Another process of this device was faster: its change
+                    // goes first.
+                    Err(Error::Pending) => continue,
+                    made => made?,
+                },
+            };
+            if let Posted::Refused { why } = self.server.post(core, &commit)? {
+                self.keys.discard(core, &commit)?;
+                return Err(Error::Server(why.into()));
+            }
+            // Accepted or stale, the server has a commit for this epoch.
+            since.extend(self.catch_up(core)?);
+            if self.keys.epoch(core)? < commit.epoch {
+                return Err(Error::OutOfStep);
+            }
+        }
+    }
+
+    /// A key package is asked for once: until a commit with it is accepted, it
+    /// has not been used.
+    fn make(&self, core: &str, op: &Op, package: &mut Option<Vec<u8>>) -> Result<Commit, Error> {
+        match op {
+            Op::Remove(member) => self.keys.remove_member(core, member),
+            Op::Add(member) => {
+                if package.is_none() {
+                    *package = self.server.key_package(core, member)?;
+                }
+                let package = package.as_ref().ok_or(Error::NoKeyPackage)?;
+                self.keys.add_member(core, member, package)
+            }
+        }
+    }
+
+    /// The epoch this device is at, if it is in the core.
+    fn at(&self, core: &str) -> Result<Option<u64>, Error> {
+        match self.keys.epoch(core) {
+            Err(Error::NotAMember | Error::Removed) => Ok(None),
+            epoch => epoch.map(Some),
+        }
+    }
+
+    /// Applies what the server has until this device is where the server is.
+    fn catch_up(&self, core: &str) -> Result<Vec<Change>, Error> {
+        let mut changes = Vec::new();
+        let mut published = false;
+        loop {
+            let at = self.at(core)?;
+            let mut news = self.server.fetch(core, at)?;
+            if let (Some(epoch), Some(theirs)) = (at, &news.fingerprint) {
+                let key = self.keys.core_key(core, epoch)?;
+                if *theirs != history::fingerprint(core, epoch, &key) {
+                    return Err(Error::OutOfStep);
+                }
+            }
+            // First, because a device that cannot go on needs them to be added
+            // again.
+            let due = news.one_time_left == 0 || !self.keys.is_current(&news.set)?;
+            if due && !published {
+                self.server.publish(core, &self.keys.key_packages()?)?;
+                published = true;
+            }
+
+            // Whatever order they came in, and whether or not some are missing
+            // or came twice.
+            news.commits.sort_by_key(|commit| commit.epoch);
+            for commit in &news.commits {
+                match self.apply(core, commit) {
+                    Ok(change) => changes.push(change),
+                    // It is not the next one: one before it is missing, it came
+                    // twice, another process was faster, or this device was
+                    // removed. It says again where it is.
+                    Err(Error::AlreadyAMember(_) | Error::OutOfOrder { .. } | Error::Removed) => {
+                        break
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
+            let now = self.at(core)?;
+            if now == news.epoch {
+                return Ok(changes);
+            }
+            // There is more, or some was missing. A server that has nothing
+            // new to give is not at the same epoch for another reason.
+            if now == at {
+                return Err(Error::OutOfStep);
+            }
+        }
+    }
+
+    /// Joins with a commit that has a welcome, and applies any other, if the
+    /// team allows it.
+    fn apply(&self, core: &str, commit: &Commit) -> Result<Change, Error> {
+        let refusal = Cell::new(None);
+        let approve = |change: &Change| {
+            let Change {
+                epoch, by, added, ..
+            } = change;
+            let result = self.allowed(core, *epoch, by, added, &commit.op);
+            let allowed = result.is_ok();
+            refusal.set(result.err());
+            allowed
+        };
+        let applied = match commit.welcome {
+            Some(_) => self.keys.join(core, commit, &approve),
+            None => self.keys.process(core, commit, &approve),
+        };
+        applied.map_err(|error| refusal.take().unwrap_or(error))
+    }
+
+    /// Whether `by` may do this, and everyone who gets the key with it is who
+    /// they say.
+    fn allowed(
+        &self,
+        core: &str,
+        epoch: u64,
+        by: &Member,
+        added: &[Member],
+        op: &Op,
+    ) -> Result<(), Error> {
+        for member in added {
+            self.validate(core, member)?;
+        }
+        let principal = self.validate(core, by)?;
+        match self.team.may(core, epoch, &principal, op) {
+            true => Ok(()),
+            false => Err(Error::Refused),
+        }
+    }
+
+    fn validate(&self, core: &str, member: &Member) -> Result<A::Principal, Error> {
+        let checked = self.team.validate(core, member);
+        checked.map_err(|why| Error::Credential {
+            name: member.name.clone(),
+            why,
+        })
+    }
+}

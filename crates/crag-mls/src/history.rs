@@ -8,12 +8,22 @@
 
 use crate::Error;
 use crag_crypto::aead::Key;
-use crag_crypto::{Domain, Secret};
+use crag_crypto::{hkdf_sha256, Domain, Secret};
 
 const HISTORY: Domain = Domain::new("crag-mls/history/v1");
+const FINGERPRINT: Domain = Domain::new("crag-mls/fingerprint/v1");
 
 /// The length of a core key.
 pub(crate) const KEY: usize = 32;
+
+/// What the server may know of an epoch's key, to tell two epochs with one
+/// number apart. It is derived from the core key, not MLS's epoch authenticator
+/// (RFC 9420, section 8.7), because a device keeps the core keys alone.
+pub(crate) fn fingerprint(core: &str, epoch: u64, key: &Secret<[u8; KEY]>) -> Vec<u8> {
+    let info = [core.as_bytes(), &epoch.to_be_bytes()];
+    let print = hkdf_sha256::<32>(key.expose(), b"", FINGERPRINT.over(&info));
+    print.expose().to_vec()
+}
 
 /// Seals `earlier`, the core keys of epochs 0 to `epoch` - 1 one after
 /// another, under the key of `epoch`.
@@ -69,6 +79,21 @@ mod tests {
             open("acme/notes", 2, key(3), b""),
         ] {
             assert!(matches!(wrong, Err(Error::History)));
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_is_of_one_core_epoch_and_key() {
+        let of = |core, epoch, byte| fingerprint(core, epoch, &Secret::new([byte; KEY]));
+        let one = of("acme/notes", 2, 3);
+        assert_eq!(one, of("acme/notes", 2, 3));
+        assert_eq!(one.len(), 32);
+        for other in [
+            of("acme/other", 2, 3),
+            of("acme/notes", 3, 3),
+            of("acme/notes", 2, 4),
+        ] {
+            assert_ne!(one, other);
         }
     }
 

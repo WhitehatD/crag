@@ -8,71 +8,79 @@
 //! under the new one, so a newcomer reads the core's whole history and
 //! nothing is ever encrypted again.
 //!
-//! [`GroupKeys`] is what the rest of crag calls. [`OpenMls`] is the one
-//! implementation, over the [`openmls`] crate and `crag_crypto`; a build that
-//! must have another library underneath replaces it behind the trait.
+//! It has two sides:
+//!
+//! - A device has its keys in an [`OpenMls`] and keeps up with the server
+//!   through a [`Client`]: one call to [`sync`](Client::sync) a core, one to
+//!   [`change`](Client::change) its members. This needs no feature.
+//! - The server has `crag_mls::server`, with the feature `server`: the log of
+//!   commits, the key packages and the welcomes, in crag serve's SQLite
+//!   database. It does no cryptography and reads no key.
+//!
+//! The caller brings what is between them, a [`DeliveryService`], and what MLS
+//! leaves open, an [`AuthenticationService`]: whose a key is, and who may
+//! change a core's members.
 //!
 //! # How a change travels
 //!
-//! 1. A device publishes a [key package](GroupKeys::key_package).
-//! 2. A member [adds](GroupKeys::add_member) or
-//!    [removes](GroupKeys::remove_member) someone. The change is not made yet:
-//!    the result is a [`Commit`] to send to the server.
-//! 3. The server keeps one commit for each epoch of a core, the first to
-//!    arrive, and refuses any other. It cannot read what it keeps.
-//! 4. Every member [processes](GroupKeys::process) the commits in order, the
-//!    author too. Whose commit it was decides nothing: the change is made when
-//!    it comes back from the server. If another arrived first, the author's
-//!    is dropped, and the author makes the change again if it still wants it.
-//! 5. Someone added [joins](GroupKeys::join) with the commit's welcome.
-//!
-//! # Who decides
-//!
-//! MLS proves which key made a change. It does not know whose key that is or
-//! what its holder may do (RFC 9420 calls that the authentication service).
-//! So `join` and `process` show the [`Change`] to the caller before it takes
-//! effect, and `add_member` takes the [`Member`] the caller means to add and
-//! not only the key package a server handed over. Answer from the core's own
-//! record of members, never from what the message says.
+//! 1. A device leaves [key packages](KeyPackages) with the server.
+//! 2. A member adds or removes someone. That is not done yet: it makes a
+//!    [`Commit`], sent to the server.
+//! 3. The server takes one commit for each epoch of a core, the first to
+//!    arrive, and refuses any other. It cannot read what it takes.
+//! 4. Every member applies the commits in order, the author too. Whose commit
+//!    it was decides nothing: the change is made when it comes back from the
+//!    server. If another arrived first, the author's is dropped, and the
+//!    client makes the change again on top of that one.
+//! 5. Someone added finds the commit with a welcome in it, and joins.
 //!
 //! ```
 //! use crag_crypto::ed25519::SigningKey;
-//! use crag_mls::{GroupKeys, MemberKey, OpenMls};
+//! use crag_mls::{AuthenticationService, Client, DeliveryService, Error};
+//! use crag_mls::{GroupKeys, MemberKey, Op, OpenMls};
 //!
-//! # let temp = tempfile::tempdir().unwrap();
-//! # let (dir_ana, dir_ben) = (temp.path().join("ana"), temp.path().join("ben"));
-//! let ana = OpenMls::open(&dir_ana, "ana", MemberKey::Ed25519(SigningKey::generate()?))?;
-//! let ben = OpenMls::open(&dir_ben, "ben", MemberKey::Ed25519(SigningKey::generate()?))?;
+//! fn add_ben(
+//!     server: &impl DeliveryService,
+//!     team: &impl AuthenticationService,
+//!     dir: &std::path::Path,
+//! ) -> Result<(), Error> {
+//!     // Ana made the core: on her device first, and then on the server.
+//!     let ana = OpenMls::open(&dir.join("ana"), "ana", MemberKey::Ed25519(SigningKey::generate()?))?;
+//!     ana.create("acme/notes")?;
 //!
-//! // Ana starts the core. Ben publishes a key package, and Ana adds him.
-//! ana.create("acme/notes")?;
-//! let change = ana.add_member("acme/notes", &ben.member(), &ben.key_package()?)?;
+//!     // Ben's device is not in it yet. It leaves its key packages.
+//!     let ben = OpenMls::open(&dir.join("ben"), "ben", MemberKey::Ed25519(SigningKey::generate()?))?;
+//!     let bens = Client { keys: &ben, server, team };
+//!     bens.sync("acme/notes")?;
 //!
-//! // The server took it, and hands it out.
-//! ana.process("acme/notes", &change.commit, &change.history, &|_| true)?;
-//! let welcome = change.welcome.unwrap();
-//! ben.join("acme/notes", &welcome, &change.history, &|change| {
-//!     change.by == ana.member()
-//! })?;
+//!     let anas = Client { keys: &ana, server, team };
+//!     anas.change("acme/notes", &Op::Add(ben.member()))?;
 //!
-//! // Both have the new key, and Ben has the one from before he joined.
-//! assert_eq!((ana.epoch("acme/notes")?, ben.epoch("acme/notes")?), (1, 1));
-//! for epoch in 0..=1 {
-//!     let (a, b) = (ana.core_key("acme/notes", epoch)?, ben.core_key("acme/notes", epoch)?);
-//!     assert_eq!(a.expose(), b.expose());
+//!     // Ben joins, and has the keys from before he did.
+//!     bens.sync("acme/notes")?;
+//!     for epoch in 0..=1 {
+//!         let (a, b) = (ana.core_key("acme/notes", epoch)?, ben.core_key("acme/notes", epoch)?);
+//!         assert_eq!(a.expose(), b.expose());
+//!     }
+//!     Ok(())
 //! }
-//! # Ok::<(), crag_mls::Error>(())
 //! ```
 
 #![deny(unsafe_code)]
 
+mod client;
 mod device;
 mod disk;
 mod history;
+mod messages;
 mod provider;
+#[cfg(feature = "server")]
+pub mod server;
 mod storage;
 
+pub use client::{AuthenticationService, Client, DeliveryService, ServerError};
 pub use device::OpenMls;
+pub use messages::{Commit, KeyPackages, News, Op, Posted};
 
 use crag_crypto::{ed25519, p256, Secret};
 use openmls_traits::types::Ciphersuite;
@@ -84,6 +92,12 @@ use serde::{Deserialize, Serialize};
 struct Readme;
 
 /// The team keys of one member: its place in every core it belongs to.
+/// [`OpenMls`] is the one implementation, over the [`openmls`] crate and
+/// `crag_crypto`. A build that must have another library underneath replaces it
+/// behind this trait.
+///
+/// A [`Client`] makes the calls that change something, except for
+/// [`create`](GroupKeys::create) and [`forget`](GroupKeys::forget).
 ///
 /// Every method that changes something saves it before it returns, all of it
 /// or nothing: after an error the state is what it was. Processes that share
@@ -92,10 +106,15 @@ pub trait GroupKeys {
     /// This member, as others have to know it to let it in.
     fn member(&self) -> Member;
 
-    /// Makes a key package to publish: what someone needs to add this member
-    /// to a core while it is offline. It works for one addition, any core,
-    /// and a year. The secret half stays here.
-    fn key_package(&self) -> Result<Vec<u8>, Error>;
+    /// Makes a set of key packages to publish: what others need to add this
+    /// member to a core while it is offline. They last a year. The secret
+    /// halves stay here: that of a one-time package until it is used, that of
+    /// a last resort until it is replaced and three months old.
+    fn key_packages(&self) -> Result<KeyPackages, Error>;
+
+    /// Whether the set with this name was made here in the last three months.
+    /// If not, a new one is due.
+    fn is_current(&self, set: &[u8]) -> Result<bool, Error>;
 
     /// Starts the keys of a new core, with this member alone in it, at epoch
     /// 0. The cipher suite follows from the member's key (see [`MemberKey`])
@@ -118,14 +137,14 @@ pub trait GroupKeys {
     /// and, if this is still here, sends it again.
     fn pending(&self, core: &str) -> Result<Option<Commit>, Error>;
 
-    /// Drops the pending commit. Only for one the server said it does not
-    /// have and will not take: if it does have it, this device cannot follow
-    /// the core any more and must be removed and added again.
-    fn discard_pending(&self, core: &str) -> Result<(), Error>;
+    /// Drops this commit if it is the pending one. Only for one the server
+    /// said it does not have and will not take: if it does have it, this
+    /// device cannot follow the core any more and must be removed and added
+    /// again.
+    fn discard(&self, core: &str, commit: &Commit) -> Result<(), Error>;
 
-    /// Joins a core from the welcome and the history of the commit that added
-    /// this member, if `approve` accepts who is in it: [`Change::added`] is
-    /// everyone.
+    /// Joins a core from the commit that added this member, if `approve`
+    /// accepts who is in it: [`Change::added`] is everyone.
     ///
     /// A member that fell behind and cannot catch up is removed, added again,
     /// and joins the same way. The keys it had must be among the ones it gets;
@@ -133,22 +152,21 @@ pub trait GroupKeys {
     fn join(
         &self,
         core: &str,
-        welcome: &[u8],
-        history: &[u8],
+        commit: &Commit,
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error>;
 
-    /// Applies the commit that follows the current epoch, if `approve` accepts
-    /// it. `approve` is not asked about a commit made here. It must not change
-    /// anything through this trait: the directory is locked while it runs.
+    /// Applies the commit that follows the current epoch, if it does what its
+    /// [`op`](Commit::op) says and `approve` accepts it. `approve` is not asked
+    /// about a commit made here. It must not change anything through this
+    /// trait: the directory is locked while it runs.
     ///
     /// A commit that removes this member is applied too: from then on it has
     /// the keys it had, and [`Error::Removed`] for the rest.
     fn process(
         &self,
         core: &str,
-        commit: &[u8],
-        history: &[u8],
+        commit: &Commit,
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error>;
 
@@ -171,13 +189,14 @@ pub trait GroupKeys {
 
 /// Someone who holds a core's keys: one device of a person, an agent, a CI
 /// service.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Member {
     /// What the core's owner calls it. MLS signs the name and takes it as it
     /// is; that it belongs to the key is for the caller to know.
     pub name: String,
     /// Its public signature key: 32 bytes for Ed25519, or a 65-byte
     /// uncompressed point for P-256. No two members of a core have the same.
+    #[serde(with = "messages::bytes")]
     pub key: Vec<u8>,
 }
 
@@ -207,23 +226,6 @@ impl MemberKey {
             MemberKey::P256(_) => Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
         }
     }
-}
-
-/// A change of members, to send to the server. The server keeps the parts
-/// together, under the core and the epoch, and takes one for each epoch.
-/// Nothing in it is readable without a member's keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Commit {
-    /// The epoch the commit starts: the one it was made in, plus one.
-    pub epoch: u64,
-    /// For every member.
-    pub commit: Vec<u8>,
-    /// For the member added, if one is. Not to be handed out before the
-    /// commit is accepted.
-    pub welcome: Option<Vec<u8>>,
-    /// For every member and the one added: the keys of all earlier epochs,
-    /// sealed under this one's. 28 bytes, and 32 for each earlier epoch.
-    pub history: Vec<u8>,
 }
 
 /// What a commit or a welcome does, checked by MLS to be by `by`.
@@ -261,6 +263,25 @@ pub enum Error {
     /// Whoever made the commit did not pass on the keys as they were.
     #[error("the earlier keys sent with the change are missing or wrong")]
     History,
+    /// The [`AuthenticationService`] does not know this name with this key.
+    #[error("the name and key of {name} are not valid here: {why}")]
+    Credential { name: String, why: String },
+    /// Someone else changed the same member first, to the opposite.
+    #[error("another member decided otherwise about the same member first")]
+    Overtaken,
+    /// The member to add has left no key packages for this core.
+    #[error("that member's device has not asked to be let in yet")]
+    NoKeyPackage,
+    /// This device's epochs are not the server's. One of them lost its state
+    /// or was put back from a backup, or the server dropped commits.
+    #[error(
+        "this device and the server have different histories of the core: \
+         forget the core here, then have this device removed and added again"
+    )]
+    OutOfStep,
+    /// The server could not be reached, or refused.
+    #[error("the server: {0}")]
+    Server(#[from] ServerError),
     #[error("not valid: {0}")]
     Invalid(String),
     #[error("the saved keys: {0}")]
