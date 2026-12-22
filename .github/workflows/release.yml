@@ -1,25 +1,17 @@
 name: Release
 
-# Ships the Rust binary to GitHub Releases. Replaces the npm auto-bump-and-
-# publish pipeline this repo had before the 2026-09-06 cutover — that shape
-# fit an ecosystem where every push is a patch; a single native binary is a
-# deliberate artifact, so this triggers on a human-pushed tag, not on push.
+# Ships crag to GitHub Releases and npm. A binary is a deliberate artifact, so
+# this runs on a tag a person pushed, not on every push.
 #
 # Trigger: `git tag v1.0.0-alpha.1 && git push origin v1.0.0-alpha.1` (or workflow_dispatch
 # with an explicit tag, for a re-run).
 #
-# Four native targets — no cross-compilation toolchain, each build runs on
-# the OS it targets:
-#   x86_64-pc-windows-msvc    windows-latest
-#   x86_64-unknown-linux-gnu  ubuntu-22.04 (glibc 2.35: a binary needs the
-#                             glibc it was built against or newer, so the
-#                             oldest supported runner builds it)
-#   x86_64-apple-darwin       macos-15-intel
-#   aarch64-apple-darwin      macos-15
-#
-# Each asset is `crag-<tag>-<target>.{zip,tar.gz}` plus a per-target
-# `.sha256`. The release also gets one `checksums.txt` covering every asset,
-# for a single copy-paste verification step in install docs.
+# programs.yml builds every target and tries each program where it has to run.
+# What passed is packed by tools/build/pack.py, which holds the list of targets
+# and the names: `crag-<tag>-<target>.{zip,tar.gz}`, and one `checksums.txt`
+# for all of them, which the installers read. Installers from before Linux had
+# one static program find it under the name they ask for,
+# `x86_64-unknown-linux-gnu`.
 
 on:
   push:
@@ -43,106 +35,40 @@ permissions:
   attestations: write
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
+  programs:
+    name: Programs
     if: ${{ !inputs.npm_only }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: zip
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            ext: tar.gz
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            ext: tar.gz
-          - os: macos-15
-            target: aarch64-apple-darwin
-            ext: tar.gz
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p crag
-
-      - name: Resolve tag
-        id: tag
-        shell: bash
-        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
-
-      - name: Package (zip, Windows)
-        if: matrix.ext == 'zip'
-        shell: bash
-        run: |
-          set -euo pipefail
-          stage="crag-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
-          mkdir "$stage"
-          cp "target/${{ matrix.target }}/release/crag.exe" "$stage/"
-          cp README.md LICENSE NOTICE "$stage/"
-          7z a "$stage.zip" "$stage" >/dev/null
-          sha256sum "$stage.zip" > "$stage.zip.sha256"
-
-      - name: Package (tar.gz, Unix)
-        if: matrix.ext == 'tar.gz'
-        shell: bash
-        run: |
-          set -euo pipefail
-          stage="crag-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
-          mkdir "$stage"
-          cp "target/${{ matrix.target }}/release/crag" "$stage/"
-          cp README.md LICENSE NOTICE "$stage/"
-          tar -czf "$stage.tar.gz" "$stage"
-          shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: crag-${{ matrix.target }}
-          path: |
-            crag-*.zip
-            crag-*.zip.sha256
-            crag-*.tar.gz
-            crag-*.tar.gz.sha256
-          if-no-files-found: error
+    permissions:
+      contents: read
+    uses: ./.github/workflows/programs.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
 
   # The release is published as a prerelease first: its downloads are real,
   # but `releases/latest` (what the installers fetch) still points at the
   # previous version until every platform has installed it and used it.
   release:
     name: Publish GitHub Release (prerelease)
-    needs: build
+    needs: programs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve tag
         id: tag
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
-      - name: Download all built assets
+      - name: Download every program
         uses: actions/download-artifact@v4
         with:
-          path: dist
+          pattern: made-*
           merge-multiple: true
+          path: made
 
-      - name: Combined checksums
-        working-directory: dist
-        run: cat *.sha256 > checksums.txt
+      - name: Pack
+        run: python3 tools/build/pack.py "${{ steps.tag.outputs.tag }}" made dist
 
       - name: Extract this version's changelog section
         id: notes
@@ -216,14 +142,19 @@ jobs:
         include:
           - { name: Windows, os: windows-latest, via: install.ps1 }
           - { name: Windows, os: windows-latest, via: npm }
+          - { name: Windows ARM64, os: windows-11-arm, via: install.ps1 }
+          - { name: Windows ARM64, os: windows-11-arm, via: npm }
           - { name: macOS Apple Silicon, os: macos-15, via: install.sh }
           - { name: macOS Apple Silicon, os: macos-15, via: npm }
           - { name: macOS Intel, os: macos-15-intel, via: install.sh }
           - { name: Ubuntu 22.04, os: ubuntu-22.04, via: install.sh }
           - { name: Ubuntu 24.04, os: ubuntu-24.04, via: install.sh }
           - { name: Ubuntu 24.04, os: ubuntu-24.04, via: npm }
+          - { name: Ubuntu 24.04 ARM64, os: ubuntu-24.04-arm, via: install.sh }
+          - { name: Ubuntu 24.04 ARM64, os: ubuntu-24.04-arm, via: npm }
           - { name: Debian 12, os: ubuntu-latest, container: 'debian:12', via: install.sh }
           - { name: Fedora 41, os: ubuntu-latest, container: 'fedora:41', via: install.sh }
+          - { name: Alpine 3.20, os: ubuntu-latest, container: 'alpine:3.20', via: install.sh }
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       CRAG_VERSION: ${{ inputs.tag || github.ref_name }}
@@ -233,6 +164,8 @@ jobs:
         run: |
           if command -v apt-get >/dev/null; then
             apt-get update -qq && apt-get install -y -qq curl ca-certificates python3 git >/dev/null
+          elif command -v apk >/dev/null; then
+            apk add -q bash curl python3 git
           else
             dnf install -y -q curl python3 tar gzip git >/dev/null
           fi

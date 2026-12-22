@@ -1,0 +1,70 @@
+#!/bin/sh
+# One crag program for one target, made the way a release makes it.
+#
+#   tools/build/build.sh x86_64-unknown-linux-musl
+#   tools/build/build.sh x86_64-unknown-linux-musl probe    what tests/devices uses crag with
+#
+# The last line it prints is the program's path. What it makes needs nothing
+# installed where it runs: on Linux one static file for any distribution or
+# none, on Windows one with the C runtime inside, on macOS and FreeBSD one that
+# asks only for the system's own libraries.
+#
+# The Linux and FreeBSD programs are made on any one Linux machine, with zig as
+# the C compiler and linker:
+#   python3 -m pip install --require-hashes -r tools/build/requirements.txt
+# The Windows and macOS ones are made on Windows and macOS. A Linux machine can
+# make those too, to see that they build: macOS with zig, Windows with clang, lld
+# and Microsoft's headers and libraries, which cargo-xwin fetches.
+set -eu
+
+target=${1:?usage: tools/build/build.sh <target> [probe]}
+what=${2:-crag}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+case "$target" in
+*-windows-*) end=.exe ;;
+*) end= ;;
+esac
+
+case "$(uname -s)-$target" in
+Linux-*-linux-musl* | Linux-*-freebsd | Linux-*-darwin) build="cargo zigbuild" ;;
+Linux-*-windows-* | Darwin-*-darwin | MINGW*-*-windows-* | MSYS*-*-windows-*) build="cargo build" ;;
+*)
+    echo "$target is not built on $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+# Without this a Windows program asks for vcruntime140.dll, which a machine
+# with no developer tools or a server image does not have.
+case "$target" in
+*-windows-msvc) export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" ;;
+esac
+
+case "$(uname -s)-$target" in
+Linux-*-windows-msvc)
+    cargo xwin cache xwin >&2
+    sdk="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin/xwin"
+    name=$(echo "$target" | tr - _)
+    include="-isystem $sdk/crt/include"
+    for part in ucrt um shared; do include="$include -isystem $sdk/sdk/include/$part"; done
+    export "CC_$name=clang" "AR_$name=llvm-lib" "CFLAGS_$name=$include"
+    export "CARGO_TARGET_$(echo "$name" | tr '[:lower:]' '[:upper:]')_LINKER=lld-link"
+    for lib in crt/lib sdk/lib/um sdk/lib/ucrt; do
+        RUSTFLAGS="$RUSTFLAGS -Lnative=$sdk/$lib/${target%%-*}"
+    done
+    ;;
+esac
+
+rustup target add "$target" >&2
+case "$what" in
+# No optional feature is part of a device's program.
+crag) $build --release --locked -p crag --no-default-features --target "$target" >&2 ;;
+probe) $build --release --locked --manifest-path tests/devices/probe/Cargo.toml --target-dir target --target "$target" >&2 ;;
+*)
+    echo "nothing here is called $what" >&2
+    exit 1
+    ;;
+esac
+echo "target/$target/release/$what$end"

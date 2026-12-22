@@ -384,6 +384,80 @@ memory, takes 0.6 ms (p95 1.0).
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
 
+## What step 8 settled before the others are in
+
+The builds, the installers and the tests of every kind of place are written and tried with the program as it
+was when the steps began: with its daemon, without the model. All of it ran in Daytona sandboxes (Linux,
+4 vCPU). None of the workflows has run on GitHub.
+
+**One program for each target.** `tools/build/build.sh <target>` makes one, on any one Linux machine:
+
+| Target | Bytes | Tried | Result |
+|---|---|---|---|
+| `x86_64-unknown-linux-musl` | 12,187,376 | the 20 places below | 17 pass |
+| `aarch64-unknown-linux-musl` | 11,023,152 | emulated, 7 places | 5 pass |
+| `armv7-unknown-linux-musleabihf` | 10,836,336 | emulated, 7 places | 4 pass |
+| `riscv64gc-unknown-linux-musl` | 10,812,320 | emulated, 7 places | 5 pass |
+| `x86_64-unknown-freebsd` | 12,432,240 | FreeBSD 14.5 in a virtual machine | all pass |
+| `x86_64-pc-windows-msvc` | 14,003,200 | under Wine, not on Windows | the same answers; no note lost |
+| `aarch64-pc-windows-msvc` | 12,346,368 | built only | |
+| `aarch64-apple-darwin` | 11,035,296 | built only | |
+| `x86_64-apple-darwin` | 11,688,392 | built only | |
+
+- The four Linux programs give the same 30 answers, byte for byte, and so do FreeBSD's and Windows' under Wine.
+- **No program is under 8 MB yet.** All of them still hold the web server. CI refuses them until it is gone.
+- Windows programs hold the C runtime. They ask only for DLLs that every Windows has.
+- The Linux x64 download is offered under its old name as well, with the same file in it.
+
+**The places** (`tests/devices`), with today's program. It cannot start without a home folder, so it was given
+one everywhere but where having none is what is tried; without that help it passes none of the 20.
+
+| Place | Result |
+|---|---|
+| an empty image, Alpine, Debian 10, CentOS 7, distroless, Amazon Linux 2 and 2023, Lambda's base image | the same answers |
+| 64 MB, and 32 MB, each with a tenth of a core | the same answers; a prompt takes 98 ms, p95 104 |
+| a processor from before 2008, emulated | the same answers |
+| started cold every time; three calls of a Lambda function, frozen in between | each finds the last one's note |
+| 10 sessions at once | nothing lost |
+| killed again and again for 60 s | of 11,556 processes 2,377 were killed: none of 3,184 acknowledged notes and 3,385 prompts lost |
+| the clock at 1970, 2001, 2038 and 2099 | the newest value stays first, but **not on ARMv7**, see below |
+| no home and no word where the ledger goes; a home that cannot be written | **fails**: it does not start |
+| a full disk | **fails**: a save is refused with its reason, but a prompt is refused too |
+
+Two more faults came to light:
+
+- **Prompts lost in silence.** With 64 MB, a tenth of a core and 10 sessions at once, 6 of 300 prompts were not in
+  the ledger, in 4 of 10 runs, though their hooks ended well and said nothing. A hook gives the daemon 0.3 s to take
+  what it saw and does not say when that was not enough.
+- **ARMv7 stops when its clock passes 2038.** Rust's own library asks for the time in 32 bits there and panics
+  ("Value too large for data type"). crag has to ask the kernel itself (`clock_gettime64`) in `store/stamp.rs`, and
+  nothing else in it may ask Rust.
+
+Before a release all of these have to pass; most of them are step 5's.
+
+`tests/devices/test_run.py` tries the tests themselves on a stand-in for crag. One that says a note is saved
+before it has written it is caught by killing it; one that ignores a busy ledger is caught by the crowd; one
+that answers a single question differently is caught by comparing.
+
+**The installers** (`tests/ship`): 32 cases pass on clean machines against a release served locally, among
+them ARM64, ARMv7 and RISC-V (emulated), Termux's own image, and refusing a program that was changed. The
+PowerShell one ran on Linux, with a stand-in for the program.
+
+**What the build profile could save.** Linux x64, the middle of ten rounds by turns:
+
+| Optimised for size | Bytes | 30 prompts, processor | Saving and reading 42 notes, processor |
+|---|---|---|---|
+| nothing (as it is) | 12,187,376 | 0.280 s | 0.629 s |
+| the libraries but SQLite | 11,499,088 | 0.289 s | 0.642 s |
+| those and the crate `crag` | 10,810,384 | 0.282 s | 0.930 s |
+| all but SQLite, zstd and `crag-find` | 10,600,912 | 0.281 s | 0.915 s |
+
+Prompts do not notice. The encoder does once the crates that call it are among them. The profile is left as it
+is until the whole program can be measured.
+
+**Not tried:** real ARM and RISC-V processors, Windows itself, macOS, a phone, and a loss of power. The
+workflows try ARM64, Windows and macOS on GitHub's own machines.
+
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. They are built at the same

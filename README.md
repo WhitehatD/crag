@@ -37,9 +37,13 @@ Open a new session, say "continue", and the agent already knows where you left o
 ## Install
 
 ```bash
-curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux
+curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux, FreeBSD
 irm https://crag.sh/install.ps1 | iex          # Windows
 ```
+
+One file, with nothing to install beside it. On Linux the same file runs on
+every distribution, on x64, ARM64, ARMv7 and RISC-V; Windows and macOS have it
+for both of their processors.
 
 crag finds the agents on your machine, connects each one and runs in the
 background. Then just work. `crag uninstall` removes it and leaves your memory

@@ -31,7 +31,7 @@ The first run downloads the crag binary for your machine from
 SHA-256 and puts it in `~/.crag/bin`. Without npm:
 
 ```bash
-curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux
+curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux, FreeBSD
 irm https://crag.sh/install.ps1 | iex          # Windows
 ```
 

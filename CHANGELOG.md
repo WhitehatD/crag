@@ -5,6 +5,24 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- crag for Linux on ARM64, ARMv7 and RISC-V, for Windows on ARM64 and for
+  FreeBSD. `install.sh`, `install.ps1` and `npx @whitehatd/crag` know them all.
+- `CRAG_RELEASES` names a mirror the installers fetch from.
+
+### Changed
+
+- On Linux crag is one static file for every distribution, old ones and Alpine
+  included. It no longer needs glibc 2.35. The download is called
+  `x86_64-unknown-linux-musl`; the old name, `x86_64-unknown-linux-gnu`, stays
+  and holds the same file.
+- On Windows crag no longer needs the Visual C++ runtime.
+- The installers find the latest release without GitHub's API, which turned
+  away machines that share an address with many others.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

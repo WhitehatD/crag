@@ -1,0 +1,31 @@
+// how|folder|question|what the answer has to hold
+prompt|harbour|which berth does the night ferry use now?|The night ferry moved to berth 9
+prompt|harbour|how heavy a load may the old crane lift?|12 tonnes
+prompt|harbour|on which radio channel do I reach the harbour master?|channel 12
+prompt|harbour|wann öffnet das Hafencafé?|Das Hafencafé öffnet erst um neun
+prompt|harbour|когда начинается смена на маяке?|Смена на маяке начинается в восемь
+prompt|harbour|how are the harbour dues rounded on the invoice?|rounded down
+prompt|orchard|how often do we spray the apple trees?|every fourteen days
+prompt|orchard|at what temperature are frost candles lit?|minus one
+prompt|orchard|which oil goes into the tractor?|10W-30
+prompt|orchard|リンゴの収穫はいつから|リンゴの収穫は九月二十日から
+prompt|orchard|how cold do we keep the apple store?|3 degrees
+prompt|press|which paper does the poster run on?|200 gram matt
+prompt|press|how is the house red mixed?|two to one
+prompt|press|comment graver le cliché à l'eau-forte ?|eau-forte
+prompt|press|when does the gazette have to be ready for print?|Thursday at four
+recall|harbour|night ferry berth|berth 9
+recall|harbour|depth of the channel at the bend|6.4 metres
+recall|harbour|book a pilot|day ahead
+recall|orchard|pump filter|every Friday
+recall|orchard|deer fence gap|by the stream
+recall|orchard|ladder|tall ladder alone
+recall|press|guillotine blade cuts|40,000
+recall|press|glue before trimming|twelve hours
+recall|press|storm at the outer quay|force 9
+whole|harbour|1|because the crane blocks berth 4
+whole|orchard|23|The rule about rain within two hours stays
+whole|press|39|Ne jamais laisser la plaque tremper la nuit
+recall|harbour|orchard passphrase of the day|orchard-heron
+recall|orchard|press gauge reads|press-kestrel
+recall|press|where did the harbour figures go|harbour-osprey

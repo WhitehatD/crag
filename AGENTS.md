@@ -36,6 +36,9 @@ are the daemon's only calls.
 - `bench/`: the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, LoCoMo and STALE. Every published number comes from here.
 - crag reads nothing from a note's words: no name matching, no similarity cutoff, no inferred links, no checks.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
+- `tools/build/`: how a program is made for a device. `build.sh` makes one for one target, `pack.py` packs them as a release offers them; its `TARGETS` is the one list of what crag is built for, and `tests/ship/names.py` holds the installers, the npm package and the workflow to it.
+- `tests/devices/`: every kind of place crag has to run in (an empty image, old distributions, AWS Lambda's image, 64 and 32 MB, a tenth of a core, no home, a full disk, a wrong clock, other processors, killed in the middle of writes). `run.py` tries a built program in each. `probe/` is what uses crag there: a program of its own, no part of crag. `test_run.py` tries both on a fake crag with one fault at a time.
+- `tests/ship/installers.py`: the installers and the npm package on clean machines, against a release served locally.
 
 ## Build and test
 
@@ -45,7 +48,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and on Linux `.github/e2e/same_bytes.sh`.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and on Linux `.github/e2e/same_bytes.sh`. `.github/workflows/programs.yml` builds every target, refuses a program over 8 MB, and runs `tests/devices` and `tests/ship` on them; a release is made from the programs that passed it.
 
 ## Rules
 
