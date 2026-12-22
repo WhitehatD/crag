@@ -61,9 +61,6 @@ impl Save {
     }
 }
 
-/// The longest git is asked about a note's files before the save is refused.
-pub(crate) const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Longest headline a note carries, in characters.
 const HEADLINE_CHARS: usize = 200;
 
@@ -89,7 +86,7 @@ fn headline_refusal(headline: Option<&str>) -> Option<String> {
 }
 
 /// Write a note, or declare `refs`, a headline or a subject on the one `note`
-/// names. Answers what the route `/save` answers, which
+/// names. The answer is JSON, which
 /// [`crag_core::text::saved`] puts in words. Writes.
 ///
 /// The files it names are asked of git first, by `until`. Then the note, its

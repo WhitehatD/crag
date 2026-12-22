@@ -286,7 +286,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "crag-core",
- "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
  "libc",

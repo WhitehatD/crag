@@ -34,7 +34,7 @@
 //! the golden tests in [`crate::say`] pin the words.
 
 use crate::calls::moments::{self, Authors, Delivered, Sighting};
-use crate::calls::recall::Recall;
+use crate::calls::recall::{recall, Recall};
 use crate::calls::{Caller, Ledger, Refused};
 use crate::harness::{self, Event, Harness, Incoming};
 use crate::say;
@@ -52,11 +52,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-#[cfg(not(test))]
-use crate::calls::recall::recall;
-#[cfg(test)]
-use crate::stand_in::recall;
 
 /// Run one hook. Always succeeds.
 ///

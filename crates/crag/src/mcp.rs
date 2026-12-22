@@ -11,8 +11,8 @@
 //! writes, and a server that shares a core is spoken to on a thread of its own
 //! ([`crate::sync::InStep`]).
 
-use crate::calls::recall::Recall;
-use crate::calls::save::Save;
+use crate::calls::recall::{recall, Recall};
+use crate::calls::save::{save, Save};
 use crate::calls::{moments, Caller, Ledger};
 use crate::say::*;
 use crate::sync::InStep;
@@ -24,11 +24,6 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-#[cfg(not(test))]
-use crate::calls::{recall::recall, save::save};
-#[cfg(test)]
-use crate::stand_in::{recall, save};
 
 /// The longest a call may take before it answers with what it has.
 const CALL: Duration = Duration::from_secs(10);

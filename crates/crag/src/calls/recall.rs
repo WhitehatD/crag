@@ -60,12 +60,9 @@ pub(crate) struct Recall {
     /// How many notes; 5 when nothing is said.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
-    /// How many milliseconds the caller waits for the reply. Absent, or more
-    /// than [`RECALL_WAIT`], that.
-    #[serde(default)]
-    pub(crate) wait_ms: Option<u64>,
-    /// The caller shows only some hits and says which through `/delivered`
-    /// (the prompt hook), so this recall records none as shown.
+    /// The caller shows only some hits and says which itself
+    /// ([`super::moments::delivered`]; the prompt hook), so this recall names none
+    /// as shown.
     #[serde(default)]
     pub(crate) reports_shown: bool,
 }
@@ -79,7 +76,7 @@ impl Recall {
 /// What a recall found.
 #[derive(Debug, Default)]
 pub(crate) struct Answer {
-    /// What the route `/recall` answers: [`crag_core::text`] puts it in words
+    /// The answer in JSON: [`crag_core::text`] puts it in words
     /// for an agent, and [`crate::say::Hit`] and [`crate::say::Said`] read it.
     pub(crate) reply: Value,
     /// The notes it puts in front of the agent, for [`super::moments::shown`].
@@ -108,7 +105,7 @@ pub(crate) fn recall(on: Ledger, by: &Caller, ask: &Recall, until: Deadline) -> 
     Ok(answer)
 }
 
-/// The longest a recall takes to reply; a caller may ask for less.
+/// The longest git is asked about one note that is not searched for.
 pub(crate) const RECALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The notes that answer `query`, and what was seen and said about it.

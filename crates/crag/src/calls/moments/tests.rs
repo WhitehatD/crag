@@ -32,20 +32,19 @@ fn a_turns_end_gives_its_prompt_the_author_codex_wrote_after_the_hook() {
                 "content_item_metadata":[{"provenance":{"type":"agents_md"}},{"provenance":{"type":"user"}}]}}}),
     ];
     std::fs::write(&rollout, lines.map(|l| l.to_string()).join("\n")).unwrap();
-    let asked = |harness: &str| Authors {
-        harness: harness.into(),
+    let codex = Authors {
+        harness: "codex".into(),
         session_id: "s1".into(),
         transcript_path: crag_core::paths::slash(&rollout),
     };
-    let codex = asked("codex");
-    let record = codex.record().unwrap().expect("Codex records who wrote");
+    let dialect = crate::harness::Harness::parse("codex").unwrap().dialect();
+    let crate::harness::Author::Recorded(record) = dialect.author else {
+        panic!("Codex records who wrote");
+    };
     codex.keep(&bed.conn, &codex.read(&record)).unwrap();
     let sql = "SELECT said_by FROM observations WHERE seen = 'message'";
     let said_by: Option<String> = bed.conn.query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(said_by.as_deref(), Some(crag_core::observe::OPERATOR));
-    // A harness that records no author has nothing to read.
-    assert!(asked("gemini-cli").record().unwrap().is_none());
-    assert!(asked("nobody").record().is_err());
 }
 
 #[test]

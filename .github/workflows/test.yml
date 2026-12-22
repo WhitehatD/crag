@@ -79,18 +79,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy, with neither the embedding model, the daemon nor the server
+      - name: Clippy, with neither the embedding model nor the server
         run: cargo clippy -p crag --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy, the server
         if: runner.os == 'Linux'
         run: cargo clippy -p crag --no-default-features --features server --all-targets --locked -- -D warnings
 
-      # What a device needs once its daemon is gone holds no HTTP server.
-      - name: Only the daemon and the server bring axum and tokio
+      # What a device needs holds no HTTP server.
+      - name: Only the server brings axum and tokio
         if: runner.os == 'Linux'
         run: |
-          cargo tree -p crag --no-default-features -e normal --prefix none --locked > tree.txt
+          cargo tree -p crag -e normal --prefix none --locked > tree.txt
           if grep -E '^(axum|hyper|tokio) ' tree.txt; then exit 1; fi
 
       - name: Test

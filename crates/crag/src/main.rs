@@ -5,21 +5,10 @@
 //! again when the ground moves under a question, and writes whether each rule
 //! still holds into the instruction file the agent reads while standing there.
 
-// Until the hooks and the bridge call them (step 5 of docs/design/footprint.md),
-// only the daemon does.
-#![cfg_attr(
-    not(any(feature = "daemon", test)),
-    allow(dead_code, reason = "what only the daemon calls yet")
-)]
-
 mod account;
 mod arrival;
-#[cfg(any(feature = "daemon", test))]
-mod auth;
 mod calls;
 mod core_cmd;
-#[cfg(any(feature = "daemon", test))]
-mod daemon;
 mod gates;
 mod harness;
 #[cfg(any(target_env = "musl", test))]
@@ -32,18 +21,11 @@ mod say;
 #[cfg(any(feature = "server", test))]
 mod serve;
 mod service;
-#[cfg(test)]
-mod stand_in;
 mod standing;
 mod status;
 mod sync;
 mod telemetry;
 mod tidy;
-mod wire;
-
-// What a hook or the bridge would say to a daemon keeps its name without one.
-#[cfg(not(any(feature = "daemon", test)))]
-use {wire as auth, wire as daemon};
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -200,8 +182,6 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             core_cmd::command(&rest, &db)
         }
-        #[cfg(not(any(feature = "daemon", test)))]
-        Some("daemon") => bail!("this crag was built without its daemon"),
         #[cfg(not(any(feature = "server", test)))]
         Some("serve" | "serve-health") => bail!(
             "crag serve is a program of its own: run the image ghcr.io/whitehatd/crag-serve, \
@@ -878,10 +858,9 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_and_the_mcp_bridge_never_write_the_ledger() {
-        // The daemon is the only writer. The hook and the MCP bridge are
-        // relays: outside their tests they open the ledger read-only, if at
-        // all, and every write goes to the daemon.
+    fn the_hook_and_the_mcp_bridge_write_only_through_the_calls() {
+        // One way to open a ledger (`store::open`) and one place for each write
+        // (`crate::calls`, `crag_core`): neither has SQL that writes of its own.
         for (name, src) in [
             ("hook.rs", include_str!("hook.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
@@ -897,7 +876,7 @@ mod tests {
             ] {
                 assert!(
                     !code.contains(forbidden),
-                    "{name} writes the ledger: it contains `{forbidden}`"
+                    "{name} writes past the calls: it contains `{forbidden}`"
                 );
             }
         }

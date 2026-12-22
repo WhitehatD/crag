@@ -1,7 +1,7 @@
 //! What crag does when it is called, as plain functions: each takes an open
 //! ledger, who calls, what is asked, and where it can take long, when the
 //! answer is due. They know nothing of HTTP, of a daemon, or of what an agent is
-//! shown; the daemon, a hook and the bridge call the same ones.
+//! shown; a hook and the bridge call the same ones.
 //!
 //! Three rules hold for every function here:
 //!

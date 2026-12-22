@@ -1,6 +1,6 @@
 //! The moments of a session: what a hook reads and records at each.
 
-use super::{refuse, Caller};
+use super::Caller;
 use anyhow::Result;
 use crag_core::observe::author;
 use crag_core::read::tool_log::{Touch, Touched};
@@ -15,16 +15,6 @@ const HANDOFF_MAX_AGE_DAYS: i64 = 14;
 
 /// How much of the last session's handoff a first prompt carries.
 const HANDOFF_CHARS: usize = 600;
-
-/// [`begun`], then [`handoff`]. Writes.
-pub(crate) fn first_prompt(
-    conn: &Connection,
-    by: &Caller,
-    first: &crate::arrival::FirstPrompt,
-) -> Result<Option<crate::say::Handoff>> {
-    begun(conn, by, first)?;
-    handoff(conn, &first.projects)
-}
 
 /// A session's first prompt: the session is recorded, with the conversation it
 /// resumes when its payload says so. Writes.
@@ -239,18 +229,6 @@ pub(crate) struct Authors {
 }
 
 impl Authors {
-    /// Where the harness's transcript names who wrote a turn; none for a harness
-    /// that records no author.
-    pub(crate) fn record(&self) -> Result<Option<author::Record>> {
-        let Some(harness) = crate::harness::Harness::parse(&self.harness) else {
-            return refuse(format!("no harness {:?}", self.harness));
-        };
-        Ok(match harness.dialect().author {
-            crate::harness::Author::Recorded(record) => Some(record),
-            _ => None,
-        })
-    }
-
     /// The turns the transcript records with their authors: the slow part,
     /// which needs no ledger.
     pub(crate) fn read(&self, record: &author::Record) -> Vec<author::Turn> {

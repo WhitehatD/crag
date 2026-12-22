@@ -63,7 +63,7 @@ fn render(db: &Path) -> String {
             String::new()
         }
     ));
-    if let Some(line) = crate::moving::said(&conn, db) {
+    if let Some(line) = crate::moving::said(conn, db) {
         out.push_str(&format!("moving    {line}\n"));
     }
 
