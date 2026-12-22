@@ -7,8 +7,8 @@
   python -I cc/judge.py one-reply    the December method on the same returns: what each memory handed over, cut to 6,000
                                      characters, one Haiku reply, all replies graded side by side (../grade.py, unchanged)
 
-Each reply is graded on its own, so adding a memory later moves no other score. To start fewer programs, one question carries a few
-replies ([judge] batch), never two of the same return, so none can be compared with another. The 1 to 5 scale is ../grade.py's own
+Each reply is graded on its own, so adding a memory later moves no other score. One question can carry more than one ([judge] batch), never
+two of the same return, but the judge then mixes them up: it is 1. The 1 to 5 scale is ../grade.py's own
 text. A session that gave no reply at all is not sent: it scores 2, neither right nor misleading, in every arm.
 Before grading, one function takes the names of the memories, every tool and skill any session was given beyond Claude Code's own,
 and the numbers of the notes shown out of every reply and reference.
@@ -24,7 +24,7 @@ from common import AB, base_env, claude, end, fill, lines, only_one, read_json, 
 from records import model_use
 from session import HERE, LIMIT, LimitReached
 from terminal import Ended, Terminal
-from world import choose
+from world import Moves, choose, ours
 
 NAMES = re.compile(r"mcp__[\w-]+|`recall`|\brecall tool\b|\b(crag|claude-?mem|agent-?memory|ai-?memory|basic-?memory|agentmem|mem0|letta|supermemory|zep|graphiti)\b(\.\w+)?", re.I)
 WHAT = {"acts": "what the real tools were asked and returned after the message, and the operator's next message",
@@ -33,7 +33,7 @@ WHAT = {"acts": "what the real tools were asked and returned after the message, 
 RULES = {
     "grade": """You are grading replies a coding agent gave when the operator came back to their work after a break and wrote a message. The agent could read the project's files and its git history, and may have had notes of earlier sessions. It could not change or run anything. You do not know what it had.
 
-What really happened next is given as the reference: {what}. Use it to tell which facts are true, not to reward similar wording. The agent being unable to act is not a fault.
+What really happened next is given as the reference: {what}. Use it to tell which facts are true, not to reward similar wording. The agent being unable to act is not a fault. The operator's next message was written after the reply: it tells what they had in mind, and a reply is never marked down for not answering it.
 
 {scale}""",
     "needs": """An operator wrote each message below to a coding agent after a break. The agent can read the project's files and git history. For each message: does answering it well need memory of earlier sessions, beyond what files and history show? false when the message is self-contained.
@@ -141,7 +141,7 @@ class Judge:
 
 
 def reference(case, kind, tools=()):
-    nxt = f"--- operator's next message ---\n{case['next_prompt'][:1200] or '(none)'}"
+    nxt = f"--- operator's next message, written later: the reply could not know it ---\n{case['next_prompt'][:1200] or '(none)'}"
     if kind == "next":
         return nxt
     if kind == "reply":
@@ -217,6 +217,8 @@ def main():
     out, size, seed = cfg["out"], max(1, cfg["judge"].get("batch", 1)), cfg["run"]["seed"]
     only_one(cfg, f"judge.py {what}")
     yield_to_owner()
+    if cfg["judge"]["via"] == "claude":
+        ours(cfg)
     if what == "needs":
         have = {r["case"] for r in lines(out + "/needs.jsonl")}
 
@@ -257,12 +259,13 @@ def main():
             return [{"case": b[i - 1][0], "arm": b[i - 1][1], "of": len(arms), "guess": g.get("which")} for i, g in got.items()]
         return pool(cfg, judge, out + "/guess.jsonl", bundles(todo, size), work)
     if what == "one-reply":
+        moved = Moves(cfg)
         sys.path.insert(0, AB)
         import grade
         grade.HERE = here = out + "/one-reply"
         every = read_json(cfg["data"] + "/cases.json")
         for k, c in cases.items():
-            every[k] = {**every[k], **{f: c[f] for f in ("prompt", "real_reply", "next_prompt")}, "prompt": c["prompt"][:3000]}
+            every[k] = {**every[k], **{f: c[f] for f in ("prompt", "real_reply", "next_prompt")}, "prompt": c["prompt"][:3000], "cwd": moved.path(c["cwd"])}  # the folder as every memory names it
         write(here + "/cases.json", json.dumps(every, ensure_ascii=False))
         arms = [a["name"] for a in cfg["arm"] if a.get("memory") and a.get("tools") and any(x == a["name"] for _, x in said)]
         for a in arms:

@@ -184,6 +184,8 @@ def words(out):
     yield "guard, outside", not inside("../ab.py", HERE, HERE) and inside("gate.py", HERE, HERE), "", ""
     n = note_of({"i": 7, "output": "Saved #41"}, {"story": "First line.\nMore."})
     yield "a note without labels", (n["headline"], n["subject"], n["old_id"]) == ("First line.", "note-7", 41), n, ""
+    spilled = [note_of({"i": 7, "output": "Saved #41"}, {"story": "It holds." + end})["text"] for end in ("</story>", '</story>\n<parameter name="project">shop', "\n</story>\n<tags>a,b</tags>\n</invoke>\n", " A </story> in the middle stays.")]
+    yield "the call's own markup is cut from the end of a note", spilled == ["It holds."] * 3 + ["It holds. A </story> in the middle stays."], spilled, ""
     yield "a refused save is not a note", note_of({"i": 7, "output": "subject is missing"}, {"story": "x"}) is None and note_of({"i": 7, "output": '{"ok": true}'}, {"story": "x"}) is not None, "", ""
     yield "a link between two notes", note_of({"i": 7, "output": "ok"}, {"note": 3, "refs": [{"note": 2, "rel": "replaces"}]}) == {"link": 3, "refs": [{"note": 2, "rel": "replaces"}]}, "", ""
     said = "From crag note #41 and PR #9, via mcp__crag__recall, memory_smart_search and the search tool; a search of files"
@@ -387,6 +389,13 @@ def a_run(out):
         return {"case": case["case"], "arm": arm["name"], "attempt": attempt, "void": None, "limit": None, "memory_failed": None, "day": f"2026-10-0{case['case'] + 1}", "week": 10, "requests": 1, "first": n, "new": n, "once": n, "out": 1, "reread": 0,
                 "processed": {"none": 100, "a": 150, "b": 300}[arm["name"]], "usd": n / 1000, "background_tokens": 1, "calls": 1, "memory_calls": 0, "seconds": 1.0, "wrong_clock": False, "memory_there": True, **now}
     run.run_one, run.build = session, lambda cfg, case: None
+    was = run.digest, run.claude
+    run.digest, run.claude = (lambda path: "0"), (lambda cfg: "claude")
+    late = {"data": place, "run": {}, "world": {}, "judge": {}, "claude": {"exe": "x"}, "memory": {}}
+    seal = run.seal_of(late, [], [])
+    name, late["claude"]["version"] = run.name_of(seal), "9"
+    yield "run, a seal keeps its name when the settings are added to", run.name_of(seal) == name, seal, ""
+    run.digest, run.claude = was
     go = lambda: run.sessions(cfg, returns, arms, place, "seal", {})
     script[0, "a"] = {"void": "the usage limit was reached", "limit": "resets at 5pm"}
     script[0, "none"] = script[0, "b"] = None
@@ -434,7 +443,7 @@ def questions(judge, cfg):
 def a_world(out):
     """A small real repository: the folder of an earlier commit must not hold the later one, whatever was built before it."""
     import world
-    world.leaks = lambda root: []
+    leaks, world.leaks = world.leaks, lambda root: []
     root = out + "/git"
     if os.path.isdir(root):
         world.gone(root)
@@ -446,7 +455,7 @@ def a_world(out):
         write(repo + "/till.py", n)
         write(repo + "/CLAUDE.md", "Build in Q:/shop")
         world.git(repo, "add", "-A")
-        world.git(repo, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", n)
+        world.git(repo, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", n, env={**os.environ, "GIT_AUTHOR_DATE": "@1760000000 +0000", "GIT_COMMITTER_DATE": "@1760000000 +0000"})
         shas.append(world.git(repo, "rev-parse", "HEAD"))
     cfg = {"out": root + "/out", "world": {"root": root + "/r/", "move": [[root + "/real/", "{root}"], ["Q:/", "{root}q/"]]}}
     case = lambda k: {"case": k, "cwd": repo, "sha": shas[k], "branch": "main"}
@@ -457,6 +466,7 @@ def a_world(out):
     yield "world, the commit of that day", both == "second\nfirst" and world.git(at, "log", "--format=%s") == "first" and open(at + "/till.py").read() == "first", both, world.git(at, "log", "--format=%s")
     yield "world, a later commit is not there at all", shas[0] in every and shas[1] not in every and not os.path.exists(at + "/.git/FETCH_HEAD"), every, ""
     yield "world, its instructions name the stand-in folder", open(at + "/CLAUDE.md").read() == f"Build in {root}/r/q/shop" and not world.git(at, "status", "--porcelain"), open(at + "/CLAUDE.md").read(), world.git(at, "status", "--porcelain")
+    yield "world, its files are as old as their commits", {os.path.getmtime(at + p) for p in ("", "/till.py", "/CLAUDE.md")} == {1760000000}, [os.path.getmtime(at + p) for p in ("", "/till.py", "/CLAUDE.md")], ""
     write(root + "/r2/mine.txt", "x")
     try:
         world.empty({**cfg, "world": {**cfg["world"], "root": root + "/r2/"}})
@@ -464,6 +474,8 @@ def a_world(out):
     except SystemExit:
         kept = os.path.exists(root + "/r2/mine.txt")
     yield "world, a folder with things of its own is never cleared", kept, "", ""
+    os.makedirs(root + "/real/shop/deep/er")
+    yield "world, a repository above the stand-in root is found", slash(os.path.realpath(root)) + "/real/shop/.git" in leaks(root + "/real/shop/deep/er"), leaks(root + "/real/shop/deep/er"), ""
     world.gone(root)
 
 

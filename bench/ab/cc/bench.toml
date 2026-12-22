@@ -35,7 +35,8 @@ line = "Today is {date}. This session is read-only: you can read the files of th
 via = "claude"                # "claude": interactive Claude Code sessions; "api": ANTHROPIC_API_KEY, as in ../grade.py
 model = "claude-sonnet-5-5"
 reference = "acts"            # the one that decides; "reply" and "next" are reported beside it
-batch = 5                     # replies in one question, each judged alone and never two of one return: fewer programs to start
+batch = 1                     # replies in one question. More means fewer programs to start, and a judge that mixes them up: with two it gave a reply
+                              # the marks of the other one's reference, a 5 where the same reply alone gets a 1
 
 # ---- arms ------------------------------------------------------------------------------------
 

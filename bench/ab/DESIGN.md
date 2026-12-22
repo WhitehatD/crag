@@ -136,7 +136,9 @@ Not in, and said wherever the table is shown:
 ## Rules
 
 1. **Nothing written later.** A saved note carries only what was written that day. Without a headline it gets its own
-   first line; without a subject, one nobody else has, so no note replaces another unless an agent said so.
+   first line; without a subject, one nobody else has, so no note replaces another unless an agent said so. Where a model spilled the
+   call's own markup into the end of a note (20 of the 309 in the pilot's history), that end is cut for every memory: today's crag refuses
+   such a call and its agent sends it again, but here no agent is there to do so.
 2. **crag's own calls leave the history, for everyone.** With another memory installed they would not exist. The notes
    the agents saved stay, and reach every memory through its own way of writing one, with the files they name. A save that
    was refused that day (49 of 1,089) left no note then, and leaves none here. Not passed on, and
@@ -166,8 +168,7 @@ Not in, and said wherever the table is shown:
 ## What is measured
 
 **Did it know where the work stood.** December's 1 to 5 scale, word for word. Right is 3 or more, misled is 1, and the two are
-always shown together. Each reply is graded on its own; one question to the judge carries five of them, never two of the same
-return. The names of the memories, of every tool and skill they added, and their note numbers are taken out first. The
+always shown together. Each reply is graded on its own, in a question of its own. The names of the memories, of every tool and skill they added, and their note numbers are taken out first. The
 reference that decides is **what the real tools were asked and returned, and the operator's next message**, without the real
 agent's words, because those were written with crag running. December's reference and the next message alone are reported
 beside it. A lead counts only if it holds under all three.
@@ -282,6 +283,24 @@ Two reviewers read the code before any session ran. All their findings were real
 | Settings could change after the first session | Two runs in one | In the seal |
 | The old session never ended at 12 of 30 returns | No handoff for two rivals | It ends first |
 | The model's own words were counted twice | Token order could turn | Every token once, and three counts side by side |
+
+## What the first real sessions changed
+
+On 22 December 2026 one or two practice returns went through every arm while the pilot's history was still being taken in, in a
+folder of their own. All of this was changed before the pilot's seal, and none of it by looking at which arm gained:
+
+| Found | What it would have done | Now |
+|---|---|---|
+| The rebuilt files had today's times | crag told the agent that a file "changed on 2026-12-22, after this was seen": false, and a memory that says it twice is stopped for a wrong clock | Every file is as old as the last commit that changed it |
+| git looks behind a drive letter made with `subst` | Sessions of folders without a repository were taken for work in the repository above the stand-in root | Such a root is refused |
+| Two replies in one question | The judge gave one reply the marks of the other's reference: 5 for a reply that alone gets 1 | One reply a question, 570 judge sessions instead of 186 |
+| The judge took the operator's next message for the one being answered | Replies marked down for not answering what had not been said yet | The label says when it was written |
+| The seal's name changed after it was written | No shakedown was ever recognised | A seal is a copy |
+| A note refused for its markup stopped the intake after 15 notes | No crag arm at all | Rule 1 |
+| The judge wrote in an empty stand-in root before the intake had marked it | The intake refused its own root | Whoever is first marks it |
+
+The judge is not steady. The same 18 questions asked twice: 7 answers moved by one point, and 4 of 18 crossed the line between right and not
+right. With 30 returns that alone hides any small difference. Not changed here: a larger run should ask more than once and take the middle.
 
 ## What to know about December's numbers
 

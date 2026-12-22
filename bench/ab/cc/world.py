@@ -124,9 +124,9 @@ def gone(folder):
     shutil.rmtree(folder, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
 
 
-def empty(cfg):
-    """Clear the stand-in root of every rebuilt project. A root is only ever cleared when it was empty the first time it was used:
-    from then on it holds a file saying so."""
+def ours(cfg):
+    """The stand-in root, once it is certain that this test may clear it: it was empty the first time it was used, and from then on it
+    holds a file saying so. Whoever is the first to write in it asks here first, the judge included."""
     root = cfg["world"]["root"]
     if not os.path.isdir(root) or leaks(root):
         sys.exit(f"the stand-in root {root} is missing or not clean: {leaks(root)}")
@@ -135,7 +135,13 @@ def empty(cfg):
         if held:
             sys.exit(f"the stand-in root {root} holds {held[:4]} and was not made by this test: give it an empty folder")
         write(mark, "Everything beside this file is rebuilt and deleted by bench/ab/cc.\n")
-    for n in held:
+    return root
+
+
+def empty(cfg):
+    """Clear the stand-in root of every rebuilt project."""
+    root = ours(cfg)
+    for n in os.listdir(root):
         if os.path.isdir(os.path.join(root, n)):
             gone(os.path.join(root, n))
     done = os.path.join(cfg["out"], "built.json")
@@ -177,19 +183,46 @@ def build(cfg, case):
             if tracked:
                 git(top, "update-index", "--skip-worktree", name, env=env)
     os.makedirs(cwd, exist_ok=True)
+    age(top, env)
     write(done, json.dumps({"case": case["case"], "sha": case["sha"], "top": top}))
     return cwd
 
 
+def age(top, env):
+    """Every file as old as the last commit that changed it, and every folder as the last commit. A fresh checkout has today's times: a
+    memory that looks at them says the whole project changed today, after everything it has seen, and names the day of the replay."""
+    last, when = {}, 0
+    for l in git(top, "-c", "core.quotepath=off", "log", "--format=@%ct", "--name-only", "--no-renames", env=env).splitlines():
+        if re.fullmatch(r"@\d+", l):
+            when = int(l[1:])
+        elif l:
+            last[l] = max(last.get(l, 0), when)
+    newest = int(git(top, "log", "-1", "--format=%ct", env=env))
+    for d, dirs, files in os.walk(top, topdown=False):
+        if ".git" in slash(os.path.relpath(d, top)).split("/"):
+            continue
+        for p in [os.path.join(d, f) for f in files] + [d]:
+            t = last.get(slash(os.path.relpath(p, top)), newest)
+            try:
+                os.utime(p, (t, t))
+            except OSError:
+                pass  # a link to nothing, or a name Windows cannot open: the agent cannot either
+    git(top, "update-index", "-q", "--refresh", ok=True, env=env)  # or git would read every file again at each status
+
+
 def leaks(root):
-    """What Claude Code or a memory would find by walking up from the stand-in root. Must be empty."""
-    found, at = [], os.path.abspath(root)
-    while True:
-        found += [slash(os.path.join(at, n)) for n in (".git", "CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json") if os.path.exists(os.path.join(at, n))]
-        up = os.path.dirname(at)
-        if up == at:
-            return found
-        at = up
+    """What Claude Code or a memory would find by walking up from the stand-in root. Must be empty. Claude Code stays on a drive letter
+    made with subst; git does not: it looks up the real folder behind it and walks up from there, so that one is walked for a repository.
+    Without this, every folder of the history that was in no repository would be taken for a part of the one above the stand-in root."""
+    found = []
+    for at, names in ((os.path.abspath(root), (".git", "CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json")), (os.path.realpath(root), (".git",))):
+        while True:
+            found += [slash(os.path.join(at, n)) for n in names if os.path.exists(os.path.join(at, n))]
+            up = os.path.dirname(at)
+            if up == at:
+                break
+            at = up
+    return sorted(set(found))
 
 
 # ---- the returns -------------------------------------------------------------------------------

@@ -48,14 +48,16 @@ def traces(place):
 
 
 def seal_of(cfg, returns, arms):
-    """Everything that must stay the same from the first session to the last."""
+    """Everything that must stay the same from the first session to the last. A copy: main() adds what it learns to the settings later (the
+    version, the skills), and a seal that changed with them would never be recognised again."""
     exe = claude(cfg)
     kept = {k: v for k, v in cfg["run"].items() if k not in ("sessions", "week_ceiling")}
     code = hashlib.sha256("".join(digest(p) for p in sorted(glob.glob(HERE + "/*.py")) + [HERE + "/../adapters/fake_now.mjs"]).encode()).hexdigest()[:16]
     mine = sorted({a["memory"] for a in arms if a.get("memory")})
-    return {"claude": digest(exe), "harness": code, "commit": subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
+    seal = {"claude": digest(exe), "harness": code, "commit": subprocess.run(["git", "-C", HERE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
             "history": digest(cfg["data"] + "/events.jsonl"), "settings": {"run": kept, "world": cfg["world"], "claude": cfg["claude"], "judge": cfg["judge"]}, "returns": [c["case"] for c in returns],
             "arms": arms, "memories": {m: {"settings": cfg["memory"][m], "table": table_of(cfg, m), "versions": (read_json(Memory(cfg, m).home + "/installed.json") or {}).get("versions")} for m in mine}}
+    return json.loads(json.dumps(seal))
 
 
 def name_of(seal):

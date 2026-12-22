@@ -7,7 +7,9 @@ events, through the hooks it installed itself. Two things are taken out for all 
 to crag's own tools, which would not exist with another memory installed, and every label written later. The notes the
 agents chose to save stay, and each goes to every memory through that memory's own way of writing one. A note saved without a
 headline gets its own first line; one saved without a subject gets a subject of its own, so no note replaces another
-unless an agent said so that day. A save that was refused that day left no note, and leaves none here. A memory that cannot take a thing (a link between two notes, a withdrawal) has it counted, not dropped in silence.
+unless an agent said so that day. Where a model spilled the call's own markup into the end of a note (</story><parameter name=...), that end is
+cut for every memory and counted: it was never part of the note, and a memory that refuses such a call (crag does since) would have had it sent
+again without it, by an agent that is not here. A save that was refused that day left no note, and leaves none here. A memory that cannot take a thing (a link between two notes, a withdrawal) has it counted, not dropped in silence.
 
 It works in a copy of the installed home, and stops as soon as the memory is clearly not taking the history in: a broken rival
 must not be scored as a weak one.
@@ -23,7 +25,9 @@ from memories import copy_of, elsewhere, keep, proven, table_of
 from records import model_use
 from world import Moves, choose, empty, top_of
 
-COUNTS = ("seconds", "events", "prompts", "hook runs", "failed hooks", "handed characters", "save calls", "save characters", "notes", "notes refused", "refused that day",
+# The end of a story that is not a story: a model writing the call closed the text itself and went on with the next arguments.
+LEAKED = re.compile(r"\s*</(?:story|content)>\s*(?:</?(?:parameter|project|type|tags|supersedes|checks|source_file|invoke)\b.*)?\Z", re.S)
+COUNTS = ("seconds", "events", "prompts", "hook runs", "failed hooks", "handed characters", "save calls", "save characters", "notes", "notes refused", "refused that day", "notes with a cut end",
           "links not taken", "withdrawals not taken")
 
 
@@ -60,8 +64,9 @@ def note_of(e, given):
     refs = [r for r in given["refs"] if isinstance(r, dict)] if isinstance(given.get("refs"), list) else []
     if not given.get("story"):
         return {"link": given.get("note"), "refs": refs} if refs and given.get("note") else None
-    first = given["story"].strip().split("\n")[0][:200]
-    return {"text": given["story"], "headline": given.get("headline") or first, "subject": given.get("subject") or f"note-{e['i']}", "refs": refs,
+    text = LEAKED.sub("", given["story"])
+    first = text.strip().split("\n")[0][:200]
+    return {"text": text, "headline": given.get("headline") or first, "subject": given.get("subject") or f"note-{e['i']}", "refs": refs,
             "files": given.get("files") if isinstance(given.get("files"), list) else [], "old_id": int(m.group(1)) if m else None}
 
 
@@ -110,6 +115,7 @@ def own_call(mem, e, given, count):
         count["refused that day"] += 1
         return
     refs = [{**r, "note": mem.ids[r["note"]]} for r in note["refs"] if r.get("note") in mem.ids]
+    count["notes with a cut end"] += "text" in note and note["text"] != given["story"]
     try:
         if "link" in note:
             count["links not taken"] += not (refs and note["link"] in mem.ids and mem.link(mem.ids[note["link"]], refs, e["cwd"]))
