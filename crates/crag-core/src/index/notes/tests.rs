@@ -221,27 +221,52 @@ fn a_deleted_note_leaves_no_trace_in_any_list() {
 #[test]
 fn what_a_deleted_note_was_found_by_is_overwritten_in_the_file() {
     let dir = std::env::temp_dir().join(format!("crag-index-erased-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("engine.db");
-    let conn = Connection::open(&file).unwrap();
-    crate::store::schema::ensure(&conn).unwrap();
-    write(&conn, None, "", "Nothing here is a secret at all.");
-    let id = write(&conn, None, "", "The zyzzyva is in the attic.");
-    settle(&conn).unwrap();
-    let word = crag_find::words::query("zyzzyva")[0].to_le_bytes();
-    let held = || {
-        let bytes = std::fs::read(&file).unwrap();
-        bytes.windows(4).filter(|w| *w == word).count()
-    };
-    assert_eq!(held(), 1);
-    crate::origin::assign(&conn, id, "2026-01-01T00:00:00Z", None, None).unwrap();
-    crate::entries::delete(&conn, id).unwrap();
-    assert_eq!(held(), 0);
-    let secure: i64 = conn
-        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(secure, 0, "the connection is left as it was");
+    let word = crag_find::words::query("zyzzyva")[0];
+    // Deleted while it waits; once it is read; from the part it was folded
+    // into; and from the part that one was folded into.
+    for moved in 0..4 {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("engine.db");
+        let conn = Connection::open(&file).unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        for i in 0..40 {
+            write(
+                &conn,
+                None,
+                "",
+                &format!("Nothing in {i} is a secret at all."),
+            );
+        }
+        let id = write(&conn, None, "", "The zyzzyva is in the attic.");
+        settle(&conn).unwrap();
+        if moved > 0 {
+            read_all(&conn);
+        }
+        for _ in 1..moved {
+            for _ in 0..8 {
+                write(&conn, None, "", "Another that came after it.");
+            }
+            settle(&conn).unwrap();
+            read_all(&conn);
+            assert!(fold(&conn, 1).unwrap().unwrap().put(&conn).unwrap());
+            assert_eq!(count(&conn, "note_part"), 1);
+        }
+        // A note alone holds a word's number one way round, a list the other.
+        let held = || {
+            let bytes = std::fs::read(&file).unwrap();
+            let is = |w: &[u8]| w == word.to_le_bytes() || w == word.to_be_bytes();
+            bytes.windows(4).filter(|w| is(w)).count()
+        };
+        assert_eq!(held(), 1, "moved {moved} times, and no copy left behind");
+        crate::origin::assign(&conn, id, "2026-01-01T00:00:00Z", None, None).unwrap();
+        crate::entries::delete(&conn, id).unwrap();
+        assert_eq!(held(), 0, "moved {moved} times");
+        let secure: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure, 0, "the connection is left as it was");
+    }
 }
 
 #[test]

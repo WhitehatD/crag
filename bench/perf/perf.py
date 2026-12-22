@@ -25,8 +25,8 @@ FULL = {"rounds": 5, "alone": 20, "ten": 40, "calls": 1000, "idle": 60, "events"
 QUICK = {"rounds": 2, "alone": 8, "ten": 20, "calls": 200, "idle": 15, "events": 40}
 SQUEEZED_MB = 64
 # One time for whatever is compared answer by answer. A note's age counts in its place, so two that nearly
-# tie change places as minutes pass, on any machine: of 200 prompts asked again ten minutes later one is
-# answered in another order, and an hour later twenty.
+# tie change places as minutes pass, on any machine: of 200 prompts asked again ten minutes later four are
+# answered in another order, and an hour later sixteen.
 NOW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 SURFACES = [("prompt", "prompt hook"), ("after tool", "tool hook, after"), ("before tool", "tool hook, before"),

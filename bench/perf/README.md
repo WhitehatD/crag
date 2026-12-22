@@ -60,6 +60,11 @@ read, private memory, tokens.
 **Held to 64 MB** is the state a machine short of memory puts a large process in: its pages are taken
 away and it may keep 64 MB in RAM (Windows only; on Linux the container does this).
 
+**The same answers** in a small container, on another processor or on another system are looked for at one
+time, `NOW` in `perf.py`. A note's age counts in its place, so two that nearly tie change places as minutes
+pass, on any machine: with the clock ten minutes on, 196 of 200 prompts are answered in the same order, an
+hour on 184, and with 64 MB and a tenth of a core at the same moment all 200.
+
 **Tokens** are counted with `o200k_base`, OpenAI's, because Claude's tokenizer is not published. Claude's
 count of the same text differs by a factor that is close to constant, so changes and shares carry
 over; the absolute numbers are o200k's. Two parts: what every session pays (tool names, descriptions

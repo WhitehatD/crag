@@ -64,7 +64,7 @@ pub fn live(
     subject: &str,
     except: Option<i64>,
 ) -> Result<Vec<Same>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, created_at, headline FROM insights
           WHERE subject = ?1 AND COALESCE(project, '') = COALESCE(?2, '')
             AND origin = 'ledger' AND status = 'active' AND superseded_by IS NULL
@@ -180,17 +180,18 @@ pub fn unresolved(
     project: Option<&str>,
     subject: &str,
 ) -> Result<Vec<Unresolved>> {
-    let all = live(conn, project, subject, None)?;
+    unresolved_among(conn, &live(conn, project, subject, None)?)
+}
+
+/// [`unresolved`], of `all` the live notes of a subject, newest first.
+fn unresolved_among(conn: &Connection, all: &[Same]) -> Result<Vec<Unresolved>> {
     if all.len() < 2 {
         return Ok(Vec::new());
     }
     let newest = all[0].id;
     let known: i64 = conn
-        .query_row(
-            "SELECT follows_known FROM note_origin WHERE note_id = ?1",
-            [newest],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT follows_known FROM note_origin WHERE note_id = ?1")?
+        .query_row([newest], |r| r.get(0))
         .unwrap_or(0);
     if known == 0 {
         return Ok(Vec::new());
@@ -243,34 +244,30 @@ pub struct Earlier {
 /// was saved, never on the words.
 pub fn slot(conn: &Connection, id: i64, n: usize) -> Result<Option<Slot>> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT subject, project, created_at FROM insights WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .prepare_cached("SELECT subject, project, created_at FROM insights WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .ok();
     let Some((Some(subject), project, at)) = row else {
         return Ok(None);
     };
     let at = at.unwrap_or_default();
-    let all = live(conn, project.as_deref(), &subject, Some(id))?;
-    let current = all.iter().find(|s| s.newer_than(&at, id)).cloned();
-    let earlier = all
-        .iter()
+    let all = live(conn, project.as_deref(), &subject, None)?;
+    let others = || all.iter().filter(|s| s.id != id);
+    let current = others().find(|s| s.newer_than(&at, id)).cloned();
+    let mut content = conn.prepare_cached("SELECT content FROM insights WHERE id = ?1")?;
+    let earlier = others()
         .filter(|s| !s.newer_than(&at, id))
         .take(n)
         .map(|s| Earlier {
             id: s.id,
             saved: s.saved.clone(),
-            said: conn
-                .query_row("SELECT content FROM insights WHERE id = ?1", [s.id], |r| {
-                    r.get::<_, String>(0)
-                })
+            said: content
+                .query_row([s.id], |r| r.get::<_, String>(0))
                 .map(|c| crate::words::clip(&crate::recall::sentences::flat_body(&c), 240))
                 .unwrap_or_default(),
         })
         .collect();
-    let unresolved = unresolved(conn, project.as_deref(), &subject)?;
+    let unresolved = unresolved_among(conn, &all)?;
     Ok(Some(Slot {
         subject,
         current,

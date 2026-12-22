@@ -1,8 +1,8 @@
 # crag with almost no footprint
 
 The design that replaces the daemon and the neural model, the measurements that decided it, and how
-it is built. Status: decided on 22 December 2026. Step 1 of 8 is built, step 2 is in the
-code but not judged yet, and steps 2 to 8 are built at the same time ("Who builds what").
+it is built. Status: decided on 22 December 2026. Steps 1 and 2 of 8 are built and judged, and steps
+2 to 8 are built at the same time ("Who builds what").
 What is measured here comes from throwaway prototypes, except where it says "built".
 
 ## The decision
@@ -186,6 +186,8 @@ Where a second process cannot be started, the turn-end hook does one bounded pie
    early, and they never got their learned terms. That cost about a point on every LoCoMo measure and
    showed only through the real hooks.
 5. **Which note stands is asked of `crag_core::subject`,** never worked out a second time in the index.
+6. **What leaves a table of the index is overwritten.** A note moves from table to table before it is
+   deleted, and a copy left in the free space would outlive it.
 
 ### Several writers at once
 
@@ -335,22 +337,18 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
   would silence 80% of real prompts with the other's.
 - **Ten prompts at once on a tenth of a core**: 400 to 450 ms against 100. They need about 30 ms of
   processor and get 10 ms in every 100.
-- **Peak memory while moving a ledger**: 65 MB against 40. It finished inside a 64 MB container.
-  Smaller batches should fix it; step 6 has to show that.
+- **Peak memory while moving a ledger**: 65 MB against 40 in the prototype, which finished inside a 64 MB
+  container. Reading and folding the notes is down to 38 MB (step 2, below). Packing is not measured yet:
+  smaller batches should fix it, and step 6 has to show that.
+- **Silence about strangers**: of 80 questions about people it was never told of, crag names some note at
+  every one, and today's crag stayed silent at two. That too would need a cutoff.
 
 ## Not settled
 
-- **The new encoder on real prompts.** It was judged on LoCoMo only. The owner's prompts may not leave the
-  owner's machine, and heavy work was switched off there. The shipped weights were fitted on those
-  prompts as the prototype's encoder had read them. Step 2 has to run `tools/encoder/fit.py` and the
-  scoreboard before the guard can be called passed.
 - **Share-alike texts.** Most of what the encoder learned from is CC BY-SA. The program holds none of it,
   only numbers learned from what another network says of it. Whether a licence reaches that far is not
   settled in law, and is the owner's call before release. That other network was itself trained on
   ELI5, GooAQ and MS MARCO, and is published under Apache-2.0.
-- One of two runs in the 64 MB container gave 95% (19 of 20) of the answers it gave with room to
-  spare; the other gave 100%. Folding is not the cause (40 of 40 recalls and 40 of 40 prompts were the
-  same before and after), and neither is the processor. The cause is not known. Step 2 has to find it.
 - The block of five notes and a quote was not built. From measured parts it should come to 140 to 155
   tokens on average.
 - The chosen build was not timed on Windows. *no-daemon*, which does the same work, had an own p95 of
@@ -383,6 +381,73 @@ memory, takes 0.6 ms (p95 1.0).
 
 **The program does not change.** crag built before and after this step is the same file, byte for byte
 (Linux x64), so the scoreboard's figures for it stand.
+
+## What step 2 settled
+
+**Notes are found no worse than by today's crag with its model, and mostly better.** Asked through the real
+hooks and tools: the owner's prompts on the owner's machine, the public questions in a sandbox (Linux, 4
+vCPU), all against today's crag on the owner's machine.
+
+| Guarded measure | n | Today | Step 2 | 95% interval of the change | Verdict |
+|---|---|---|---|---|---|
+| own+LoCoMo, first 3 | 981 | 57.3% | 61.1% | +1.2 to +6.3 | better |
+| own+LoCoMo, 1/rank | 981 | 52.0% | 54.6% | +0.7 to +4.6 | better |
+| own, first 3 | 351 | 33.9% | 37.9% | 0.0 to +8.0 | no worse |
+| own, 1/rank | 351 | 28.7% | 32.6% | +1.0 to +7.2 | better |
+| own-tool | 204 | 51.0% | 61.3% | +3.4 to +17.2 | better |
+| LoCoMo, first 3 | 630 | 70.3% | 74.0% | +0.5 to +7.0 | better |
+| LoCoMo, 1/rank | 630 | 65.0% | 66.9% | -0.6 to +4.5 | no worse |
+| locomo-tool | 630 | 76.2% | 79.0% | 0.0 to +5.7 | no worse |
+| seen (not touched by this step) | 150 | 92.0% | 92.0% | 0.0 to 0.0 | no worse |
+| current | 20 | 70.0% | 100% | +10.0 to +50.0 | better |
+| offtopic, silent | 40 | 0% | 0% | 0.0 to 0.0 | no worse |
+| stranger | 80 | 2.5% | 0% | -6.2 to 0.0 | **cannot tell** (2 questions) |
+
+- The shipped weights were fitted on all of the owner's prompts, so the `own` rows are a little kind. How
+  much, offline: 37.3 / 29.2 / 61.3% with those weights, and 37.3 / 28.9 / 61.3% when each prompt is judged
+  by weights that had not seen its fifth of the time line.
+- No other sign helped: whether a note is of the innermost project, saved that day, long, or has a subject
+  or a headline moved no held-out score by more than half a point.
+
+**An older note's place is worth 1 less to the newest on its subject** (`FOLLOWED` in `rank.rs`). The newest
+is shown where its own words put it, or a little below where the older one's did, whichever is higher.
+Given the older one's place outright, as before, it came above notes that answer better: 27.8% 1/rank on
+held-out real prompts against 28.9% (the agent's own searches went the other way, 62.3 against 61.3%, two
+questions of 204). Which note is the newest is still asked of `crag_core::subject`.
+
+**The container that gave 19 of 20 was asked later, not differently.** A note's age counts in its place, so two
+that nearly tie change places as time passes. The check asked with room to spare first and in 64 MB some
+minutes after, each by the clock of the moment. 200 prompts of public text, one thing changed at a time:
+
+| Changed | The same notes in the same order | Groups of twenty with one or more changed |
+|---|---|---|
+| nothing | 200 of 200 | none |
+| 64 MB and a tenth of a core | 200 of 200 | none |
+| the clock, 2 minutes on | 198 | 2 of 10 |
+| 5 or 10 minutes | 196 | 3 of 10 |
+| 30 minutes | 191 | 5 of 10 |
+| an hour | 184 | 7 of 10 |
+
+The scoreboard now asks everything it compares answer by answer at one time.
+
+**Nothing of a deleted note is left in the file.** The first version overwrote what it deleted from the lists,
+but not the copies made as the note went from waiting to read to folded. A test looks for the number of a
+deleted note's word in the bytes of the file, at each stage. In write-ahead mode the older pages stay in the
+file until the log is copied back.
+
+**Cost**, on Linux with the synthetic ledger of 5,590 notes:
+
+| | First version | Now |
+|---|---|---|
+| All notes read and folded, four threads: peak memory | 92 MB | 38 MB |
+| the same: processor, written | 385 s, 241 MB | 383 s, 273 MB |
+| A question asked with its reply and record, warm | 4.0 ms | 0.9 ms |
+
+- Parts are joined list by list and never taken apart into notes.
+- Whether a handoff has a newer one is asked only of handoffs, and off an index by project and date
+  (migration 65), where every note of every project shown was read before: 0.4 s from a cold disk.
+- A note saved is indexed in 0.3 ms. One edited or deleted takes about 0.1 s, since every list of its part
+  is looked through, and joining 700 notes to a part of 4,800 holds the writer's place for 0.2 s.
 
 ## The steps
 

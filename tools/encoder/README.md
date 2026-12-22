@@ -76,8 +76,8 @@ python judge.py ../../target/release/examples/judge locomo10.json new.rows.json 
 
 `judge.py` asks LoCoMo's 630 questions of its 1,210 facts and compares two encoders question by
 question, with the measures and verdicts of `bench/perf`. `fit.py` fits the weights of the ranking on
-the owner's real prompts. Those are private: it runs on the owner's machine, and only the weights and
-the scores leave it.
+the owner's real prompts, and what an older note's place is worth to the newest on its subject. The
+prompts are private: it runs on the owner's machine, and only the weights and the scores leave it.
 
 ## The one that is shipped
 
@@ -97,8 +97,7 @@ gives 0.832 and 81.1% on the held-out questions, and the texts' own words 0.756 
 
 A second run of 16,000 steps was stopped before its end and never judged: the first had met its mark.
 
-**Not measured:** this encoder on the owner's real prompts. They may not leave the owner's machine, and
-heavy work was switched off there. The weights in `rank.rs` were fitted on those prompts as the
-prototype's encoder had read them (36.5% among the first 3, 28.4% 1/rank, 61.8% of the agent's own
-searches, each prompt by weights that had not seen its fifth of the time line). `fit.py` is ready to
-do it again.
+On the owner's 351 real prompts and 204 searches the agent then made, asked on the owner's machine: 37.3%
+among the first 3, 28.9% 1/rank, 61.3% in the recall reply, each prompt by weights that had not seen its
+fifth of the time line. The weights in `rank.rs` are those `fit.py` gives on all of them, as this encoder
+reads the notes. With the prototype's encoder it was 36.5, 28.4 and 61.8%.
