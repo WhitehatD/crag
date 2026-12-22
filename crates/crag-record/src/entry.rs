@@ -14,6 +14,13 @@ pub struct Body {
     pub payload: Vec<u8>,
 }
 
+impl Body {
+    /// What the header of the entry these words belong to holds of them.
+    pub fn commitment(&self) -> [u8; 32] {
+        commitment(&self.blinder, &self.payload)
+    }
+}
+
 /// An entry as it is kept and passed on. Nothing is known to be true of one
 /// before [`Entry::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +140,7 @@ impl Entry {
         self.words_in_form(header.kind)?;
         if let Some(body) = &self.body {
             json::decode(&body.payload)?;
-            if commitment(&body.blinder, &body.payload) != header.commitment {
+            if body.commitment() != header.commitment {
                 return Err(Error::Words);
             }
         }

@@ -190,6 +190,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             std::process::exit(status::run(
                 &db,
+                &install(&db),
                 &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )?)
         }
@@ -433,6 +434,30 @@ pub(crate) fn default_db() -> PathBuf {
         return configured;
     }
     crag_home().join("engine.db")
+}
+
+/// Who writes in the ledger at `db`: the keys it signs with, the linked account
+/// and this machine. Only `main` asks for one, and passes it on: whatever runs
+/// in a test gets one made for the test, and never the keys of a real ledger.
+fn install(db: &Path) -> crag_core::record::Install {
+    let given = std::env::var_os("CRAG_WRITER_KEY");
+    let login = account::load().map(|linked| linked.login);
+    crag_core::record::Install {
+        key_file: key_file(db, &home_dir()),
+        given: given
+            .map(|seeds| seeds.to_string_lossy().into_owned())
+            .filter(|seeds| !seeds.trim().is_empty()),
+        person: login.filter(|login| !login.is_empty()),
+        machine: crag_core::origin::this_machine(),
+    }
+}
+
+/// Where the key of the ledger at `db` is kept. Nowhere for the ledger crag
+/// makes in the folder it was started in when there is no home and nobody named
+/// one: that folder may be a repository, and a key must never be committed.
+fn key_file(db: &Path, home: &Path) -> Option<PathBuf> {
+    let unnamed = home == Path::new(".") && db == home.join(".crag").join("engine.db");
+    (!unnamed).then(|| crag_core::record::file_of(db))
 }
 
 /// The `db` key of a config file, if it has one. Never an error: an
@@ -962,6 +987,40 @@ mod tests {
         assert!(raw.contains("port = 8786"));
         assert!(!raw.contains("/old.db"));
         assert_eq!(configured_db(&cfg), Some(PathBuf::from("/new.db")));
+    }
+
+    #[test]
+    fn no_key_is_kept_in_the_folder_crag_happens_to_be_started_in() {
+        let nowhere = Path::new(".");
+        assert_eq!(key_file(Path::new("./.crag/engine.db"), nowhere), None);
+        // A ledger somebody named has its key beside it, and so has the usual one.
+        let dir = scratch("key-file");
+        for (db, home) in [
+            (dir.join("ci.db"), nowhere),
+            (dir.join(".crag/engine.db"), &dir),
+        ] {
+            let mut beside = db.file_name().unwrap().to_os_string();
+            beside.push(".key");
+            let key = key_file(&db, home).unwrap();
+            assert_eq!(key.file_name(), Some(beside.as_os_str()));
+            assert!(key.is_absolute(), "{}", key.display());
+        }
+    }
+
+    #[test]
+    fn only_main_asks_whose_keys_these_are() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        for file in files {
+            if file == src.join("main.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            for asks in ["crate::install(", "CRAG_WRITER_KEY\""] {
+                assert!(!text.contains(asks), "{}: {asks}", file.display());
+            }
+        }
     }
 
     #[test]

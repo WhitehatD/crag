@@ -144,13 +144,18 @@ pub fn supersede(conn: &Connection, new: i64, old: i64) -> Result<()> {
           WHERE id = ?3",
         params![new, now, old],
     )?;
-    // A check asks about its own note's words, as of that note's date. The
-    // replacing note says what it says and earns its own checks; the old
-    // note's are retired with it, history kept, never moved across.
+    retire_checks(conn, new, old)
+}
+
+/// Retire the live checks of `old`, which `new` replaces. A check asks about
+/// its own note's words, as of that note's date. The replacing note says what
+/// it says and earns its own checks; the old note's are retired with it,
+/// history kept, never moved across.
+pub(crate) fn retire_checks(conn: &Connection, new: i64, old: i64) -> Result<()> {
     conn.execute(
         "UPDATE checks SET retired_at = ?1, updated_at = ?1, retired_reason = ?2
           WHERE insight_id = ?3 AND retired_at IS NULL",
-        params![now, replaced_reason(new), old],
+        params![utcnow_iso(), replaced_reason(new), old],
     )?;
     Ok(())
 }

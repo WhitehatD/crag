@@ -388,6 +388,7 @@ dependencies = [
  "anyhow",
  "caseless",
  "crag-crypto",
+ "crag-record",
  "fastembed",
  "ort",
  "regex",

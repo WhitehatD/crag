@@ -16,6 +16,7 @@ publish = false
 
 [dependencies]
 crag-crypto = { path = "../crag-crypto" }
+crag-record = { path = "../crag-record" }
 anyhow.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true

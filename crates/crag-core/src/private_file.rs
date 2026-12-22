@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-/// What keeps other accounts out of a file [`write`] made.
+/// What keeps other accounts out of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guard {
     /// Its own mode or access list.
@@ -88,6 +88,12 @@ pub fn read(path: &Path) -> io::Result<Found> {
     Ok(Found { text, was_open })
 }
 
+/// What keeps other accounts out of the file at `path` as it is now.
+pub fn guarded(path: &Path) -> io::Result<Guard> {
+    let file = File::open(path)?;
+    Ok(found_guard(&file, path))
+}
+
 /// Make the file of a database that does not exist yet, empty, for SQLite to
 /// open. On Unix it has mode 0600, which SQLite gives the `-wal` and `-shm`
 /// files beside it too. A database that is there is left as it is. On Windows
@@ -150,7 +156,8 @@ fn guard(_: &File, path: &Path) -> Guard {
             "*S-1-5-32-544:F",
             &format!("{domain}\\{user}:F"),
         ],
-    );
+    )
+    .is_some();
     // The name is the environment's word. If it is another account's, this one
     // has just shut itself out, and the folder's list is put back.
     if closed && File::open(path).is_err() {
@@ -169,24 +176,40 @@ fn guard(_: &File, _: &Path) -> Guard {
     Guard::Folder
 }
 
-/// Windows' own tool for access lists. Whether it did what `args` say.
+/// What guards a file that was made some time ago. On Windows it is the folder
+/// as soon as one entry of the file's list comes from there: icacls writes
+/// `(I)` behind such an entry, in every language of Windows.
 #[cfg(windows)]
-fn icacls(path: &Path, args: &[&str]) -> bool {
+fn found_guard(_: &File, path: &Path) -> Guard {
+    match icacls(path, &[]) {
+        Some(list) if !list.contains("(I)") => Guard::Itself,
+        _ => Guard::Folder,
+    }
+}
+
+#[cfg(not(windows))]
+use guard as found_guard;
+
+/// Windows' own tool for access lists. What it printed when it did what `args`
+/// say; without any it prints the list.
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     /// Without it a daemon, which has no console, would flash one.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // By its full path: this runs in whatever folder crag was started in.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    Command::new(Path::new(&system).join("System32").join("icacls.exe"))
+    let out = Command::new(Path::new(&system).join("System32").join("icacls.exe"))
         .arg(path)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .ok()?;
+    let done = out.status.success();
+    done.then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -296,8 +319,10 @@ mod tests {
             let path = dir.join("a.token");
             std::fs::write(&path, "old").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(guarded(&path).unwrap(), Guard::Folder);
             assert_eq!(write(&path, "new").unwrap(), Guard::Itself);
             assert_eq!(mode(&path), 0o600);
+            assert_eq!(guarded(&path).unwrap(), Guard::Itself);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -358,6 +383,11 @@ mod tests {
             "{out}"
         );
         assert_eq!(read(&path).unwrap().text, "text");
+        assert_eq!(guarded(&path).unwrap(), Guard::Itself);
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "text").unwrap();
+        assert_eq!(guarded(&plain).unwrap(), Guard::Folder);
+        assert!(guarded(&dir.join("absent")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

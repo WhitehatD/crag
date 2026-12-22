@@ -99,6 +99,16 @@ pub fn ensure(conn: &Connection, name: &str) -> Result<String> {
     Ok(name)
 }
 
+/// The id of the core this machine calls `name`: that of its first entry in the
+/// record. `None` while that is not signed, and for a core that is not here.
+pub fn id_of(conn: &Connection, name: &str) -> Result<Option<crag_record::Id>> {
+    use rusqlite::OptionalExtension;
+    let id: Option<Option<[u8; 32]>> = conn
+        .query_row("SELECT id FROM cores WHERE name = ?1", [name], |r| r.get(0))
+        .optional()?;
+    Ok(id.flatten().map(crag_record::Id))
+}
+
 /// Record that the repository note `id` was saved in names core `name`, for a
 /// note that stays in `personal` because it could not go there.
 pub fn want(conn: &Connection, id: i64, name: &str) -> Result<()> {

@@ -72,6 +72,37 @@ pub fn live(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The heads of a subject in core `core`: its live notes that no other live note
+/// stands over ([`crag_record::heads`]), newest first. One is the current value.
+/// Two or more mean that nobody has said which of them holds, and nothing here
+/// picks one. An absent project is the same as an empty one.
+///
+/// A note without an entry in the record has no place among the others and is
+/// left out.
+pub fn heads(
+    conn: &Connection,
+    core: i64,
+    project: Option<&str>,
+    subject: &str,
+) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.id, o.entry FROM insights i JOIN note_origin o ON o.note_id = i.id
+          WHERE i.subject = ?2 AND COALESCE(i.project, '') = COALESCE(?3, '')
+            AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+            AND o.core = ?1 AND o.entry IS NOT NULL
+          ORDER BY i.created_at DESC, i.id DESC",
+    )?;
+    let live: Vec<(i64, i64)> = stmt
+        .query_map(params![core, subject, project], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let entries: Vec<i64> = live.iter().map(|(_, entry)| *entry).collect();
+    let heads = crag_record::heads(&entries, |n| crate::record::links(conn, n))?;
+    let is_head = |(id, entry): (i64, i64)| heads.contains(&entry).then_some(id);
+    Ok(live.into_iter().filter_map(is_head).collect())
+}
+
 /// The note saved after `id` with the same subject and project, the newest,
 /// when there is one: what a reader of `id` sees beside it, so an update
 /// nobody declared still cannot hide behind an older value.

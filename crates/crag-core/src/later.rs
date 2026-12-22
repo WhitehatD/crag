@@ -171,7 +171,8 @@ pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
 /// the newest; at most `limit`, each with the up to `chars` of its own
 /// words that carry the most of `query` ([`window`]). A replaced note is never delivered alone, so the note that
 /// replaced it carries what it said: the old value stays in front of the
-/// agent with its date, under the new one.
+/// agent with its date, under the new one. A note the record does not count
+/// ([`crate::record`]) is never quoted.
 pub fn earlier(
     conn: &Connection,
     id: i64,
@@ -191,6 +192,7 @@ pub fn earlier(
          )
          SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
            JOIN insights i ON i.id = c.ref_id
+          WHERE COALESCE(i.status, '') NOT IN ('waiting', 'refused')
           GROUP BY c.ref_id
           ORDER BY c.depth ASC,
                    CASE c.relation WHEN 'supersedes' THEN 0 WHEN 'builds on' THEN 1 ELSE 2 END,
@@ -394,6 +396,30 @@ refs: supersedes #{old} · see #{ctx}"
         assert_eq!(got[0].story, "one tablespoon per 6 oz of water");
         assert_eq!(got[1].id, ctx);
         assert!(earlier(&conn, old, 5, 200, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_note_that_does_not_count_is_not_quoted_under_another() {
+        let conn = ledger();
+        let ids = ["active", "superseded", "waiting", "refused"].map(|status| {
+            let id = note(&conn, "2026-11-01", status);
+            conn.execute(
+                "UPDATE insights SET status = ?1 WHERE id = ?2",
+                params![status, id],
+            )
+            .unwrap();
+            id
+        });
+        let new = note(&conn, "2026-11-02", "the new value");
+        let refs = ids.map(|id| crate::refs::Ref {
+            relation: crate::refs::Relation::See,
+            id,
+        });
+        crate::refs::declare_on(&conn, new, &refs).unwrap();
+        let got = earlier(&conn, new, 9, 200, None).unwrap();
+        let mut said: Vec<&str> = got.iter().map(|e| e.story.as_str()).collect();
+        said.sort();
+        assert_eq!(said, ["active", "superseded"]);
     }
 
     #[test]

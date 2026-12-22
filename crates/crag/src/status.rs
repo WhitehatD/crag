@@ -7,15 +7,18 @@
 //! cannot be opened is said, and the rest still prints.
 
 use anyhow::Result;
+use crag_core::private_file::Guard;
+use crag_core::record::Install;
 use std::path::Path;
 
-/// Print the status of the ledger at `db` and the daemon at `daemon_url`.
-pub fn run(db: &Path, daemon_url: &str) -> Result<i32> {
-    print!("{}", render(db, daemon_url));
+/// Print the status of the ledger at `db`, written by `install`, and the daemon
+/// at `daemon_url`.
+pub fn run(db: &Path, install: &Install, daemon_url: &str) -> Result<i32> {
+    print!("{}", render(db, install, daemon_url));
     Ok(0)
 }
 
-fn render(db: &Path, daemon_url: &str) -> String {
+fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
@@ -65,6 +68,10 @@ fn render(db: &Path, daemon_url: &str) -> String {
             String::new()
         }
     ));
+
+    if version >= latest {
+        out.push_str(&key_line(&conn, install));
+    }
 
     let notes = n("SELECT COUNT(*) FROM insights
                     WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'");
@@ -154,6 +161,49 @@ fn render(db: &Path, daemon_url: &str) -> String {
     out
 }
 
+/// The key the ledger signs with, and what a person should know about it.
+/// Nothing for a ledger that has not needed one.
+fn key_line(conn: &rusqlite::Connection, install: &Install) -> String {
+    let key = match install.seen(conn) {
+        Ok(Some(key)) => key,
+        Ok(None) if install.key_file.is_none() && install.given.is_none() => {
+            return "key       none, and none is made in the folder crag was started in: \
+                    name a ledger with --db or CRAG_DB\n"
+                .into();
+        }
+        Ok(None) => return String::new(),
+        Err(why) => return format!("key       nothing is signed: {why:#}\n"),
+    };
+    let personal = crag_core::cores::id_of(conn, crag_core::cores::PERSONAL);
+    let mut out = format!(
+        "key       {}{} signs for this ledger{}\n",
+        key.key,
+        if key.file.is_none() {
+            ", from CRAG_WRITER_KEY,"
+        } else {
+            ""
+        },
+        match personal {
+            Ok(Some(id)) => format!(", whose core personal is {}", id.short()),
+            _ => String::new(),
+        }
+    );
+    if let Some(file) = &key.file {
+        let file = crag_core::paths::slash(file);
+        if key.was_open {
+            out.push_str(&format!(
+                "          other accounts could read {file} until now\n"
+            ));
+        }
+        if key.guard == Guard::Folder {
+            out.push_str(&format!(
+                "          {file} is only as private as its folder\n"
+            ));
+        }
+    }
+    out
+}
+
 /// The connected agents and what their own settings say, as a report sends
 /// it: `{agent: {blocked: {code: count}}}`.
 pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
@@ -222,5 +272,87 @@ fn uptime(secs: u64) -> String {
         s if s < 7200 => format!("{} min", s / 60),
         s if s < 172_800 => format!("{} h", s / 3600),
         s => format!("{} days", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crag_core::record;
+
+    /// Where a test's own ledger is, with its key.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-status-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn install(key_file: Option<std::path::PathBuf>, given: Option<&str>) -> Install {
+        Install {
+            key_file,
+            given: given.map(String::from),
+            person: None,
+            machine: Some("laptop".into()),
+        }
+    }
+
+    #[test]
+    fn the_key_of_a_ledger_is_shown_once_there_is_one_and_so_is_why_there_is_none() {
+        let dir = folder("key");
+        let db = dir.join("engine.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        crag_core::store::schema::ensure(&conn).unwrap();
+        let seed = "0101010101010101010101010101010101010101010101010101010101010101";
+
+        let own = install(Some(record::file_of(&db)), None);
+        assert_eq!(key_line(&conn, &own), "", "nothing was signed yet");
+        assert!(!record::file_of(&db).exists(), "and looking makes no key");
+        let nowhere = install(None, None);
+        let line = key_line(&conn, &nowhere);
+        assert!(line.starts_with("key       none, and none is made in the folder"));
+        let given = install(None, Some(seed));
+        assert_eq!(
+            key_line(&conn, &given),
+            "key       8a88e3dd, from CRAG_WRITER_KEY, signs for this ledger\n"
+        );
+
+        let tx = record::begin(&conn).unwrap();
+        record::writer(&tx, &own, 1).unwrap();
+        tx.commit().unwrap();
+        let line = key_line(&conn, &own);
+        let id = crag_core::cores::id_of(&conn, "personal").unwrap().unwrap();
+        let ends = format!(
+            " signs for this ledger, whose core personal is {}\n",
+            id.short()
+        );
+        assert!(line.ends_with(&ends), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        let key = line.strip_prefix("key       ").unwrap();
+        assert!(key[..8].chars().all(|c| c.is_ascii_hexdigit()), "{line}");
+
+        // Written by hand, or by a restore: whoever can read the folder can
+        // read it.
+        let text = std::fs::read_to_string(record::file_of(&db)).unwrap();
+        std::fs::remove_file(record::file_of(&db)).unwrap();
+        std::fs::write(record::file_of(&db), &text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(record::file_of(&db), open).unwrap();
+        }
+        let said = key_line(&conn, &own);
+        let more = said.strip_prefix(&line).unwrap();
+        assert_eq!(more.lines().count(), 1, "{more}");
+        assert!(more.contains("engine.db.key"), "{more}");
+
+        std::fs::write(record::file_of(&db), "ed25519 0101").unwrap();
+        let line = key_line(&conn, &own);
+        assert!(line.starts_with("key       nothing is signed: the key file "));
+        assert!(line.ends_with("cannot be read: line 1 is not a key\n"));
+        assert!(!line.contains("0101"), "{line}");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

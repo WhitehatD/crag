@@ -42,6 +42,10 @@ pub mod origin;
 /// Memory cores: the named memory each note belongs to, and `.crag/core`.
 pub mod cores;
 
+// The signed record: the ledger's key, the entries, and the notes tables as a
+// view of them.
+pub mod record;
+
 // The key a note's saving agent names what it is about by.
 pub mod subject;
 

@@ -260,6 +260,9 @@ CREATE INDEX record_entries_chain ON record_entries (writer, seq);
 CREATE INDEX record_entries_order ON record_entries (core, height);
 CREATE INDEX record_entries_about ON record_entries (about) WHERE about IS NOT NULL;
 CREATE INDEX record_entries_wordless ON record_entries (core) WHERE on_server = 2;
+-- Who a key says it is, asked before each write. Without it that would read
+-- back through every note the key has signed since.
+CREATE INDEX record_entries_identity ON record_entries (writer, seq) WHERE kind = 6;
 
 -- One row for each key seen in each core. `let_in` is the first entry that
 -- let it in, NULL while none has. `tip` is set for this ledger's own keys: the
@@ -332,6 +335,20 @@ CREATE TABLE core_members (
 -- The entry that states a relation, NULL while no entry does.
 ALTER TABLE note_refs ADD COLUMN entry INTEGER;
 CREATE INDEX idx_note_refs_unstated ON note_refs (ref_id) WHERE entry IS NULL;
+
+-- The full-text index reads these six columns. A change of status leaves it
+-- alone: taking a note out of the index and putting it back costs far more than
+-- the change.
+DROP TRIGGER IF EXISTS insights_au;
+CREATE TRIGGER insights_au
+AFTER UPDATE OF content, tags, context, type, subject, headline ON insights BEGIN
+  INSERT INTO insights_fts(insights_fts, rowid, content, tags, context, type, subject, headline)
+    VALUES ('delete', old.id, old.content, COALESCE(old.tags,''), COALESCE(old.context,''), old.type,
+            COALESCE(old.subject,''), COALESCE(old.headline,''));
+  INSERT INTO insights_fts(rowid, content, tags, context, type, subject, headline)
+    VALUES (new.id, new.content, COALESCE(new.tags,''), COALESCE(new.context,''), new.type,
+            COALESCE(new.subject,''), COALESCE(new.headline,''));
+END;
 
 -- A signed note's words never change, whoever writes to this file. A deleted
 -- note can get its own words back, which its commitment checks.
@@ -2249,6 +2266,44 @@ mod tests {
             .unwrap();
         ensure(&conn).unwrap();
         assert_eq!(origins(&conn).len(), 6);
+    }
+
+    #[test]
+    fn a_change_of_status_does_not_touch_the_full_text_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        released(&conn);
+        ensure(&conn).unwrap();
+        let index = || rows(&conn, "insights_fts_data");
+        let before = index();
+        conn.execute_batch(
+            "UPDATE insights SET status = 'superseded', superseded_by = 3, updated_at = 't',
+                                 project = 'q', created_at = 't' WHERE id = 2;",
+        )
+        .unwrap();
+        assert_eq!(index(), before);
+        // Every column it reads still goes in and out with its note.
+        for column in ["content", "tags", "context", "type", "subject", "headline"] {
+            let found = |word: &str| {
+                let sql =
+                    format!("SELECT COUNT(*) FROM insights_fts WHERE insights_fts MATCH '{word}'");
+                count(&conn, &sql)
+            };
+            for (word, last) in [("xylophone", "marimba"), ("marimba", "xylophone")] {
+                conn.execute(
+                    &format!("UPDATE insights SET {column} = ?1 WHERE id = 2"),
+                    [word],
+                )
+                .unwrap();
+                assert_eq!((found(word), found(last)), (1, 0), "{column}");
+            }
+            conn.execute(
+                &format!("UPDATE insights SET {column} = '' WHERE id = 2"),
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("INSERT INTO insights_fts(insights_fts) VALUES ('integrity-check');")
+            .unwrap();
     }
 
     #[test]

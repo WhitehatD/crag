@@ -15,6 +15,7 @@
 //! line is refused, the one thing a save is refused for besides markup.
 
 use anyhow::Result;
+use crag_record::Rel;
 use rusqlite::{params, Connection};
 
 /// How a note relates to an earlier one.
@@ -66,6 +67,30 @@ impl Relation {
         Relation::ALL
             .into_iter()
             .find(|r| r.as_str().eq_ignore_ascii_case(&word))
+    }
+}
+
+/// The record has a word of its own for each relation. These two are the only
+/// place where one becomes the other.
+impl From<Rel> for Relation {
+    fn from(rel: Rel) -> Relation {
+        match rel {
+            Rel::Replaces => Relation::Supersedes,
+            Rel::BuildsOn => Relation::BuildsOn,
+            Rel::See => Relation::See,
+            Rel::Unrelated => Relation::Unrelated,
+        }
+    }
+}
+
+impl From<Relation> for Rel {
+    fn from(relation: Relation) -> Rel {
+        match relation {
+            Relation::Supersedes => Rel::Replaces,
+            Relation::BuildsOn => Rel::BuildsOn,
+            Relation::See => Rel::See,
+            Relation::Unrelated => Rel::Unrelated,
+        }
     }
 }
 
@@ -415,6 +440,15 @@ mod tests {
 
     fn r(relation: Relation, id: i64) -> Ref {
         Ref { relation, id }
+    }
+
+    #[test]
+    fn a_relation_is_the_same_one_in_the_record() {
+        for relation in Relation::ALL {
+            let rel = Rel::from(relation);
+            assert_eq!(Relation::from(rel), relation);
+            assert_eq!(rel.as_str(), relation.field());
+        }
     }
 
     #[test]

@@ -78,12 +78,21 @@ pub fn parse_iso_micros(s: &str) -> Option<u64> {
 /// Never SQLite's `datetime('now')`, whose space-separated form sorts BEFORE
 /// ISO-T lexically and silently corrupts same-day ordering.
 pub fn utcnow_iso() -> String {
-    let now = now();
-    let (secs, nanos) = (now.as_secs() as i64, now.subsec_nanos());
-    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    iso_of_micros(now_micros())
+}
+
+/// Now, in microseconds since the epoch: what an entry of the record holds.
+pub fn now_micros() -> u64 {
+    now().as_micros() as u64
+}
+
+/// The [`utcnow_iso`] form of an instant in microseconds since the epoch.
+/// [`parse_iso_micros`] reads the same number back from it.
+pub fn iso_of_micros(micros: u64) -> String {
+    let (y, mo, d, h, mi, s) = civil_from_unix((micros / 1_000_000) as i64);
     format!(
         "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00",
-        nanos / 1000
+        micros % 1_000_000
     )
 }
 
@@ -135,6 +144,19 @@ pub struct Session {
 #[cfg(test)]
 mod replay_clock {
     use super::*;
+
+    /// An entry holds the number and the ledger the text.
+    #[test]
+    fn a_time_is_the_same_number_after_it_was_text() {
+        for (micros, text) in [
+            (0, "1970-01-01T00:00:00.000000+00:00"),
+            (1_709_210_096_000_007, "2024-02-29T12:34:56.000007+00:00"),
+            (crag_record::TIME_MAX, "2255-06-05T23:47:34.740991+00:00"),
+        ] {
+            assert_eq!(iso_of_micros(micros), text);
+            assert_eq!(parse_iso_micros(text), Some(micros));
+        }
+    }
 
     #[test]
     fn an_iso_instant_round_trips_through_the_replay_clock() {
