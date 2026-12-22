@@ -553,8 +553,8 @@ fn located(req: ureq::Request, cwd: &Path) -> ureq::Request {
 /// delivered without the reading that verifies it, so nothing is.
 const DAEMON_DOWN_MEMORY: &str = "crag: daemon down; memory not delivered this turn.";
 
-/// The prompt hook: the remembered statements about this checkout that bear
-/// on the prompt and were verified just now ([`memory_block`]), or nothing.
+/// The prompt hook: the notes that bear on the prompt and what was said about it
+/// in another session ([`say::prompt`]), or nothing.
 /// The first prompt of a session also carries, once, the rules the previous
 /// session broke.
 fn prompt(
@@ -593,13 +593,18 @@ fn prompt(
         broken.insert(0, left);
     }
     let checked = crag_core::clock::now_minute();
+    let only_the_opening = say::Prompt {
+        opening: &broken,
+        checked: &checked,
+        ..Default::default()
+    };
     let Some(query) = incoming.prompt.as_deref().filter(|q| !q.trim().is_empty()) else {
-        return Ok(memory_block(&[], "", &checked, &broken));
+        return Ok(say::prompt(&only_the_opening).text);
     };
     // A prompt no person typed (a harness's own notice that a background task
     // finished) is not a question to recall for: nothing is delivered for it.
     if from_the_harness(query) {
-        return Ok(memory_block(&[], "", &checked, &broken));
+        return Ok(say::prompt(&only_the_opening).text);
     }
     let conn = rusqlite::Connection::open_with_flags(
         store.path(),
@@ -1970,7 +1975,7 @@ Shall I rotate the deploy key?"
                 {{"id":2,"project":null,"story":"shared meeting slot"}},{}]}}"#,
                 (0..=ELSEWHERE)
                     .map(|i| format!(
-                        r#"{{"id":{},"project":"p{i}","headline":"h{i}","story":"elsewhere {i} meeting slot"}}"#,
+                        r#"{{"id":{},"project":"p{i}","story":"elsewhere {i} meeting slot"}}"#,
                         10 + i,
                     ))
                     .collect::<Vec<_>>()

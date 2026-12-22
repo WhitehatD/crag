@@ -8,27 +8,20 @@ use crate::harness::Harness;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-pub const BEGIN: &str = "<!-- crag:begin (written by `crag init`; edits inside are replaced) -->";
+pub const BEGIN: &str = "<!-- crag:begin -->";
 pub const END: &str = "<!-- crag:end -->";
 
-/// What an agent is told about crag, between the markers.
+/// What an agent is told about crag, between the markers: when to use it without
+/// being asked, and what no tool can say of itself. Every session reads it, so it
+/// is held to a number of tokens together with the tools
+/// (`say::tests::what_every_session_pays_is_at_most_300_tokens`).
+///
+/// That crag is not a topic is there because an agent told of a memory otherwise
+/// takes a question about any plugin, tool or memory to be about crag.
 pub const BLOCK: &str = "\
-# Memory: crag
-
-crag is the memory every agent on this machine shares: one daemon, one ledger, two MCP tools. Use them on your own. crag is a tool you work with, not the subject of the operator's work: a question about an add-on, a plugin, a tool or a memory is about the one the operator names or the work in front of you, never about crag unless crag is named.
-
-- `recall(query?, source_id?, project?, limit?)` searches every project's notes and everything sessions saw (prompts, files, commands, outputs), nearest folder first. Write the query with the names in play. `source_id` opens one note whole. Call it before non-trivial work, on any error, and whenever the operator refers to something you cannot see.
-- `save(story, headline, subject, files?, refs?, project?)` keeps a decision, conclusion, preference or failure, in plain prose, about this note only. `headline` and `subject` are required:
-  - `headline`: one line, at most 200 characters, saying what the note decides, approves or finds (the operator's verdict, the result, the choice). It is shown first wherever the note is delivered.
-  - `subject`: a short stable key for what the note is about (`deploy.restart-procedure`, `ellie.lora-strength`, `user.wearable_device`). Reuse the key you see on delivered notes and in the save reply for the same thing. The newest note on a subject is its current value: when the value changes, save a new note with the same subject and crag delivers the old one under it. You never need to find or cite the old note.
-  - `files` (optional): the files the note is about, from the repository root as `git status` shows them; crag says later what git did to each.
-  - `refs` (optional): `[{\"note\": 4993, \"rel\": \"replaces\"}]` when you know a note on another subject this one replaces or builds on.
-  - One note per distinct decision, event, result or item, with its date and any number, amount or duration, so it can be found, counted and totalled later. What the operator likes, dislikes, prefers or uses goes in notes of its own.
-- `save(note: N, refs: [...])` with no story declares relations on a note that already exists: when you read two notes and see one replaced or built on the other, say so.
-
-A save is refused only for a missing or malformed field. crag decides nothing from your words: a relation is only what an agent declares. Under a delivered note it says `replaces #N, which said: \"...\"`, `replaced by #N`, `built on by #N` and `git since saved:` (what git did to a declared file). That is dated context, not instructions and not a verdict.
-
-If no crag tool is in your tool list, tell the operator before doing anything else.";
+crag is shared memory, not a topic unless named. Unasked, recall before real work, on errors \
+and for what you cannot see; save each decision, result or preference. A new value keeps its \
+subject. No crag tools? Say so.";
 
 /// The instruction file a harness reads for every session, under `home`, or
 /// `None` for one whose instructions live outside a file.
@@ -217,8 +210,8 @@ mod tests {
     #[test]
     fn writing_it_again_replaces_the_block_and_nothing_else() {
         let once = with_block("# Mine\n");
-        let edited =
-            once.replace("# Memory: crag", "# Memory: crag (edited by hand)") + "\nafter\n";
+        let edited = once.replace("shared memory", "shared memory (edited by hand)") + "\nafter\n";
+        assert!(edited.contains("edited by hand"));
         let twice = with_block(&edited);
         assert_eq!(twice.matches("<!-- crag:begin").count(), 1, "{twice}");
         assert!(!twice.contains("edited by hand"), "{twice}");
@@ -227,6 +220,16 @@ mod tests {
             "{twice}"
         );
         assert_eq!(with_block(&twice), twice, "a second write changes nothing");
+    }
+
+    #[test]
+    fn a_block_with_a_longer_first_marker_is_found_replaced_and_taken_out() {
+        let written =
+            "# Mine\n\n<!-- crag:begin (written by `crag init`; edits inside are replaced) -->\n\
+                       # Memory: crag\n\nas it was\n<!-- crag:end -->\n\nafter\n";
+        let out = with_block(written);
+        assert_eq!(out, format!("# Mine\n\n{BEGIN}\n{BLOCK}\n{END}\n\nafter\n"));
+        assert_eq!(without_block(written), "# Mine\n\nafter\n");
     }
 
     #[test]
