@@ -1314,7 +1314,8 @@ def main():
             setattr(a, name, getattr(a, name).resolve())
     program = Path.home() / ".cache/crag-install-test/crag"
     program.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(a.crag, program)
+    if a.crag.resolve() != program.resolve():
+        shutil.copy(a.crag, program)
     program.chmod(0o755)
     a.crag = program
     if a.no_install_sh:

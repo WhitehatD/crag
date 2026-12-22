@@ -179,10 +179,8 @@ fn agents(
         out.push_str(&format!("  {:<14} {ran}{saved}\n", h.name()));
         let mut found = crate::gates::check(h.name(), home, &folders);
         if h == crate::harness::Harness::OpenCode && last.is_none() {
-            found.extend(plugin_never_ran(!saved.is_empty()));
-            if found.iter().any(|f| !f.ok) {
-                found.retain(|f| !f.ok);
-            }
+            let version = crate::gates::opencode_version();
+            plugin_never_ran(&mut found, version, !saved.is_empty());
         }
         for f in found {
             out.push_str(&format!(
@@ -196,22 +194,30 @@ fn agents(
 }
 
 /// Why OpenCode has not run crag's plugin yet, when that can be told: its
-/// file being there does not say it loaded.
-fn plugin_never_ran(saved: bool) -> Option<crate::gates::Finding> {
-    let old = crate::gates::opencode_version().filter(|v| *v < crate::gates::OPENCODE_SINCE);
-    let line = match old {
+/// file being there does not say it loaded. A release that cannot run it is
+/// given no plugin, so that is said instead of a plugin that is missing.
+fn plugin_never_ran(
+    found: &mut Vec<crate::gates::Finding>,
+    version: Option<(u64, u64, u64)>,
+    saved: bool,
+) {
+    let line = match version.filter(|v| *v < crate::gates::OPENCODE_SINCE) {
         Some((x, y, z)) => {
             let (a, b, c) = crate::gates::OPENCODE_SINCE;
-            format!("OpenCode {x}.{y}.{z} cannot run crag's plugin: update it to {a}.{b}.{c} or later")
+            found.retain(|f| f.code != "hook_missing");
+            format!("OpenCode {x}.{y}.{z} cannot run crag's plugin: update it to {a}.{b}.{c} or later and run `crag init` again")
         }
-        None if saved => "crag's plugin is in place and has never run, though this agent has saved a note: OpenCode's log says why".into(),
-        None => return None,
+        None if saved && found.iter().all(|f| f.code != "hook_missing") => {
+            "crag's plugin is in place and has never run, though this agent has saved a note: OpenCode's log says why".into()
+        }
+        None => return,
     };
-    Some(crate::gates::Finding {
+    found.retain(|f| !f.ok);
+    found.push(crate::gates::Finding {
         ok: false,
         code: "hook_off",
         line,
-    })
+    });
 }
 
 /// The key the ledger signs with, and what a person should know about it.
@@ -385,6 +391,30 @@ fn uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_that_never_ran_is_given_one_reason() {
+        let finding = |ok, code| crate::gates::Finding {
+            ok,
+            code,
+            line: code.to_string(),
+        };
+        let said = |found: &[(bool, &'static str)], version, saved| {
+            let mut found = found.iter().map(|(ok, c)| finding(*ok, c)).collect();
+            plugin_never_ran(&mut found, version, saved);
+            let lines: Vec<String> = found.into_iter().map(|f| f.line).collect();
+            lines.join(" | ")
+        };
+        let (fine, gone) = ([(true, "ok")], [(false, "hook_missing")]);
+        let old = said(&gone, Some((1, 2, 27)), true);
+        assert!(old.starts_with("OpenCode 1.2.27 cannot run"), "{old}");
+        assert!(!old.contains(" | "), "{old}");
+        assert_eq!(said(&gone, Some((1, 19, 6)), true), "hook_missing");
+        assert_eq!(said(&fine, Some((1, 19, 6)), false), "ok");
+        let silent = said(&fine, Some((2, 6, 7)), true);
+        assert!(silent.contains("has never run"), "{silent}");
+        assert!(!silent.contains(" | "), "{silent}");
+    }
 
     #[test]
     fn the_notes_that_are_not_signed_are_counted_and_the_ones_that_cannot_be_are_named() {
