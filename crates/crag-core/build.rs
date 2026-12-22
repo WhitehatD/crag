@@ -1,4 +1,4 @@
-//! Packs the encoder's model for the program: 0.4 MB less to download.
+//! Packs the encoder's model for the Windows program (`index::unpacked`): 0.4 MB less.
 
 fn main() {
     let model = "../crag-find/model/encoder.bin";

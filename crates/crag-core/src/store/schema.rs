@@ -2,16 +2,15 @@
 //!
 //! crag is one product that attaches to a device, so a fresh install must be
 //! able to open a path that does not exist yet and have a working ledger a
-//! moment later. Nothing else is allowed to be a prerequisite: not a daemon
-//! restart, not a migration runner, not a second language's tooling.
+//! moment later. Nothing else is allowed to be a prerequisite: not a restart,
+//! not a migration runner, not a second language's tooling.
 //!
 //! Every statement in the base batch is `IF NOT EXISTS`, so running it against
 //! a ledger that already carries these tables — including one grown far wider
 //! by an older engine — changes nothing. SQLite compares by NAME, not by
 //! shape: a column this file does not mention is simply not this file's
-//! business. That is what makes `ensure` safe to call on every hook event and
-//! at the top of every daemon boot, which in turn is what makes "the schema
-//! exists" stop being a thing anyone has to remember.
+//! business. That is what makes `ensure` safe to call by whoever opens a
+//! ledger, which in turn is what makes "the schema exists" stop being a thing anyone has to remember.
 //!
 //! A change the batch cannot express — a column added to a table that already
 //! exists, a rewrite of rows — is a numbered migration in [`MIGRATIONS`].
@@ -164,7 +163,7 @@ fn note_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One-time work the daemon has finished, by name, so it is never redone.
+/// One-time work that is finished, by name, so it is never redone.
 fn jobs_done(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS jobs_done (

@@ -88,12 +88,6 @@ pub mod clock;
 // Counts per day, what an opt-in usage report is made of.
 pub mod usage;
 
-/// The error of a part whose step of `docs/design/footprint.md` is not built
-/// yet. The last step to land takes this function with it.
-pub fn not_built(step: u8, what: &str) -> anyhow::Error {
-    anyhow::anyhow!("{what}: not built yet (step {step})")
-}
-
 pub use deadline::Deadline;
 pub use index::notes::Ask;
 pub use recall::{recall, save_note, Hit, Scope};

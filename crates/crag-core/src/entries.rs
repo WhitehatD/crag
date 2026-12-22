@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(exported(&one), exported(&two));
     }
 
-    /// Save a note on `subject` the way the daemon does: its subject, then
+    /// Save a note on `subject` the way `save` does: its subject, then
     /// what it was saved over, in core acme/x.
     fn on_subject(conn: &Connection, story: &str, subject: &str) -> i64 {
         let id = crate::recall::save_note(conn, story, Some("p"), "decision", None, None).unwrap();

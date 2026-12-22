@@ -265,7 +265,7 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
     let mut prompts = 0i64;
     let (mut sessions, mut sessions_with_memory, mut crossed) = (0i64, 0i64, 0i64);
     let mut recall = json!({ "hook": 0, "agent": 0, "words_only": 0 });
-    // A ledger the daemon has not migrated yet has no counts: empty, not an error.
+    // A ledger that is not brought up to date yet has no counts: empty, not an error.
     let rows = match conn.prepare("SELECT key, n FROM usage_counts WHERE day = ?1 ORDER BY key") {
         Ok(mut stmt) => stmt
             .query_map([day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?

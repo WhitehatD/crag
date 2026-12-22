@@ -149,17 +149,14 @@ pub struct Dialect {
     /// handoff or a broken rule handed over once into a dropped stdout is
     /// one the agent never hears.
     pub prompt_context: bool,
-    /// Whether what a post-tool hook prints reaches the model at all. crag
-    /// prints nothing after a tool today but its failure line; the fact is
-    /// kept declared so a line there is never added for a harness that
-    /// drops it.
-    #[allow(dead_code)]
+    /// Whether what a post-tool hook prints reaches the model at all. Where it
+    /// does not, no note is looked for after a tool.
     pub tool_context: bool,
     /// The seconds each moment's hook is given before the harness kills it,
     /// in [`Event::ALL`] order, written into every entry crag installs. The
-    /// hook's own request to the daemon waits two thirds of it
-    /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
-    /// reads, never a hook the harness killed mid-sentence.
+    /// hook gives itself two thirds of it ([`Event::wait_for`]), so one that is
+    /// slow is a failure line the agent reads, never a hook the harness killed
+    /// mid-sentence.
     pub timeouts: [u64; 4],
     /// Whether the entry's `timeout` is written in milliseconds rather than
     /// seconds. Gemini CLI reads milliseconds; a `5` there kills the hook
@@ -233,7 +230,7 @@ pub struct Dialect {
     /// Where a payload says why the session started (`startup`, `resume`,
     /// `clear`, `compact`), for a harness whose prompt payload carries it. A
     /// `resume` is when a harness may hand one conversation a second id (the
-    /// daemon links the two at the session's first prompt). EMPTY where not
+    /// two are linked at the session's first prompt). EMPTY where not
     /// known.
     pub start_source_at: &'static [&'static str],
     /// The tools that open or change one file, by the names a payload gives
@@ -1389,8 +1386,8 @@ impl Event {
         harness.dialect().timeouts[self.slot()]
     }
 
-    /// How long this moment's hook waits on the daemon: two thirds of what
-    /// the harness gives it, so the hook always outlives its own request.
+    /// How long this moment's hook takes at most: two thirds of what the
+    /// harness gives it, so it always says itself that it was too slow.
     pub fn wait_for(self, harness: Harness) -> std::time::Duration {
         std::time::Duration::from_secs(self.timeout_for(harness) * 2 / 3)
     }
@@ -3417,7 +3414,7 @@ mod tests {
     #[test]
     fn every_installed_entry_carries_its_moments_timeout_and_the_hook_waits_less() {
         // What `crag init` writes, per harness: every moment, each with the
-        // seconds the harness gives it. The hook's own wait on the daemon is
+        // seconds the harness gives it. The hook's own limit is
         // below it, so the harness never kills a hook mid-answer.
         for h in Harness::ALL {
             let home = tmphome(&format!("timeouts-{}", h.name()));

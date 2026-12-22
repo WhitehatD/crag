@@ -1,11 +1,10 @@
 //! What an agent reads back from a tool call: plain text.
 //!
-//! The daemon answers its two calls in JSON, for whatever speaks HTTP to it.
-//! An agent is not that reader. A JSON reply puts field names, nesting and
+//! The two calls answer in JSON, for whatever program asks. An agent is not that
+//! reader. A JSON reply puts field names, nesting and
 //! every value crag has in front of it, and leaves it to work out which of
 //! them changes its next action. These renderings say it in sentences, from
-//! the same JSON the daemon returns, so nothing an agent reads can disagree
-//! with what the daemon decided.
+//! the same JSON, so nothing an agent reads can disagree with what was found.
 //!
 //! They say what was recorded and what git saw since, as dated facts, never
 //! a verdict on a note. They repeat nothing: not the question, not a note

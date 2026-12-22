@@ -434,8 +434,7 @@ pub(crate) const INSTRUCTIONS: &str = "Shared memory: recall first, save what is
 pub(crate) const LOAD_UPFRONT: &str = "anthropic/alwaysLoad";
 
 /// What an agent may call: the two calls of the memory, described for the
-/// model reading the schema. The daemon serves more (the operator CLI's and
-/// the hooks' routes); none of them is an agent's to call.
+/// model reading the schema.
 pub(crate) const AGENT_TOOLS: [&str; 2] = ["save", "recall"];
 
 /// The two tools. A field is described only where its name does not say it: what

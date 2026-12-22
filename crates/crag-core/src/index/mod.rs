@@ -13,16 +13,25 @@ pub mod seen;
 pub(crate) use crate::store::together;
 use anyhow::Result;
 use rusqlite::Connection;
-use std::sync::OnceLock;
 
-/// The encoder, out of the model this program holds packed: it is a third of the
-/// program as it is, and is read once in a while. Opened once a process.
-pub fn encoder() -> &'static notes::Encoder {
-    static MODEL: OnceLock<Vec<u8>> = OnceLock::new();
-    static OPEN: OnceLock<notes::Encoder> = OnceLock::new();
+/// The encoder this program has inside. Two megabytes, so whoever opened it lets
+/// go of it: ten agents that save at once may have 64 to share.
+pub fn encoder() -> notes::Encoder {
+    #[cfg(windows)]
+    return unpacked();
+    #[cfg(not(windows))]
+    notes::Encoder::open()
+}
+
+/// The same out of a packed model: the program for Windows is the one with no room
+/// for it as it is. Unpacked it is memory of this process alone, where otherwise
+/// it is a part of a file that all of them share.
+#[cfg(any(windows, test))]
+fn unpacked() -> notes::Encoder {
+    static MODEL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let packed = include_bytes!(concat!(env!("OUT_DIR"), "/encoder.zst"));
     let unpack = || crate::store::pack::unpack(packed).expect("as the build packed it");
-    OPEN.get_or_init(|| notes::Encoder::of(MODEL.get_or_init(unpack)))
+    notes::Encoder::of(MODEL.get_or_init(unpack))
 }
 
 /// Index what changed since this was last called, in the transaction the
@@ -74,4 +83,15 @@ pub fn read_some(
         fold.put(conn)?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_packed_encoder_is_the_one_in_the_repository() {
+        let text = "The kettle in the lab listens on port 5433, not 5432.";
+        let ours = super::unpacked().pieces(text, 64);
+        assert_eq!(ours, super::encoder().pieces(text, 64));
+        assert!(!ours.is_empty());
+    }
 }

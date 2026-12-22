@@ -346,7 +346,7 @@ const DEVICE_ID_FILE: &str = "device_id";
 /// use.
 ///
 /// Beside the ledger, not in a home directory: a ledger copied into a scratch
-/// directory gets its OWN device id, so two throwaway daemons on two copies are
+/// directory gets its OWN device id, so two copies are
 /// genuinely distinct devices — which is exactly what a two-device simulation
 /// needs, and exactly what keeps a test from writing into the live device's
 /// lanes. A random token hashed, never hardware-derived: nothing about the

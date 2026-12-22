@@ -63,8 +63,7 @@ pub fn record_call(
 
 /// What one tool call left behind: the call itself, for the session's tool
 /// log, and what it touched, for the working set. The post-tool hook builds
-/// it; the daemon (or the hook itself, when no daemon answers) records it
-/// with [`record_touch`].
+/// it and records it with [`record_touch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Touch {
     pub session_id: String,
