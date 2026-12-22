@@ -1261,7 +1261,10 @@ async fn recall(
         if body.source_id.is_some() || body.query.is_some() {
             return fail("give one of query, source_id or session, not several").into_response();
         }
-        return session_record(&app, id);
+        return match body.moment() {
+            Some(moment) => moment_whole(&app, moment),
+            None => session_record(&app, id),
+        };
     }
     let query = match (None::<i64>, body.source_id, body.query.as_deref()) {
         (None, Some(source_id), None) => return whole_note(&app, &headers, source_id),
@@ -1322,12 +1325,20 @@ fn search(
     // subject is answered by the newest, in its place, and said under it.
     let near = scope.projects().to_vec();
     let query = body.query.as_deref().unwrap_or_default();
+    // Only an agent's own search is read for the days it names. In a prompt they
+    // are mostly beside the point: "fix what broke yesterday".
+    let during = match body.reports_shown {
+        true => Vec::new(),
+        false => crag_core::clock::during(query),
+    };
+    let whole = body.whole();
     let ask = crag_core::Ask {
         prompt: query,
         with_reply: body.with_reply.as_deref(),
         record: body.record.as_deref(),
         here: &near,
         as_ranked: body.as_ranked,
+        during: &during,
     };
     let hits = match crag_core::recall(store.conn(), &ask, body.limit()) {
         Ok(r) => r,
@@ -1368,7 +1379,8 @@ fn search(
         {
             continue;
         }
-        detail_hit(hit, store.conn(), asked);
+        let chars = if whole { usize::MAX } else { STORY_CHARS };
+        detail_hit(hit, store.conn(), asked, chars);
         detailed += 1;
     }
     if !body.reports_shown {
@@ -1408,6 +1420,8 @@ fn search(
         but: by.session.as_deref().filter(|_| body.reports_shown),
         seen: if body.notes_only { 0 } else { body.limit() },
         said,
+        during: &during,
+        whole,
     };
     let past = past::find(store.conn(), &ask);
     let reply = serde_json::json!({
@@ -1420,13 +1434,24 @@ fn search(
         "elapsed_ms": elapsed_ms,
         "hits": out,
         "seen": past.seen,
+        "whole": whole,
     });
     Json(reply).into_response()
 }
 
-/// `recall(source_id=N)`: one note whole (its story, what it stands as,
-/// every statement as a hit carries it, the coverage of its lines) or, for
-/// an instruction file's source, its path and statements, never the file.
+/// `recall(session="@N")`: one thing seen, whole ([`past::moment`]).
+fn moment_whole(app: &Engine, id: i64) -> axum::response::Response {
+    let store = match app.reader() {
+        Ok(s) => s,
+        Err(e) => return fail(e).into_response(),
+    };
+    match past::moment(store.conn(), id) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => fail(format!("nothing seen has the number @{id}")).into_response(),
+        Err(e) => fail(e).into_response(),
+    }
+}
+
 /// One session's record ([`crag_core::observe::session`]) as JSON.
 fn session_record(app: &Engine, id: &str) -> axum::response::Response {
     let store = match app.reader() {
@@ -1449,6 +1474,9 @@ fn session_record(app: &Engine, id: &str) -> axum::response::Response {
     }
 }
 
+/// `recall(source_id=N)`: one note whole (its story, what it stands as,
+/// every statement as a hit carries it, the coverage of its lines) or, for
+/// an instruction file's source, its path and statements, never the file.
 fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::response::Response {
     let store = match app.reader() {
         Ok(s) => s,

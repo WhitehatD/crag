@@ -73,6 +73,28 @@ pub fn local_clock(iso: &str) -> String {
     m.split_once(' ').map_or(m.clone(), |(_, t)| t.to_string())
 }
 
+/// The first and the last second of each stretch of time `question` names or
+/// counts back to ([`crag_find::when::days`]), by the clock on this device's wall.
+pub fn during(question: &str) -> Vec<(u32, u32)> {
+    let now = crate::store::stamp::now().as_secs() as i64;
+    let offset = OffsetDateTime::from_unix_timestamp(now)
+        .map_or(0, |at| i64::from(local(at).0.offset().whole_seconds()));
+    let second = |day: i64| (day * 86_400 - offset).clamp(0, i64::from(u32::MAX)) as u32;
+    let days = crag_find::when::days(question, (now + offset).div_euclid(86_400));
+    let of = days.into_iter();
+    of.map(|(from, to)| (second(from), second(to + 1).saturating_sub(1)))
+        .collect()
+}
+
+/// The day of the week of a stored timestamp here, in three letters.
+pub fn local_weekday(iso: &str) -> &'static str {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let at = unix_seconds(iso).and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok());
+    at.map_or("", |at| {
+        NAMES[usize::from(local(at).0.weekday().number_days_from_monday())]
+    })
+}
+
 /// The local date of an instant given in seconds since the epoch:
 /// `2026-09-30`.
 pub fn date_of_unix(secs: i64) -> String {
@@ -99,6 +121,18 @@ mod tests {
             Some(1_790_949_839)
         );
         assert_eq!(unix_seconds("not a time"), None);
+    }
+
+    #[test]
+    fn a_day_asked_about_is_all_of_it_and_has_its_name() {
+        let days = during("what was said on 2026-10-02?");
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].1 - days[0].0, 86_399);
+        assert_eq!(date_of_unix(days[0].0.into()), "2026-10-02");
+        assert_eq!(date_of_unix(days[0].1.into()), "2026-10-02");
+        assert!(during("what was said?").is_empty());
+        assert_eq!(local_weekday("2026-10-02T12:00:00+00:00"), "Fri");
+        assert_eq!(local_weekday("garbage"), "");
     }
 
     #[test]

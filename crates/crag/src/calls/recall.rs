@@ -43,7 +43,8 @@ pub(crate) struct Recall {
     #[serde(default)]
     pub(crate) source_id: Option<i64>,
     /// One session's record whole, instead of searching: what was said in it,
-    /// by whom its harness recorded, and what it last did.
+    /// by whom its harness recorded, and what it last did. Or `@` and the number of
+    /// one thing seen, which a search names: that whole, with what is beside it.
     #[serde(default)]
     pub(crate) session: Option<String>,
     /// One project to search in. Absent, the project of the repository the
@@ -55,7 +56,8 @@ pub(crate) struct Recall {
     /// projects its conversation touched. Takes precedence over `project`.
     #[serde(default)]
     pub(crate) projects: Vec<String>,
-    /// How many notes; 5 when nothing is said.
+    /// How many notes, and how many things seen; 5 when nothing is said. Who asks
+    /// for [`WHOLE_FROM`] or more is given their words whole.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// How many milliseconds the caller waits for the reply. The reply is
@@ -73,7 +75,26 @@ impl Recall {
     pub(crate) fn limit(&self) -> usize {
         self.limit.unwrap_or(5)
     }
+
+    /// Whether what is found is given whole: an agent that asks for so much wants to
+    /// read it all, and not to open one after another. A hook shows what it chooses.
+    pub(crate) fn whole(&self) -> bool {
+        self.limit() >= WHOLE_FROM && !self.reports_shown && !self.notes_only
+    }
+
+    /// The number of the one thing seen that `session` is the address of.
+    pub(crate) fn moment(&self) -> Option<i64> {
+        self.session
+            .as_deref()?
+            .trim()
+            .strip_prefix('@')?
+            .parse()
+            .ok()
+    }
 }
+
+/// From how many asked for on, each is given whole.
+pub(crate) const WHOLE_FROM: usize = 30;
 
 /// What a recall found.
 #[allow(dead_code, reason = "step 5 reads it")]
@@ -156,15 +177,21 @@ pub(crate) fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde
 
 /// Fill in what a hit shows in full: its fragment, what was declared about
 /// it since, what it named, and what git did to its declared files. Only for
-/// the hits a reply shows whole; the rest go by headline and subject.
-pub(crate) fn detail_hit(hit: &mut serde_json::Value, conn: &rusqlite::Connection, query: &str) {
+/// the hits a reply shows whole; the rest go by headline and subject. Of its
+/// story at most `chars`.
+pub(crate) fn detail_hit(
+    hit: &mut serde_json::Value,
+    conn: &rusqlite::Connection,
+    query: &str,
+    chars: usize,
+) {
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
     if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
         r.get::<_, String>(0)
     }) {
-        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
+        let story = crag_core::recall::sentences::answering(&content, query, chars);
         hit["story"] = serde_json::json!(story);
     }
     // What was saved after this note about the same things: said with the

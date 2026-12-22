@@ -120,7 +120,7 @@ pub(crate) fn after(
         };
         if let Some(h) = crag_core::recall::by_id(conn, id)? {
             let mut hit = super::recall::hit_json(&h, conn);
-            super::recall::detail_hit(&mut hit, conn, &t.path);
+            super::recall::detail_hit(&mut hit, conn, &t.path, super::recall::STORY_CHARS);
             return Ok(Some(hit));
         }
     }

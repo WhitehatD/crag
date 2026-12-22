@@ -5,7 +5,7 @@
 
 use super::parts::stored;
 use super::rows::{self, Rows};
-use super::{again, at_one_moment, Ask, Found, Row};
+use super::{again, asked_for, at_one_moment, Ask, Found, Row};
 use crate::observe::folder_key;
 use anyhow::Result;
 use crag_find::maths::ln_1p;
@@ -23,11 +23,15 @@ const READ: usize = 40;
 /// turn that the question quotes.
 const QUOTATION: f32 = 0.9;
 
+/// What it is worth to be of the time the question names, beside what a row can
+/// have of its words, which is about one, and of them close together, one and a half.
+const THEN: f32 = 0.5;
+
 /// About how much of a row is shown, in bytes.
 const SHOWN: usize = 180;
 
 pub(super) fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
-    let mut asked = words::query(ask.query);
+    let mut asked = words::query(&asked_for(ask.query, ask.during));
     asked.truncate(WORDS);
     if asked.is_empty() || most == 0 {
         return Ok(Vec::new());
@@ -104,9 +108,11 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
     let newest = newest.or(last.map(|r| r.id.into())).unwrap_or(1).max(1) as f32;
     // A long row has a word by chance sooner, a near one is likelier meant, and
     // so is the newer of two.
-    let score = |has: f32, words: f32, near: f32, id: i64| {
+    let score = |has: f32, words: f32, near: f32, id: i64, at: u32| {
         let short = 1.0 / (1.0 + 0.25 * words / mean);
+        let then = ask.during.iter().any(|(a, b)| (*a..=*b).contains(&at));
         has / all * (0.75 + 0.25 * short) * near * (1.0 + 0.1 * id as f32 / newest)
+            + if then { THEN } else { 0.0 }
     };
     let near = Near {
         folder: ask.folder.map(folder_key),
@@ -124,7 +130,7 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
             if *has > 0.0 && but != Some(r.session) {
                 let near = of_place.get(&r.place).copied().unwrap_or(1.0);
                 best.push(Hit {
-                    score: score(*has, f32::from(r.words), near, r.id.into()),
+                    score: score(*has, f32::from(r.words), near, r.id.into(), r.at),
                     id: r.id.into(),
                     waiting: None,
                 });
@@ -136,8 +142,10 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
         let has = has.fold(0.0, |a, h| a + h.1);
         if has > 0.0 && (ask.but.is_none() || ask.but != r.session_id.as_deref()) {
             let near = near.to(&r.folder, r.project.as_deref().unwrap_or_default());
+            let at = crate::clock::unix_seconds(&r.seen_at).unwrap_or(0);
+            let at = at.clamp(0, i64::from(u32::MAX)) as u32;
             best.push(Hit {
-                score: score(has, waiting.words[i] as f32, near, r.id),
+                score: score(has, waiting.words[i] as f32, near, r.id, at),
                 id: r.id,
                 waiting: Some(i),
             });
@@ -164,8 +172,8 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
             let (close, from, to) = closest(&row.text, asked, &worth);
             // What was said is found as passages, which know more of it than its
             // words. A turn is given beside them only when it was asked for in its
-            // own words.
-            if row.tool.is_none() && close < QUOTATION * all {
+            // own words, and not where the passages are given whole.
+            if row.tool.is_none() && (ask.whole || close < QUOTATION * all) {
                 continue;
             }
             out.push(Found {

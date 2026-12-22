@@ -33,6 +33,10 @@ pub(crate) struct Ask<'a> {
     /// How many things seen, and how many things said, are wanted.
     pub(crate) seen: usize,
     pub(crate) said: usize,
+    /// The times the question names, and whether what was said is wanted whole
+    /// ([`seen::Ask`]).
+    pub(crate) during: &'a [(u32, u32)],
+    pub(crate) whole: bool,
 }
 
 /// What of the past a recall answers with, each best first.
@@ -57,6 +61,8 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         folder: ask.folder,
         here: ask.here,
         but: ask.but,
+        during: ask.during,
+        whole: ask.whole,
     };
     let or_none = |what: &str, found: Result<Vec<Found>>| {
         found.unwrap_or_else(|e| {
@@ -72,6 +78,36 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         seen: seen.into_iter().map(|f| row(f, &home, &mut disk)).collect(),
         said: said.into_iter().map(passage).collect(),
     }
+}
+
+/// Row `id` whole, with those beside it in its session, as `recall` answers for its
+/// address: `rows`, each as a search gives it with its whole `text`. None when there
+/// is no such row.
+pub(crate) fn moment(conn: &Connection, id: i64) -> Result<Option<Value>> {
+    let rows = seen::moment(conn, id)?;
+    let Some(asked) = rows.iter().find(|r| r.id == id) else {
+        return Ok(None);
+    };
+    let session = asked.session_id.clone();
+    let mut disk = Disk::default();
+    let home = crag_core::paths::slash(crate::home_dir());
+    let given = rows.into_iter().map(|r| {
+        let text = r.text.clone();
+        let found = Found {
+            until: r.seen_at.clone(),
+            row: r,
+            part: String::new(),
+            score: 0.0,
+            also: Vec::new(),
+        };
+        let mut o = row(found, &home, &mut disk);
+        o["text"] = json!(text);
+        o
+    });
+    let given: Vec<Value> = given.collect();
+    Ok(Some(
+        json!({ "ok": true, "moment": id, "session": session, "rows": given }),
+    ))
 }
 
 /// One thing seen: the record the notes were made from, and everything no note

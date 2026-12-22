@@ -30,6 +30,15 @@ fn at_one_moment<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>)
     f(&tx)
 }
 
+/// What `question` is looked up by when it asks for a time ([`crag_find::when`]):
+/// itself, without the words that only count back to it.
+fn asked_for<'a>(question: &'a str, during: &[(u32, u32)]) -> std::borrow::Cow<'a, str> {
+    match during.is_empty() {
+        true => question.into(),
+        false => crag_find::when::without(question).into(),
+    }
+}
+
 /// One bounded piece of what the notes wait for: index what is marked, have the
 /// encoder read at most `most` notes it has not read, newest first, on `hands`
 /// threads, and fold those it has read once there are enough. Returns how many

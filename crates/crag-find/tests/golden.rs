@@ -73,6 +73,7 @@ fn said(encoder: &Encoder) -> String {
             record: (i % 3 == 1).then_some("src kettle.rs port"),
             here: &[1, 3],
             now: 1_795_000_000,
+            during: &[],
         };
         let index = Index {
             parts: &[&p.facts],

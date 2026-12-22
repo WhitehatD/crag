@@ -156,6 +156,7 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     match (tool, ok) {
         (_, false) => text::refused(body),
         ("recall", true) if given("source_id") => text::whole_note(body),
+        ("recall", true) if given("session") && body["moment"].is_i64() => text::moment(body),
         ("recall", true) if given("session") => text::session(body),
         ("recall", true) => text::recall_hits(body),
         ("save", true) => text::saved(body),
