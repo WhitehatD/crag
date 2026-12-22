@@ -647,6 +647,49 @@ fn a_witness_half_created_is_none() {
     assert!(matches!(refused, Err(Error::Conflict(4))));
 }
 
+/// Whatever stops the start of a log, it can be started again: nothing was
+/// cosigned for it, and what is left is not taken for a checkpoint.
+#[test]
+fn a_log_half_started_can_be_started_again() {
+    let dir = TempDir::new();
+    let place = dir.0.join("w1");
+    let open = |logs| Witness::open(&place, witness_signer(1), logs);
+    Witness::create(&place, witness_signer(1), vec![]).unwrap();
+    let state = place.join(origin_hash());
+    let (log, head) = log_of(4);
+
+    // The first write for the log fails: a directory is in the way.
+    let unfinished = state.join(".checkpoint");
+    fs::create_dir_all(&unfinished).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(open(vec![log_key()]), Err(Error::State(_))));
+        assert!(!state.join("checkpoint").exists());
+        assert_eq!(record(&dir).len(), 1);
+    }
+    fs::remove_dir(&unfinished).unwrap();
+
+    // The machine stopped before that write, with nothing or half of it
+    // written, or after it and before the log was on record.
+    let key = format!("{}\n", witness_key(1));
+    for left in [
+        None,
+        Some((".checkpoint", "")),
+        Some((".checkpoint", "nothing cos")),
+        Some(("checkpoint", "nothing cosigned yet\n")),
+    ] {
+        fs::remove_dir_all(&state).unwrap();
+        fs::write(place.join("witness"), &key).unwrap();
+        fs::create_dir(&state).unwrap();
+        if let Some((file, half)) = left {
+            fs::write(state.join(file), half).unwrap();
+        }
+        let one = open(vec![log_key()]).unwrap();
+        assert_eq!(record(&dir)[1..], ["log.example"]);
+        assert_eq!(one.checkpoint(&origin_hash()).unwrap(), None);
+        cosign(&log, (&one, 1), 0, &head.note, 100).unwrap();
+    }
+}
+
 #[test]
 fn a_witness_does_not_cosign_with_its_clock_set_back() {
     let dir = TempDir::new();

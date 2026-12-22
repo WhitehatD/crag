@@ -321,25 +321,29 @@ fn put_on_record(
     let old = String::from_utf8(old).map_err(|_| Error::NoWitness)?;
     let names = old.strip_prefix(identity).ok_or(Error::NoWitness)?;
     let names: HashSet<&str> = names.lines().collect();
-    let (mut new, mut tiles) = (old.clone(), Vec::new());
-    for (hash, log) in logs {
+    let mut new = old.clone();
+    for log in logs.values() {
         if names.contains(log.key.name()) {
             continue;
         }
+        // Whatever stops this, it is stored whole or not at all: half of it
+        // would pass for a damaged checkpoint from then on. If a checkpoint is
+        // here all the same, because the record is an older one put back, that
+        // one stays.
+        log.state.commit(&Commit {
+            old: None,
+            new: NOTHING_YET,
+            tiles: Vec::new(),
+            superseded: Vec::new(),
+        })?;
         new.push_str(log.key.name());
         new.push('\n');
-        // A checkpoint may be here all the same, if the record is an older one
-        // put back. It stays.
-        let stored = log.state.read(CHECKPOINT)?;
-        if stored.is_none_or(|stored| stored == NOTHING_YET.as_bytes()) {
-            tiles.push((format!("{hash}/{CHECKPOINT}"), NOTHING_YET.into()));
-        }
     }
     Ok(new == old
         || record.commit(&Commit {
             old: Some(&old),
             new: &new,
-            tiles,
+            tiles: Vec::new(),
             superseded: Vec::new(),
         })?)
 }

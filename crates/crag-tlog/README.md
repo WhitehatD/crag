@@ -180,7 +180,8 @@ What the server side does so that an honest keeper is never caught by accident:
   `open`, so a disk that is not mounted is an error and not an empty log.
 - **It stops anywhere without harm.** Tiles are on disk before the checkpoint
   that needs them, and the checkpoint is there before anyone is given it. So are
-  the names of the directories `FsStore` made for them.
+  the names of the directories `FsStore` made for them. A `create` or `open`
+  that failed or was stopped can be repeated.
 - **It signs and proves nothing from damaged files.** Each append and proof is
   checked against the last signed checkpoint first.
 

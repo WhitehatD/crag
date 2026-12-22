@@ -129,12 +129,17 @@ impl TileStore for FsStore {
     }
 
     fn commit(&self, commit: &Commit<'_>) -> io::Result<bool> {
-        make_dir(&self.root)?;
+        if commit.old.is_none() {
+            make_dir(&self.root)?;
+        }
         // Held until this returns; the system lets go of it if the process
         // dies.
         let lock = File::create(self.root.join(".lock"))?;
         lock.lock()?;
         if self.read(self.head)?.as_deref() != commit.old.map(str::as_bytes) {
+            // The caller goes by what is stored instead. Who stored it may
+            // have been stopped before this.
+            sync_dir(&self.root)?;
             return Ok(false);
         }
 
@@ -183,29 +188,43 @@ fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Makes a directory and what is missing above it, for good: a power cut
 /// could otherwise take a whole log away with the name of its directory.
+///
+/// Each is made only once the one above it is there for good. So if this was
+/// stopped before, only the last directory that exists can have a name that is
+/// not on disk yet, and that one is synced again.
 fn make_dir(dir: &Path) -> io::Result<()> {
-    let gaining = gaining_a_name(dir);
-    fs::create_dir_all(dir)?;
-    gaining.into_iter().try_for_each(sync_dir)
-}
-
-/// The directories that have one more name in them once `dir` is made. Those
-/// that need none are left alone: they may not be ours to open.
-fn gaining_a_name(dir: &Path) -> Vec<&Path> {
-    let missing = dir.ancestors().take_while(|d| !d.exists());
-    let above = missing.filter_map(Path::parent);
-    // What is above the first part of a relative path.
-    let above = above.map(|d| match d.as_os_str().is_empty() {
-        true => Path::new("."),
-        false => d,
-    });
-    above.collect()
+    let above = match dir.parent() {
+        None => return Ok(()),
+        // What is above the first part of a relative path.
+        Some(above) if above.as_os_str().is_empty() => Path::new("."),
+        Some(above) => above,
+    };
+    if dir.try_exists()? {
+        return match open_dir(above) {
+            // It was not made here, where the one above is opened first: it was
+            // given to us in a directory that is not ours.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            above => above?.sync_all(),
+        };
+    }
+    make_dir(above)?;
+    let above = open_dir(above)?;
+    match fs::create_dir(dir) {
+        // Another process was faster, and may not have synced it yet.
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => above.sync_all(),
+    }
 }
 
 /// Makes the names in a directory durable, a separate step from the contents of
 /// its files. Without it a power cut could bring back a checkpoint older than
 /// one the log has already given out.
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    open_dir(dir)?.sync_all()
+}
+
+/// Opens a directory to sync it.
+fn open_dir(dir: &Path) -> io::Result<File> {
     let mut options = File::options();
     #[cfg(unix)]
     options.read(true);
@@ -217,33 +236,14 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         options.access_mode(0x4).custom_flags(0x0200_0000);
     }
-    options.open(dir)?.sync_all()
+    options.open(dir)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// No test can cut the power, so this one checks which directories are
-    /// synced when some are made.
+    /// Nothing is made: `src` is there where cargo runs this.
     #[test]
-    fn a_new_directory_is_synced_where_its_name_is() {
-        let here = std::env::temp_dir().join(format!("crag-tlog-store-{}", std::process::id()));
-        fs::create_dir(&here).unwrap();
-        let (one, two) = (here.join("one"), here.join("one/two"));
-        let log = here.join("one/two/log");
-        assert_eq!(gaining_a_name(&log), [&*two, &*one, &*here]);
-        fs::create_dir(&one).unwrap();
-        assert_eq!(gaining_a_name(&log), [&*two, &*one]);
-        make_dir(&log).unwrap();
-        assert!(log.is_dir());
-        assert!(gaining_a_name(&log).is_empty());
-        make_dir(&log).unwrap();
-        fs::remove_dir_all(&here).unwrap();
-
-        let relative = Path::new("no-such-directory/log");
-        let expected = [Path::new("no-such-directory"), Path::new(".")];
-        assert_eq!(gaining_a_name(relative), expected);
-        sync_dir(Path::new(".")).unwrap();
+    fn a_relative_directory_is_synced_too() {
+        super::make_dir("src".as_ref()).unwrap();
     }
 }

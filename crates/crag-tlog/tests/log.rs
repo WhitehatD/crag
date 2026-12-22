@@ -12,6 +12,7 @@ use crag_tlog::{verify_consistency, verify_inclusion, Checkpoint, Hash, Tree};
 use serde_json::Value;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -510,6 +511,75 @@ fn a_commit_follows_the_checkpoint_it_was_made_from() {
         assert_eq!(store.read("checkpoint").unwrap(), Some(b"b".to_vec()));
         assert!(store.read("tile/0/000.p/1").unwrap().is_some());
     }
+}
+
+/// Keeps a directory from being opened, so from being synced, while files and
+/// directories can still be made in it. `None` for root on Unix, who may open
+/// anything.
+#[cfg(windows)]
+fn unsyncable(dir: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut alone = fs::File::options();
+    alone.read(true).share_mode(0).custom_flags(0x0200_0000);
+    Some(alone.open(dir).unwrap())
+}
+
+#[cfg(unix)]
+fn unsyncable(dir: &Path) -> Option<impl Drop> {
+    use std::os::unix::fs::PermissionsExt;
+    struct Closed(std::path::PathBuf);
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let closed = Closed(dir.to_owned());
+    fs::File::open(dir).is_err().then_some(closed)
+}
+
+/// A first commit that failed because a directory could not be synced is made
+/// again. It must not take what the first one left for being there for good.
+#[test]
+fn a_first_commit_made_again_syncs_what_the_last_one_did_not() {
+    let commit = |root: &Path, new| {
+        FsStore::new(root).commit(&Commit {
+            old: None,
+            new,
+            tiles: Vec::new(),
+            superseded: Vec::new(),
+        })
+    };
+
+    // The directory above the log, and the one above that.
+    for above in ["", "one"] {
+        let dir = TempDir::new();
+        let above = dir.0.join(above);
+        fs::create_dir_all(&above).unwrap();
+        let (next, root) = (above.join("two"), above.join("two/log"));
+        let Some(held) = unsyncable(&above) else {
+            return;
+        };
+        for _ in 0..2 {
+            commit(&root, "a").unwrap_err();
+            assert!(!next.exists());
+        }
+        // Left by one that was stopped before it could sync, or made by
+        // another that is about to. On Unix a directory that cannot be synced
+        // is one this never made anything in.
+        fs::create_dir(&next).unwrap();
+        assert_eq!(commit(&root, "a").is_ok(), cfg!(unix));
+        drop(held);
+        assert_eq!(commit(&root, "a").unwrap(), cfg!(windows));
+    }
+
+    // Stopped with the checkpoint in place, where it may not stay.
+    let dir = TempDir::new();
+    fs::write(dir.0.join("checkpoint"), "a").unwrap();
+    let held = unsyncable(&dir.0);
+    commit(&dir.0, "b").unwrap_err();
+    drop(held);
+    assert!(!commit(&dir.0, "b").unwrap());
 }
 
 /// Changes, shortens and removes each file in turn. Whatever the log is then
