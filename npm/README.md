@@ -4,13 +4,8 @@
 
 <p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
-One memory shared by every coding agent on your machine: Claude Code, Codex,
-Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.
-Open a new session, say "continue", and the agent already knows where you left off.
-
-<p align="center">
-  <a href="https://github.com/WhitehatD/crag/blob/master/assets/demo.mp4"><img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/demo.gif" width="100%" alt="One preference told to Claude Code once; Codex and Gemini CLI already know it in their next sessions."></a>
-</p>
+crag is one memory on your computer that all your AI coding agents share. What you
+decide in Claude Code today, Codex knows tomorrow.
 
 ## Install
 
@@ -18,55 +13,52 @@ Open a new session, say "continue", and the agent already knows where you left o
 npx @whitehatd/crag init
 ```
 
-crag finds the agents on your machine, connects each one and runs in the
-background. Then just work. `crag uninstall` removes it and leaves your memory
-file where it is.
+crag finds the agents on your computer and connects each one. Then work as you always
+do. `crag agents` shows every agent crag supports and what it gets.
 
-To connect or detach only some agents, name them: `crag init --agent opencode`,
-`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
-`crag agents` lists the names.
+`crag init` also asks whether to bring in the sessions your agents kept before crag.
+`crag import --undo` takes that back.
 
-Your agents kept their sessions before crag was there. `crag init` counts them
-and asks once about each whether to bring them in, for every agent it connects.
-`crag import` does it later, and `crag import --undo` takes it back.
+## What it does
 
-The first run downloads the crag binary for your machine from
-[GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its
-SHA-256 and puts it in `~/.crag/bin`. Without npm:
+- **It remembers.** Your agents write short notes while you work, and crag also keeps
+  what each session saw.
+- **It tells the next agent.** A new session gets the notes that matter, in most agents
+  before it starts to answer. It does not matter which agent wrote them.
+- **The newest note wins.** When a decision changes, every agent gets the new one, with
+  the old one and its date under it.
+- **It stays with you.** The memory is one file on your computer, and crag makes no paid
+  AI calls of its own. Notes leave the computer only when you share them, and they are
+  sealed first.
+- **You can check it.** Every note is signed, and `crag core verify` finds a changed word.
+
+<!-- NOW feat/privacy -->
+crag sends counts of how it runs, and never what you or your agents wrote.
+`crag telemetry show` prints them and `crag telemetry off` stops them.
+<!-- /NOW feat/privacy -->
+<!-- THEN feat/privacy
+crag asks before it sends counts of how it runs, and they never hold what you or your
+agents wrote. `crag keep-out add <folder>` keeps it out of a folder, `crag pause 2h` stops
+it for a while, and `crag forget last` erases the last session.
+/THEN feat/privacy -->
+
+`crag uninstall` disconnects every agent. Your notes stay.
+
+## What this package is
+
+The first run downloads crag for your computer from
+[GitHub](https://github.com/WhitehatD/crag/releases), checks its SHA-256 and puts it in
+`~/.crag/bin`. It runs on Windows and Linux with an Intel or AMD processor, and on any
+Mac. You can also install it without npm.
 
 ```bash
 curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux
 irm https://crag.sh/install.ps1 | iex          # Windows
 ```
 
-## What it does
+More is at [crag.sh](https://crag.sh) and on
+[GitHub](https://github.com/WhitehatD/crag). For help, write to support@crag.sh.
 
-- **Picks up where you left off.** crag keeps what every session saw and said.
-  The first prompt of a new session gets where the last one stopped: your last
-  words, what the agent was doing, and the notes that matter.
-- **Every agent shares it.** A note Claude Code saves is there for Codex,
-  Cursor and the rest, in every project, with the nearest project first.
-- **It arrives before the agent asks.** In supported agents, crag puts what
-  matters next to your prompt, and next to a file when the agent opens one.
-- **The newest note wins.** Save a new note on the same subject and every agent
-  gets the new value, with the old one shown under it, dated.
-- **Stored on your machine.** One binary, one SQLite file, search by words and
-  meaning. Remembering makes no AI calls.
-
-## Results
-
-<img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/results-light.svg" width="760" alt="After a break, how often the agent already knew where you left off: crag 51%, Mem0 34%, Letta 24%, LangMem 21%, agentmemory 21%, no memory 13%.">
-
-We replayed 72 days of real coding work into every memory, then checked 270
-times whether the agent knew where you left off after a break. A judge graded
-each answer without knowing which memory gave it.
-[How it was run](https://github.com/WhitehatD/crag#results).
-
-## Links
-
-- Website: [crag.sh](https://crag.sh)
-- Source, docs and every agent crag supports: [github.com/WhitehatD/crag](https://github.com/WhitehatD/crag)
-- Issues: [github.com/WhitehatD/crag/issues](https://github.com/WhitehatD/crag/issues)
-
-License: [Functional Source License 1.1, Apache 2.0 future](https://github.com/WhitehatD/crag/blob/master/LICENSE).
-Each version becomes Apache 2.0 two years after its release.
+crag is free to use, read and change, also at work. You may not sell it as a competing
+product. Each version becomes Apache 2.0 after two years. The licence is
+[FSL-1.1-ALv2](https://github.com/WhitehatD/crag/blob/master/LICENSE).

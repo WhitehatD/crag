@@ -19,12 +19,13 @@ feature. No cipher, hash or curve is implemented here.
 ## Name the purpose
 
 Every signature, hash, MAC and derived key is over a `Message`. Declare a
-constant for each purpose and build messages from it:
+constant for each purpose and build messages from it. The name starts with the
+crate that owns the purpose and ends with a version, so no two purposes share one.
 
 ```rust
 use crag_crypto::{ed25519::SigningKey, Domain};
 
-const ENTRY: Domain = Domain::new("crag-record/entry/v1");
+const ENTRY: Domain = Domain::new("my-crate/entry/v1");
 
 let key = SigningKey::generate().unwrap();
 let signature = key.sign(ENTRY.over(&[b"core id", b"entry body"]));

@@ -8,15 +8,15 @@ assignees: ''
 
 ## What you want
 
-<!-- A clear, concise description of the feature. -->
+<!-- What crag should do, in a sentence or two. -->
 
 ## Why you want it
 
-<!-- What problem does this solve? What's the current workaround? -->
+<!-- What problem does this solve? What do you do about it today? -->
 
 ## How it might work
 
-<!-- If you have ideas for the UX or API, share them here. Ignore if you just want the outcome. -->
+<!-- If you know how you would like to use it, show it here. Leave it out if you only care about the result. -->
 
 Example command:
 ```bash
@@ -34,7 +34,7 @@ Example output:
 
 ## Scope
 
-- [ ] This fits the two calls (`save`, `recall`)
-- [ ] This needs a new harness
-- [ ] This is a breaking change
-- [ ] I'd be willing to submit a PR for this
+- [ ] This fits the two tools an agent gets (`save` and `recall`)
+- [ ] This needs an agent that `crag agents` does not list
+- [ ] This would change something people already rely on
+- [ ] I would like to make the change myself

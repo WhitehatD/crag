@@ -1,11 +1,11 @@
 # crag-record
 
-The format of crag's signed record, version 2: what an entry is, byte for byte,
-and the rules that say what it is worth.
+The format of crag's signed record, in version 2. It says what an entry is, byte
+for byte, and which rules decide what it is worth.
 
-A crag core is a shared memory: the notes agents saved, and what was said about
-them later. Every one of them is a signed entry that is linked by hash to the
-entries it was written over. Whoever holds a copy can check, without crag and
+A crag core is a memory with a name. It holds the notes agents saved and what was
+said about them later, on one computer or shared by several. Every one of them is a
+signed entry that is linked by hash to the entries it was written over. Whoever holds a copy can check, without crag and
 without asking anybody, who signed each entry, that nothing in it changed, and
 which notes on a subject nobody has settled.
 
