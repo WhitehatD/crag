@@ -82,7 +82,8 @@ later means a new `out` folder, because arms run days apart are not a comparison
 Your own choices go in `out-cc/local.toml`, over [`cc/bench.toml`](./cc/bench.toml): which crag program
 (`memory.crag.exe`), which ledger to start from (`memory.crag.ledger`, copied and never written; empty
 for a new one), where the events are, and the stand-in root (an empty folder: what is in it is rebuilt and
-deleted; on Windows a drive letter made with `subst`, over a folder that is in no repository, because git looks behind the letter). A ledger with anything later than your first event is refused, since it would hold the
+deleted; on Windows a drive letter made with `subst`, over a folder that is not in the temporary folder of a Claude session: Claude Code
+reads no instructions from there). A ledger with anything later than your first event is refused, since it would hold the
 answers, and a run that used one cannot be published. For a crag without a background program, empty three settings:
 
 ```toml

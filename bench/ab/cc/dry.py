@@ -365,6 +365,9 @@ def one_session(out):
         r = way(session.LimitReached("resets at 5pm"))
         yield "session, the usage limit leaves a row with its tokens", r["limit"] and r["void"] and r["processed"] == 10, r, ""
         r = way(arm={"name": "none"})
+        write(root + "/told.md", "# Memory: mem\n\nUse it.\n\n# Instructions of this project\n\nBuild with make.\n")
+        given = json.dumps({"content": open(root + "/told.md").read()})
+        yield "session, instructions that did not arrive", not session.untold(root + "/told.md", given) and session.untold(root + "/told.md", given.replace("of this project", "")) and session.untold(root + "/told.md", "") and not session.untold(root + "/none.md", ""), "", ""
         yield "session, no memory and still something handed over", "no memory installed" in (r["void"] or ""), r, ""
         yield "session, nothing private is left behind", not os.listdir(root + "/r/s"), os.listdir(root + "/r/s"), ""
     finally:
@@ -476,6 +479,10 @@ def a_world(out):
     yield "world, a folder with things of its own is never cleared", kept, "", ""
     os.makedirs(root + "/real/shop/deep/er")
     yield "world, a repository above the stand-in root is found", slash(os.path.realpath(root)) + "/real/shop/.git" in leaks(root + "/real/shop/deep/er"), leaks(root + "/real/shop/deep/er"), ""
+    was = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    os.environ["GIT_CEILING_DIRECTORIES"] = slash(os.path.realpath(root)) + "/real/shop/deep"
+    yield "world, git stops above the stand-in root", not world.git(root + "/real/shop/deep/er", "rev-parse", "--show-toplevel", ok=True) and "GIT_CEILING_DIRECTORIES" in base_env(out + "/env"), world.git(root + "/real/shop/deep/er", "rev-parse", "--show-toplevel", ok=True), ""
+    os.environ["GIT_CEILING_DIRECTORIES"] = was
     world.gone(root)
 
 

@@ -212,17 +212,15 @@ def age(top, env):
 
 def leaks(root):
     """What Claude Code or a memory would find by walking up from the stand-in root. Must be empty. Claude Code stays on a drive letter
-    made with subst; git does not: it looks up the real folder behind it and walks up from there, so that one is walked for a repository.
-    Without this, every folder of the history that was in no repository would be taken for a part of the one above the stand-in root."""
-    found = []
-    for at, names in ((os.path.abspath(root), (".git", "CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json")), (os.path.realpath(root), (".git",))):
-        while True:
-            found += [slash(os.path.join(at, n)) for n in names if os.path.exists(os.path.join(at, n))]
-            up = os.path.dirname(at)
-            if up == at:
-                break
-            at = up
-    return sorted(set(found))
+    made with subst; git does not (see common.settings), so git itself is asked what it finds."""
+    top = git(root, "rev-parse", "--show-toplevel", ok=True) if os.path.isdir(root) else ""
+    found, at = [slash(top) + "/.git"] if top else [], os.path.abspath(root)
+    while True:
+        found += [slash(os.path.join(at, n)) for n in (".git", "CLAUDE.md", "CLAUDE.local.md", ".claude", ".mcp.json") if os.path.exists(os.path.join(at, n))]
+        up = os.path.dirname(at)
+        if up == at:
+            return sorted(set(found))
+        at = up
 
 
 # ---- the returns -------------------------------------------------------------------------------

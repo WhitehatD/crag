@@ -24,6 +24,7 @@ HERE = slash(os.path.dirname(os.path.abspath(__file__)))
 EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SessionEnd", "PermissionRequest", "Notification")
 GIT = [f"Bash(git {c}:*)" for c in ("log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "-C")]
 LIMIT = re.compile(r"usage limit|limit reached|hit your .{0,20}limit|out of .{0,12}usage|resets? (at|in) ", re.I)
+PROJECT = "# Instructions of this project"
 OWN_TOOLS = ["DeferredToolPlaceholder", "McpTaskCheck"]  # Claude Code adds these by itself when servers or deferred tools exist
 
 
@@ -53,7 +54,7 @@ def set_up(cfg, case, arm, home, cwd, marks):
     write(config + "/settings.json", json.dumps(doc))
     state.update(hasCompletedOnboarding=True, projects={slash(cwd): {"hasTrustDialogAccepted": True}})
     write(config + "/.claude.json", json.dumps(state))
-    write(config + "/CLAUDE.md", "\n\n".join(x for x in (said, "# Instructions of this project\n\n" + project if project else "") if x) + "\n")
+    write(config + "/CLAUDE.md", "\n\n".join(x for x in (said, PROJECT + "\n\n" + project if project else "") if x) + "\n")
     hook = lambda job: f'"{slash(sys.executable)}" -I "{HERE}/gate.py" {job} "{marks}" "{cwd}" {cfg["run"]["calls"]} ' + " ".join(prefixes(mem))
     ours = {"hooks": {**{e: [{"hooks": [{"type": "command", "command": hook("mark"), "timeout": 20}]}] for e in EVENTS},
                       "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook("guard"), "timeout": 20}]}]},
@@ -213,7 +214,8 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
             given = private["handed"] + "\n" + private["looked"]
             stamped = replay_dates(given, state_of(cfg, arm["memory"]).get("began", today) if mem else today, today, planned)
             row.update(later_dates=later_dates(given, case["ts"][:10]), replay_dates=stamped, wrong_clock=stamped > 0,
-                       real_paths=outside(private.pop("before"), cfg["out"], [a for a, _ in cfg["world"]["move"]]))
+                       real_paths=outside(given_first := private.pop("before"), cfg["out"], [a for a, _ in cfg["world"]["move"]]))
+            row["instructions_missing"] = untold(home + "/.claude/CLAUDE.md", given_first)
             write(kept + ".json", json.dumps({**private, "case": case["case"], "arm": arm["name"]}, ensure_ascii=False))
             shutil.copy(path, kept + ".jsonl")
         row["memory_models"] = model_use(home, sid) if mem and mem.m.get("signin") else {}
@@ -237,6 +239,15 @@ def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
     return row
 
 
+def untold(path, given):
+    """Is a part of this session's instruction file missing from what the agent was given? The first line of the memory's own text and the
+    heading of the project's are looked for. Claude Code leaves the file out without a word when its real folder is in a temporary folder of
+    another Claude session."""
+    text = open(path, encoding="utf-8").read().strip() if os.path.exists(path) else ""
+    heads = [l for l in dict.fromkeys((text.split("\n")[0], PROJECT)) if l and l in text]
+    return any(json.dumps(l.strip(), ensure_ascii=False)[1:-1] not in given for l in heads)
+
+
 def wrong(cfg, arm, mem, row):
     """Why a finished session cannot count, or None. The same rules for every arm."""
     if not row.get("requests"):
@@ -253,6 +264,8 @@ def wrong(cfg, arm, mem, row):
     odd = set(row["skills"]) - set(cfg["claude"].get("skills", row["skills"]))
     if [s for s in odd if not (mine and s.startswith(mine))]:
         return f"skills that no other session was given: {sorted(odd)[:6]}"
+    if row.get("instructions_missing"):
+        return "the instructions in its own home did not reach the agent"
     if row["own_hooks_failed"]:
         return "a hook of this harness failed"
     if row["unread_hooks"]:

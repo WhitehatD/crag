@@ -292,7 +292,8 @@ folder of their own. All of this was changed before the pilot's seal, and none o
 | Found | What it would have done | Now |
 |---|---|---|
 | The rebuilt files had today's times | crag told the agent that a file "changed on 2026-12-22, after this was seen": false, and a memory that says it twice is stopped for a wrong clock | Every file is as old as the last commit that changed it |
-| git looks behind a drive letter made with `subst` | Sessions of folders without a repository were taken for work in the repository above the stand-in root | Such a root is refused |
+| git looks behind a drive letter made with `subst` | Sessions of folders without a repository were taken for work in the repository above the stand-in root | Every program of the test is told where git stops |
+| Claude Code reads no `CLAUDE.md` whose real folder is a temporary folder of another Claude session | The crag arm ran without its instruction text and every arm without the project's, in silence | A session whose instructions did not arrive is void |
 | Two replies in one question | The judge gave one reply the marks of the other's reference: 5 for a reply that alone gets 1 | One reply a question, 570 judge sessions instead of 186 |
 | The judge took the operator's next message for the one being answered | Replies marked down for not answering what had not been said yet | The label says when it was written |
 | The seal's name changed after it was written | No shakedown was ever recognised | A seal is a copy |

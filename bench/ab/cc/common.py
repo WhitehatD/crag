@@ -8,7 +8,7 @@ WINDOWS = os.name == "nt"
 # The only values of the caller's environment a test program sees. Everything else (tokens, proxies,
 # the CLAUDE_CODE_* values of a session that started the harness) stays out.
 KEEP = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG")
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG", "GIT_CEILING_DIRECTORIES")
 
 
 def merge(a, b):
@@ -29,6 +29,9 @@ def settings():
     ignore = os.path.join(cfg["out"], ".gitignore")
     if not os.path.exists(ignore):
         write(ignore, "*\n")  # everything in there is private
+    # git looks behind a drive letter made with subst and walks up the real folder: it stops above the stand-in root, for every program of
+    # the test. Without this, a folder of the history that was in no repository is taken for a part of the one the root happens to lie in.
+    os.environ["GIT_CEILING_DIRECTORIES"] = slash(os.path.dirname(os.path.realpath(cfg["world"]["root"]).rstrip("\\/")))
     return cfg
 
 
