@@ -3,7 +3,7 @@
 use super::policy::Core;
 use super::{at, since_1970, Error, Verified, Verifier};
 use crate::{Action, ChainLink, Kind, Method, Pass, PrincipalChain, Vouch};
-use biscuit_auth::builder::{Fact, Term};
+use biscuit_auth::builder::{Binary, Check, Fact, Op, Term, Unary};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::{error, Algorithm, Signature};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, UnverifiedBiscuit};
@@ -18,6 +18,14 @@ use zeroize::Zeroizing;
 /// The most bytes of a pass. The first is about 300, and each sub-agent adds
 /// about 250.
 const MAX_PASS: usize = 16 << 10;
+
+/// The most bytes of one text or `hex:` in a block that a holder added. Text is
+/// copied for each place that names it.
+const LONGEST: usize = 256;
+
+/// The most of anything that a check goes through at each step: conditions,
+/// operators, terms, elements of a list. Two or three do for narrowing.
+const FEW: usize = 8;
 
 /// What a pass is asked. The names of the facts about the request are those
 /// that Biscuit's libraries use, so a block one of them wrote works here.
@@ -51,7 +59,8 @@ impl Verifier {
             return Err(bad("a third party signed a block of it"));
         }
 
-        let end = end(&token).ok_or_else(|| bad("it does not say when it ends"))?;
+        let facts = facts(&token)?;
+        let end = end(&facts).ok_or_else(|| bad("it does not say when it ends"))?;
         let now = since_1970(now) as u64;
         if now >= end {
             return Err(Error::Expired);
@@ -120,23 +129,94 @@ fn read(token: &[u8], root: &ed25519::VerifyingKey) -> Result<Biscuit<SecretKey>
     token.map_err(|_| Error::Signature)
 }
 
+/// The facts of all blocks, once it is known that the checks beside them cost
+/// little to run. Nothing is run here.
+///
+/// Whoever holds a pass can add any block, and the limits of a run do not bound
+/// what one costs: a step is one operator, be it a regular expression or a text
+/// joined to itself, and the clock is read between checks. So a block may have
+/// facts, and checks that compare a few values. A rule, and an operator that
+/// makes a new value or takes a program of its own, are refused.
+///
+/// The library has such limits for reading, `DeserializationLimits`, but only
+/// for tokens with its own kind of key, and that would run its cryptography.
+fn facts(token: &Biscuit<SecretKey>) -> Result<Vec<Fact>, Error> {
+    let short = |block| {
+        let texts = token.block_symbols(block);
+        texts.is_ok_and(|texts| texts.iter().all(|text| text.len() <= LONGEST))
+    };
+    if (1..token.block_count()).all(short) {
+        let all = AuthorizerBuilder::new().build(token);
+        let all = all.map_err(|_| Error::Pass("it cannot be read".into()))?;
+        let (facts, rules, checks, _) = all.dump();
+        let mut terms = facts.iter().map(|fact| &fact.predicate.terms);
+        if rules.is_empty() && terms.all(|t| are_few(t)) && checks.iter().all(is_cheap) {
+            return Ok(facts);
+        }
+    }
+    let why = "a block of it has more than facts, and checks that compare a few values";
+    Err(Error::Pass(why.into()))
+}
+
+/// Whether each step of a check is a small one.
+fn is_cheap(check: &Check) -> bool {
+    let cheap = |op: &Op| match op {
+        Op::Value(term) => are_few(std::slice::from_ref(term)),
+        Op::Unary(op) => matches!(op, Unary::Negate | Unary::Parens),
+        Op::Binary(op) => matches!(
+            op,
+            Binary::LessThan
+                | Binary::GreaterThan
+                | Binary::LessOrEqual
+                | Binary::GreaterOrEqual
+                | Binary::Equal
+                | Binary::NotEqual
+                | Binary::HeterogeneousEqual
+                | Binary::HeterogeneousNotEqual
+                | Binary::Contains
+        ),
+        Op::Closure(..) => false,
+    };
+    check.queries.iter().all(|query| {
+        let mut predicates = query.body.iter().chain([&query.head]);
+        let mut expressions = query.expressions.iter();
+        query.body.len() <= FEW
+            && predicates.all(|predicate| are_few(&predicate.terms))
+            && query.expressions.len() <= FEW
+            && expressions.all(|e| e.ops.len() <= FEW && e.ops.iter().all(cheap))
+    })
+}
+
+/// Whether these are a few values, or lists of a few.
+fn are_few(terms: &[Term]) -> bool {
+    let is_one = |term: &Term| match term {
+        Term::Set(_) | Term::Array(_) | Term::Map(_) => false,
+        Term::Bytes(bytes) => bytes.len() <= LONGEST,
+        _ => true,
+    };
+    let is_small = |term: &Term| match term {
+        Term::Set(terms) => terms.len() <= FEW && terms.iter().all(is_one),
+        Term::Array(terms) => terms.len() <= FEW && terms.iter().all(is_one),
+        term => is_one(term),
+    };
+    terms.len() <= FEW && terms.iter().all(is_small)
+}
+
 /// When the first of its blocks ends, in seconds since 1970. A block can only
 /// make that sooner.
-fn end(token: &Biscuit<SecretKey>) -> Option<u64> {
-    let everything = AuthorizerBuilder::new().set_limits(limits()).build(token);
-    let facts: Vec<Fact> = everything
-        .ok()?
-        .query_all("end($end) <- expires($end)")
-        .ok()?;
+fn end(facts: &[Fact]) -> Option<u64> {
+    let ends = facts.iter().filter(|fact| fact.predicate.name == "expires");
     let end = |fact: &Fact| match fact.predicate.terms[..] {
         [Term::Date(end)] => Some(end),
         _ => None,
     };
-    facts.iter().map(end).min()?
+    ends.map(end).min()?
 }
 
-/// The library's own count of steps stops a block that never ends. Its usual
-/// millisecond would also stop a good pass on a busy machine.
+/// The library's own count of steps, a thousand, stops checks that try every
+/// combination of many facts, and [`facts`] has seen to it that a step is a
+/// small one. Its usual millisecond would also stop a good pass on a busy
+/// machine.
 fn limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_time: Duration::from_secs(1),
@@ -393,8 +473,6 @@ mod tests {
         let s = setup();
         for code in [
             r#"right("admin");"#,
-            r#"right("admin") <- operation("admin");"#,
-            r#"right("admin") <- operation("admin") trusting previous;"#,
             r#"trusting authority, previous; right("admin"); allow("admin");"#,
         ] {
             let pass = s.with_code(code);
@@ -479,15 +557,78 @@ mod tests {
         assert!(refused(s.verify(&pass, &[Action::Read])).contains("third party"));
     }
 
+    /// Each is quick to send. The first would have the server compile a regular
+    /// expression 600 times, for most of a minute, and the third keep 80 MB of
+    /// joined text. With longer ones it would be a gigabyte.
     #[test]
-    fn a_block_made_to_keep_the_server_busy_is_stopped() {
+    fn a_block_that_does_more_than_compare_a_few_values_is_not_run() {
+        let s = setup();
+        let many = |n: usize, one: &str, between: &str| vec![one; n].join(between);
+        let text = "x".repeat(LONGEST + 1);
+        for code in [
+            format!(
+                r#"check if {};"#,
+                many(600, r#""".matches("(?:\\w{200})?")"#, ", ")
+            ),
+            r#"check if operation($o), $o.matches("read");"#.into(),
+            format!(
+                r#"t("{}"); check if t($t), {} == "";"#,
+                &text[..LONGEST],
+                many(800, "$t", " + ")
+            ),
+            r#"check if operation($o), $o + "" == "read";"#.into(),
+            r#"check if operation($o), ["read"].any($x -> $x == $o);"#.into(),
+            r#"check if operation($o), $o == "read" || $o == "append";"#.into(),
+            r#"check if {"read"}.union({"append"}).contains("read");"#.into(),
+            r#"check if operation($o), $o.length() == 4;"#.into(),
+            // Rules, whatever they are for.
+            r#"right("admin") <- operation("admin");"#.into(),
+            r#"right("admin") <- operation("admin") trusting previous;"#.into(),
+            // Long texts, long lists, and lists in lists.
+            format!(r#"t("{text}");"#),
+            format!("t(hex:{});", many(LONGEST + 1, "00", "")),
+            format!("t([{}]);", many(FEW + 1, "1", ", ")),
+            "check if [[1]].contains([1]);".into(),
+            r#"check if {"a": 1}.contains("a");"#.into(),
+            // Much to do at each step.
+            format!("check if {};", many(FEW + 1, "true", ", ")),
+            format!("check if {};", many(FEW + 1, "time($t)", ", ")),
+            format!("check if {}true;", many(FEW, "!", "")),
+            format!("t({});", many(FEW + 1, "1", ", ")),
+        ] {
+            let why = refused(s.verify(&s.with_code(&code), &[Action::Read]));
+            assert!(why.contains("compare a few values"), "{why}: {code}");
+        }
+
+        // What there may be, and as much as there may be of it.
+        let list = many(FEW, "1", ", ");
+        for code in [
+            r#"check if operation($o), {"read", "check"}.contains($o);"#.into(),
+            r#"check if !("read" != "read"); check if "read" === "read", 1 !== 2;"#.into(),
+            "check all time($t), $t > 2027-01-01T00:00:00Z; reject if 2 < 1;".into(),
+            format!(r#"t("{}");"#, &text[..LONGEST]),
+            format!("t({list}); check if t({list}), [{list}].contains(1);"),
+            format!(
+                "check if {}, {};",
+                many(FEW, "time($t)", ", "),
+                many(FEW, "true", ", ")
+            ),
+            format!("check if {};", many(20, "2 < 1", " or ") + " or true"),
+        ] {
+            let verified = s.verify(&s.with_code(&code), &[Action::Read]);
+            assert!(verified.is_ok(), "{verified:?}: {code}");
+        }
+    }
+
+    #[test]
+    fn checks_that_try_every_combination_are_stopped() {
         let s = setup();
         let numbers: String = (0..40).map(|n| format!("n({n});")).collect();
         let pass = s.with_code(&format!(
-            "{numbers} m($a, $b, $c, $d) <- n($a), n($b), n($c), n($d);"
+            "{numbers} check if n($a), n($b), n($c), n($d), $a == 40;"
         ));
         let start = std::time::Instant::now();
-        assert!(s.verify(&pass, &[Action::Read]).is_err());
+        assert!(refused(s.verify(&pass, &[Action::Read])).contains("does not allow"));
         assert!(start.elapsed() < Duration::from_secs(5));
 
         let mut long = s.pass.clone();

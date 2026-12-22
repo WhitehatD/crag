@@ -242,8 +242,7 @@ A pass is for the grant's one core, ends with the grant at the latest, and
 allows what every block of it allows.
 
 A pass is a [Biscuit](https://www.biscuitsec.org) next to the chain it was made
-for. Any Biscuit library can narrow one. This is what the server's block says,
-and a sub-agent's:
+for. This is what the server's block says, and a sub-agent's:
 
 ```text
 organisation("acme"); core("acme/notes"); right("read"); right("append");
@@ -261,6 +260,21 @@ block, and a block without one is refused. So is one that ends the pass earlier
 and does not say so with `expires`, because a grant would outlive it. The server
 tells the checks the `time`, the `operation` and the `resource`, which is the
 core.
+
+Any Biscuit library can narrow a pass too, with this much of its language:
+
+- Facts, and checks: `check if`, `check all` and `reject if`. No rules.
+- In a check `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, parentheses
+  and `.contains()`. Join conditions with a comma or `or`. `&&` and `||` are not
+  taken.
+- At most 8 predicates and 8 expressions between two `or`, 8 values and
+  operators in an expression, 8 terms in a predicate and 8 elements in a list.
+  No list in a list, and no map.
+- Texts and `hex:` values of at most 256 bytes.
+
+A pass with anything else in it is refused before any of it is run. Whoever
+holds a pass can add a block, and the library does not bound what `.matches()`
+or `+` cost: 7 KB of `.matches()` took 25 seconds.
 
 ## The rules
 
@@ -512,6 +526,10 @@ What it protects against:
 - **A sub-agent that leaves out who started it, or hides behind one of its
   own.** Its chain has every agent before it, and the rules see them all. RFC
   8693 calls earlier actors informational; here a rule about one counts.
+- **A sub-agent that keeps the server busy.** The holder of a pass writes blocks
+  that the server runs, so only cheap ones are taken: see "Sub-agents". The
+  dearest one we could write within those limits takes 13 ms to check for two
+  rights.
 - **A name that nobody vouches for.** The rules keep claimed links apart from
   vouched ones.
 - **A rule that does not do what it seems to.** See the rules above.
