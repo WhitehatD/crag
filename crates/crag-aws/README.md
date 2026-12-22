@@ -13,7 +13,9 @@ async.
 - `sts::check_caller_identity` and `sts::read_caller_identity` are that
   server's two checks: of the proof, and of AWS's answer to it.
 - `Transport` is the one door to the network. `Http` is the real one; tests
-  use a script.
+  use a script. `Http::trusting` reaches a server whose certificate comes from
+  an organisation's own authority.
+- `endpoint` is the URL of a service in a region.
 
 The crate's front page has a whole example. The caller passes the time;
 nothing here reads the clock.
@@ -137,7 +139,8 @@ brings its own `Transport`, and its own FIPS endpoint URLs for `Signer`.
   other 11 are files or settings AWS calls malformed; this crate skips the
   line and reads on.
 - The worked examples of the Amazon S3 documentation.
-- Each credential source against scripted answers. No test opens a connection.
+- Each credential source against scripted answers. No test leaves this
+  machine.
 
-`Http` itself has no automated test beyond the URLs it refuses and the headers
-it sets.
+`Http` itself is tested for the URLs it refuses, the headers it sets and the
+certificates it trusts, the last against a TLS server on this machine.

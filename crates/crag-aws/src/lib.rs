@@ -36,7 +36,7 @@ mod sigv4;
 pub mod sts;
 
 pub use chain::Chain;
-pub use http::{Http, Request, Response, Transport};
+pub use http::{endpoint, Http, Request, Response, Transport};
 pub use sigv4::Signer;
 
 use std::fmt;

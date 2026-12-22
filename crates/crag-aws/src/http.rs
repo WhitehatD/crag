@@ -2,6 +2,11 @@
 //! them, so everything above it is tested without a connection.
 
 use crate::Error;
+use rustls::crypto::ring;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
+use rustls::{ClientConfig, RootCertStore};
+use std::error::Error as _;
 use std::fmt;
 use std::io::Read;
 use std::time::Duration;
@@ -102,6 +107,37 @@ pub(crate) fn authority(url: &str) -> Option<(&str, &str)> {
     Some((scheme, &rest[..end]))
 }
 
+/// The URL of a service's endpoint in a region, in the region's own partition:
+/// `https://kms.eu-west-1.amazonaws.com/`. `service` is the first part of the
+/// host's name and comes from the program, never from outside it.
+///
+/// A region is two or more words and a number, such as `eu-west-1`. Any other
+/// name is refused, because it can lead to a host that is not the service:
+/// `sts.s3-us-west-2.amazonaws.com` is the S3 bucket named `sts`.
+pub fn endpoint(service: &str, region: &str) -> Result<String, Error> {
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_lowercase());
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = region.split('-').collect();
+    if !matches!(parts.as_slice(), [words @ .., last]
+        if words.len() >= 2 && words.iter().all(|part| word(part)) && number(last))
+    {
+        return Err(Error::Request("not the name of an AWS region".into()));
+    }
+    let partitions = [
+        ("cn-", "amazonaws.com.cn"),
+        ("eusc-", "amazonaws.eu"),
+        ("us-iso-", "c2s.ic.gov"),
+        ("us-isob-", "sc2s.sgov.gov"),
+        ("us-isof-", "csp.hci.ic.gov"),
+        ("eu-isoe-", "cloud.adc-e.uk"),
+    ];
+    let domain = partitions
+        .iter()
+        .find(|(start, _)| region.starts_with(start))
+        .map_or("amazonaws.com", |(_, domain)| domain);
+    Ok(format!("https://{service}.{region}.{domain}/"))
+}
+
 /// HTTPS over ureq and rustls, and plain HTTP to the five link-local hosts
 /// alone. It uses no proxy; a deployment that needs one brings its own
 /// [`Transport`].
@@ -113,21 +149,53 @@ pub struct Http {
 /// More than any answer this crate or a KMS caller reads.
 const MAX_BODY: usize = 16 << 20;
 
+/// What every connection has in common, with the seconds to wait for it and
+/// for the whole answer.
+fn builder(connect: u64, whole: u64) -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout_connect(Duration::from_secs(connect))
+        .timeout(Duration::from_secs(whole))
+}
+
 impl Http {
+    /// Trusts the public certificate authorities.
     pub fn new() -> Http {
-        let agent = |connect, whole| {
-            ureq::AgentBuilder::new()
-                .redirects(0)
-                .try_proxy_from_env(false)
-                .timeout_connect(Duration::from_secs(connect))
-                .timeout(Duration::from_secs(whole))
-                .build()
-        };
+        Http::over(builder(5, 30))
+    }
+
+    /// Trusts the certificate authorities in this PEM text and no others, for
+    /// a server whose certificate comes from an organisation's own.
+    // rustls 0.23.48 and later call ring's provider deprecated, for having no
+    // post-quantum key exchange. It is the one ureq links and uses.
+    #[allow(deprecated)]
+    pub fn trusting(authorities: &[u8]) -> Result<Http, Error> {
+        let bad = || Error::Http("not a PEM text with certificates".into());
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(authorities) {
+            let added = certificate.map(|certificate| roots.add(certificate));
+            added.map_err(|_| bad())?.map_err(|_| bad())?;
+        }
+        if roots.is_empty() {
+            return Err(bad());
+        }
+        // The provider ureq uses. Another crate may have linked a second one,
+        // and rustls would then not choose.
+        let tls = ClientConfig::builder_with_provider(ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("ring has the ciphers of TLS 1.2 and 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Http::over(builder(5, 30).tls_config(tls.into())))
+    }
+
+    fn over(remote: ureq::AgentBuilder) -> Http {
         Http {
-            remote: agent(5, 30),
+            remote: remote.build(),
             // Off AWS these hosts do not exist and nothing refuses the
             // connection, so the wait is what a laptop pays to find out.
-            local: agent(1, 5),
+            local: builder(1, 5).build(),
         }
     }
 
@@ -182,9 +250,12 @@ impl Transport for Http {
         };
         let response = match sent {
             Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            // Its text would quote the URL.
+            // Its text would quote the URL. The error under it does not, and
+            // says which certificate or connection it was.
             Err(ureq::Error::Transport(e)) => {
-                return Err(Error::Http(format!("{host} did not answer: {}", e.kind())))
+                let kind = e.kind();
+                let why = e.source().map_or(String::new(), |e| format!(" ({e})"));
+                return Err(Error::Http(format!("{host} did not answer: {kind}{why}")));
             }
         };
         let status = response.status();
@@ -225,6 +296,56 @@ mod tests {
         ] {
             let sent = http.send(&Request::new("GET", bad));
             assert!(matches!(sent, Err(Error::Http(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_private_authority_is_trusted_only_when_it_is_named() {
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::{ServerConfig, ServerConnection, StreamOwned};
+        use std::io::{BufRead, BufReader, Write};
+
+        let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+        let server = ServerConfig::builder_with_provider(ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .unwrap();
+        let server = std::sync::Arc::new(server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let tls = ServerConnection::new(server.clone()).unwrap();
+                let mut stream = BufReader::new(StreamOwned::new(tls, connection.unwrap()));
+                let mut line = String::new();
+                // Up to the empty line that ends the request, unless the
+                // client went away over the certificate.
+                while stream.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.get_mut().write_all(answer.as_bytes());
+                let _ = stream.get_mut().flush();
+            }
+        });
+
+        let request = Request::new("GET", &url);
+        let http = Http::trusting(made.cert.pem().as_bytes()).unwrap();
+        assert_eq!(*http.send(&request).unwrap().body, b"ok");
+        let error = Http::new().send(&request).unwrap_err().to_string();
+        assert!(error.contains("UnknownIssuer"), "{error}");
+        for bad in [
+            "",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        ] {
+            assert!(Http::trusting(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 
