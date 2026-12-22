@@ -1,0 +1,62 @@
+[package]
+name = "crag-principal"
+description = "Who acted, as a chain from the organisation to the sub-agent, and the server's checks of the tokens that prove it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# For a program that signs in with an AWS role: makes the proof.
+aws = ["dep:crag-aws"]
+# What only a server needs: checking tokens and proofs, and the trust settings
+# and network access for it. Off by default, so a program for a device gets the
+# chain, its own key and passes alone.
+server = [
+    "aws",
+    "dep:biscuit-auth",
+    "dep:cedar-policy",
+    "dep:rand_core",
+    "dep:rustls-pki-types",
+    "dep:rustls-webpki",
+    "dep:time",
+    "dep:toml",
+    "dep:ureq",
+    "dep:url",
+]
+# Hashes and signatures come from the AWS-LC FIPS module: crag-crypto's switch.
+fips = ["crag-crypto/fips", "crag-aws?/fips"]
+
+[dependencies]
+crag-aws = { path = "../crag-aws", optional = true }
+crag-crypto = { path = "../crag-crypto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# Reads passes and runs their checks. crag-crypto checks the signatures, through
+# the library's traits for keys. One of them names rand_core's.
+biscuit-auth = { version = "7", optional = true, default-features = false }
+rand_core = { version = "0.10", optional = true }
+# The rules: who may do what in a core.
+cedar-policy = { version = "4.16", optional = true, default-features = false, features = ["datetime"] }
+# The path from a certificate to its authority (RFC 5280). Without its own
+# cryptography: crag-crypto checks the signatures. rustls brings both anyway.
+rustls-pki-types = { version = "1.12", optional = true }
+rustls-webpki = { version = "0.103", optional = true, default-features = false, features = ["std"] }
+time = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself, with the server side on: `cargo test` and `clippy --all-targets`
+# cover both sides, and a plain build stays the device's.
+crag-principal = { path = ".", features = ["server"] }
+# Makes the test certificates.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# Signs RS256 test tokens. crag-crypto verifies RSA and never signs with it.
+ring = "0.17"

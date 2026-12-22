@@ -2,7 +2,7 @@
 //! The README says where each file in `vectors/` comes from.
 
 use crag_crypto::encoding::{hex, unhex};
-use crag_crypto::{ed25519, p256, rsa, *};
+use crag_crypto::{ed25519, p256, p384, rsa, *};
 use serde_json::Value;
 
 const RFC: &str = include_str!("vectors/rfc.json");
@@ -324,6 +324,80 @@ fn only_an_uncompressed_p256_point_is_a_key() {
     let key = p256::VerifyingKey::from_sec1(&off_curve).unwrap();
     let verdict = key.verify_fixed(Message::external(b""), &[1; 64]);
     assert_eq!(verdict, Err(Error::Rejected));
+}
+
+/// A PKCS#8 document for a P-384 key, as OpenSSL writes one.
+fn pkcs8_p384(private: &str, public: &str) -> Vec<u8> {
+    let head = "3081b6020100301006072a8648ce3d020106052b8104002204819e30819b0201010430";
+    unhex(&[head, private, "a164036200", public].concat()).unwrap()
+}
+
+#[test]
+fn rfc_6979_p384() {
+    let case = &json(RFC)["rfc6979_p384_sha384"];
+    let (private, public) = (text(case, "private"), text(case, "public"));
+    let good = pkcs8_p384(private, public);
+    let key = p384::SigningKey::from_pkcs8(&good).unwrap();
+    let public_key = key.verifying_key();
+    assert_eq!(public_key.as_sec1().as_slice(), bytes(case, "public"));
+    for signed in list(&case["signatures"]) {
+        let message = Message::external(text(signed, "message").as_bytes());
+        let theirs = bytes(signed, "signature");
+        assert_eq!(public_key.verify_fixed(message, &theirs), Ok(()));
+        let ours = key.sign(message).unwrap();
+        assert_eq!(public_key.verify_fixed(message, &ours), Ok(()));
+        let other = Message::external(b"another");
+        assert_eq!(public_key.verify_fixed(other, &ours), Err(Error::Rejected));
+    }
+
+    // The same one form as for P-256: with the public key, and the right one.
+    let refused = Error::Key("not a P-384 key in PKCS#8 with its public key");
+    let mut other = public.to_string();
+    other.replace_range(192.., "21");
+    for (what, der) in [
+        ("another public key", pkcs8_p384(private, &other)),
+        ("the secret number 0", pkcs8_p384(&"00".repeat(48), public)),
+        ("a P-256 key", {
+            let made = p256::SigningKey::generate().unwrap();
+            made.expose_pkcs8().to_vec()
+        }),
+        ("a byte more", [good.as_slice(), &[0]].concat()),
+        ("a byte less", good[..good.len() - 1].to_vec()),
+        ("nothing", vec![]),
+    ] {
+        assert_eq!(
+            p384::SigningKey::from_pkcs8(&der).err(),
+            Some(refused),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn wycheproof_p384_in_both_forms() {
+    let key = |group: &Value| {
+        p384::VerifyingKey::from_sec1(&bytes(&group["publicKey"], "uncompressed")).unwrap()
+    };
+    let der = wycheproof(
+        include_str!("vectors/wycheproof_ecdsa_secp384r1_sha384_test.json"),
+        &[],
+        |group, case| {
+            let message = bytes(case, "msg");
+            key(group).verify_der(Message::external(&message), &bytes(case, "sig"))
+        },
+    );
+    let fixed = wycheproof(
+        include_str!("vectors/wycheproof_ecdsa_secp384r1_sha384_p1363_test.json"),
+        &[],
+        |group, case| {
+            let message = bytes(case, "msg");
+            key(group).verify_fixed(Message::external(&message), &bytes(case, "sig"))
+        },
+    );
+    assert!(der >= 480 && fixed >= 260);
+    for bad in [&[4u8; 96][..], &[2; 49], &[0; 97], &[]] {
+        assert!(p384::VerifyingKey::from_sec1(bad).is_err());
+    }
 }
 
 /// The modulus of a group, without the leading zero its DER form adds.

@@ -11,6 +11,7 @@ feature. No cipher, hash or curve is implemented here.
 | Deriving keys | `hkdf_sha256` |
 | Signing crag's own data | `ed25519` |
 | Hardware keys, KMS keys, ES256 tokens | `p256` |
+| ES384 tokens, SPIFFE certificates and their keys | `p384` |
 | RS256 tokens (verify only) | `rsa` |
 | Sealing | `aead` (AES-256-GCM) |
 | Randomness, comparing secrets | `random`, `ct_eq` |
@@ -81,8 +82,8 @@ What it does not:
 
 `--features fips` sends every operation to the AWS-LC FIPS module through
 `aws-lc-rs`. The API and the bytes are the same, and a key stored under one
-backend opens under the other. P-256 keys are read in one PKCS#8 form for that:
-of the other forms, each backend reads some that the other refuses.
+backend opens under the other. P-256 and P-384 keys are read in one PKCS#8 form
+for that: of the other forms, each backend reads some that the other refuses.
 
 `fips_mode()` asks the module whether it is in FIPS mode; a deployment that must
 be refuses to start on `false`. In this build the module also draws the AES-GCM
