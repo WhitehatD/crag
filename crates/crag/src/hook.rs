@@ -342,9 +342,15 @@ impl Run {
 
     /// The prompt hook: the remembered statements about this checkout that bear
     /// on the prompt, or nothing. The first prompt of a session also says where
-    /// the last one here stopped.
+    /// the last one here stopped, when it goes on with that.
     fn prompt(&mut self, conn: &Connection, roots: &DeviceRoots) -> Result<String> {
         self.did.prompted = true;
+        let query = self.incoming.prompt.as_deref().unwrap_or_default();
+        let typed = match from_the_harness(query) {
+            true => "",
+            false => harness::typed(self.speaks(), query),
+        };
+        self.did.typed = Some(typed.to_string());
         let Some(here) = &self.standing else {
             // Not in a repository. Nothing to say, and saying so would be noise.
             return Ok(String::new());
@@ -355,12 +361,11 @@ impl Run {
             return Ok(String::new());
         }
         let opening = if self.first {
-            self.opening(conn, here)?
+            self.opening(conn, here, typed)?
         } else {
             Vec::new()
         };
         let checked = crag_core::clock::now_minute();
-        let query = self.incoming.prompt.as_deref().unwrap_or_default();
         // A prompt no person typed (a harness's own notice that a background task
         // finished) is not a question to recall for: nothing is delivered for it.
         if query.trim().is_empty() || from_the_harness(query) {
@@ -437,13 +442,18 @@ impl Run {
         Ok(block.text)
     }
 
-    /// What a session's first prompt opens with: where the last session in the
-    /// folder stopped, read from what it did, since it was closed, not ended. A
-    /// saved handoff only where the record has nothing: it says what one session
-    /// chose to write, the record what happened.
-    fn opening(&self, conn: &Connection, here: &Standing) -> Result<Vec<String>> {
+    /// What a session's first prompt opens with, when what was `typed` goes on
+    /// with it ([`session::goes_on`]): where the last session in the folder
+    /// stopped, read from what it did, since it was closed, not ended. A saved
+    /// handoff only where the record has nothing: it says what one session chose to
+    /// write, the record what happened. An agent that is pointed to a session its
+    /// prompt has nothing to do with goes and reads it.
+    fn opening(&self, conn: &Connection, here: &Standing, typed: &str) -> Result<Vec<String>> {
         let folder = here.folder(self.incoming.cwd.as_deref());
         if let Some(last) = session::before(conn, &folder, &here.session_id)? {
+            if !session::goes_on(conn, typed, &last.state)? {
+                return Ok(Vec::new());
+            }
             let harness: Option<String> = conn
                 .prepare_cached("SELECT source FROM session_meta WHERE session_uuid = ?1")?
                 .query_row([&last.session], |r| r.get(0))
@@ -457,8 +467,19 @@ impl Run {
             return Ok(vec![say::left_off_paragraph(&left)]);
         }
         let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
-        let handoff = moments::handoff(conn, &projects)?;
-        Ok(handoff.iter().map(say::handoff_paragraph).collect())
+        let Some(handoff) = moments::handoff(conn, &projects)? else {
+            return Ok(Vec::new());
+        };
+        // What it says is all that is known of what that session did.
+        let last = session::State {
+            reply: handoff.opens.clone(),
+            ..Default::default()
+        };
+        let goes_on = session::goes_on(conn, typed, &last)?;
+        Ok(goes_on
+            .then(|| say::handoff_paragraph(&handoff))
+            .into_iter()
+            .collect())
     }
 
     /// After a tool call: what the agent just touched is worked out, to be kept,

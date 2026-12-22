@@ -150,7 +150,7 @@ moved out of older tables.
 | `seen_block` | rows of `observations`, packed 128 KB at a time |
 | `seen_part`, `seen_list` | the word index of those rows, and the learned terms of what was said |
 | `seen_new`, `seen_folder` | what was said and is not in a part yet, with its terms; the number each folder goes by |
-| `session_now` | one row a session: files touched, last reply, searches, notes already shown |
+| `session_now` | one row a session: files touched, last prompt and reply, searches |
 | `attic` | rows of tables only the retired engine read, packed whole |
 
 `insights`, `note_refs`, `note_files`, `note_origin` and the other tables notes live in do not change.
@@ -430,6 +430,30 @@ A bridge's save is slower since each waits until the encoder has read the note b
 each: a prompt has an own p50 of 21 ms, the other hooks 5 to 7. The p95 of a prompt (80 to 120 ms) says more about
 the laptop than about crag, but the limit of 10 ms is not met there either.
 
+**A session is pointed to the last one only when its first prompt goes on with it**
+(`crag-core/src/session/goes_on.rs`). Before, every first prompt was, and agents followed the pointer on
+prompts that had nothing to do with it. It is given when the prompt names a file the last session touched,
+shares a word with it that is not common, or has no subject of its own. The index says which words are
+common, so it works in any language; a nearly empty ledger tells every session, as before.
+
+On the owner's real first prompts, through the joined program on a copy of the ledger as it is now, with a
+last session in the folder (n=80):
+
+| | Before | Now |
+|---|---|---|
+| given | 80 | 36 |
+| of those, the prompt did go on with it | 28 | 25 |
+| of those, it did not | 52 | 11 |
+| left out though it did | 0 | 3 |
+
+- One reader judged them, and had read the prompts before the limits were chosen, so these numbers are a
+  little kind. The limits hardly matter: rare at 1 in 33, 50 or 100 changes one or two answers.
+- Two of the three left out do ask where the last session left off, and name a subject beside it that nothing
+  kept of that session mentions. The notes and the quote still come.
+- With the ledger as it was before each prompt, the rule gives it to 37 (by a copy of the rule, not the program).
+- Cursor, Grok Build and Copilot drop what a prompt hook prints, so there nobody can be pointed anywhere.
+  Copilot, Kiro and Factory Droid send no reply: of their sessions the files, searches and last prompt are known.
+
 What was found on the way, beside the rules above:
 
 - **A crowd needs a line.** With only SQLite's waits, 12 of 960 things were lost: some asked again and again and
@@ -452,6 +476,8 @@ Changed at the seams:
   two hooks of one session lose nothing of each other's.
 - Hooks no longer write `tool_calls`: which tool was called, and on what, is in what was seen. `arrival::link_resumed`
   reads `session_now`.
+- `index::notes::held` and `index::seen::held` are new: how many notes, and passages, have each word. The second
+  reads today's `passages` and is written again for `seen_list` when step 3 is merged.
 - Before a tool nothing is written, so usage reports no longer count those runs, unless one failed.
 - `crates/crag/src/stand_in.rs` is for this branch's own tests and goes when step 4 is merged; `daemon.rs`, `auth.rs`,
   `wire.rs` and the feature `daemon` go when step 6 is.

@@ -203,6 +203,10 @@ pub struct Dialect {
     /// first string element.
     pub touched_at: &'static [&'static str],
     pub prompt_at: &'static [&'static str],
+    /// What the harness itself puts in front of what a person typed, in the same
+    /// field, each as how it begins and how it ends ([`typed`]). EMPTY where it is
+    /// not known to put anything there.
+    pub prompt_adds: &'static [(&'static str, &'static str)],
     /// Where the agent's last answer rides when its turn ends.
     pub reply_at: &'static [&'static str],
     pub tool_at: &'static [&'static str],
@@ -585,6 +589,11 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[
+                    ("<system-reminder>", "</system-reminder>"),
+                    ("<ide_opened_file>", "</ide_opened_file>"),
+                    ("<ide_selection>", "</ide_selection>"),
+                ],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP tool call's arguments ride in `tool_input` exactly
@@ -655,6 +664,8 @@ impl Harness {
                 // that names its file in a field.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                // Its editor extension sends the open files along.
+                prompt_adds: &[("# Context from my IDE setup:", "## My request for Codex:")],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP call's arguments ride in `tool_input` like every
@@ -718,6 +729,7 @@ impl Harness {
                 cwd_at: &["cwd", "workspace_roots"],
                 touched_at: &["file_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &[],
@@ -777,6 +789,7 @@ impl Harness {
                 // `search_replace` and `write` both name `file_path`.
                 touched_at: &["toolInput.file_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["toolName", "tool_name"],
                 // An MCP call goes through a dispatcher whose arguments sit
@@ -837,6 +850,7 @@ impl Harness {
                 // reads either.
                 touched_at: &["toolArgs.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["toolName"],
                 project_at: &["toolArgs.project"],
@@ -891,6 +905,7 @@ impl Harness {
                 // `write_file`, `replace` and `read_file` all name `file_path`.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name"],
                 project_at: &["tool_input.project"],
@@ -944,6 +959,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -1004,6 +1020,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -1065,6 +1082,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -1112,6 +1130,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -1193,6 +1212,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.filePath", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name"],
                 project_at: &["tool_input.project"],
@@ -1589,6 +1609,20 @@ pub fn normalize_with(
             .filter(|t| !t.trim().is_empty()),
         said_by: None,
     }
+}
+
+/// What a person typed of `prompt`: without what the harness put in front of it
+/// ([`Dialect::prompt_adds`]).
+pub fn typed(harness: Harness, prompt: &str) -> &str {
+    let adds = harness.dialect().prompt_adds;
+    let mut rest = prompt.trim_start();
+    while let Some(after) = adds.iter().find_map(|(begins, ends)| {
+        let added = rest.strip_prefix(begins)?;
+        Some(added.split_once(ends)?.1)
+    }) {
+        rest = after.trim_start();
+    }
+    rest
 }
 
 /// Who wrote the prompt of payload `v`, as `harness` records it

@@ -273,6 +273,45 @@ pub fn gathered(conn: &Connection) -> Result<bool> {
     Ok(any)
 }
 
+/// How many notes there are, and how many have each of `words`: anywhere, and in
+/// what labels them (their subject, headline and tags).
+pub fn held(conn: &Connection, words: &[u32]) -> Result<(u64, Vec<[u64; 2]>)> {
+    fn add(has: &mut [u64; 2], times: u8) {
+        has[0] += 1;
+        has[1] += u64::from(times & 15 > 0);
+    }
+    let mut has = vec![[0; 2]; words.len()];
+    let facts: u64 = conn.query_row(
+        "SELECT COALESCE(SUM(length(facts)), 0) FROM note_part",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut all = facts / lists::FACTS as u64;
+    let mut list = conn.prepare_cached(
+        "SELECT notes FROM note_list WHERE part IN (SELECT id FROM note_part) AND term = ?1",
+    )?;
+    for (word, has) in words.iter().zip(&mut has) {
+        let mut rows = list.query([word])?;
+        while let Some(r) = rows.next()? {
+            lists::each(r.get_ref(0)?.as_blob()?, |_, times| add(has, times));
+        }
+    }
+    let mut new = conn.prepare_cached("SELECT doc FROM note_new")?;
+    let mut rows = new.query([])?;
+    while let Some(r) = rows.next()? {
+        let Some(doc) = Doc::from_bytes(r.get_ref(0)?.as_blob()?) else {
+            continue;
+        };
+        all += 1;
+        for (word, has) in words.iter().zip(&mut has) {
+            if let Ok(i) = doc.terms.binary_search_by_key(word, |t| t.0) {
+                add(has, doc.terms[i].1);
+            }
+        }
+    }
+    Ok((all, has))
+}
+
 /// How many notes the encoder has yet to read.
 pub fn unread_count(conn: &Connection) -> Result<i64> {
     let n = conn.query_row("SELECT COUNT(*) FROM note_new WHERE read = 0", [], |r| {

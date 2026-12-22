@@ -111,6 +111,25 @@ pub fn said(_conn: &Connection, _ask: &Ask, _most: usize) -> Result<Vec<Found>> 
     Err(crate::not_built(3, "what was said, by the new index"))
 }
 
+/// How many passages of what was said there are, and how many have each word of
+/// `question`, in the order [`crag_find::words::query`] gives them.
+pub fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
+    let (mut met, mut words) = (Vec::new(), Vec::new());
+    for term in crag_find::words::terms(question) {
+        crag_find::words::each(term, |word, from, to| {
+            if !met.contains(&word) {
+                met.push(word);
+                words.push(format!("\"{}\"", &term[from..to]));
+            }
+        });
+    }
+    let all = conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?;
+    let mut has =
+        conn.prepare_cached("SELECT COUNT(*) FROM passages_fts WHERE passages_fts MATCH ?1")?;
+    let has = words.iter().map(|w| has.query_row([w], |r| r.get(0)));
+    Ok((all, has.collect::<rusqlite::Result<_>>()?))
+}
+
 /// Have the encoder read at most `most` of the rows that were said and that it
 /// has not read, newest first. Returns how many it read; 0 when none is left.
 /// The writer's place is taken only to put down what is ready.

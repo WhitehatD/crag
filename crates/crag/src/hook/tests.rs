@@ -230,6 +230,154 @@ fn the_first_prompt_says_where_the_last_session_here_stopped() {
     assert_eq!(count(&conn, "session_now WHERE session LIKE '%d'"), 2);
 }
 
+/// What each agent sends, as captured from it: a prompt, an edit of a file and the
+/// end of a turn, where it sends one.
+fn captured(harness: Harness) -> Value {
+    let all: Value = serde_json::from_str(include_str!("payloads.json")).unwrap();
+    let one = all[harness.name()].clone();
+    assert!(one.is_object(), "no payloads of {}", harness.name());
+    one
+}
+
+/// `payload` with every `(name, value)` put in its place.
+fn filled(payload: &Value, with: &[(&str, &str)]) -> Value {
+    match payload {
+        Value::String(s) => {
+            let fill = |s: String, (name, value): &(&str, &str)| s.replace(name, value);
+            Value::String(with.iter().fold(s.clone(), fill))
+        }
+        Value::Array(a) => a.iter().map(|v| filled(v, with)).collect(),
+        Value::Object(o) => {
+            let fields = o.iter().map(|(k, v)| (k.clone(), filled(v, with)));
+            Value::Object(fields.collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Enough notes for the ledger to know a rare word from an everyday one. None is
+/// about a cart.
+fn subjects(conn: &Connection) {
+    let all = "kettle teapot invoice refund gateway backup release login carousel newsletter \
+               thermostat warehouse payroll scanner calendar voucher elevator compass printer \
+               garden satellite bakery violin harbour museum tractor lantern orchard puzzle";
+    for subject in all.split_whitespace().cycle().take(174) {
+        note(
+            conn,
+            None,
+            &format!("The {subject}"),
+            &format!("The {subject} stays."),
+        );
+    }
+    crag_core::index::settle(conn).unwrap();
+}
+
+/// Whether `harness` tells a new session where the last one stopped, when its first
+/// prompt is `prompt`. The last one was of the same agent: it was asked about a
+/// violin, edited `src/cart.js`, and spoke of an orchard.
+fn points_back(dir: &Path, db: &Path, harness: Harness, prompt: &str) -> bool {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let at = repository(&dir.join(format!("shop{n}")));
+    let file = at.join("src").join("cart.js");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "b").unwrap();
+    let sends = captured(harness);
+    let send = |event: Event, what: &str, session: &str, text: &str| {
+        let with = [
+            ("@SESSION@", session),
+            ("@CWD@", &*at.to_string_lossy()),
+            ("@FILE@", &*file.to_string_lossy()),
+            ("@NAME@", "src/cart.js"),
+            ("@TEXT@", text),
+        ];
+        match &sends[what] {
+            Value::Null => String::new(),
+            payload => hook(event, harness.name(), db, &filled(payload, &with)),
+        }
+    };
+    let (last, new) = (format!("last-{n}"), format!("new-{n}"));
+    send(Event::Prompt, "prompt", &last, "the violin sounds off");
+    send(Event::PostTool, "edited", &last, "");
+    send(Event::Reply, "ended", &last, "The orchard is done.");
+    let out = send(Event::Prompt, "prompt", &new, prompt);
+    assert!(!out.contains("hook failed"), "{}: {out}", harness.name());
+    out.contains(&last)
+}
+
+#[test]
+fn every_agent_is_pointed_to_the_last_session_only_when_its_prompt_goes_on_with_it() {
+    for harness in Harness::ALL {
+        let name = harness.name();
+        let dir = place(&format!("goes-on-{name}"));
+        let (db, conn) = ledger(&dir);
+        subjects(&conn);
+        // Where an agent drops what a prompt hook prints, nobody can be told.
+        let hears = harness.dialect().prompt_context;
+        for prompt in [
+            "where were we",
+            "weiter",
+            "is the violin louder than the kettle and the tractor?",
+            "the kettle, the tractor and the museum are in cart.js",
+        ] {
+            assert_eq!(
+                points_back(&dir, &db, harness, prompt),
+                hears,
+                "{name}: {prompt}"
+            );
+        }
+        let other = "does the gateway open before the museum closes?";
+        assert!(!points_back(&dir, &db, harness, other), "{name}");
+    }
+}
+
+#[test]
+fn what_an_agent_adds_to_a_prompt_is_not_what_the_person_typed() {
+    let dir = place("adds");
+    let (db, conn) = ledger(&dir);
+    subjects(&conn);
+    for harness in Harness::ALL {
+        for (begins, ends) in harness.dialect().prompt_adds {
+            let around = |typed: &str| {
+                format!("{begins}\n- the gateway: museum.ts\n- printer.ts\n{ends}\n{typed}")
+            };
+            assert_eq!(harness::typed(harness, &around("go on")), "go on");
+            assert!(points_back(&dir, &db, harness, &around("continue")));
+            assert!(!points_back(&dir, &db, harness, &around("fix the teapot")));
+            let unended = format!("{begins} continue");
+            assert_eq!(harness::typed(harness, &unended), unended);
+        }
+    }
+}
+
+#[test]
+fn a_handoff_is_told_only_to_a_prompt_that_goes_on_with_it() {
+    let dir = place("handoff-goes-on");
+    let (db, conn) = ledger(&dir);
+    subjects(&conn);
+    for (n, (prompt, told)) in [
+        ("continue", true),
+        ("is the violin louder than the kettle?", true),
+        ("fix the teapot", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = repository(&dir.join(format!("shop{n}")));
+        let story = "Session handoff: the violin is half done.";
+        note(&conn, Some(&format!("shop{n}")), "Session handoff", story);
+        crag_core::index::settle(&conn).unwrap();
+        let ask = prompt_at(&at, &format!("s{n}"), prompt);
+        let out = hook(Event::Prompt, "claude-code", &db, &ask);
+        let opens = out.contains(&crate::say::handoff_paragraph(
+            &moments::handoff(&conn, &[format!("shop{n}")])
+                .unwrap()
+                .unwrap(),
+        ));
+        assert_eq!(opens, told, "{prompt}: {out}");
+    }
+}
+
 #[test]
 fn a_handoff_is_told_where_no_session_was_seen_before() {
     let dir = place("handoff");

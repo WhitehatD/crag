@@ -1,5 +1,6 @@
 //! What a session is doing, in one row, so that a hook reads one row: where it
-//! stands, its last reply, the files it touched, and what it searched for.
+//! stands, its last prompt and reply, the files it touched, and what it searched
+//! for.
 //!
 //! The row is a summary. What it is made from (what was seen, `working_set`,
 //! `notes_shown`) stays the record, and a session with no row is one that has
@@ -8,6 +9,10 @@
 //! Hooks of one session run side by side when its agent calls several tools at
 //! once. So a hook never writes back the row it read before it answered: it
 //! says what happened ([`Did`]), and that is applied to the row as it is then.
+
+mod goes_on;
+
+pub use goes_on::goes_on;
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -62,6 +67,8 @@ pub struct State {
     pub files: Vec<(String, String)>,
     /// What it asked memory for, the last first.
     pub asked: Vec<String>,
+    /// The start of the last prompt a person typed.
+    pub prompt: String,
     /// The end of its last reply.
     pub reply: String,
     /// How many prompts it has had.
@@ -78,6 +85,10 @@ pub struct State {
 const FILES: usize = 12;
 const ASKED: usize = 2;
 
+/// The most characters of a prompt that are kept: its start, where a person says
+/// what it is about.
+const PROMPT_CHARS: usize = 300;
+
 /// The most characters of a reply that are kept: its end, where the question it
 /// asked or the result it gave is.
 const REPLY_CHARS: usize = 800;
@@ -92,6 +103,8 @@ pub struct Did {
     pub touched: Vec<(String, String)>,
     /// What memory was asked for.
     pub asked: Option<String>,
+    /// What a person typed, as it was typed.
+    pub typed: Option<String>,
     /// What the agent answered.
     pub replied: Option<String>,
     /// A prompt came: a turn began.
@@ -109,6 +122,9 @@ impl State {
         }
         if let Some(query) = did.asked.as_ref().filter(|q| !q.trim().is_empty()) {
             first(&mut self.asked, query.clone(), ASKED);
+        }
+        if let Some(typed) = did.typed.as_ref().filter(|t| !t.trim().is_empty()) {
+            self.prompt = start(typed.trim(), PROMPT_CHARS);
         }
         if let Some(reply) = &did.replied {
             self.reply = end(reply.trim(), REPLY_CHARS).to_string();
@@ -149,6 +165,15 @@ fn first<T: PartialEq>(list: &mut Vec<T>, item: T, most: usize) {
     list.retain(|x| *x != item);
     list.insert(0, item);
     list.truncate(most);
+}
+
+/// The first `most` characters of `text`, without the lines that carry a
+/// credential, as the record keeps it. The line it is cut in is looked at whole.
+fn start(text: &str, most: usize) -> String {
+    let cut = text.char_indices().nth(most).map_or(text.len(), |(i, _)| i);
+    let line = text[cut..].find('\n').map_or(text.len(), |n| cut + n);
+    let kept = crate::observe::scrub_lines(&text[..line], usize::MAX);
+    kept.chars().take(most).collect()
 }
 
 /// The last `most` characters of `text`.
@@ -340,6 +365,29 @@ mod tests {
         assert!(state.reply.ends_with("Shall I rotate the kéy?"));
         assert_eq!(end("abc", 5), "abc");
         assert_eq!(end("", 5), "");
+    }
+
+    #[test]
+    fn a_prompt_keeps_its_start_and_no_credential() {
+        let mut state = State::default();
+        let mut type_in = |text: &str| {
+            state.take(&Did {
+                typed: Some(text.into()),
+                ..Default::default()
+            });
+            state.prompt.clone()
+        };
+        assert_eq!(type_in(" fix the kettle \n"), "fix the kettle");
+        assert_eq!(type_in(" "), "fix the kettle", "nobody typed anything");
+        assert_eq!(type_in(&"é".repeat(2000)).chars().count(), PROMPT_CHARS);
+        let key = ["sk", "abcdefghijklmnopqrstuvwxyz0123"].join("-");
+        for before in [10, PROMPT_CHARS - 12] {
+            let kept = type_in(&format!(
+                "{}\nOPENAI_API_KEY={key}\nend",
+                "x ".repeat(before / 2)
+            ));
+            assert!(!kept.contains("sk-abc"), "{kept}");
+        }
     }
 
     #[test]
