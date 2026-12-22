@@ -431,6 +431,31 @@ fn what_was_said_is_among_what_was_seen_and_given_once() {
 }
 
 #[test]
+fn what_was_said_is_given_as_a_passage_unless_its_own_words_are_asked_for() {
+    let conn = ledger();
+    let long = "Which games are like the last one? It was a good one to play in the evening,         with a slow start, a fine middle and an end nobody saw coming at all, and I would         like more of that. By the way, I finished it on the hard setting in 25 hours.";
+    keep(&conn, &seen("/w", "a", Seen::Message, long));
+    keep(&conn, &seen("/w", "a", Seen::Tool, "a list of games"));
+    read_all(&conn);
+    for _ in 0..2 {
+        let got = search(&conn, &ask("how many hours did the games take?"), 5).unwrap();
+        let said: Vec<&Found> = got.iter().filter(|f| f.row.tool.is_none()).collect();
+        assert_eq!(said.len(), 1, "{got:?}");
+        // The number stands far from the words asked for.
+        assert!(said[0].part.contains("like the last one"), "{said:?}");
+        assert!(said[0].part.contains("25 hours"), "{said:?}");
+        assert!(got.iter().any(|f| f.row.tool.is_some()), "{got:?}");
+        // A prompt has room for less of it.
+        let quoted = super::said(&conn, &ask("how many hours did the games take?"), 1).unwrap();
+        assert!(quoted[0].part.chars().count() <= 200, "{quoted:?}");
+        // Asked for in its own words, the turn itself is the answer.
+        let got = search(&conn, &ask("slow start fine middle end nobody saw"), 5).unwrap();
+        assert!(got[0].part.contains("slow start, a fine middle"), "{got:?}");
+        fold_all(&conn);
+    }
+}
+
+#[test]
 fn a_passage_that_was_read_and_grows_is_read_again() {
     let conn = ledger();
     keep(&conn, &seen("/w", "a", Seen::Message, "the kettle is blue"));

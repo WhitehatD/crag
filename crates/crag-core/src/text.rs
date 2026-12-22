@@ -31,6 +31,9 @@ const FILES: usize = 2;
 const CALL_CHARS: usize = 60;
 const CALL_CHARS_WITH_FILES: usize = 40;
 const SEEN_CHARS: usize = 200;
+/// The most characters of what was said, which holds the answer more often than
+/// not.
+const SAID_CHARS: usize = 400;
 
 /// The most subjects a save is answered with.
 const SUBJECTS: usize = 6;
@@ -228,10 +231,14 @@ fn seen_moment(o: &Value) -> Vec<String> {
         .chain(again)
         .map(crate::clock::local_minute)
         .collect();
+    let most = match o["tool"].is_string() {
+        true => SEEN_CHARS,
+        false => SAID_CHARS,
+    };
     let mut out = vec![format!(
         "[{}] {what}: {}",
         when.join(", "),
-        cut(s(o, "snippet"), SEEN_CHARS)
+        cut(s(o, "snippet"), most)
     )];
     out.extend(said(o, "since").map(|since| format!("  {since}")));
     out

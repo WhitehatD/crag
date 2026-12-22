@@ -19,6 +19,10 @@ const WORDS: usize = 64;
 /// How many of the best are read, to see how close the words stand.
 const READ: usize = 40;
 
+/// How much of a question, by what its words are worth, stands close together in a
+/// turn that the question quotes.
+const QUOTATION: f32 = 0.9;
+
 /// About how much of a row is shown, in bytes.
 const SHOWN: usize = 180;
 
@@ -158,6 +162,12 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
         };
         if let Some(row) = row {
             let (close, from, to) = closest(&row.text, asked, &worth);
+            // What was said is found as passages, which know more of it than its
+            // words. A turn is given beside them only when it was asked for in its
+            // own words.
+            if row.tool.is_none() && close < QUOTATION * all {
+                continue;
+            }
             out.push(Found {
                 part: around(&row.text, from, to, SHOWN),
                 score: hit.score + 1.5 * close / all,

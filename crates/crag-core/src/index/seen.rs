@@ -128,7 +128,8 @@ fn again(f: &mut Found, at: String) {
 pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
         let rows = search::search(conn, ask, most)?;
-        Ok(by_turns(rows, talk::said(conn, ask, most)?, most))
+        let talk = talk::said(conn, ask, most, talk::TOLD)?;
+        Ok(by_turns(rows, talk, most))
     })
 }
 
@@ -161,7 +162,7 @@ fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize) -> Vec<Found> 
 /// The best `most` passages of what was said, prompts and replies, by their words
 /// and by the pieces the encoder gave them. There is no floor on the score.
 pub fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
-    let talk = talk::said(conn, ask, most)?;
+    let talk = talk::said(conn, ask, most, talk::QUOTED)?;
     Ok(talk.into_iter().map(|t| t.0).collect())
 }
 

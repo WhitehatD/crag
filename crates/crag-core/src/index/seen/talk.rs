@@ -30,8 +30,11 @@ const PIECES: i64 = 64;
 /// How many passages the encoder has read wait before they are folded.
 const FOLDED: usize = 64;
 
-/// The most characters of what was said that are quoted.
-const QUOTED: usize = 200;
+/// The most characters of what was said that are quoted beside a prompt, ...
+pub(super) const QUOTED: usize = 200;
+/// ... and in the answer to a search: a number or a name often stands a sentence
+/// away from the words that were asked for.
+pub(super) const TOLD: usize = 400;
 
 /// Where a row of `seen_new` stands. A trigger marked a turn: it is to be cut.
 const MARKED: i64 = -2;
@@ -405,11 +408,12 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
 /// A passage that was found, with the rows of the turns joined to its first.
 pub(super) type Talk = (Found, HashSet<i64>);
 
-pub(super) fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
+/// The best `most` passages, with at most `quoted` characters of each as its part.
+pub(super) fn said(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<Talk>> {
     if most == 0 || ask.query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    at_one_moment(conn, |conn| find(conn, ask, most))
+    at_one_moment(conn, |conn| find(conn, ask, most, quoted))
 }
 
 struct Folded {
@@ -418,7 +422,7 @@ struct Folded {
     who: Vec<u8>,
 }
 
-fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
+fn find(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<Talk>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, facts, who FROM seen_part WHERE said = 1 AND rows > 0 ORDER BY id",
     )?;
@@ -505,7 +509,7 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
             continue;
         }
         let found = Found {
-            part: quote.from(&row.text),
+            part: quote.from(&row.text, quoted),
             score,
             also: Vec::new(),
             until,
@@ -578,8 +582,8 @@ impl Quote {
         out
     }
 
-    /// At most [`QUOTED`] characters of `text`, on one line.
-    fn from(&self, text: &str) -> String {
+    /// At most `n` characters of `text`, on one line.
+    fn from(&self, text: &str, n: usize) -> String {
         let all = self.words(text);
         let sum = |has: &[bool]| {
             let has = self.asked.iter().zip(has).filter(|h| *h.1);
@@ -595,7 +599,7 @@ impl Quote {
         let most = sum(&has(&all)).max(1e-9);
         let (mut best, mut end) = ((-1.0, 0), 0);
         for (i, first) in all.iter().enumerate() {
-            while end < all.len() && all[end].to <= first.from + QUOTED {
+            while end < all.len() && all[end].to <= first.from + n {
                 end += 1;
             }
             let score = sum(&has(&all[i..end.max(i)])) / most + first.begins;
@@ -603,8 +607,12 @@ impl Quote {
                 best = (score, first.byte);
             }
         }
-        let line = crate::words::one_line(&text[best.1..]);
-        let Some((end, _)) = line.char_indices().nth(QUOTED) else {
+        // What is left is shorter than there is room for: from an earlier sentence on.
+        let all_of_it = text.chars().count();
+        let to_the_end = |w: &&Word| all_of_it - w.from <= n && w.begins > 0.0;
+        let from = all.iter().find(to_the_end).map_or(best.1, |w| w.byte);
+        let line = crate::words::one_line(&text[from.min(best.1)..]);
+        let Some((end, _)) = line.char_indices().nth(n) else {
             return line;
         };
         // Whole words, unless one alone is longer.
@@ -658,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_quote_is_the_stretch_with_the_most_of_the_question_from_where_it_begins() {
-        let quote = |q: &str, text: &str| Quote::of(q, 100, |_| 3).from(text);
+        let quote = |q: &str, text: &str| Quote::of(q, 100, |_| 3).from(text, QUOTED);
         let filler = "Nothing of note was said about anything else that day. ".repeat(6);
         let text =
             format!("{filler}\nThe kettle went to Berlin in May, with the teapot.\n{filler}");
@@ -688,7 +696,7 @@ mod tests {
         };
         let filler = "Then the kettle was boiled for the guests and boiled again. ".repeat(5);
         let text = format!("{filler}Somebody broke the teapot. {filler}");
-        let got = Quote::of("boiled kettle teapot", 100, having).from(&text);
+        let got = Quote::of("boiled kettle teapot", 100, having).from(&text, QUOTED);
         assert!(got.contains("teapot"), "{got}");
     }
 }
