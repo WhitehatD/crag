@@ -60,16 +60,17 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
     let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let version = crag_core::store::schema::user_version(&conn).unwrap_or(0);
     let latest = crag_core::store::schema::latest();
+    let is_current = crag_core::store::schema::is_current(&conn).unwrap_or(false);
     out.push_str(&format!(
         "schema    v{version}{}\n",
-        if version < latest {
-            format!(", v{latest} on the daemon's next start")
-        } else {
+        if is_current {
             String::new()
+        } else {
+            format!(", v{latest} on the daemon's next start")
         }
     ));
 
-    if version >= latest {
+    if is_current {
         out.push_str(&key_line(&conn, install));
         out.push_str(&record_lines(&conn, install));
         out.push_str(&shared_lines(&conn));

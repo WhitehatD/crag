@@ -213,8 +213,7 @@ impl Here<'_> {
     fn look(&self) -> Option<Connection> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(self.db, flags).ok()?;
-        let version = schema::user_version(&conn).ok()?;
-        (version == schema::latest()).then_some(conn)
+        schema::is_current(&conn).ok()?.then_some(conn)
     }
 
     fn named(&self) -> Option<Named> {

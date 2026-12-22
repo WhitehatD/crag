@@ -1520,7 +1520,7 @@ pub fn user_version(conn: &Connection) -> Result<u32> {
 }
 
 /// The name `migrations_run` has for everything up to the version a ledger
-/// was at when the table came to it.
+/// was at when the table came to it, as far as that was released ([`RELEASED`]).
 const BEFORE_NAMES: &str = "(all up to here)";
 
 /// The last migration of a crag that was released before names were kept. The
@@ -1529,9 +1529,34 @@ const BEFORE_NAMES: &str = "(all up to here)";
 const RELEASED: u32 = 56;
 
 /// Migrations above [`RELEASED`] that must not run twice, each with a table it
-/// makes: one a ledger without names has is one it ran. The others change nothing
-/// where what they make is there.
-const SHOWN_BY: [(u32, &str, &str); 1] = [(63, "record", "record_entries")];
+/// makes: a ledger that has the table ran it, also where no name says so. The
+/// others change nothing where what they make is there.
+const SHOWN_BY: [(&str, &str); 1] = [("record", "record_entries")];
+
+/// Whether a ledger that keeps names has had this migration.
+fn had(conn: &Connection, version: u32, name: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM migrations_run
+              WHERE name = ?1 OR (name = ?2 AND version >= ?3 AND ?3 <= ?4))",
+        )?
+        .query_row(params![name, BEFORE_NAMES, version, RELEASED], |r| r.get(0))?)
+}
+
+/// Whether the ledger has had every migration of this binary, so that its tables
+/// are the ones read here. Its version does not say so: a migration with a lower
+/// number can be the one that is missing.
+pub fn is_current(conn: &Connection) -> Result<bool> {
+    if !has_table(conn, "migrations_run")? {
+        return Ok(false);
+    }
+    for (version, name, _) in MIGRATIONS {
+        if !had(conn, *version, name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Apply every migration in `migrations` the ledger has not had, each in its
 /// own transaction with its name and the version inside it, so a migration
@@ -1550,26 +1575,12 @@ fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
                  version INTEGER NOT NULL
              ) WITHOUT ROWID;",
         )?;
-        let mut ran =
-            tx.prepare("INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)")?;
-        let version = user_version(&tx)?;
-        ran.execute(params![BEFORE_NAMES, version.min(RELEASED)])?;
-        for (number, name, table) in SHOWN_BY {
-            if version >= number && has_table(&tx, table)? {
-                ran.execute(params![name, number])?;
-            }
-        }
-        drop(ran);
+        tx.execute(
+            "INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)",
+            params![BEFORE_NAMES, user_version(&tx)?],
+        )?;
         tx.commit()?;
     }
-    let had = |conn: &Connection, version: u32, name: &str| -> Result<bool> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM migrations_run
-                  WHERE name = ?1 OR (name = ?2 AND version >= ?3))",
-            )?
-            .query_row(params![name, BEFORE_NAMES, version], |r| r.get(0))?)
-    };
     for (version, name, apply) in migrations {
         if had(conn, *version, name)? {
             continue;
@@ -1579,7 +1590,14 @@ fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
         if had(&tx, *version, name)? {
             continue;
         }
-        apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
+        let shown = SHOWN_BY.iter().find(|(of, _)| of == name);
+        let is_there = match shown {
+            Some((_, table)) => has_table(&tx, table)?,
+            None => false,
+        };
+        if !is_there {
+            apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
+        }
         tx.execute(
             "INSERT INTO migrations_run (name, version) VALUES (?1, ?2)",
             params![name, version],
@@ -2637,7 +2655,8 @@ mod tests {
     fn ran_without_names(conn: &Connection, numbers: &[u32]) {
         for (number, _, apply) in MIGRATIONS.iter().filter(|m| numbers.contains(&m.0)) {
             apply(conn).unwrap();
-            conn.pragma_update(None, "user_version", number).unwrap();
+            let version = user_version(conn).unwrap().max(*number);
+            conn.pragma_update(None, "user_version", version).unwrap();
         }
     }
 
@@ -2651,7 +2670,7 @@ mod tests {
         late_indexes(&fresh).unwrap();
         let fresh = shape(&fresh);
         type Before = fn(&Connection);
-        let before: [(&str, Before); 7] = [
+        let before: [(&str, Before); 9] = [
             ("crag 1.0.8", |_| {}),
             // Its two indexes have no number.
             ("the daemon that no longer hangs", |c| {
@@ -2671,6 +2690,26 @@ mod tests {
             }),
             ("the import and then the record", |c| {
                 ran_without_names(c, &[64, 62, 63]);
+            }),
+            // The record's program looks at the version alone.
+            ("the import, which kept names, and then the record", |c| {
+                let list: Vec<Migration> = MIGRATIONS
+                    .iter()
+                    .filter(|m| m.0 < 57 || m.0 == 64)
+                    .copied()
+                    .collect();
+                migrate(c, &list).unwrap();
+                ran_without_names(c, &[62, 63]);
+            }),
+            // What the import's program wrote down on finding the record there.
+            ("the record and then the import", |c| {
+                ran_without_names(c, &[62, 63, 64]);
+                c.execute_batch(
+                    "CREATE TABLE migrations_run (
+                         name TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID;
+                     INSERT INTO migrations_run VALUES ('(all up to here)', 63), ('imports', 64);",
+                )
+                .unwrap();
             }),
             // Those cut from the record's first version.
             ("the keys", |c| {
@@ -2700,7 +2739,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            assert!(!is_current(&conn).unwrap(), "{what}");
             ensure(&conn).unwrap();
+            assert!(is_current(&conn).unwrap(), "{what}");
             late_indexes(&conn).unwrap();
             assert_eq!(shape(&conn), fresh, "{what}");
             assert_eq!(
