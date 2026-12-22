@@ -1,82 +1,125 @@
 //! An audit log in SQLite, as a server would have it: a collector that pulls it
-//! while events come in, the rows crag serve wrote before, and a sweep that
-//! destroys what is old and not held.
+//! while events come in, a backup that is restored under it, a core whose name
+//! is used again, and the rows crag serve wrote before.
 
-use crag_audit::{page, Action, Actor, Cursor, Entry, Event, Hold, Page, Policy, Scope, Verdict};
-use rusqlite::{params, Connection};
+use crag_audit::{page, Action, Actor, Cursor, Error, Event, Page, Reader, Scope};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::num::NonZeroU32;
+use std::cell::Cell;
 
 const NOW: u64 = 1_797_926_400_000;
-const DAY: u64 = 86_400_000;
 
 const TABLES: &str = "
+    CREATE TABLE cores (
+        core TEXT PRIMARY KEY,
+        id   TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))));
     CREATE TABLE audit (
-        id    INTEGER PRIMARY KEY AUTOINCREMENT,
-        core  TEXT,
-        event TEXT NOT NULL);
-    CREATE INDEX idx_audit_core ON audit (core, id);
-    CREATE TABLE holds (
-        core TEXT NOT NULL, scope TEXT NOT NULL,
-        reason TEXT NOT NULL, placed_by TEXT NOT NULL, at INTEGER NOT NULL);
-    CREATE TABLE entries (
-        id TEXT PRIMARY KEY, core TEXT NOT NULL, received_at INTEGER NOT NULL,
-        subject TEXT, writer TEXT, payload BLOB);
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        core_id TEXT,
+        event   TEXT NOT NULL);
+    CREATE INDEX idx_audit_core ON audit (core_id, id);
 ";
 
-struct Log(Connection);
+struct Server {
+    db: Connection,
+    clock: Cell<u64>,
+}
 
-impl Log {
-    fn new() -> Log {
+impl Server {
+    fn new() -> Server {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(TABLES).unwrap();
-        Log(db)
+        Server {
+            db,
+            clock: Cell::new(NOW),
+        }
     }
 
-    fn write(&self, event: &Event) {
-        let text = serde_json::to_string(event).unwrap();
-        self.0
-            .execute(
-                "INSERT INTO audit (core, event) VALUES (?1, ?2)",
-                params![event.core, text],
-            )
-            .unwrap();
+    /// A server that was restored from a backup made now.
+    fn restored(&self) -> Server {
+        let restored = Server::new();
+        for (id, event) in self.rows("SELECT id, event FROM audit", &[]) {
+            let insert = "INSERT INTO audit (id, event) VALUES (?1, ?2)";
+            restored.db.execute(insert, params![id, event]).unwrap();
+        }
+        restored.clock.set(self.clock.get() + 60_000);
+        restored
     }
 
-    /// The feed of one core, or of the whole server.
-    fn read(&self, core: Option<&str>, after: Cursor, limit: u32) -> Page {
-        let mut rows = self
-            .0
-            .prepare(
-                "SELECT id, event FROM audit
-                  WHERE id > ?1 AND (?2 IS NULL OR core = ?2) ORDER BY id LIMIT ?3",
-            )
-            .unwrap();
-        let events: Vec<(i64, Event)> = rows
-            .query_map(params![after.after(), core, limit], |row| {
-                Ok((row.get(0)?, row.get::<_, String>(1)?))
+    fn id(&self, core: &str) -> Option<String> {
+        self.db
+            .query_row("SELECT id FROM cores WHERE core = ?1", [core], |row| {
+                row.get(0)
             })
+            .optional()
             .unwrap()
-            .map(|row| row.unwrap())
-            .map(|(id, text)| (id, serde_json::from_str(&text).unwrap()))
-            .collect();
-        page(after, events)
+    }
+
+    fn write(&self, core_id: Option<&str>, event: &Event) {
+        let text = serde_json::to_string(event).unwrap();
+        self.db
+            .execute(
+                "INSERT INTO audit (core_id, event) VALUES (?1, ?2)",
+                params![core_id, text],
+            )
+            .unwrap();
+    }
+
+    fn log(&self, by: &str, core: &str, what: Action) {
+        self.clock.set(self.clock.get() + 1);
+        let event = Event {
+            at: self.clock.get(),
+            core: Some(core.into()),
+            by: Actor::Member {
+                label: by.into(),
+                uid: None,
+            },
+            from: None,
+            what,
+            refused: None,
+        };
+        self.write(self.id(core).as_deref(), &event);
+    }
+
+    fn create(&self, by: &str, core: &str) {
+        self.db
+            .execute("INSERT INTO cores (core) VALUES (?1)", [core])
+            .unwrap();
+        self.log(by, core, Action::CoreCreate { account: None });
+    }
+
+    fn delete(&self, by: &str, core: &str) {
+        self.log(by, core, Action::CoreDelete);
+        self.db
+            .execute("DELETE FROM cores WHERE core = ?1", [core])
+            .unwrap();
+    }
+
+    /// The feed of the whole server.
+    fn admin(&self, cursor: &str, limit: u32) -> Result<Page, Error> {
+        let after: Cursor = cursor.parse()?;
+        let query = "SELECT id, event FROM audit WHERE id >= ?1 ORDER BY id LIMIT ?2 + 1";
+        let rows = self.rows(query, params![after.id(), limit]);
+        page(after, rows, Reader::Admin)
+    }
+
+    /// The feed of one core, for its owner.
+    fn owner(&self, core: &str, cursor: &str) -> Result<Page, Error> {
+        let after: Cursor = cursor.parse()?;
+        let query = "SELECT id, event FROM audit WHERE id >= ?1 AND core_id = ?2 ORDER BY id";
+        let rows = self.rows(query, params![after.id(), self.id(core)]);
+        page(after, rows, Reader::Owner)
+    }
+
+    fn rows(&self, query: &str, with: &[&dyn rusqlite::ToSql]) -> Vec<(i64, String)> {
+        let mut rows = self.db.prepare(query).unwrap();
+        let rows = rows.query_map(with, |row| Ok((row.get(0)?, row.get(1)?)));
+        rows.unwrap().collect::<Result<_, _>>().unwrap()
     }
 }
 
-fn event(core: &str, what: Action) -> Event {
-    Event {
-        at: NOW,
-        core: Some(core.into()),
-        by: Actor::Admin,
-        from: None,
-        what,
-        refused: None,
-    }
-}
-
-fn pull(core: &str, entries: u64) -> Event {
-    event(core, Action::Pull { entries })
+fn start() -> String {
+    Cursor::default().to_string()
 }
 
 fn lines(page: &Page) -> Vec<Value> {
@@ -84,217 +127,208 @@ fn lines(page: &Page) -> Vec<Value> {
     lines.map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
+fn entries(page: &Page) -> Vec<u64> {
+    let of = |event: &Value| event["unmapped"]["entries"].as_u64().unwrap();
+    lines(page).iter().map(of).collect()
+}
+
+fn pull(entries: u64) -> Action {
+    Action::Pull { entries }
+}
+
 #[test]
 fn a_collector_gets_every_event_once_while_more_come_in() {
-    let log = Log::new();
-    (0..5).for_each(|n| log.write(&pull("acme/notes", n)));
+    let server = Server::new();
+    (0..5).for_each(|n| server.log("emily", "acme/notes", pull(n)));
 
     // It keeps nothing but the text of the cursor from one answer to the next.
-    let mut cursor = Cursor::default().to_string();
+    let mut cursor = start();
     let mut seen = vec![];
     let mut written = 5;
     loop {
-        let page = log.read(None, cursor.parse().unwrap(), 2);
+        let page = server.admin(&cursor, 2).unwrap();
         // An answer that got lost is asked for again and is the same.
-        assert_eq!(log.read(None, cursor.parse().unwrap(), 2), page);
+        assert_eq!(server.admin(&cursor, 2).unwrap(), page);
         if page.lines.is_empty() {
             break;
         }
-        seen.extend(lines(&page));
+        seen.extend(entries(&page));
         cursor = page.next.to_string();
         if written < 8 {
-            log.write(&pull("acme/notes", written));
+            server.log("emily", "acme/notes", pull(written));
             written += 1;
         }
     }
-    let entries: Vec<_> = seen.iter().map(|e| &e["unmapped"]["entries"]).collect();
-    assert_eq!(entries, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(seen, [0, 1, 2, 3, 4, 5, 6, 7]);
 
-    // The log is emptied. What comes next has a new id, so it is not missed.
-    log.0.execute("DELETE FROM audit", []).unwrap();
-    log.write(&pull("acme/notes", 8));
-    let page = log.read(None, cursor.parse().unwrap(), 2);
-    assert_eq!(lines(&page)[0]["unmapped"]["entries"], 8);
+    // What was read can be deleted, up to the last event.
+    let old = "DELETE FROM audit WHERE id < (SELECT max(id) FROM audit)";
+    server.db.execute(old, []).unwrap();
+    server.log("emily", "acme/notes", pull(8));
+    assert_eq!(entries(&server.admin(&cursor, 2).unwrap()), [8]);
+}
+
+#[test]
+fn a_collector_is_told_when_a_backup_was_restored() {
+    let server = Server::new();
+    (1..=8).for_each(|n| server.log("emily", "acme/notes", pull(n)));
+    let restored = server.restored();
+    let at = |server: &Server, limit| server.admin(&start(), limit).unwrap().next.to_string();
+    let before = at(&server, 8);
+    (9..=10).for_each(|n| server.log("emily", "acme/notes", pull(n)));
+    let after = at(&server, 10);
+
+    // The log it has read ends at 10, and the restored one at 8, at 10 or later.
+    for n in 1009..=1012 {
+        assert_eq!(restored.admin(&after, 100), Err(Error::Cursor));
+        restored.log("emily", "acme/notes", pull(n));
+    }
+    assert_eq!(restored.admin(&after, 100), Err(Error::Cursor));
+    // One that had read no further than the backup goes on.
+    let page = restored.admin(&before, 100).unwrap();
+    assert_eq!(entries(&page), [1009, 1010, 1011, 1012]);
+
+    // Whoever starts over tells the new events 9 and 10 from the old ones.
+    let uids = |server: &Server| {
+        let all = lines(&server.admin(&start(), 100).unwrap());
+        let uids = all.iter().map(|e| e["metadata"]["uid"].to_string());
+        uids.collect::<Vec<_>>()
+    };
+    let (old, new) = (uids(&server), uids(&restored));
+    assert_eq!(old[..8], new[..8]);
+    assert!(old[8..].iter().all(|uid| !new.contains(uid)));
+
+    // Every server has an event 10.
+    let other = Server::new();
+    other.clock.set(NOW + 500);
+    (1..=20).for_each(|n| other.log("josh", "initech/notes", pull(n)));
+    assert_eq!(other.admin(&after, 100), Err(Error::Cursor));
 }
 
 #[test]
 fn an_owner_gets_the_events_of_one_core() {
-    let log = Log::new();
-    for core in ["acme/notes", "other/notes", "acme/notes", "other/notes"] {
-        log.write(&pull(core, 1));
-    }
-    let page = log.read(Some("acme/notes"), Cursor::default(), 100);
-    let of: Vec<_> = lines(&page)
-        .iter()
-        .map(|e| e["unmapped"]["core"].clone())
-        .collect();
+    let server = Server::new();
+    server.create("emily", "acme/notes");
+    server.create("josh", "other/notes");
+    server.log("emily", "acme/notes", pull(1));
+    server.log("josh", "other/notes", pull(2));
+    let page = server.owner("acme/notes", &start()).unwrap();
+    let of = |event: &Value| event["unmapped"]["core"].clone();
+    let of: Vec<_> = lines(&page).iter().map(of).collect();
     assert_eq!(of, ["acme/notes", "acme/notes"]);
-    assert_eq!(page.next.after(), 3);
+
+    let next = page.next.to_string();
+    assert_eq!(server.owner("acme/notes", &next).unwrap().lines, "");
+    server.log("emily", "acme/notes", pull(3));
+    let page = server.owner("acme/notes", &next).unwrap();
+    assert_eq!(entries(&page), [3]);
+}
+
+#[test]
+fn who_uses_a_name_again_reads_nothing_of_the_core_before() {
+    let server = Server::new();
+    server.create("emily", "acme/notes");
+    let place = Action::HoldPlace {
+        on: Scope::Person("Emily Carter".into()),
+        reason: "Acme v. Initech".into(),
+    };
+    server.log("sarah", "acme/notes", place);
+    let member = "sarah-laptop".into();
+    server.log("emily", "acme/notes", Action::MemberAdd { member });
+    let page = server.owner("acme/notes", &start()).unwrap();
+    assert_eq!(lines(&page).len(), 3);
+    let emilys = page.next.to_string();
+
+    server.delete("emily", "acme/notes");
+    let gone = server.owner("acme/notes", &start()).unwrap();
+    assert_eq!(gone.lines, "", "nobody owns it");
+    server.create("josh", "acme/notes");
+    server.log("josh", "acme/notes", pull(1));
+
+    let page = server.owner("acme/notes", &start()).unwrap();
+    let told = lines(&page);
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[0]["metadata"]["event_code"], "core.create");
+    assert!(!page.lines.contains("emily") && !page.lines.contains("sarah"));
+    // Nor with what Emily's collector kept.
+    let read_on = server.owner("acme/notes", &emilys);
+    assert_eq!(read_on, Err(Error::Cursor));
+
+    // The admin still has all of it.
+    let all = lines(&server.admin(&start(), 100).unwrap());
+    let codes = all.iter().map(|e| e["metadata"]["event_code"].as_str());
+    let codes: Vec<_> = codes.map(Option::unwrap).collect();
+    assert_eq!(
+        codes,
+        [
+            "core.create",
+            "core.hold.place",
+            "core.member.add",
+            "core.delete",
+            "core.create",
+            "core.pull"
+        ]
+    );
 }
 
 /// The table and the times are those of crag serve 1.0.8.
 #[test]
 fn the_rows_from_before_go_on_in_the_same_log() {
-    let log = Log::new();
-    log.0
+    let server = Server::new();
+    // Emily deleted a core, and Josh has the name now.
+    server
+        .db
         .execute_batch(
             "CREATE TABLE events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, core TEXT NOT NULL, at TEXT NOT NULL,
                  actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT);
              INSERT INTO events (core, at, actor, action, detail) VALUES
-                 ('acme/notes', '2026-12-21T19:33:25.123456+00:00', 'emily', 'created', NULL),
-                 ('acme/notes', '2026-12-21T19:34:00.999999+00:00', 'emily', 'invited', 'josh');",
+                 ('acme/notes', '2026-12-21T19:33:25.123456+00:00', 'emily', 'deleted the core', NULL),
+                 ('acme/notes', '2026-12-21T19:34:00.999999+00:00', 'josh', 'created', NULL),
+                 ('acme/notes', '2026-12-21T19:35:00.000001+00:00', 'josh', 'invited', 'sarah');
+             INSERT INTO cores (core) VALUES ('acme/notes');",
         )
         .unwrap();
-    let mut rows = log
-        .0
+    // What was before the last deletion is of another core with that name.
+    let mut rows = server
+        .db
         .prepare(
-            "SELECT core, 1000 * unixepoch(substr(at, 1, 19)) + substr(at, 21, 3), actor, action, detail
-               FROM events ORDER BY id",
+            "SELECT (SELECT c.id FROM cores c WHERE c.core = e.core AND NOT EXISTS (
+                         SELECT 1 FROM events d
+                          WHERE d.core = e.core AND d.id >= e.id AND d.action = 'deleted the core')),
+                    core, 1000 * unixepoch(substr(at, 1, 19)) + substr(at, 21, 3), actor, action, detail
+               FROM events e ORDER BY id",
         )
         .unwrap();
-    let before: Vec<Event> = rows
+    let before: Vec<(Option<String>, Event)> = rows
         .query_map([], |row| {
-            let (core, at): (String, i64) = (row.get(0)?, row.get(1)?);
-            let (actor, action): (String, String) = (row.get(2)?, row.get(3)?);
-            let detail: Option<String> = row.get(4)?;
-            let at = at.unsigned_abs();
-            Ok(Event::from_v1(
-                &core,
-                at,
-                &actor,
-                &action,
-                detail.as_deref(),
-            ))
+            let (core, at): (String, i64) = (row.get(1)?, row.get(2)?);
+            let (actor, action): (String, String) = (row.get(3)?, row.get(4)?);
+            let detail: Option<String> = row.get(5)?;
+            let detail = detail.as_deref();
+            let event = Event::from_v1(&core, at.unsigned_abs(), &actor, &action, detail);
+            Ok((row.get(0)?, event))
         })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    before.iter().for_each(|event| log.write(event));
-    log.write(&pull("acme/notes", 1));
+    for (core_id, event) in &before {
+        server.write(core_id.as_deref(), event);
+    }
+    server.log("josh", "acme/notes", pull(1));
 
-    let seen = lines(&log.read(None, Cursor::default(), 100));
+    let seen = lines(&server.admin(&start(), 100).unwrap());
     let told: Vec<_> = seen
         .iter()
         .map(|e| (e["time"].as_u64().unwrap(), &e["metadata"]["event_code"]))
         .collect();
-    assert_eq!(told[0], (1_797_881_605_123, &"core.create".into()));
-    assert_eq!(told[1], (1_797_881_640_999, &"core.member.add".into()));
-    assert_eq!(told[2], (NOW, &"core.pull".into()));
-    assert_eq!(seen[1]["entity"]["name"], "josh");
-}
+    assert_eq!(told[0], (1_797_881_605_123, &"core.delete".into()));
+    assert_eq!(told[1], (1_797_881_640_999, &"core.create".into()));
+    assert_eq!(told[2], (1_797_881_700_000, &"core.member.add".into()));
+    assert_eq!(told[3], (NOW + 1, &"core.pull".into()));
+    assert_eq!(seen[2]["entity"]["name"], "sarah");
 
-#[test]
-fn a_sweep_destroys_what_is_old_and_not_held_and_says_so() {
-    let log = Log::new();
-    let db = &log.0;
-    for (id, days_old, subject, writer) in [
-        ("held-by-subject", 400, Some("payroll"), Some("josh")),
-        ("held-by-writer", 400, Some("deploy.key"), Some("Emily")),
-        ("sealed", 400, None, None),
-        ("old", 400, Some("deploy.key"), Some("josh")),
-        ("new", 20, Some("deploy.key"), Some("josh")),
-    ] {
-        db.execute(
-            "INSERT INTO entries VALUES (?1, 'acme/notes', ?2, ?3, ?4, x'00')",
-            params![id, NOW - days_old * DAY, subject, writer],
-        )
-        .unwrap();
-    }
-    for scope in [
-        Scope::Subject("payroll".into()),
-        Scope::Writer("emily".into()),
-    ] {
-        let hold = Hold::new(scope, "Acme v. Initech", "sarah", NOW).unwrap();
-        db.execute(
-            "INSERT INTO holds VALUES ('acme/notes', ?1, ?2, ?3, ?4)",
-            params![
-                serde_json::to_string(&hold.on).unwrap(),
-                hold.reason,
-                hold.by,
-                hold.at
-            ],
-        )
-        .unwrap();
-    }
-
-    assert_eq!(sweep(&log, NOW), ["old"]);
-    let last = lines(&log.read(None, Cursor::default(), 100))
-        .pop()
-        .unwrap();
-    assert_eq!(last["metadata"]["event_code"], "core.entries.delete");
-    assert_eq!(last["unmapped"]["entries"], 1);
-    assert_eq!(last["actor"]["user"]["name"], "crag serve");
-    // Once more, and there is nothing to do or to say.
-    assert!(sweep(&log, NOW).is_empty());
-    assert_eq!(lines(&log.read(None, Cursor::default(), 100)).len(), 1);
-
-    // The matter is over.
-    db.execute("DELETE FROM holds", []).unwrap();
-    let rest = sweep(&log, NOW);
-    assert_eq!(rest, ["held-by-subject", "held-by-writer", "sealed"]);
-}
-
-/// Everything in one transaction: a hold that is placed meanwhile comes either
-/// before all of it or after.
-fn sweep(log: &Log, now: u64) -> Vec<String> {
-    let tx = log.0.unchecked_transaction().unwrap();
-    let holds = tx
-        .prepare("SELECT scope, reason, placed_by, at FROM holds WHERE core = 'acme/notes'")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get(3)?,
-            ))
-        })
-        .unwrap()
-        .map(|row| row.unwrap())
-        .map(|(on, reason, by, at)| {
-            let on = serde_json::from_str(&on).unwrap();
-            Hold::new(on, &reason, &by, at).unwrap()
-        })
-        .collect();
-    let policy = Policy {
-        keep_days: NonZeroU32::new(365),
-        holds,
-    };
-
-    let entries: Vec<(String, u64, Option<String>, Option<String>)> = tx
-        .prepare(
-            "SELECT id, received_at, subject, writer FROM entries
-              WHERE core = 'acme/notes' AND payload IS NOT NULL ORDER BY rowid",
-        )
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let mut gone = vec![];
-    for (id, received_at, subject, writer) in entries {
-        let writer = writer.as_deref();
-        let entry = Entry {
-            received_at,
-            subject: subject.as_deref(),
-            writer: writer.as_slice(),
-        };
-        if let Verdict::MayShred { .. } = policy.evaluate(&entry, now) {
-            tx.execute("UPDATE entries SET payload = NULL WHERE id = ?1", [&id])
-                .unwrap();
-            gone.push(id);
-        }
-    }
-    if !gone.is_empty() {
-        let entries = gone.len() as u64;
-        log.write(&Event {
-            by: Actor::Service("crag serve".into()),
-            ..event("acme/notes", Action::EntriesDelete { entries })
-        });
-    }
-    tx.commit().unwrap();
-    gone
+    let joshs = server.owner("acme/notes", &start()).unwrap();
+    assert_eq!(lines(&joshs).len(), 3);
+    assert!(!joshs.lines.contains("emily"));
 }

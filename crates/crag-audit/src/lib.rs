@@ -2,9 +2,9 @@
 //!
 //! - [`Policy::evaluate`] says whether an entry may be destroyed: how long the
 //!   core keeps its entries, and the legal holds on them, which always win.
-//! - [`Event`] is one line of the audit log. [`Event::to_ocsf`] gives it in
-//!   the Open Cybersecurity Schema Framework, which log collectors know, and
-//!   [`page`] makes the feed they pull, with a [`Cursor`] to read on from.
+//! - [`Event`] is one line of the audit log. [`page`](page()) makes the feed of
+//!   it that log collectors pull, in the Open Cybersecurity Schema Framework,
+//!   with a [`Cursor`] to read on from.
 //!
 //! Every time is in milliseconds since 1970, as in OCSF. Nothing here opens a
 //! file or a connection or reads a clock.
@@ -23,14 +23,15 @@
 //!     holds: vec![],
 //! };
 //! let entry = Entry {
-//!     received_at: now - 91 * 86_400_000,
+//!     received_at: Some(now - 91 * 86_400_000),
 //!     subject: Some("payroll"),
-//!     writer: &["emily"],
+//!     // Who wrote it is not known here.
+//!     ..Entry::default()
 //! };
 //! assert!(matches!(policy.evaluate(&entry, now), Verdict::MayShred { .. }));
 //!
 //! let on = Scope::Subject("payroll".into());
-//! policy.holds.push(Hold::new(on, "Acme v. Initech", "sarah", now)?);
+//! policy.holds.push(Hold::new(on, "Acme v. Initech", "Sarah Lopez", now)?);
 //! assert!(matches!(policy.evaluate(&entry, now), Verdict::Keep(_)));
 //! # Ok(()) }
 //! ```
@@ -42,8 +43,8 @@ mod feed;
 mod ocsf;
 mod retention;
 
-pub use event::{Action, Actor, Event};
-pub use feed::{page, Cursor, Page};
+pub use event::{Action, Actor, Event, Refused};
+pub use feed::{page, Cursor, Page, Reader};
 pub use retention::{Entry, Hold, Policy, Reason, Scope, Verdict};
 
 /// Compiles and runs the examples in the README.
@@ -56,6 +57,12 @@ pub enum Error {
     /// A hold that does not say what it is on, why, or who placed it.
     #[error("a legal hold needs {0}")]
     Hold(&'static str),
-    #[error("that is not a cursor this server gave")]
+    /// The cursor is not one, or the log does not have the event it stands at:
+    /// it is from another server, or from before a backup was restored, or
+    /// somebody deleted that event. What the collector missed cannot be told.
+    #[error("this log has no event where that cursor stands")]
     Cursor,
+    /// This row of the log is not an event of any version.
+    #[error("event {0} of the log cannot be read")]
+    Row(i64),
 }

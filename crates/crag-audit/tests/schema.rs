@@ -5,7 +5,7 @@
 //! and for 1.10.0, the newest. `excerpt.py` there made them. OCSF is under the
 //! Apache License 2.0, which is beside them.
 
-use crag_audit::{Action, Actor, Event, Scope};
+use crag_audit::{page, Action, Actor, Cursor, Event, Hold, Reader, Reason, Refused, Scope};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -190,7 +190,7 @@ fn kinds() -> Vec<(&'static str, Action, u32, &'static str)> {
         reason: reason(),
     };
     let release = Action::HoldRelease {
-        on: Scope::Writer(josh()),
+        on: Scope::Person(josh()),
         reason: reason(),
     };
     let keep = Action::RetentionSet {
@@ -242,6 +242,13 @@ fn event(what: Action) -> Event {
     }
 }
 
+/// What a collector gets of it, as event 42 of the log.
+fn ocsf(event: &Event, reader: Reader) -> Value {
+    let row = (42, serde_json::to_string(event).unwrap());
+    let page = page(Cursor::default(), [row], reader).unwrap();
+    serde_json::from_str(&page.lines).unwrap()
+}
+
 #[test]
 fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
     let schemas = schemas();
@@ -253,20 +260,31 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
             Actor::Admin,
             Actor::Service("witness.example".into()),
             Actor::Unknown,
+            Actor::Other(json!({ "workload": { "issuer": "ci.example" } })),
         ]
         .map(|by| Event { by, ..full.clone() });
-        let refused = Event {
+        let hold = Hold::new(Scope::Core, "Acme v. Initech", "Sarah Lopez", 5).unwrap();
+        let refused = [
+            Refused::Because("not a member of this core".into()),
+            Refused::held(&[Reason::Held(&hold)]),
+            Refused::Other(json!({ "policy": "p7" })),
+        ]
+        .map(|refused| Event {
             from: Some("2001:db8::7".parse().unwrap()),
-            refused: Some("not a member of this core".into()),
+            refused: Some(refused),
             ..full.clone()
-        };
+        });
         let bare = Event {
             core: None,
             from: None,
             ..full.clone()
         };
-        for event in [full, refused, bare].iter().chain(&by_others) {
-            let ocsf = event.to_ocsf(42);
+        let events = [full, bare].into_iter().chain(refused).chain(by_others);
+        for (event, reader) in events.flat_map(|event| {
+            let readers = [Reader::Admin, Reader::Owner];
+            readers.map(|reader| (event.clone(), reader))
+        }) {
+            let ocsf = ocsf(&event, reader);
             assert_eq!(ocsf["metadata"]["version"], schemas[0]["version"]);
             for schema in &schemas {
                 let mut wrong = wrong(schema, &ocsf);
@@ -289,7 +307,7 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
 fn every_kind_has_its_own_code() {
     let mut codes = BTreeSet::new();
     for (code, what, class, activity) in kinds() {
-        let ocsf = event(what).to_ocsf(42);
+        let ocsf = ocsf(&event(what), Reader::Admin);
         assert_eq!(ocsf["metadata"]["event_code"], code);
         assert_eq!(ocsf["class_uid"], class, "{code}");
         assert_eq!(ocsf["activity_name"], activity, "{code}");
@@ -307,7 +325,7 @@ fn a_refused_push_reads_like_this() {
     let event = Event {
         // How a server that listens on IPv6 sees an IPv4 address.
         from: Some("::ffff:203.0.113.9".parse().unwrap()),
-        refused: Some(why.into()),
+        refused: Some(Refused::Because(why.into())),
         ..event(push)
     };
     let expected = json!({
@@ -326,7 +344,7 @@ fn a_refused_push_reads_like_this() {
         "time": 1_797_926_400_123_u64,
         "metadata": {
             "version": "1.5.0",
-            "uid": "42",
+            "uid": "42-1797926400123",
             "event_code": "core.push",
             "product": {
                 "name": "crag serve",
@@ -342,14 +360,16 @@ fn a_refused_push_reads_like_this() {
         "resources": [{ "type": "Core", "uid": "acme/notes", "name": "acme/notes" }],
         "unmapped": { "entries": 3, "bytes": 4120, "core": "acme/notes" },
     });
-    assert_eq!(event.to_ocsf(42), expected);
+    for reader in [Reader::Admin, Reader::Owner] {
+        assert_eq!(ocsf(&event, reader), expected);
+    }
 }
 
 #[test]
 fn what_an_event_is_about_is_named() {
     let told = |code: &str| {
         let kind = kinds().into_iter().find(|kind| kind.0 == code);
-        event(kind.unwrap().1).to_ocsf(42)
+        ocsf(&event(kind.unwrap().1), Reader::Admin)
     };
 
     let added = told("core.member.add");
@@ -399,7 +419,7 @@ type Break = (fn(&mut Value), &'static str);
 fn the_checks_find_what_is_wrong() {
     let [_, newest] = schemas();
     let member = "josh".to_string();
-    let good = event(Action::MemberAdd { member }).to_ocsf(42);
+    let good = ocsf(&event(Action::MemberAdd { member }), Reader::Admin);
     let found = |change: fn(&mut Value)| {
         let mut event = good.clone();
         change(&mut event);
@@ -474,7 +494,7 @@ fn the_checks_find_what_is_wrong() {
         assert_eq!(found(change), expected);
     }
 
-    let mut call = event(Action::Pull { entries: 1 }).to_ocsf(42);
+    let mut call = ocsf(&event(Action::Pull { entries: 1 }), Reader::Admin);
     call["resources"][0]["what"] = 1.into();
     assert_eq!(wrong(&newest, &call), [".resources[0].what is unknown"]);
 }

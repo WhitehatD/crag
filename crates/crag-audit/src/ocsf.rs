@@ -4,7 +4,7 @@
 //! each class has its page under `classes/`. `tests/schema.rs` checks every
 //! kind of event against the definitions of 1.5.0 and of 1.10.0.
 
-use crate::{Action, Actor, Event};
+use crate::{Action, Actor, Event, Reader, Refused};
 use serde_json::{json, Map, Value};
 
 /// The version crag.sh's own feed has, so one collector reads both the same.
@@ -32,9 +32,9 @@ const OTHER: u32 = 99;
 type Mapped = ((u32, &'static str), Activity, Value);
 
 impl Event {
-    /// The event as OCSF. `id` is its row's: a collector that gets an event
-    /// twice knows it by that.
-    pub fn to_ocsf(&self, id: i64) -> Value {
+    /// The event as OCSF. `id` is its row's, and `unknown` is what the row has
+    /// and `self` has not.
+    pub(crate) fn to_ocsf(&self, id: i64, reader: Reader, unknown: Option<Value>) -> Value {
         let mut details = match serde_json::to_value(&self.what) {
             Ok(Value::Object(details)) => details,
             _ => Map::new(),
@@ -43,6 +43,32 @@ impl Event {
             Some(Value::String(kind)) => kind,
             _ => "unknown".into(),
         };
+        let all = reader == Reader::Admin;
+        // What a hold is on and why is confidential, and what this version does
+        // not know may be.
+        let confidential = matches!(
+            self.what,
+            Action::HoldPlace { .. } | Action::HoldRelease { .. } | Action::Other(_)
+        );
+        let (told, why) = match &self.refused {
+            None => (true, None),
+            Some(Refused::Because(why)) if all || !confidential => (true, Some(why.clone())),
+            Some(Refused::Held(which)) if all => (true, Some(which.clone())),
+            Some(Refused::Other(stored)) if all => (true, Some(stored.to_string())),
+            Some(Refused::Held(_)) => (false, Some("a legal hold is in the way".into())),
+            Some(_) => (
+                false,
+                Some("only the admin of this server reads why".into()),
+            ),
+        };
+        if confidential && !all {
+            details.clear();
+        }
+        if !all && (confidential || unknown.is_some() || !told) {
+            details.insert("withheld".into(), true.into());
+        } else if let Some(unknown) = unknown {
+            details.insert("unknown".into(), unknown);
+        }
         let core = self.core.as_deref().unwrap_or("unknown");
         if let Some(core) = &self.core {
             details.insert("core".into(), core.as_str().into());
@@ -68,7 +94,8 @@ impl Event {
             "time": self.at,
             "metadata": {
                 "version": VERSION,
-                "uid": id.to_string(),
+                // The id alone is given again after a backup was restored.
+                "uid": format!("{id}-{}", self.at),
                 "event_code": kind,
                 "product": {
                     "name": PRODUCT,
@@ -78,8 +105,8 @@ impl Event {
             },
             "actor": { "user": self.by.to_ocsf() },
         });
-        if let Some(why) = &self.refused {
-            event["status_detail"] = why.as_str().into();
+        if let Some(why) = why {
+            event["status_detail"] = why.into();
         }
         if let Some(address) = self.from {
             event["src_endpoint"] = json!({ "ip": address.to_canonical() });
@@ -191,6 +218,19 @@ impl Actor {
             Actor::Admin => json!({ "type_id": 2, "type": "Admin", "name": "admin" }),
             Actor::Service(name) => json!({ "type_id": 3, "type": "System", "name": name }),
             Actor::Unknown => json!({ "type_id": 0, "type": "Unknown", "name": "unknown" }),
+            Actor::Other(stored) => {
+                // `"auditor"`, or `{"workload": {...}}`: serde puts the kind first.
+                let kind = stored.as_str().or_else(|| {
+                    let mut kinds = stored.as_object()?.keys();
+                    kinds.next().map(String::as_str)
+                });
+                let kind = kind.unwrap_or("unknown to this version");
+                let name = match stored.as_str() {
+                    Some(name) => name.into(),
+                    None => stored.to_string(),
+                };
+                json!({ "type_id": OTHER, "type": kind, "name": name })
+            }
         }
     }
 }

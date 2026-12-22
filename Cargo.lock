@@ -436,6 +436,7 @@ name = "crag-audit"
 version = "1.0.8"
 dependencies = [
  "crag-crypto",
+ "crag-keys",
  "rusqlite",
  "serde",
  "serde_json",

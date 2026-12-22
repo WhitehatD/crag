@@ -17,5 +17,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# What destroys the keys of the entries that may go.
+crag-keys = { path = "../crag-keys" }
 # An audit log as a server would have it.
 rusqlite.workspace = true

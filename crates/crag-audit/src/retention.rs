@@ -4,8 +4,15 @@ use crate::Error;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// The times that can be meant, in milliseconds: from 2026-04-01, when crag was
+/// begun, to 2100. A time in seconds is before them and one in microseconds,
+/// which crag's entries have, after them. A failed conversion that became 0
+/// is outside as well.
+const POSSIBLE: Range<u64> = 1_775_001_600_000..4_102_444_800_000;
 
 /// The rules of one core.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,7 +39,9 @@ pub struct Hold {
 
 /// What a hold is on, within its core.
 ///
-/// Names are compared without regard to case, as crag does with subjects.
+/// Names are compared without regard to case, as crag does with subjects. A
+/// writer has three kinds of name. A hold on one kind holds every entry of
+/// which the server does not know that kind ([`Reason::MayBeHeld`]).
 ///
 /// In JSON it is always an object, `{"type":"core"}` or
 /// `{"type":"subject","name":"payroll"}`: a log store that gave a field one type
@@ -44,24 +53,49 @@ pub enum Scope {
     Core,
     /// The notes on this subject.
     Subject(String),
-    /// What this writer wrote: any of the names in [`Entry::writer`]. One that
-    /// the server has for nobody holds nothing, so refuse to place that.
-    Writer(String),
+    /// What was signed with this Ed25519 key. It is the bytes, because a key
+    /// has several spellings as text. In JSON they are lower-case hex.
+    WriterKey(#[serde(with = "hex_key")] [u8; 32]),
+    /// What the member with this label wrote.
+    WriterLabel(String),
+    /// What this person wrote, and what agents wrote that worked for them.
+    Person(String),
 }
 
-/// What a server knows of an entry that it might destroy.
-#[derive(Debug, Clone, Copy)]
+mod hex_key {
+    use crag_crypto::encoding::{hex, unhex};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &[u8; 32], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&hex(key))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<[u8; 32], D::Error> {
+        let key = unhex(&String::deserialize(from)?).ok();
+        let key = key.and_then(|key| key.try_into().ok());
+        key.ok_or_else(|| D::Error::custom("a key is 64 lower-case hex characters"))
+    }
+}
+
+/// What a server knows of an entry that it might destroy. `None` is what it
+/// does not know, and never means "none": a hold on that keeps the entry.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Entry<'a> {
-    /// When the server got it. Not the time in the entry, which is the
-    /// writer's own claim: a wrong clock there would have it destroyed early.
-    pub received_at: u64,
+    /// When the server got it, in milliseconds. Not the time in the entry,
+    /// which is the writer's own claim: a wrong clock there would have it
+    /// destroyed early.
+    pub received_at: Option<u64>,
     /// `None` when the server cannot tell, because the entry is sealed. An
     /// entry without a subject has `Some("")`.
     pub subject: Option<&'a str>,
-    /// Every name the server has for who wrote it: the member's label, the
-    /// key, the person an agent worked for. Empty when it cannot tell. Who
-    /// *sent* the entry is not enough: members also send what others wrote.
-    pub writer: &'a [&'a str],
+    /// The key that signed it. Who *sent* the entry is somebody else at times:
+    /// members also send what others wrote.
+    pub writer_key: Option<[u8; 32]>,
+    /// The label of the member who wrote it. An empty one counts as `None`.
+    pub writer_label: Option<&'a str>,
+    /// The person who wrote it or whom the agent worked for. An empty one
+    /// counts as `None`.
+    pub person: Option<&'a str>,
 }
 
 /// Whether an entry may be destroyed, and why or why not.
@@ -83,13 +117,17 @@ pub enum Verdict<'a> {
 pub enum Reason<'a> {
     /// The hold is on it.
     Held(&'a Hold),
-    /// The hold is on a subject or a writer, and the server cannot tell
-    /// whether this entry is one of them.
+    /// The hold is on a subject, a key, a label or a person, and the server
+    /// does not know that of this entry.
     MayBeHeld(&'a Hold),
     /// Retention has not run out. It does at this time.
     Until(u64),
     /// The core keeps its entries for ever.
     Forever,
+    /// The server does not know for how long it has had the entry: the time it
+    /// came is missing, or that or the time now cannot be a time in
+    /// milliseconds.
+    UnknownAge,
 }
 
 impl Hold {
@@ -99,7 +137,9 @@ impl Hold {
         let blank = |text: &str| text.trim().is_empty();
         match &on {
             Scope::Subject(name) if blank(name) => return Err(Error::Hold("which subject")),
-            Scope::Writer(name) if blank(name) => return Err(Error::Hold("which writer")),
+            Scope::WriterLabel(name) | Scope::Person(name) if blank(name) => {
+                return Err(Error::Hold("which writer"))
+            }
             _ if blank(reason) => return Err(Error::Hold("a reason")),
             _ if blank(by) => return Err(Error::Hold("who placed it")),
             _ => {}
@@ -114,21 +154,22 @@ impl Hold {
 
     /// Why it keeps this entry, if it does.
     fn keeps(&self, entry: &Entry<'_>) -> Option<Reason<'_>> {
-        let (known, on_it) = match &self.on {
-            Scope::Core => (true, true),
-            Scope::Subject(name) => (
-                entry.subject.is_some(),
-                entry.subject.is_some_and(|s| same(s, name)),
-            ),
-            Scope::Writer(name) => (
-                !entry.writer.is_empty(),
-                entry.writer.iter().any(|w| same(w, name)),
-            ),
+        let named = |of: Option<&str>, name| {
+            let of = of.filter(|of| !of.trim().is_empty())?;
+            Some(same(of, name))
         };
-        match (known, on_it) {
-            (_, true) => Some(Reason::Held(self)),
-            (false, _) => Some(Reason::MayBeHeld(self)),
-            (true, false) => None,
+        // `None` when the server cannot tell.
+        let on_it = match &self.on {
+            Scope::Core => Some(true),
+            Scope::Subject(name) => entry.subject.map(|of| same(of, name)),
+            Scope::WriterKey(key) => entry.writer_key.map(|of| of == *key),
+            Scope::WriterLabel(name) => named(entry.writer_label, name),
+            Scope::Person(name) => named(entry.person, name),
+        };
+        match on_it {
+            Some(true) => Some(Reason::Held(self)),
+            Some(false) => None,
+            None => Some(Reason::MayBeHeld(self)),
         }
     }
 }
@@ -155,9 +196,11 @@ impl Policy {
         let Some(kept_days) = self.keep_days else {
             return Verdict::Keep(vec![Reason::Forever]);
         };
-        let since = entry
-            .received_at
-            .saturating_add(u64::from(kept_days.get()) * DAY);
+        let received_at = entry.received_at.filter(|at| POSSIBLE.contains(at));
+        let Some(received_at) = received_at.filter(|_| POSSIBLE.contains(&now)) else {
+            return Verdict::Keep(vec![Reason::UnknownAge]);
+        };
+        let since = received_at + u64::from(kept_days.get()) * DAY;
         if now < since {
             return Verdict::Keep(vec![Reason::Until(since)]);
         }
@@ -171,25 +214,31 @@ impl Policy {
     }
 }
 
-/// For the audit log, and for whoever runs the core. A hold can be confidential:
-/// tell a member who wanted to delete something only that a hold keeps it.
+/// For whoever runs the server. A hold can be confidential: tell a member who
+/// wanted to delete something only that a hold keeps it, also when they own the
+/// core. In the audit log it goes into [`Refused::held`], which does the same.
+///
+/// [`Refused::held`]: crate::Refused::held
 impl fmt::Display for Reason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Reason::Held(hold) => write!(f, "legal hold by {}: {}", hold.by, hold.reason),
             Reason::MayBeHeld(hold) => {
                 let what = match hold.on {
-                    Scope::Writer(_) => "writer",
-                    _ => "subject",
+                    Scope::Core | Scope::Subject(_) => "its subject",
+                    Scope::WriterKey(_) => "its writer's key",
+                    Scope::WriterLabel(_) => "its writer's label",
+                    Scope::Person(_) => "which person it is from",
                 };
                 write!(
                     f,
-                    "legal hold by {}: {} (this server cannot see the entry's {what})",
+                    "legal hold by {}: {} (this server does not know {what})",
                     hold.by, hold.reason
                 )
             }
             Reason::Until(_) => f.write_str("its retention time has not run out"),
             Reason::Forever => f.write_str("this core keeps its entries for ever"),
+            Reason::UnknownAge => f.write_str("this server does not know how old it is"),
         }
     }
 }
@@ -198,7 +247,10 @@ impl fmt::Display for Reason<'_> {
 mod tests {
     use super::*;
 
-    const NOW: u64 = 1_797_926_400_000;
+    /// In 2044, so that an entry can be thousands of days old.
+    const NOW: u64 = 2_350_000_000_000;
+    const EMILY: [u8; 32] = [0x4f; 32];
+    const JOSH: [u8; 32] = [0x1c; 32];
 
     fn hold(on: Scope) -> Hold {
         Hold::new(on, "Acme v. Initech", "sarah", NOW - 5).unwrap()
@@ -213,9 +265,11 @@ mod tests {
 
     fn entry(days_old: u64) -> Entry<'static> {
         Entry {
-            received_at: NOW - days_old * DAY,
+            received_at: Some(NOW - days_old * DAY),
             subject: Some("deploy.database"),
-            writer: &["emily", "ed25519:4f1c"],
+            writer_key: Some(EMILY),
+            writer_label: Some("emily-laptop"),
+            person: Some("Emily Carter"),
         }
     }
 
@@ -223,15 +277,19 @@ mod tests {
         Scope::Subject(subject.into())
     }
 
-    fn by(writer: &str) -> Scope {
-        Scope::Writer(writer.into())
+    fn label(label: &str) -> Scope {
+        Scope::WriterLabel(label.into())
+    }
+
+    fn person(name: &str) -> Scope {
+        Scope::Person(name.into())
     }
 
     #[test]
     fn without_a_hold_the_age_decides() {
         let ninety = policy(90, vec![]);
         let old = entry(90);
-        let since = old.received_at + 90 * DAY;
+        let since = old.received_at.unwrap() + 90 * DAY;
         let may = Verdict::MayShred {
             kept_days: NonZeroU32::new(90).unwrap(),
             since,
@@ -245,7 +303,7 @@ mod tests {
     #[test]
     fn a_core_without_retention_keeps_everything() {
         let kept = Policy::default();
-        let verdict = kept.evaluate(&entry(10_000), NOW);
+        let verdict = kept.evaluate(&entry(5000), NOW);
         assert_eq!(verdict, Verdict::Keep(vec![Reason::Forever]));
     }
 
@@ -254,14 +312,40 @@ mod tests {
         let p = policy(1, vec![]);
         for received_at in [NOW + 1, u64::MAX] {
             let entry = Entry {
-                received_at,
+                received_at: Some(received_at),
                 ..entry(0)
             };
             assert!(matches!(p.evaluate(&entry, NOW), Verdict::Keep(_)));
         }
         // The longest retention there is does not overflow into "over".
         let p = policy(u32::MAX, vec![]);
-        assert!(matches!(p.evaluate(&entry(9999), NOW), Verdict::Keep(_)));
+        assert!(matches!(p.evaluate(&entry(5000), NOW), Verdict::Keep(_)));
+    }
+
+    /// Each of these made an entry look as old as 1970.
+    #[test]
+    fn an_entry_of_unknown_age_is_kept() {
+        let p = policy(1, vec![]);
+        let unknown = Verdict::Keep(vec![Reason::UnknownAge]);
+        let in_seconds = NOW / 1000;
+        for received_at in [None, Some(0), Some(in_seconds), Some(POSSIBLE.start - 1)] {
+            let entry = Entry {
+                received_at,
+                ..entry(0)
+            };
+            assert_eq!(p.evaluate(&entry, NOW), unknown, "{received_at:?}");
+        }
+        // The clock can be read wrong as well. This one is in microseconds.
+        assert_eq!(p.evaluate(&entry(0), NOW * 1000), unknown);
+        assert_eq!(p.evaluate(&entry(0), 0), unknown);
+
+        // From the first day crag had, a time is a time.
+        let first = Entry {
+            received_at: Some(POSSIBLE.start),
+            ..entry(0)
+        };
+        let verdict = p.evaluate(&first, NOW);
+        assert!(matches!(verdict, Verdict::MayShred { .. }));
     }
 
     #[test]
@@ -270,8 +354,9 @@ mod tests {
             Scope::Core,
             on("deploy.database"),
             on(" Deploy.Database"),
-            by("emily"),
-            by("ED25519:4F1C "),
+            Scope::WriterKey(EMILY),
+            label("EMILY-laptop "),
+            person("emily carter"),
         ] {
             let p = policy(1, vec![hold(scope.clone())]);
             let verdict = p.evaluate(&entry(5000), NOW);
@@ -302,10 +387,13 @@ mod tests {
         for scope in [
             on("deploy"),
             on("deploy.database.v2"),
-            on("emily"),
-            by("josh"),
-            by("emil"),
-            by("deploy.database"),
+            on("Emily Carter"),
+            Scope::WriterKey(JOSH),
+            label("josh-laptop"),
+            label("emily"),
+            label("Emily Carter"),
+            person("Josh Miller"),
+            person("emily-laptop"),
         ] {
             let p = policy(1, vec![hold(scope.clone())]);
             let verdict = p.evaluate(&entry(5000), NOW);
@@ -316,40 +404,73 @@ mod tests {
 
     #[test]
     fn what_the_server_cannot_tell_is_held() {
-        let p = policy(1, vec![hold(on("payroll")), hold(by("josh"))]);
-        let [subject, writer] = [0, 1].map(|i| Reason::MayBeHeld(&p.holds[i]));
+        let on_others = [
+            on("payroll"),
+            Scope::WriterKey(JOSH),
+            label("josh-laptop"),
+            person("Josh Miller"),
+        ];
+        let p = policy(1, on_others.map(hold).to_vec());
         let known = entry(5000);
         assert!(matches!(p.evaluate(&known, NOW), Verdict::MayShred { .. }));
 
-        let no_subject = Entry {
-            subject: None,
-            ..known
-        };
-        assert_eq!(p.evaluate(&no_subject, NOW), Verdict::Keep(vec![subject]));
-        let no_writer = Entry {
-            writer: &[],
-            ..known
-        };
-        assert_eq!(p.evaluate(&no_writer, NOW), Verdict::Keep(vec![writer]));
-        let sealed = Entry {
-            subject: None,
-            ..no_writer
-        };
-        assert_eq!(p.holding(&sealed), [subject, writer]);
+        // Each of them alone, whatever else the server knows of the writer.
+        let without = [
+            Entry {
+                subject: None,
+                ..known
+            },
+            Entry {
+                writer_key: None,
+                ..known
+            },
+            Entry {
+                writer_label: None,
+                ..known
+            },
+            Entry {
+                person: None,
+                ..known
+            },
+        ];
+        for (entry, hold) in without.iter().zip(&p.holds) {
+            let kept = Verdict::Keep(vec![Reason::MayBeHeld(hold)]);
+            assert_eq!(p.evaluate(entry, NOW), kept, "{entry:?}");
+        }
+        let sealed = p.holding(&Entry::default());
+        let all: Vec<_> = p.holds.iter().map(Reason::MayBeHeld).collect();
+        assert_eq!(sealed, all);
+    }
 
-        // Known to have no subject is not the same as unknown.
-        let none = Entry {
-            subject: Some(""),
-            ..known
+    #[test]
+    fn a_name_that_is_empty_is_not_known() {
+        let p = policy(1, vec![hold(label("josh-laptop")), hold(person("josh"))]);
+        let empty = Entry {
+            writer_label: Some(""),
+            person: Some(" "),
+            ..entry(5000)
         };
-        assert!(p.holding(&none).is_empty());
+        let both = [0, 1].map(|i| Reason::MayBeHeld(&p.holds[i]));
+        assert_eq!(p.holding(&empty), both);
+
+        // To have no subject is something a server can know.
+        let p = policy(1, vec![hold(on("payroll"))]);
+        let no_subject = Entry {
+            subject: Some(""),
+            ..entry(5000)
+        };
+        assert!(p.holding(&no_subject).is_empty());
     }
 
     #[test]
     fn every_hold_that_applies_is_named_and_releasing_one_leaves_the_other() {
         let mut p = policy(
             1,
-            vec![hold(by("emily")), hold(by("josh")), hold(Scope::Core)],
+            vec![
+                hold(person("Emily Carter")),
+                hold(person("Josh Miller")),
+                hold(Scope::Core),
+            ],
         );
         let both = [Reason::Held(&p.holds[0]), Reason::Held(&p.holds[2])];
         assert_eq!(p.evaluate(&entry(9), NOW), Verdict::Keep(both.to_vec()));
@@ -366,10 +487,10 @@ mod tests {
             refused(on(" "), "matter 7", "sarah"),
             Error::Hold("which subject")
         );
-        assert_eq!(
-            refused(by(""), "matter 7", "sarah"),
-            Error::Hold("which writer")
-        );
+        for blank in [label(""), person("\t")] {
+            let error = refused(blank, "matter 7", "sarah");
+            assert_eq!(error, Error::Hold("which writer"));
+        }
         assert_eq!(
             refused(Scope::Core, " \n", "sarah"),
             Error::Hold("a reason")
@@ -379,14 +500,44 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_has_one_form_as_json() {
+        let key = "4f".repeat(32);
+        for (scope, json) in [
+            (Scope::Core, r#"{"type":"core"}"#.to_string()),
+            (on("x"), r#"{"type":"subject","name":"x"}"#.into()),
+            (label("x"), r#"{"type":"writer_label","name":"x"}"#.into()),
+            (person("x"), r#"{"type":"person","name":"x"}"#.into()),
+            (
+                Scope::WriterKey(EMILY),
+                format!(r#"{{"type":"writer_key","name":"{key}"}}"#),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&scope).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Scope>(&json).unwrap(), scope);
+        }
+        // Another spelling of a key is an error and not another key.
+        for bad in [key.to_uppercase(), format!("ed25519:{key}"), "4f1c".into()] {
+            let json = format!(r#"{{"type":"writer_key","name":"{bad}"}}"#);
+            assert!(serde_json::from_str::<Scope>(&json).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn reasons_read_as_sentences() {
-        let holds = [hold(Scope::Core), hold(on("x")), hold(by("x"))];
         let said = |reason: Reason<'_>| reason.to_string();
+        let whole = hold(Scope::Core);
         assert_eq!(
-            said(Reason::Held(&holds[0])),
+            said(Reason::Held(&whole)),
             "legal hold by sarah: Acme v. Initech"
         );
-        assert!(said(Reason::MayBeHeld(&holds[1])).ends_with("see the entry's subject)"));
-        assert!(said(Reason::MayBeHeld(&holds[2])).ends_with("see the entry's writer)"));
+        for (scope, end) in [
+            (on("x"), "does not know its subject)"),
+            (Scope::WriterKey(JOSH), "does not know its writer's key)"),
+            (label("x"), "does not know its writer's label)"),
+            (person("x"), "does not know which person it is from)"),
+        ] {
+            let hold = hold(scope);
+            assert!(said(Reason::MayBeHeld(&hold)).ends_with(end), "{end}");
+        }
     }
 }

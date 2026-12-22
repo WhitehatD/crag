@@ -1,32 +1,49 @@
 //! One line of the audit log, as the server keeps it.
 
-use crate::Scope;
-use serde::{Deserialize, Serialize};
+use crate::{Reason, Scope};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 
 /// Something that happened, or was refused, on a server.
 ///
-/// The server stores it as the JSON that serde makes of it, and
-/// [`Event::to_ocsf`] turns it into OCSF when it is read. So a better mapping
-/// also applies to what was recorded before.
+/// The server stores it as the JSON that serde makes of it, and [`page`] turns
+/// it into OCSF when it is read. So a better mapping also applies to what was
+/// recorded before.
+///
+/// What a later version wrote is read as far as it can be: what is new to this
+/// one is `None` here, or an `Other`. [`page`] takes what was stored, and so
+/// passes that on as well.
+///
+/// [`page`]: crate::page()
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub at: u64,
-    /// The core it was in. `None` for a sign-in to no core in particular, and
-    /// for what was done to a whole account.
+    /// The name of the core it was in. `None` for a sign-in to no core in
+    /// particular, and for what was done to a whole account.
+    #[serde(default, deserialize_with = "if_known")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
     pub by: Actor,
     /// The address the request came from. `None` when the server does not
     /// record addresses, or sees only its proxy's.
+    #[serde(default, deserialize_with = "if_known")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<IpAddr>,
     pub what: Action,
     /// Why it was not done. `None` when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
+    pub refused: Option<Refused>,
+}
+
+/// A field in a form that this version does not know is `None`, and no error.
+fn if_known<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Option<T>, D::Error> {
+    let stored = Value::deserialize(from)?;
+    Ok(serde_json::from_value(stored).ok())
 }
 
 /// Who did it.
@@ -45,6 +62,34 @@ pub enum Actor {
     Service(String),
     /// Nobody this server knows.
     Unknown,
+    /// What this version does not know, as it was stored.
+    #[serde(untagged)]
+    Other(Value),
+}
+
+/// Why something was not done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refused {
+    /// Legal holds keep it, and which: see [`Refused::held`].
+    Held(String),
+    /// In words. A core's owner reads them too.
+    #[serde(untagged)]
+    Because(String),
+    /// What this version does not know, as it was stored.
+    #[serde(untagged)]
+    Other(Value),
+}
+
+impl Refused {
+    /// For what [`Policy::holding`] gives. A core's owner reads that a hold is
+    /// in the way, and only the admin which one and why.
+    ///
+    /// [`Policy::holding`]: crate::Policy::holding
+    pub fn held(holds: &[Reason<'_>]) -> Refused {
+        let holds: Vec<String> = holds.iter().map(Reason::to_string).collect();
+        Refused::Held(holds.join("; "))
+    }
 }
 
 /// What was done or asked for. The serde name of each is the event's code.
@@ -180,7 +225,7 @@ mod tests {
                 on: Scope::Subject("payroll".into()),
                 reason: "matter 7".into(),
             },
-            refused: Some("only the core's owner".into()),
+            refused: Some(Refused::Because("only the core's owner".into())),
         };
         let stored = r#"{"at":1797926400123,"core":"acme/notes","by":{"member":{"label":"emily","uid":"4f1c"}},"from":"203.0.113.9","what":{"kind":"core.hold.place","on":{"type":"subject","name":"payroll"},"reason":"matter 7"},"refused":"only the core's owner"}"#;
         assert_eq!(serde_json::to_string(&event).unwrap(), stored);
@@ -197,6 +242,26 @@ mod tests {
             (&None, &None, &None)
         );
         assert_eq!(serde_json::to_string(&event).unwrap(), short);
+    }
+
+    #[test]
+    fn a_refusal_for_a_hold_is_told_from_the_others() {
+        let hold = |matter| crate::Hold::new(Scope::Core, matter, "sarah", 5).unwrap();
+        let holds = [hold("matter 7"), hold("matter 8")];
+        let held = Refused::held(&[Reason::Held(&holds[0]), Reason::Held(&holds[1])]);
+        let because = Refused::Because("not the owner".into());
+        let other = Refused::Other(json!({"policy": 7}));
+        for (refused, stored) in [
+            (
+                held,
+                r#"{"held":"legal hold by sarah: matter 7; legal hold by sarah: matter 8"}"#,
+            ),
+            (because, r#""not the owner""#),
+            (other, r#"{"policy":7}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&refused).unwrap(), stored);
+            assert_eq!(serde_json::from_str::<Refused>(stored).unwrap(), refused);
+        }
     }
 
     #[test]
