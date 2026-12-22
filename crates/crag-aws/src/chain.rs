@@ -25,7 +25,9 @@ type Found = Result<Option<Credentials>, Error>;
 /// 5. The EC2 instance metadata service, version 2 only.
 ///
 /// A source that is set up and fails ends the search with an error. Going on
-/// would answer with another identity than the one the machine was given.
+/// would answer with another identity than the one the machine was given. A
+/// default profile file that cannot be opened is not a source that is set up,
+/// unless `AWS_PROFILE` asks for what is in it.
 pub struct Chain {
     transport: Arc<dyn Transport>,
     env: Env,
@@ -159,10 +161,18 @@ impl Chain {
     }
 
     /// One of the shared files; empty when there is none.
+    ///
+    /// The default path is tried on every machine, so a file there that cannot
+    /// be opened (in another user's home, or below `/dev/null`) counts as none,
+    /// as in AWS's own SDKs. It is an error when someone named the file or a
+    /// profile, or when the file opens and is not text.
     fn aws_file(&self, variable: &str, name: &str) -> Result<Zeroizing<String>, Error> {
+        use std::io::ErrorKind::{InvalidData, NotFound};
         let home = self.var("HOME").or_else(|| self.var("USERPROFILE"));
         let home = home.map(PathBuf::from);
-        let path = match (self.var(variable), home) {
+        let named = self.var(variable);
+        let asked_for = named.is_some() || self.var("AWS_PROFILE").is_some();
+        let path = match (named, home) {
             (Some(path), Some(home)) if path.starts_with("~/") => home.join(&path[2..]),
             (Some(path), _) => path.into(),
             (None, Some(home)) => home.join(".aws").join(name),
@@ -170,7 +180,9 @@ impl Chain {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Zeroizing::new(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Zeroizing::default()),
+            Err(e) if e.kind() == NotFound || !(asked_for || e.kind() == InvalidData) => {
+                Ok(Zeroizing::default())
+            }
             Err(e) => source(
                 "the shared profile files",
                 format!("{} cannot be read: {}", path.display(), e.kind()),
@@ -293,7 +305,7 @@ impl Chain {
     /// around: version 1 is what the limit protects against.
     fn instance_role(&self) -> Result<Credentials, Error> {
         const FROM: &str = "the instance metadata service";
-        const NOWHERE_ELSE: &str = "nothing in the environment, no keys in a profile, \
+        const NOWHERE_ELSE: &str = "nothing in the environment, no keys in a readable profile, \
             no web identity and no container agent";
         let none = |why: String| Err(Error::NoCredentials(format!("{NOWHERE_ELSE}; {why}")));
         let off = self.var("AWS_EC2_METADATA_DISABLED");
@@ -625,6 +637,36 @@ mod tests {
     }
 
     #[test]
+    fn a_default_file_nobody_can_open_does_not_stop_the_chain() {
+        let dir = Dir::new("unreadable");
+        let token = dir.file("token", "eyJ");
+        // No system reads a directory as a file, whoever runs the test.
+        let config = dir.0.join(".aws").join("config");
+        std::fs::create_dir(&config).unwrap();
+        let config = config.to_str().unwrap();
+        let get = |more: &[(&str, &str)], answers| {
+            let mut env = vec![
+                ("HOME", dir.path()),
+                ("AWS_WEB_IDENTITY_TOKEN_FILE", token.as_str()),
+                ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/crag"),
+            ];
+            env.extend(more);
+            chain(&env, answers).0.credentials(time(NOON))
+        };
+        let found = get(&[], vec![answer(200, ASSUMED)]).unwrap();
+        assert_eq!(found.access_key_id(), "ASIA");
+
+        // Someone asked for what is in it.
+        for asked in [("AWS_CONFIG_FILE", config), ("AWS_PROFILE", "default")] {
+            assert!(why(get(&[asked], vec![])).contains("config cannot be read"));
+        }
+        // Someone wrote it, and not as text: PowerShell's `>` makes UTF-16.
+        std::fs::remove_dir(config).unwrap();
+        std::fs::write(config, b"\xff\xfe[\0d\0").unwrap();
+        assert!(why(get(&[], vec![])).contains("config cannot be read"));
+    }
+
+    #[test]
     fn container_credentials_come_from_the_agents_only() {
         let dir = Dir::new("container");
         let token = dir.file("token", "t0ken-from-file");
@@ -679,7 +721,11 @@ mod tests {
             vec![],
         );
         assert!(why(split.credentials(time(NOON))).contains("more than one line"));
-        for reply in [answer(403, "s3cret"), answer(200, "{\"Token\":\"t0ken\"}")] {
+        for reply in [
+            answer(403, "s3cret"),
+            answer(200, "{\"Token\":\"t0ken\"}"),
+            json("ASIA", "0001-01-01T00:00:00Z"),
+        ] {
             let (ecs, script) = chain(&[ecs], vec![reply]);
             why(ecs.credentials(time(NOON)));
             assert_eq!(script.asked.lock().unwrap().len(), 1);

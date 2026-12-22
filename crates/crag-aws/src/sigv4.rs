@@ -50,7 +50,7 @@ impl Rules {
     }
 }
 
-const ALGORITHM: &str = "AWS4-HMAC-SHA256";
+pub(crate) const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
 const NOT_SIGNED: [&str; 5] = [
     "connection",
@@ -78,7 +78,7 @@ const WRITTEN: [&str; 5] = [
 impl Signer<'_> {
     /// Signs the request in its headers: adds `Host`, `X-Amz-Date`,
     /// `X-Amz-Security-Token` for temporary credentials and `Authorization`.
-    /// Most services accept it for 5 minutes after `at`.
+    /// Most services accept it for 5 minutes after `at`, and STS for 15.
     pub fn sign(&self, request: &mut Request, at: SystemTime) -> Result<(), Error> {
         self.sign_by(Rules::of(self.service), request, at)
             .map(|_| ())
@@ -373,7 +373,7 @@ pub(crate) fn encode(text: impl AsRef<[u8]>, path: bool) -> String {
 }
 
 /// Undoes percent-encoding. A `%` without two hex digits after it stays.
-fn decode(text: &str) -> Vec<u8> {
+pub(crate) fn decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

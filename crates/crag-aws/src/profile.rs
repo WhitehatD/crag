@@ -8,11 +8,15 @@ pub(crate) type Settings = BTreeMap<String, Zeroizing<String>>;
 
 /// The settings of the profile `name` in the two files, or `None` when
 /// neither has it. The credentials file wins where both set something.
+///
+/// The config file names a profile `[profile x]`. The default one may also be
+/// `[default]`, which counts only when there is no `[profile default]`.
 pub(crate) fn read(config: &str, credentials: &str, name: &str) -> Option<Settings> {
     let from_config = section(config, |header| match header.split_once([' ', '\t']) {
         Some(("profile", rest)) => unquote(rest) == name,
-        _ => name == "default" && header == "default",
-    });
+        _ => false,
+    })
+    .or_else(|| section(config, |header| header == name && name == "default"));
     let from_credentials = section(credentials, |header| header == name);
     match (from_config, from_credentials) {
         (Some(mut settings), Some(over)) => {
@@ -131,6 +135,49 @@ aws_access_key_id = nobody's
             "FROMCREDENTIALS"
         );
         assert_eq!(get("deploy", "aws_secret_access_key").unwrap(), "x");
+    }
+
+    /// AWS's own cases, with the profiles they give and those they do not.
+    /// Three things differ here. A malformed line is skipped, so the files AWS
+    /// stops at are left out, and so is a setting whose name has a space. Of a
+    /// setting that goes on over more lines only the first is read; no setting
+    /// this crate uses does.
+    #[test]
+    fn aws_profile_parser_cases() {
+        let file: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/profile-parser-tests/profile-parser-tests.json"
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for case in file["tests"].as_array().unwrap() {
+            let Some(profiles) = case["output"]["config"]["profiles"].as_object() else {
+                assert!(case["output"]["errorContaining"].is_string());
+                continue;
+            };
+            if case["name"] == "Invalid property names are ignored." {
+                continue;
+            }
+            let input = |file: &str| case["input"][file].as_str().unwrap_or_default();
+            for name in profiles
+                .keys()
+                .map(String::as_str)
+                .chain(["default", "foo"])
+            {
+                let wanted = profiles.get(name).map(|settings| {
+                    let settings = settings.as_object().unwrap().iter();
+                    settings
+                        .map(|(name, value)| {
+                            let value = value.as_str().unwrap().split('\n').next();
+                            (name.clone(), Zeroizing::new(value.unwrap().to_string()))
+                        })
+                        .collect::<Settings>()
+                });
+                let ours = read(input("configFile"), input("credentialsFile"), name);
+                assert_eq!(ours, wanted, "{}: {name}", case["name"]);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 54);
     }
 
     #[test]

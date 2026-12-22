@@ -10,6 +10,8 @@ async.
   they expire.
 - `sts::caller_identity` makes a proof of who the caller is, for a server that
   forwards it to AWS. `sts::caller_identity_url` makes the same proof as a URL.
+- `sts::check_caller_identity` and `sts::read_caller_identity` are that
+  server's two checks: of the proof, and of AWS's answer to it.
 - `Transport` is the one door to the network. `Http` is the real one; tests
   use a script.
 
@@ -31,12 +33,52 @@ The first of these that is set up is used:
 
 If a source is set up and fails, the search stops with an error.
 
+A profile file that does not exist is not set up. Nor is one at the default path
+that exists and cannot be opened, such as another user's; the search goes on.
+That is an error only when `AWS_PROFILE` is set. A file named by
+`AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE` that cannot be opened is
+always an error, and so is any file that is not text.
+
+## Proving who you are to a server
+
+The caller makes a proof with the server's name in a header, and hands it over:
+
+```rust
+let proof = sts::caller_identity(&creds, region, &[("X-Crag-Server", "crag.example")], now)?;
+```
+
+The server never sees a key. It does all of this, in this order:
+
+```rust
+sts::check_caller_identity(&proof, &[("X-Crag-Server", "crag.example")], now)?;
+let who = sts::read_caller_identity(&http.send(&proof)?)?;
+```
+
+The first call lets a proof through only if:
+
+- the method and body, or the URL's `Action` and `Version`, ask for
+  `GetCallerIdentity` and nothing else;
+- the URL is one `sts::endpoint` gives (before the `?`, for a proof that is a
+  URL), and a `Host` header agrees;
+- the server's own name is in its header, and that header is listed in
+  `SignedHeaders`;
+- it has only the headers and parameters a proof has, each once, so no
+  `Accept`;
+- `X-Amz-Date` is within 5 minutes of now.
+
+The second takes an answer only if the whole of it is a
+`GetCallerIdentityResponse`. A server that skips one of these can be made to
+believe it is talking to anyone: with another action and an `Accept` of the
+sender's choice, STS itself returns text the sender wrote.
+
 ## Threat model
 
 What it protects against:
 
 - **Acting as someone else.** A broken source never falls through to the next
   one. A pod whose role is misconfigured gets an error, not the node's role.
+  The one exception is the default profile file above.
+- **A forged or borrowed proof of identity.** See the section before this one.
 - **Credentials sent to the wrong host.** The container agent is asked only at
   `169.254.170.2`, `169.254.170.23` and `[fd00:ec2::23]`, over plain HTTP. The
   AWS SDKs also allow HTTPS to any host, and loopback; this crate does not, so
@@ -60,13 +102,15 @@ What it protects against:
 What it does not:
 
 - Whoever can set the process's environment chooses its identity.
-- A signed request works for whoever holds it: about 5 minutes for headers,
-  until it expires for a URL. STS ignores the expiry and takes its URLs for 15
-  minutes.
-- `sts::caller_identity` takes headers to sign with it. Name the receiving
-  server there. That server must check the name, the date, and that the URL is
-  one `sts::endpoint` gives before it forwards the request. This crate makes
-  the proof and does not check one.
+- A signed request works for whoever holds it: at most services 5 minutes for
+  headers, and until it expires for a URL.
+- STS takes both forms of the identity proof for 15 minutes after its
+  `X-Amz-Date`, whatever a URL says about its expiry. A server that wants less
+  must check the date itself; `check_caller_identity` allows 5 minutes. Within
+  them the same proof passes again. A server that must take each once hands out
+  a random value and demands it in a second header.
+- A proof made without the server's name works at every server that does not
+  ask for one.
 - Copies inside ureq, rustls and the operating system are not overwritten. Nor
   are the texts a signature is computed over, which hold the session token but
   never the secret key.
@@ -87,7 +131,13 @@ brings its own `Transport`, and its own FIPS endpoint URLs for `Signer`.
   are changed to LF, and the `v4a` cases and `*-signed-request.txt` files are
   left out. All 38 cases are checked, in the headers and in the URL: canonical
   request, string to sign and signature.
+- `tests/profile-parser-tests` is the profile file cases of AWS's SDK for Rust,
+  from [awslabs/aws-sdk-rust](https://github.com/awslabs/aws-sdk-rust) at
+  `b4ebe2eb`, unchanged, under the same license. 54 of the 65 are checked. The
+  other 11 are files or settings AWS calls malformed; this crate skips the
+  line and reads on.
 - The worked examples of the Amazon S3 documentation.
 - Each credential source against scripted answers. No test opens a connection.
 
-`Http` itself has no automated test beyond the URLs it refuses.
+`Http` itself has no automated test beyond the URLs it refuses and the headers
+it sets.

@@ -43,8 +43,8 @@ use std::fmt;
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
-/// Why a request was not signed or no credentials were found. It names
-/// variables, files and hosts, never a value read from them.
+/// Why a request was not signed, no credentials were found or a proof was not
+/// taken. It names variables, files and hosts, never a value read from them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// No source has credentials on this machine.
@@ -57,6 +57,9 @@ pub enum Error {
     /// The request cannot be signed as it is.
     #[error("cannot sign this request: {0}")]
     Request(String),
+    /// Someone else's proof of identity is not one, or not for this server.
+    #[error("this does not prove an AWS identity: {0}")]
+    Proof(String),
     /// The request got no answer.
     #[error("{0}")]
     Http(String),

@@ -82,7 +82,8 @@ impl fmt::Debug for Response {
 ///
 /// An implementation does not follow redirects, does not change the URL or
 /// the headers, returns a 4xx or 5xx as a [`Response`], and gives up on its
-/// own. It reaches link-local addresses directly, never through a proxy.
+/// own. A header that comes twice may be sent as one, its values joined by
+/// commas. It reaches link-local addresses directly, never through a proxy.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, Error>;
 }
@@ -144,6 +145,24 @@ impl Http {
             _ => Err(Error::Http("only HTTPS leaves this machine".into())),
         }
     }
+
+    fn prepare(&self, request: &Request) -> Result<ureq::Request, Error> {
+        let mut call = self
+            .agent(&request.url)?
+            .request(&request.method, &request.url);
+        for (i, (name, _)) in request.headers.iter().enumerate() {
+            let same = |other: &&(String, String)| other.0.eq_ignore_ascii_case(name);
+            if request.headers[..i].iter().any(|other| same(&other)) {
+                continue;
+            }
+            // ureq sends the last of a repeated header alone. The signature
+            // covers all its values, joined by commas.
+            let values = request.headers.iter().filter(same);
+            let values: Vec<&str> = values.map(|(_, value)| value.as_str()).collect();
+            call = call.set(name, &Zeroizing::new(values.join(",")));
+        }
+        Ok(call)
+    }
 }
 
 impl Default for Http {
@@ -155,12 +174,7 @@ impl Default for Http {
 impl Transport for Http {
     fn send(&self, request: &Request) -> Result<Response, Error> {
         let (_, host) = authority(&request.url).unwrap_or_default();
-        let mut call = self
-            .agent(&request.url)?
-            .request(&request.method, &request.url);
-        for (name, value) in &request.headers {
-            call = call.set(name, value);
-        }
+        let call = self.prepare(request)?;
         let sent = if request.body.is_empty() && request.method == "GET" {
             call.call()
         } else {
@@ -211,6 +225,20 @@ mod tests {
         ] {
             let sent = http.send(&Request::new("GET", bad));
             assert!(matches!(sent, Err(Error::Http(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_header_is_sent_as_it_is_signed() {
+        let request = Request::new("GET", "https://example.com/")
+            .header("Accept", "a")
+            .header("X-Crag", "1")
+            .header("accept", "b")
+            .header("Range", "bytes=0-9")
+            .header("x-crag", "2");
+        let sent = Http::new().prepare(&request).unwrap();
+        for (name, value) in [("accept", "a,b"), ("x-crag", "1,2"), ("range", "bytes=0-9")] {
+            assert_eq!(sent.all(name), [value], "{name}");
         }
     }
 
