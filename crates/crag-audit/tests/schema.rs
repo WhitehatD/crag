@@ -6,6 +6,7 @@
 //! Apache License 2.0, which is beside them.
 
 use crag_audit::{page, Action, Actor, Cursor, Event, Hold, Reader, Reason, Refused, Scope};
+use crag_crypto::PublicKey;
 use crag_principal::{ChainLink, Kind, Method, PrincipalChain, Vouch};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -202,17 +203,47 @@ fn kinds() -> Vec<(&'static str, Action, u32, &'static str)> {
         cores: 3,
     };
     let add = Action::MemberAdd { member: josh() };
+    let owner = Action::MemberOwner { member: josh() };
     let remove = Action::MemberRemove { member: josh() };
     let key = Action::KeyChange { epoch: 4 };
     let pull = Action::Pull { entries: 12 };
     let delete = Action::EntriesDelete { entries: 2 };
     let other = Action::Other(later.as_object().unwrap().clone());
+    let writer = Action::WriterAdd { key: key_of_josh() };
+    let restore = Action::EntriesRestore {
+        entries: 2,
+        bytes: 900,
+    };
+    let own_key = Action::CompanyKeySet {
+        whose: "org-1".into(),
+        provider: "aws-kms".into(),
+        key_id: "arn:aws:kms:eu-west-1:111122223333:key/1234abcd".into(),
+        version: 2,
+    };
+    let no_key = Action::CompanyKeyRemove {
+        whose: "org-1".into(),
+    };
+    let revoke = Action::AccountRevoke {
+        account: account(),
+        org: "org-1".into(),
+        members: 2,
+    };
+    let call = Action::Call {
+        path: "/v2/keys".into(),
+    };
     vec![
         ("sign_in", sign_in, 3002, "Logon"),
         ("account.delete", delete_account, 3001, "Delete"),
+        ("account.revoke", revoke, 3001, "Disable"),
+        ("company_key.set", own_key, 3004, "Update"),
+        ("company_key.remove", no_key, 3004, "Delete"),
+        ("core.writer.add", writer, 3004, "Create"),
+        ("core.entries.restore", restore, 6003, "Update"),
+        ("call", call, 6003, "call"),
         ("core.create", create, 3004, "Create"),
         ("core.delete", Action::CoreDelete, 3004, "Delete"),
         ("core.member.add", add, 3004, "Create"),
+        ("core.member.owner", owner, 3004, "Update"),
         ("core.member.remove", remove, 3004, "Delete"),
         ("core.key.change", key, 3004, "Update"),
         ("core.hold.place", place, 3004, "Create"),
@@ -236,12 +267,17 @@ fn event(what: Action) -> Event {
         by: Actor::Member {
             label: "emily".into(),
             key: Some(key().parse().unwrap()),
+            account: None,
         },
         from: Some("203.0.113.9".parse().unwrap()),
         what,
         policies: vec![],
         refused: None,
     }
+}
+
+fn key_of_josh() -> PublicKey {
+    PublicKey::from_bytes(&[0x1c; 32]).unwrap()
 }
 
 fn key() -> String {
@@ -285,7 +321,11 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
         let full = event(what);
         let label = "emily".to_string();
         let by_others = [
-            Actor::Member { label, key: None },
+            Actor::Member {
+                label,
+                key: None,
+                account: Some("acct-1".into()),
+            },
             chain(&[vouched(Kind::Person, "alice", CI, Method::Oidc)]),
             chain(&[ChainLink::self_asserted(Kind::Agent, "main")]),
             Actor::Admin,
@@ -320,7 +360,7 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
             for schema in &schemas {
                 let mut wrong = wrong(schema, &ocsf);
                 let version = &schema["version"];
-                if code == "account.delete" && version == "1.10.0" {
+                if code.starts_with("account.") && version == "1.10.0" {
                     // Since 1.9.0. The class that replaces it, User
                     // Management, is not in 1.5.0.
                     assert_eq!(
@@ -440,6 +480,46 @@ fn what_an_event_is_about_is_named() {
     assert_eq!(check["unmapped"]["conclusion"], "failure");
 
     assert_eq!(told("core.rename")["unmapped"]["to"], "acme/memos");
+}
+
+/// A member is a computer. Whoever does not record addresses still says which.
+#[test]
+fn an_event_says_which_computer_it_came_from() {
+    let from = |by: Actor, what: Action| {
+        let event = Event {
+            by,
+            from: None,
+            ..event(what)
+        };
+        ocsf(&event, Reader::Owner)
+    };
+    let laptop = |key, account: Option<&str>| Actor::Member {
+        label: "sarahs-laptop".into(),
+        key,
+        account: account.map(str::to_string),
+    };
+    let read = || Action::Pull { entries: 4 };
+    let told = from(laptop(Some(key_of_josh()), Some("acct-7")), read());
+    let machine = json!({
+        "name": "sarahs-laptop", "type_id": 99, "type": "crag machine",
+        "uid": key_of_josh().to_string(),
+    });
+    assert_eq!(told["src_endpoint"], machine);
+    assert_eq!(
+        told["unmapped"],
+        json!({ "entries": 4, "core": "acme/notes", "actor_account": "acct-7" })
+    );
+    // In every class, and not only where one is required.
+    let told = from(laptop(None, None), Action::KeyChange { epoch: 4 });
+    assert_eq!(told["src_endpoint"]["name"], "sarahs-laptop");
+    assert_eq!(told["src_endpoint"].get("uid"), None);
+    // The admin has none.
+    let told = from(Actor::Admin, read());
+    assert_eq!(told["src_endpoint"], json!({ "name": "not recorded" }));
+    assert_eq!(
+        from(Actor::Admin, Action::CoreDelete).get("src_endpoint"),
+        None
+    );
 }
 
 /// Of a chain it is the last link that somebody vouches for by name.

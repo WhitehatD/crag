@@ -76,6 +76,13 @@ impl Event {
         if !self.policies.is_empty() {
             details.insert("policies".into(), json!(self.policies));
         }
+        if let Actor::Member {
+            account: Some(account),
+            ..
+        } = &self.by
+        {
+            details.insert("actor_account".into(), account.as_str().into());
+        }
         let core = self.core.as_deref().unwrap_or("unknown");
         if let Some(core) = &self.core {
             details.insert("core".into(), core.as_str().into());
@@ -117,6 +124,14 @@ impl Event {
         }
         if let Some(address) = self.from {
             event["src_endpoint"] = json!({ "ip": address.to_canonical() });
+        } else if let Actor::Member { label, key, .. } = &self.by {
+            // Each member is one computer, and its label says which. crag.sh gives a
+            // linked one the same way.
+            let mut machine = json!({ "name": label, "type_id": OTHER, "type": "crag machine" });
+            if let Some(key) = key {
+                machine["uid"] = json!(key);
+            }
+            event["src_endpoint"] = machine;
         } else if class == API_ACTIVITY.0 {
             // This class requires one.
             event["src_endpoint"] = json!({ "name": "not recorded" });
@@ -167,9 +182,29 @@ impl Event {
                 });
                 (AUTHENTICATION, (1, "Logon"), own)
             }
-            Action::AccountDelete { account, .. } => {
+            Action::AccountDelete { account, .. } | Action::AccountRevoke { account, .. } => {
+                let activity = match self.what {
+                    Action::AccountDelete { .. } => (6, "Delete"),
+                    _ => (5, "Disable"),
+                };
                 let own = json!({ "user": { "type_id": 1, "type": "User", "uid": account } });
-                (ACCOUNT_CHANGE, (6, "Delete"), own)
+                (ACCOUNT_CHANGE, activity, own)
+            }
+            Action::CompanyKeySet {
+                whose,
+                provider,
+                key_id,
+                version,
+            } => {
+                let key = json!({
+                    "type_id": OTHER, "type": "Company key", "uid": key_id,
+                    "name": format!("{provider} for {whose}"), "version": version.to_string(),
+                });
+                entity(UPDATE, key)
+            }
+            Action::CompanyKeyRemove { whose } => {
+                let key = json!({ "type_id": OTHER, "type": "Company key", "uid": whose });
+                entity(DELETE, key)
             }
 
             Action::CoreCreate { .. } | Action::CoreDelete => {
@@ -181,7 +216,12 @@ impl Event {
                 entity(activity, core)
             }
             Action::MemberAdd { member: label } => member(CREATE, label),
+            Action::MemberOwner { member: label } => member(UPDATE, label),
             Action::MemberRemove { member: label } => member(DELETE, label),
+            Action::WriterAdd { key } => {
+                let key = json!({ "type_id": OTHER, "type": "Writer key", "uid": key });
+                entity(CREATE, key)
+            }
             Action::KeyChange { epoch } => {
                 let key = json!({
                     "type_id": OTHER, "type": "Core key", "uid": core,
@@ -204,7 +244,8 @@ impl Event {
                 call(READ, Some(repository))
             }
             Action::EntriesDelete { .. } => call(DELETE, None),
-            Action::Other(_) => call((OTHER, "Other"), None),
+            Action::EntriesRestore { .. } => call(UPDATE, None),
+            Action::Call { .. } | Action::Other(_) => call((OTHER, "Other"), None),
         }
     }
 }
@@ -215,7 +256,7 @@ impl Actor {
     /// 1.9.0.
     fn to_ocsf(&self) -> Value {
         match self {
-            Actor::Member { label, key } => {
+            Actor::Member { label, key, .. } => {
                 let mut user = json!({ "type_id": OTHER, "type": "Core member", "name": label });
                 if let Some(key) = key {
                     user["uid"] = json!(key);

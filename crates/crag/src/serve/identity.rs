@@ -13,8 +13,8 @@
 //!
 //! None of it works without `CRAG_SERVE_URL`: a login is signed for one address.
 
-use super::{begin, id_of, is_fresh, log, new_token, refuse, wire, Server, Setup};
-use super::{Answer, Caller, Did, Member, Refusal, Told, Who};
+use super::{account, audit, begin, company, id_of, is_fresh, log, new_token, refuse, wire};
+use super::{Answer, Caller, CoreRef, Did, Member, Refusal, Server, Setup, Told, Who};
 use crate::wire::identity::{self as say, SignIn, SignedIn};
 use crate::wire::{public_log, team};
 use anyhow::{Context, Result};
@@ -96,7 +96,6 @@ pub(super) struct Acting {
     pub(super) chain: PrincipalChain,
     pub(super) rights: Vec<Action>,
     /// The rules that allowed it, for the audit log.
-    #[allow(dead_code)] // Until the feed reads it.
     pub(super) policies: Vec<String>,
 }
 
@@ -222,7 +221,9 @@ fn needs(path: &str) -> Option<Action> {
         | say::OWNERS
         | team::KEY_PACKAGE
         | team::POST
-        | team::OUT => Action::Admin,
+        | team::OUT
+        | audit::FEED
+        | company::DESTROYED => Action::Admin,
         _ => return None,
     })
 }
@@ -398,10 +399,19 @@ fn keep(
     let now = seconds(SystemTime::now());
     tx.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
     let held = device.and_then(|key| asked.devices.by_key.get(&key));
-    if let (Some(held), Some(seat)) = (held, &asked.devices.seat) {
-        let login = seat.login.as_deref();
-        belongs(&tx, asked.n, &held.token, &seat.account, login)?;
+    if let Some(seat) = &asked.devices.seat {
+        account::is_welcome(&tx, asked.n, &asked.core.name, seat)?;
+        if let Some(held) = held {
+            belongs(&tx, asked.n, &held.token, seat)?;
+        }
     }
+    let core = CoreRef {
+        n: asked.n,
+        id: &id_of(&asked.core.id)?,
+        name: &asked.core.name,
+    };
+    let label = held.map(|held| held.label.clone());
+    audit::signed_in(&tx, core, label, &grant)?;
     let last = grant.chain.links().last();
     let label = last.map(|link| format!("{} {}", word(&link.kind), link.subject));
     let granted = Granted {
@@ -458,7 +468,7 @@ fn asked_for(db: &Connection, id: &[u8; 32], seat: Option<Seat>) -> Answer<Optio
     let Some((n, name, account)) = row else {
         return Ok(None);
     };
-    let org = super::account::org_of(db, n)?;
+    let org = account::org_of(db, n)?;
     let owner = name.split('/').next().unwrap_or_default().to_string();
     let core = Core {
         id: hex(id),
@@ -591,8 +601,10 @@ pub(super) struct Seat {
     seat: bool,
     core: String,
     key: PublicKey,
-    account: String,
+    pub(super) account: String,
     login: Option<String>,
+    /// When it was signed.
+    pub(super) iat: Option<i64>,
     exp: i64,
 }
 
@@ -620,14 +632,14 @@ impl Seat {
 
 const ANOTHER_KEY: &str = "what the account service says is about another key";
 
-/// The account an account service says is behind whoever joins a core with this key,
-/// from what the invited machine brought of it ([`crate::wire::Join::account`]).
-pub(super) fn account_of(
+/// What an account service says of whoever joins a core with this key, from what the
+/// invited machine brought of it ([`crate::wire::Join::account`]).
+pub(super) fn seat_of(
     s: &Server,
     said: Option<&str>,
     core: &[u8; 32],
     key: &[u8; 32],
-) -> Answer<Option<String>> {
+) -> Answer<Option<Seat>> {
     let Some(said) = said else {
         return Ok(None);
     };
@@ -635,7 +647,7 @@ pub(super) fn account_of(
     if seat.key.as_bytes() != key {
         return refuse(StatusCode::FORBIDDEN, ANOTHER_KEY);
     }
-    Ok(Some(seat.account))
+    Ok(Some(seat))
 }
 
 /// `POST /v2/owners`: the invite that is open under this label is for another computer of
@@ -658,7 +670,9 @@ async fn co_owner(
             );
         }
         let sql = "INSERT OR IGNORE INTO co_owners (core, label) VALUES (?1, ?2)";
-        tx.execute(sql, params![owner.core, b.label])?;
+        if tx.execute(sql, params![owner.core, b.label])? > 0 {
+            owner.did(&tx, Did::Owns { label: &b.label })?;
+        }
         tx.commit()?;
         Ok(Json(json!({})))
     })
@@ -677,14 +691,14 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
             token,
             grant: Some(grant),
             ..
-        } => belongs(tx, core, token, &grant.account, grant.login.as_deref())?,
+        } => belongs_to(tx, core, token, &grant.account, grant.login.as_deref())?,
         // A new invite makes no owner until it is said again.
         Did::Invited { label } => {
             no_owner(label)?;
         }
-        Did::Joined { token, account } => {
-            if let Some(account) = account {
-                belongs(tx, core, token, account, None)?;
+        Did::Joined { token, seat } => {
+            if let Some(seat) = seat {
+                belongs(tx, core, token, seat)?;
             }
             if let super::By::Member(member) = told.by {
                 if no_owner(&member.label)? > 0 {
@@ -711,9 +725,13 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
     Ok(())
 }
 
-/// Keeps which account is behind a member. When that was known before it stays the time
-/// at which it was.
-fn belongs(
+/// Keeps which account an account service says is behind a member.
+fn belongs(tx: &Transaction, core: i64, token: &[u8; 32], seat: &Seat) -> Answer<()> {
+    belongs_to(tx, core, token, &seat.account, seat.login.as_deref())
+}
+
+/// The same for an account. When it was known before it stays the time at which it was.
+fn belongs_to(
     tx: &Transaction,
     core: i64,
     token: &[u8; 32],
@@ -735,7 +753,6 @@ fn belongs(
 
 /// The members of a core that an account got before `before`, in microseconds since the
 /// epoch, by the hash of the token and the label.
-#[allow(dead_code)] // Until an account can be taken out of an organization.
 pub(super) fn members_of(
     tx: &Transaction,
     core: i64,

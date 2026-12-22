@@ -367,6 +367,8 @@ pub struct Synced {
     pub unsent: BTreeSet<String>,
     /// Entries whose words the server dropped, because they are deleted.
     pub forgotten: usize,
+    /// Those it does not drop: whoever runs it has put a legal hold on the core.
+    pub held: usize,
     /// Keys received. The core gets one whenever its team changes.
     pub new_keys: usize,
     pub team: team::Followed,
@@ -813,15 +815,23 @@ impl Sending<'_> {
     }
 }
 
-/// Has the server drop the words of every entry whose deletion counts here.
+/// Has the server drop the words of every entry whose deletion counts here. What a legal
+/// hold keeps there is asked for again at the next sync, and is no reason to stop.
 fn forget(conn: &Connection, r: &Remote, done: &mut Synced) -> Result<()> {
     let all = server::to_forget(conn, r.core)?;
+    done.held = 0;
     for some in all.chunks(wire::IDS_MAX) {
         let body = wire::Forget {
             core: r.id.0,
             ids: some.iter().map(|(_, id)| wire::EntryId(id.0)).collect(),
         };
-        let reply: wire::Dropped = r.post("/v2/forget", &body)?;
+        let reply: wire::Dropped = match r.post("/v2/forget", &body) {
+            Err(e) if status(&e) == Some(423) => {
+                done.held += some.len();
+                continue;
+            }
+            reply => reply?,
+        };
         let change = record::begin(conn)?;
         for (n, _) in some {
             server::on_server(&change, *n, server::DROPPED)?;

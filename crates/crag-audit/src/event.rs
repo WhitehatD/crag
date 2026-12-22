@@ -70,6 +70,9 @@ pub enum Actor {
         /// What stays the same when the label does not.
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<PublicKey>,
+        /// The account behind it, where an account service said whose it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     /// Whoever signed in with a proof. In the feed an enrolled device has the
     /// same `uid` as the member with its key, and a sub-agent that of whoever
@@ -123,7 +126,7 @@ impl Refused {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Action {
-    /// With what: `token`, `grant`, `OIDC`.
+    /// With what: `token`, `grant`, `invite`, `key`, `oidc`, `account`.
     #[serde(rename = "sign_in")]
     SignIn { with: String },
     #[serde(rename = "core.create")]
@@ -136,8 +139,14 @@ pub enum Action {
     CoreDelete,
     #[serde(rename = "core.member.add")]
     MemberAdd { member: String },
+    /// Whoever takes the open invite with this label owns the core too.
+    #[serde(rename = "core.member.owner")]
+    MemberOwner { member: String },
     #[serde(rename = "core.member.remove")]
     MemberRemove { member: String },
+    /// A member told the server a key that it signs with from now on.
+    #[serde(rename = "core.writer.add")]
+    WriterAdd { key: PublicKey },
     /// The core has a new key, with this number.
     #[serde(rename = "core.key.change")]
     KeyChange { epoch: u64 },
@@ -148,6 +157,9 @@ pub enum Action {
     /// Entries were destroyed, by a member or because their time was over.
     #[serde(rename = "core.entries.delete")]
     EntriesDelete { entries: u64 },
+    /// The core's owner sent the words of entries again that were deleted here.
+    #[serde(rename = "core.entries.restore")]
+    EntriesRestore { entries: u64, bytes: u64 },
     /// `crag check` judged a change to a repository by what the core says.
     #[serde(rename = "core.check")]
     Check {
@@ -172,9 +184,32 @@ pub enum Action {
     /// `None` when entries are kept for ever from now on.
     #[serde(rename = "core.retention.set")]
     RetentionSet { keep_days: Option<NonZeroU32> },
+    /// A company named the key that locks its entries, or another one.
+    #[serde(rename = "company_key.set")]
+    CompanyKeySet {
+        /// Whose cores it is for, as the server knows them.
+        whose: String,
+        provider: String,
+        key_id: String,
+        version: u32,
+    },
+    /// The entries of a company are under no key of its own any more.
+    #[serde(rename = "company_key.remove")]
+    CompanyKeyRemove { whose: String },
     /// Everything an account had here is gone.
     #[serde(rename = "account.delete")]
     AccountDelete { account: String, cores: u64 },
+    /// Somebody left an organization: what they could do in its cores has ended.
+    #[serde(rename = "account.revoke")]
+    AccountRevoke {
+        account: String,
+        org: String,
+        members: u64,
+    },
+    /// A call that has no kind of its own here, by its path. Only a refused one is
+    /// ever recorded as this.
+    #[serde(rename = "call")]
+    Call { path: String },
     /// What this version does not know, as it was stored: a later version
     /// wrote it. It stays in the feed, so that no event is left out of it.
     #[serde(untagged)]
@@ -212,6 +247,7 @@ impl Event {
             Actor::Member {
                 label: actor.into(),
                 key: None,
+                account: None,
             }
         };
         Event {
@@ -235,6 +271,7 @@ mod tests {
         Actor::Member {
             label: label.into(),
             key: None,
+            account: None,
         }
     }
 
@@ -247,6 +284,7 @@ mod tests {
             by: Actor::Member {
                 label: "emily".into(),
                 key: Some(key.parse().unwrap()),
+                account: Some("acct-1".into()),
             },
             from: Some("203.0.113.9".parse().unwrap()),
             what: Action::HoldPlace {
@@ -256,7 +294,7 @@ mod tests {
             policies: vec!["crag-owner".into()],
             refused: Some(Refused::Because("only the core's owner".into())),
         };
-        let stored = r#"{"at":1797926400123,"core":"acme/notes","by":{"member":{"label":"emily","key":"KEY"}},"from":"203.0.113.9","what":{"kind":"core.hold.place","on":{"type":"subject","name":"payroll"},"reason":"matter 7"},"policies":["crag-owner"],"refused":"only the core's owner"}"#;
+        let stored = r#"{"at":1797926400123,"core":"acme/notes","by":{"member":{"label":"emily","key":"KEY","account":"acct-1"}},"from":"203.0.113.9","what":{"kind":"core.hold.place","on":{"type":"subject","name":"payroll"},"reason":"matter 7"},"policies":["crag-owner"],"refused":"only the core's owner"}"#;
         let stored = &stored.replace("KEY", &key);
         assert_eq!(&serde_json::to_string(&event).unwrap(), stored);
         assert_eq!(serde_json::from_str::<Event>(stored).unwrap(), event);

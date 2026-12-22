@@ -92,6 +92,9 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 /// none this server knows.
 const PER_TOKEN_MINUTE: u32 = 1200;
 const ANONYMOUS_MINUTE: u32 = 120;
+/// The same for reading the public list, which anybody may copy. Whoever does that takes
+/// nothing from those who make a core or sign in.
+const LIST_MINUTE: u32 = 600;
 /// How long a grant from the account service may live, at most.
 const GRANT_MAX_SECS: i64 = 600;
 /// How long an invite is good for.
@@ -176,7 +179,6 @@ struct Server {
 /// What the parts keep while the server runs. By default each is off: a core then
 /// works as it does without it.
 #[derive(Default)]
-#[allow(dead_code)] // Until each part reads its own.
 struct Parts {
     /// Counts the changes to the database. A part that has work after one waits for
     /// the next number, and misses none that comes while it is busy.
@@ -185,6 +187,7 @@ struct Parts {
     company: company::Company,
     identity: identity::Identity,
     public_log: public_log::PublicLog,
+    audit: audit::Audit,
 }
 
 /// What a part is made from when the server starts.
@@ -238,6 +241,7 @@ impl Parts {
             company: company::Company::open(setup)?,
             identity: identity::Identity::open(setup)?,
             public_log: public_log::PublicLog::open(setup)?,
+            audit: audit::Audit::default(),
         })
     }
 }
@@ -245,6 +249,7 @@ impl Parts {
 /// Starts what the parts do beside answering requests.
 fn keep_up(server: &Server) {
     tokio::spawn(account::keep_up(server.clone()));
+    tokio::spawn(audit::keep_up(server.clone()));
     tokio::spawn(company::keep_up(server.clone()));
     tokio::spawn(public_log::keep_up(server.clone()));
 }
@@ -356,6 +361,8 @@ struct Window {
     /// By the hash of each token this server knows.
     tokens: HashMap<[u8; 32], u32>,
     anonymous: u32,
+    /// Of `anonymous`, those that read the public list, which are counted here alone.
+    list: u32,
 }
 
 impl Default for Window {
@@ -364,6 +371,7 @@ impl Default for Window {
             since: Instant::now(),
             tokens: HashMap::new(),
             anonymous: 0,
+            list: 0,
         }
     }
 }
@@ -592,13 +600,6 @@ fn failed(why: impl std::fmt::Display) -> Refusal {
         StatusCode::INTERNAL_SERVER_ERROR,
         "the server failed: try again later".into(),
     )
-}
-
-/// The answer to what a part of this server will do and does not yet. It goes with the
-/// last body that gives it.
-fn not_built(what: &str) -> Refusal {
-    let why = format!("this server does not do that yet: {what}");
-    Refusal(StatusCode::NOT_IMPLEMENTED, why)
 }
 
 impl From<rusqlite::Error> for Refusal {
@@ -849,13 +850,14 @@ impl Server {
     /// token, or by all those together who have none. Tokens nobody knows are
     /// counted with the latter, so making them up gains nothing and leaves
     /// nothing here.
-    fn allows(&self, token: Option<[u8; 32]>) -> bool {
+    fn allows(&self, token: Option<[u8; 32]>, path: &str) -> bool {
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
         if window.since.elapsed() >= Duration::from_secs(60) {
             *window = Window::default();
         }
         let (made, most) = match token {
             Some(token) => (window.tokens.entry(token).or_insert(0), PER_TOKEN_MINUTE),
+            None if public_log::is_open(path) => (&mut window.list, LIST_MINUTE),
             None => (&mut window.anonymous, ANONYMOUS_MINUTE),
         };
         *made = made.saturating_add(1);
@@ -907,7 +909,7 @@ async fn admitted(
         Some(Caller::Admin) => Some([0; 32]),
         Some(Caller::Nobody) | None => None,
     };
-    if !s.allows(token) {
+    if !s.allows(token, req.uri().path()) {
         return refuse(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests: wait a minute",
@@ -1201,11 +1203,15 @@ enum Did<'a> {
     Invited {
         label: &'a str,
     },
-    /// An invite was used. `token` is the hash of the new member's own, and `account`
-    /// whose it is, when an account service said so.
+    /// Whoever takes the open invite with this label owns the core too.
+    Owns {
+        label: &'a str,
+    },
+    /// An invite was used. `token` is the hash of the new member's own, and `seat` says
+    /// whose it is, when an account service did.
     Joined {
         token: &'a [u8; 32],
-        account: Option<&'a str>,
+        seat: Option<&'a identity::Seat>,
     },
     /// The member registered a key it seals with.
     KeyAdded {
@@ -1242,6 +1248,7 @@ fn tell(tx: &Transaction, told: &Told) -> Answer<()> {
     let line = match &told.did {
         Did::Made { grant, .. } => Some(("created", grant.map(|grant| grant.account.clone()))),
         Did::Invited { label } => Some(("invited", Some(label.to_string()))),
+        Did::Owns { label } => Some(("made an owner", Some(label.to_string()))),
         Did::Joined { .. } => Some(("joined", None)),
         Did::KeyAdded { key } => Some(("writer key added", Some(hex(&key[..4])))),
         Did::Removed { label } => Some(("removed", Some(label.to_string()))),
@@ -1259,8 +1266,9 @@ fn tell(tx: &Transaction, told: &Told) -> Answer<()> {
     if let Some((action, detail)) = line {
         event(tx, told.core.n, who, action, detail.as_deref())?;
     }
-    account::heard(tx, told)?;
+    // Before the account service's part, which forgets whose a deleted core was.
     audit::heard(tx, told)?;
+    account::heard(tx, told)?;
     company::heard(tx, told)?;
     identity::heard(tx, told)?;
     public_log::heard(tx, told)?;
@@ -1306,7 +1314,6 @@ struct Grant {
     #[serde(default)]
     quota_bytes: i64,
     /// When it was signed.
-    #[allow(dead_code)] // For `account::takes`.
     iat: Option<i64>,
     exp: i64,
     /// What people call the account, when the service says so.
@@ -1662,9 +1669,12 @@ async fn join(
         return no_invite();
     }
     prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
-    let account = identity::account_of(&s, b.account.as_deref(), &b.core, &b.key)?;
+    let seat = identity::seat_of(&s, b.account.as_deref(), &b.core, &b.key)?;
+    account::covers(&s, &invited).await?;
+    let needs_seat = seat.is_none() && account::signs_seats(&s, &invited);
     s.on_db(move |db| {
         let tx = begin(db)?;
+        account::lets_in(&tx, &invited, seat.as_ref(), needs_seat)?;
         let invite: Option<(String, Option<[u8; 32]>)> = tx
             .query_row(
                 "SELECT expires_at, used_by FROM invites WHERE token_hash = ?1",
@@ -1693,8 +1703,8 @@ async fn join(
                 "UPDATE invites SET used_by = ?2 WHERE token_hash = ?1",
                 params![invited.who.token, b.token_hash],
             )?;
-            let (token, account) = (&b.token_hash, account.as_deref());
-            member.did(&tx, Did::Joined { token, account })?;
+            let (token, seat) = (&b.token_hash, seat.as_ref());
+            member.did(&tx, Did::Joined { token, seat })?;
         }
         register(&tx, &member, &b.key)?;
         tx.commit()?;
@@ -1984,7 +1994,12 @@ fn store(
     }
     let mut done = Pushed::default();
     let mut stored: Vec<&Envelope> = Vec::new();
-    for ToStore { envelope, lock } in sent {
+    for ToStore {
+        envelope,
+        payload_hash,
+        lock,
+    } in sent
+    {
         let id = envelope.id;
         let has_words = envelope.payload_len > 0;
         if restores {
@@ -2020,6 +2035,10 @@ fn store(
         let keeps = has_words && !drops;
         let (key, payload) = envelope.payload.split_at(envelope.key_len().map_err(bad)?);
         let payload = lock.as_ref().map_or(payload, |lock| &lock.text);
+        let hash = || {
+            let hash = payload_hash.clone();
+            hash.unwrap_or_else(|| envelope.payload_hash())
+        };
         tx.prepare_cached(
             "INSERT INTO entries (core, id, sealer, epoch, signature, sealer_signature, header,
                                   payload_len, payload, payload_hash, at)
@@ -2035,7 +2054,7 @@ fn store(
             envelope.header,
             envelope.payload_len,
             keeps.then_some(payload),
-            has_words.then(|| envelope.payload_hash()),
+            has_words.then(hash),
             stamp::utcnow_iso(),
         ])?;
         let seq = tx.last_insert_rowid();
@@ -2087,7 +2106,9 @@ async fn pull(
     let mut held = s.memory.take(&member.who, wire::PAGE_MAX, turn).await?;
     let core = member.core;
     let (page, locked) = s.on_db(move |db| page(db, core, after)).await?;
-    let page = company::unlock(&s, &member, page, locked).await?.to_bytes();
+    let page = company::unlock(&s, &member, page, locked).await?;
+    audit::read(&s, &member, page.entries.len()).await?;
+    let page = page.to_bytes();
     held.keep(page.len());
     let about = [
         (header::CONTENT_TYPE, wire::ENTRIES_TYPE.to_string()),
@@ -2208,11 +2229,18 @@ async fn forget(
     member.of(&b.core)?;
     let ids = b.ids.into_iter().map(|id| Id(id.0));
     let ids: Vec<Id> = ids.collect();
-    let in_log = s.in_log.clone();
-    s.on_db(move |db| {
+    let (in_log, parts) = (s.in_log.clone(), s.parts.clone());
+    let work = move |db: &mut Connection| {
         let tx = begin(db)?;
         let core = member.core;
-        audit::may_destroy(&tx, member.core(), Some(&ids))?;
+        if let Err(held) = audit::may_destroy(&tx, member.core(), Some(&ids)) {
+            drop(tx);
+            // A device asks again at every sync for as long as the hold is on.
+            if parts.audit.is_first_today(&member, ids.len()) {
+                audit::was_held(db, member.core(), By::Member(&member), Some(&ids))?;
+            }
+            return Err(held);
+        }
         let mut dropped = Vec::new();
         for id in ids {
             let rows: Vec<(i64, i64)> = tx
@@ -2225,7 +2253,7 @@ async fn forget(
             for (seq, size) in &rows {
                 tx.execute("UPDATE entries SET payload = NULL WHERE seq = ?1", [seq])?;
                 tx.execute("DELETE FROM entry_keys WHERE seq = ?1", [seq])?;
-                company::forget(&tx, *seq)?;
+                company::destroy(&tx, *seq, &member.label)?;
                 let sql = "UPDATE cores SET bytes = bytes - ?2 WHERE n = ?1";
                 tx.execute(sql, [&core, size])?;
             }
@@ -2243,8 +2271,10 @@ async fn forget(
         Ok(Json(wire::Dropped {
             dropped: dropped.len(),
         }))
-    })
-    .await
+    };
+    let done = s.on_db(work).await?;
+    company::finish_destroying(&s).await;
+    Ok(done)
 }
 
 /// The entries whose words were dropped on request, in the order of their ids.
@@ -2339,7 +2369,12 @@ async fn delete_core(
     let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
-        erase_core(&tx, owner.core(), By::Member(&owner))?;
+        let by = By::Member(&owner);
+        if let Err(why) = erase_core(&tx, owner.core(), by) {
+            drop(tx);
+            audit::was_held(db, owner.core(), by, None)?;
+            return Err(why);
+        }
         in_log.store(true, Ordering::Relaxed);
         tx.commit()?;
         Ok(Json(json!({})))
@@ -2370,14 +2405,22 @@ async fn delete_account(
             .prepare("SELECT n, id, name FROM cores WHERE account = ?1 ORDER BY n")?
             .query_map([&b.account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let by = By::Admin("account deleted");
         for (n, id, name) in &cores {
-            erase_core(
-                &tx,
-                CoreRef { n: *n, id, name },
-                By::Admin("account deleted"),
-            )?;
+            let core = CoreRef { n: *n, id, name };
+            audit::forget_core(&tx, core)?;
+            if let Err(why) = erase_core(&tx, core, by) {
+                drop(tx);
+                audit::was_held(db, core, by, None)?;
+                return Err(why);
+            }
             in_log.store(true, Ordering::Relaxed);
         }
+        let what = crag_audit::Action::AccountDelete {
+            account: b.account,
+            cores: cores.len() as u64,
+        };
+        audit::write(&tx, None, None, audit::actor(by), what, None)?;
         tx.commit()?;
         let names: Vec<String> = cores.into_iter().map(|(_, _, name)| name).collect();
         Ok(Json(json!({ "ok": true, "deleted": names })))
@@ -2900,7 +2943,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What is under a company's key is given to nobody as if it was not.
+    /// What is under a company's key is given to nobody as if it was not, by a server
+    /// that has no such key.
     #[test]
     fn a_locked_entry_never_goes_out_locked() {
         let bed = Bed::new("locked");
@@ -2911,22 +2955,8 @@ mod tests {
         let lock = "INSERT INTO entry_locks (seq, version, wrapped_key)
                     SELECT seq, 1, x'00' FROM entry_keys LIMIT 1";
         assert_eq!(bed.db.execute(lock, []).unwrap(), 1);
-        assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 501);
-        // Its lock goes with its words.
-        let id: [u8; 32] = bed
-            .db
-            .query_row(
-                "SELECT id FROM entries WHERE payload IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let body = wire::Forget {
-            core: bed.ana.id.0,
-            ids: vec![wire::EntryId(id)],
-        };
-        assert_eq!(bed.post("/v2/forget", OWNER, &body).0, 200);
-        assert_eq!(bed.one("SELECT COUNT(*) FROM entry_locks"), 0);
+        assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 503);
+        bed.db.execute("DELETE FROM entry_locks", []).unwrap();
         assert_eq!(bed.get("/v2/pull", OWNER, &[]).0, 200);
     }
 
@@ -3299,20 +3329,27 @@ mod tests {
     fn made_up_tokens_use_up_nothing_that_belongs_to_a_member() {
         let db = open_db(Path::new(":memory:")).unwrap();
         let server = Server::new(db, None, None, None);
+        // Whoever copies the public list takes nothing from who shares a core or signs in.
+        let list = wire::public_log::ABOUT;
+        let allows = |token| server.allows(token, "/v2/cores");
+        for _ in 0..LIST_MINUTE {
+            assert!(server.allows(None, list));
+        }
+        assert!(!server.allows(None, list));
         for _ in 0..ANONYMOUS_MINUTE {
-            assert!(server.allows(None));
+            assert!(allows(None));
         }
-        assert!(!server.allows(None));
+        assert!(!allows(None));
         for _ in 0..PER_TOKEN_MINUTE {
-            assert!(server.allows(Some([1; 32])));
+            assert!(allows(Some([1; 32])));
         }
-        assert!(!server.allows(Some([1; 32])));
-        assert!(server.allows(Some([2; 32])));
+        assert!(!allows(Some([1; 32])) && !server.allows(Some([1; 32]), list));
+        assert!(allows(Some([2; 32])));
         assert_eq!(server.window.lock().unwrap().tokens.len(), 2);
         // A minute later nothing is left of it.
         let ago = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         server.window.lock().unwrap().since = ago;
-        assert!(server.allows(None) && server.allows(Some([1; 32])));
+        assert!(allows(None) && allows(Some([1; 32])) && server.allows(None, list));
         assert_eq!(server.window.lock().unwrap().tokens.len(), 1);
 
         let bed = Bed::new("allowance");

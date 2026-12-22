@@ -592,7 +592,7 @@ fn an_accounts_members_are_found_by_when_it_got_them() {
             params![token, core, label],
         )
         .unwrap();
-        assert!(belongs(&tx, core, &token, "josh", None).is_ok());
+        assert!(belongs_to(&tx, core, &token, "josh", None).is_ok());
     }
     let later = stamp::now_micros() + 1;
     let found = |core, account: &str, before| {
@@ -603,10 +603,10 @@ fn an_accounts_members_are_found_by_when_it_got_them() {
     assert_eq!(found(1, "josh", start), []);
     assert_eq!(found(1, "sarah", later), []);
     // Signing in says it again, and that is no later than it was.
-    assert!(belongs(&tx, 1, &[1; 32], "josh", Some("josh-m")).is_ok());
+    assert!(belongs_to(&tx, 1, &[1; 32], "josh", Some("josh-m")).is_ok());
     assert_eq!(found(1, "josh", later).len(), 1);
     // A computer that changes hands is somebody else's from then on.
-    assert!(belongs(&tx, 1, &[1; 32], "sarah", None).is_ok());
+    assert!(belongs_to(&tx, 1, &[1; 32], "sarah", None).is_ok());
     assert_eq!(found(1, "josh", stamp::now_micros() + 1), []);
     let login = "SELECT login FROM member_accounts WHERE account = 'sarah'";
     let login: Option<String> = tx.query_row(login, [], |r| r.get(0)).unwrap();

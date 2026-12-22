@@ -462,6 +462,7 @@ fn one_key_and_one_core_id_go_through_every_module() {
     let member = Actor::Member {
         label: "emily-laptop".into(),
         key: Some(emily.key.public_key()),
+        account: None,
     };
     server.log(member, &[], Did::EntriesDelete { entries: 1 });
 

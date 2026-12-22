@@ -1670,6 +1670,15 @@ pub(crate) fn trouble(done: &Synced) -> String {
     for why in &done.unsent {
         say(format!("Not sent: {why}."));
     }
+    if done.held > 0 {
+        let notes = match done.held {
+            1 => "1 deleted note stays".to_string(),
+            n => format!("{} deleted notes stay", crag_core::words::grouped(n)),
+        };
+        say(format!(
+            "{notes} on the server until a legal hold there ends. What this computer had of it is              gone."
+        ));
+    }
     out
 }
 
