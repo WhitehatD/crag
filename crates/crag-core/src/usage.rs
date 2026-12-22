@@ -5,8 +5,8 @@
 //! Whether a delivered note helped is not counted: a note shapes an answer
 //! in ways no log shows, and a guess would be reported as a fact.
 //!
-//! Counted inside writes the daemon already makes (a hook's tally, a
-//! prompt's delivery), so a hook pays nothing extra. Kept locally whether or
+//! Counted inside the one write a hook makes anyway, so it pays nothing
+//! extra. Kept locally whether or
 //! not reports are shared: `crag telemetry show` prints the report a day
 //! would send, and nothing leaves the machine unless its owner said yes.
 //!
@@ -200,10 +200,11 @@ impl RecallTally {
     }
 }
 
-/// Count one hook run that found no daemon to tally it: a byte appended to
-/// `<home>/telemetry/unreached/<day>`, whose length is the count. Read back
-/// by [`unreached`].
-pub fn count_unreached(home: &Path) {
+/// Count one hook run whose moment could not be kept, so that nothing in the
+/// ledger tells of it: a byte appended to `<home>/telemetry/unreached/<day>`,
+/// whose length is the count. Read back by [`unkept`]. The folder has the name an
+/// older crag gave it, when what could not be reached was its daemon.
+pub fn count_unkept(home: &Path) {
     let dir = home.join("telemetry").join("unreached");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -217,8 +218,8 @@ pub fn count_unreached(home: &Path) {
     }
 }
 
-/// Hook runs on `day` that found no daemon.
-pub fn unreached(home: &Path, day: &str) -> i64 {
+/// Hook runs on `day` whose moment was not kept.
+pub fn unkept(home: &Path, day: &str) -> i64 {
     std::fs::metadata(home.join("telemetry").join("unreached").join(day))
         .map_or(0, |m| m.len() as i64)
 }
@@ -241,7 +242,8 @@ pub struct Reporter<'a> {
     pub install: &'a str,
     pub crag: &'a str,
     pub os: &'a str,
-    /// Hook runs that found no daemon ([`unreached`]).
+    /// Hook runs whose moment was not kept ([`unkept`]). The report has always
+    /// called them `unreached`.
     pub unreached: i64,
 }
 
@@ -553,10 +555,10 @@ mod tests {
     fn a_run_with_no_daemon_is_counted_in_a_file() {
         let home = std::env::temp_dir().join(format!("crag-unreached-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(unreached(&home, &today()), 0);
-        count_unreached(&home);
-        count_unreached(&home);
-        assert_eq!(unreached(&home, &today()), 2);
+        assert_eq!(unkept(&home, &today()), 0);
+        count_unkept(&home);
+        count_unkept(&home);
+        assert_eq!(unkept(&home, &today()), 2);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -16,19 +16,36 @@ const HANDOFF_MAX_AGE_DAYS: i64 = 14;
 /// How much of the last session's handoff a first prompt carries.
 const HANDOFF_CHARS: usize = 600;
 
-/// A session's first prompt: the session is recorded, with the conversation it
-/// resumes when its payload says so. Answers with where the last session left
-/// off: the newest session record of the projects it stands in. Writes.
+/// [`begun`], then [`handoff`]. Writes.
 pub(crate) fn first_prompt(
     conn: &Connection,
     by: &Caller,
     first: &crate::arrival::FirstPrompt,
 ) -> Result<Option<crate::say::Handoff>> {
+    begun(conn, by, first)?;
+    handoff(conn, &first.projects)
+}
+
+/// A session's first prompt: the session is recorded, with the conversation it
+/// resumes when its payload says so. Writes.
+pub(crate) fn begun(
+    conn: &Connection,
+    by: &Caller,
+    first: &crate::arrival::FirstPrompt,
+) -> Result<()> {
     together(conn, |conn| {
         crate::arrival::first_prompt(conn, by, first)?;
         crag_core::usage::session_started(conn)
-    })?;
-    let last = crag_core::recall::latest_handoff(conn, &first.projects)?;
+    })
+}
+
+/// Where the last session left off: the newest session record of `projects`.
+/// Reads.
+pub(crate) fn handoff(
+    conn: &Connection,
+    projects: &[String],
+) -> Result<Option<crate::say::Handoff>> {
+    let last = crag_core::recall::latest_handoff(conn, projects)?;
     let now = stamp::now().as_secs() as i64;
     // One older than this is history, not where the last session left off: it is
     // found by asking, never handed over.

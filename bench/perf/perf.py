@@ -10,6 +10,7 @@ limits. One command, one table, one JSON file. See README.md.
 import argparse, collections, ctypes, datetime, glob, json, math, os, platform, random, re, shutil, sqlite3, statistics, struct, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import crowd  # noqa: E402
 import quality  # noqa: E402
 import rig  # noqa: E402
 from fixtures import FIRST_ASK, FIRST_NOTE, OUTPUT  # noqa: E402
@@ -228,7 +229,8 @@ def speed(places, ledger, asks, n):
     """Rounds by turns, A B then B A, so whatever else the machine does falls on both."""
     got = []
     for p in places:
-        p.use(ledger, "speed")
+        # At rest: what a ledger of another format costs to bring up to date is asked nowhere here.
+        p.use(quality.readied(p, ledger), "speed", take=True)
         got.append({"start": [], "first": [], "nothing": collections.defaultdict(list), "ms": collections.defaultdict(list),
                     "own": collections.defaultdict(list), "rounds": collections.defaultdict(list), "hook_peak_kb": [], "service_peak_kb": [], "degraded": 0,
                     "hook_read": collections.defaultdict(list), "hook_cpu": collections.defaultdict(list),
@@ -651,7 +653,8 @@ class Box:
         if fresh:
             # Outside the limits: copying half a gigabyte is not what they are for.
             docker("run", "--rm", "-v", f"{self.volume}:/data", "alpine:3", "sh", "-c",
-                   "rm -rf /data/ledger && mkdir -p /data/ledger /data/home && cp /data/original.db /data/ledger/engine.db && "
+                   "rm -rf /data/ledger && mkdir -p /data/ledger /data/home && "
+                   "for f in /data/original.db*; do cp $f /data/ledger/engine.db${f#/data/original.db}; done && "
                    "chown -R 12345:12345 /data/ledger /data/home")
         self.name = f"{self.volume}-{limits}"
         docker("rm", "-f", self.name)
@@ -667,6 +670,17 @@ class Box:
             self.d.do("env", "CRAG_MODELS", self.models)
         self.stand("/data/ledger/engine.db")
         self.d.do("log", "/tmp/service.log")
+
+    def ready(self):
+        """The ledger with everything worked out that this binary works out of it, once and with room
+        to spare: what is compared is what it answers, not how far it had come by then."""
+        self.open("roomy")
+        self.d.do("env", "HOME", "/data/home")
+        nothing = rig.write(os.path.join(self.dir, "in", "ready.json"), "{}")
+        self.go("run", ["	".join([nothing, "", "index", "--db", self.db])], give_up=1800)
+        self.close()
+        docker("run", "--rm", "-v", f"{self.volume}:/data", "alpine:3", "sh", "-c",
+               "for f in engine.db engine.db-wal; do if [ -e /data/ledger/$f ]; then mv /data/ledger/$f /data/original.db${f#engine.db}; fi; done")
 
     def stand(self, db):
         self.db = db
@@ -749,6 +763,7 @@ def in_box(box, asks):
     answers = {}
     rig.write = write
     try:
+        box.ready()
         for limits in ("roomy", "small"):
             o = out[limits] = {"finished": False}
             try:
@@ -871,6 +886,15 @@ def limits(b, boxes, compared):
         add("A hook, own time, p95, this machine", "10 ms", f"{v:.0f} ms ({worst})", v <= 10)
         ratio, which = max((s["surfaces"][h]["ten"]["own"]["p95"] / max(1.0, s["surfaces"][h]["alone"]["own"]["p95"]), h) for h in HOOKS)
         add("10 agents at once", "under 10 times one", f"{ratio:.1f} times ({which})", ratio < 10)
+    if b.get("crowd"):
+        c = b["crowd"]
+        x = max(c["crowd"], key=lambda x: x["at_once"])
+        add(f"{x['at_once']} hooks at once", "none fails, all is kept", f"{x['failed']} of {x['hooks']} failed, {x['kept']} of {x['sent']} kept, slowest {x['ms']['max']:.0f} ms",
+            all(x["failed"] == 0 and x["kept"] == x["sent"] and x["sound"] == "ok" for x in c["crowd"]))
+        k = c["kills"]
+        add("Killed at any moment", "no answered save is lost", f"{k['killed']} killed; {k['lost']} of {k['answered']} saves lost; ledger {k['sound']}", crowd.passed({"kills": k}))
+        left = k["all_ended_after_s"]
+        add("Left running once all is over", "nothing", "something" if left is None else f"nothing, after {left:.0f} s", left is not None)
     for x in boxes:
         tag = x["arch"] + (", emulated" if x["emulated"] else "")
         add(f"One static file ({tag})", "runs in an empty image", x["image"], x["one_static_file"] and (x["roomy"]["finished"] or x["small"]["finished"]))
@@ -1022,7 +1046,7 @@ def main():
     r.add_argument("--models", help="the model files the binary uses (default ~/.crag/models)")
     r.add_argument("--no-models", action="store_true", help="the binary needs no model files")
     r.add_argument("--work", help="where copies and private text are kept (default: a folder in the system's temp)")
-    r.add_argument("--only", default="speed,weight,offline,tokens,quality", help="comma separated parts")
+    r.add_argument("--only", default="speed,crowd,weight,offline,tokens,quality", help="comma separated parts")
     r.add_argument("--sets", default="own,silence,seen,public",
                    help="comma separated parts of quality; public needs no private ledger and runs on any machine")
     r.add_argument("--quick", action="store_true", help="a look in a few minutes; too little to judge a change by")
@@ -1088,6 +1112,8 @@ def main():
                 res["by_round"] = by_round(res["binaries"][0]["speed"], res["binaries"][1]["speed"])
         for pl, b in zip(places, res["binaries"]):
             log(b["name"])
+            if "crowd" in parts:
+                b["crowd"] = crowd.both(pl, a.ledger, asks)
             if "weight" in parts:
                 b["weight"] = weight(pl, a.ledger, asks, n)
             if "offline" in parts:

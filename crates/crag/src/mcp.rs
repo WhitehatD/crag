@@ -1,88 +1,283 @@
 //! The MCP bridge — stdio in, the memory's two calls out.
 //!
 //! MCP over stdio is newline-delimited JSON-RPC 2.0: one message per line, both
-//! directions, no `Content-Length` framing. This is a thin adapter and nothing
-//! more — every tool call becomes exactly one HTTP request to `crag daemon`,
-//! and the daemon is where actual behaviour lives. If the daemon is down
-//! the tool returns a loud structured error; there is no direct-SQLite
-//! fallback, because a second write path is a second ledger.
+//! directions, no `Content-Length` framing. The bridge lives as long as its
+//! agent's session and holds nothing between two calls but the open ledger. Each
+//! call is one of [`crate::calls`]; what the agent need not wait for (the notes it
+//! was shown, the encoder reading what it saved, a shared core catching up)
+//! comes after the reply.
+//!
+//! Nothing here waits without a limit. A call has [`CALL`] for all it reads and
+//! writes, and a server that shares a core is spoken to on a thread of its own
+//! ([`crate::sync::InStep`]).
 
+use crate::calls::recall::Recall;
+use crate::calls::save::Save;
+use crate::calls::{moments, Caller, Ledger};
 use crate::say::*;
+use crate::sync::InStep;
 use anyhow::Result;
+use crag_core::store::open::{self, Opened, Who};
+use crag_core::store::DeviceRoots;
+use crag_core::{index, usage, Deadline};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// The two calls, described the way a model reads a tool: what it does, what
-/// each field means, what its optional argument switches, when to reach for
-/// it. The daemon URL, never the ledger path — a bridge speaks HTTP to the
-/// engine, it does not open the database.
-pub fn run(daemon_url: &str) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut harness: Option<String> = None;
+#[cfg(not(test))]
+use crate::calls::{recall::recall, save::save};
+#[cfg(test)]
+use crate::stand_in::{recall, save};
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+/// The longest a call may take before it answers with what it has.
+const CALL: Duration = Duration::from_secs(10);
+
+/// Serve the ledger at `db` to the one client on stdin and stdout, until it
+/// closes them.
+pub fn run(db: &Path, roots: Option<PathBuf>) -> Result<()> {
+    let mut bridge = Bridge::new(db, roots);
+    // A session finds what the others wrote since this machine last looked.
+    bridge.cores.catch_up(Duration::ZERO);
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if stdin.read_until(b'\n', &mut line)? == 0 {
+            break;
         }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-            // A line that is not valid JSON-RPC has no id to reply to; the
-            // protocol has no envelope for that, so it is dropped rather than
-            // guessed at.
+        // A line that is not valid JSON-RPC has no id to reply to; the protocol
+        // has no envelope for that, so it is dropped rather than guessed at.
+        let Ok(req) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(resp) = handle(&req, daemon_url, &mut harness) {
+        if let Some(resp) = bridge.handle(&req) {
             writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
             stdout.flush()?;
         }
+        bridge.afterwards();
     }
+    bridge.cores.finish(Duration::from_secs(5));
     Ok(())
 }
 
-/// Answer one JSON-RPC message.
-///
-/// `harness` is the name the client gave at `initialize`, held for the life
-/// of the connection and declared to the daemon on every forwarded call, so
-/// every result a tool call records says which client asked. `None` until the
-/// client names itself, and forwarded as nothing while it is.
-fn handle(req: &Value, daemon_url: &str, harness: &mut Option<String>) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method")?.as_str()?;
+/// One session's connection to the ledger.
+struct Bridge {
+    db: PathBuf,
+    roots: Option<PathBuf>,
+    /// The name the client gave at `initialize`, held for the life of the
+    /// connection: every note it saves says which client that was.
+    harness: Option<String>,
+    /// Opened by the first call that needs it, so a session that never asks
+    /// anything costs the ledger nothing.
+    ledger: Option<Opened>,
+    cores: InStep,
+    after: After,
+}
 
-    if method == "initialize" {
-        *harness = client_harness(req);
+/// What the call just answered leaves to be done.
+#[derive(Default)]
+struct After {
+    /// The notes it put in front of the agent.
+    shown: Vec<i64>,
+    /// It searched for something.
+    searched: bool,
+    /// The note it wrote or said something new of.
+    wrote: Option<i64>,
+}
+
+impl Bridge {
+    fn new(db: &Path, roots: Option<PathBuf>) -> Self {
+        Bridge {
+            db: db.to_path_buf(),
+            roots,
+            harness: None,
+            ledger: None,
+            cores: InStep::new(db),
+            after: After::default(),
+        }
     }
 
-    // A NOTIFICATION carries no id and gets no reply, by the JSON-RPC spec —
-    // answering one is itself a protocol violation.
-    let id = id?;
+    /// Answer one JSON-RPC message.
+    fn handle(&mut self, req: &Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let method = req.get("method")?.as_str()?;
 
-    let result = match method {
-        "initialize" => Ok(initialize()),
-        "tools/list" => Ok(json!({ "tools": tool_defs() })),
-        "tools/call" => call_tool(req, daemon_url, harness.as_deref()),
-        "ping" => Ok(json!({})),
-        // Anything else is not served here, and says so: a client probing
-        // for a newer protocol (Codex asks `server/discover` first) falls
-        // back to `initialize` only on "method not found". An empty success
-        // reads to it as a broken handshake, and the tools never load.
-        _ => {
-            return Some(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") }
-            }))
+        if method == "initialize" {
+            self.harness = client_harness(req);
         }
-    };
 
-    Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
-        Err(e) => json!({
-            "jsonrpc": "2.0", "id": id,
-            "error": { "code": -32000, "message": e.to_string() }
-        }),
-    })
+        // A NOTIFICATION carries no id and gets no reply, by the JSON-RPC spec —
+        // answering one is itself a protocol violation.
+        let id = id?;
+
+        let result = match method {
+            "initialize" => initialize(),
+            "tools/list" => json!({ "tools": tool_defs() }),
+            "tools/call" => self.guarded_call(req),
+            "ping" => json!({}),
+            // Anything else is not served here, and says so: a client probing
+            // for a newer protocol (Codex asks `server/discover` first) falls
+            // back to `initialize` only on "method not found". An empty success
+            // reads to it as a broken handshake, and the tools never load.
+            _ => {
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32601, "message": format!("method not found: {method}") }
+                }))
+            }
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// [`Bridge::call_tool`], where a panic is one failed call and not the end of
+    /// the session's memory.
+    fn guarded_call(&mut self, req: &Value) -> Value {
+        let call = std::panic::AssertUnwindSafe(|| self.call_tool(req));
+        std::panic::catch_unwind(call).unwrap_or_else(|_| {
+            self.ledger = None;
+            tool_error("crag failed on this call: it panicked. Nothing was half written.".into())
+        })
+    }
+
+    fn call_tool(&mut self, req: &Value) -> Value {
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        if !AGENT_TOOLS.contains(&name) {
+            return tool_error(format!("unknown tool {name:?}"));
+        }
+        let refused = unknown_arguments(name, &args).or_else(|| missing_arguments(name, &args));
+        if let Some(refused) = refused {
+            return tool_error(refused);
+        }
+        let body = match self.call(name, &args) {
+            Ok(body) => body,
+            // What is refused is the agent's to put right; anything else is
+            // crag's own trouble. Either is said in the words it has.
+            Err(e) => {
+                if e.chain().any(|c| c.is::<rusqlite::Error>()) {
+                    // The file may have been put in another place, or made
+                    // again: the next call opens what is there then.
+                    self.ledger = None;
+                }
+                json!({ "ok": false, "error": format!("{e:#}") })
+            }
+        };
+        let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
+        json!({
+            "content": [{ "type": "text", "text": render(name, &args, &body, ok) }],
+            "isError": !ok,
+        })
+    }
+
+    /// Do one of the two calls, and leave what comes after the reply in
+    /// [`Bridge::after`].
+    fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        let until = Deadline::within(CALL);
+        let by = self.caller();
+        // A ledger that could only be read may be writable by now.
+        if self.ledger.as_ref().is_some_and(|l| !l.keeps) {
+            self.ledger = None;
+        }
+        let ledger = match self.ledger.take() {
+            Some(l) => l,
+            None => open::open(&self.db, Who::Bridge)?,
+        };
+        let ledger = self.ledger.insert(ledger);
+        anyhow::ensure!(
+            ledger.ready,
+            "{} was written by an older crag, and cannot be brought up to date where it can only \
+             be read",
+            self.db.display()
+        );
+        let roots = self.roots.clone();
+        let roots = roots.or_else(|| crate::standing::roots_file(&self.db));
+        let roots = DeviceRoots::load(roots.as_deref());
+        let on = Ledger {
+            conn: &ledger.conn,
+            roots: &roots,
+        };
+        if name == "save" {
+            anyhow::ensure!(
+                ledger.keeps,
+                "nothing can be saved: {} cannot be written to (a full disk, or a folder that is \
+                 only to be read)",
+                self.db.display()
+            );
+            let note: Save = serde_json::from_value(args.clone())?;
+            let saved = save(on, &by, &note, until)?;
+            self.after.wrote = saved["source_id"].as_i64();
+            return Ok(saved);
+        }
+        let ask: Recall = serde_json::from_value(args.clone())?;
+        let found = recall(on, &by, &ask, until)?;
+        self.after.shown = found.shown;
+        self.after.searched = ask.query.is_some();
+        Ok(found.reply)
+    }
+
+    /// Who calls: the client, and the folder its harness started this bridge in,
+    /// which is where the agent works. A call that names no project is about the
+    /// repository there.
+    fn caller(&self) -> Caller {
+        let folder = std::env::current_dir().ok();
+        let folder = folder.as_ref().map(|d| d.to_string_lossy());
+        Caller::new(self.harness.as_deref(), None, folder.as_deref())
+    }
+
+    /// What the agent need not wait for, once it has its reply. The next call
+    /// waits for this to end, so it is bounded: a few notes are read, and what is
+    /// left is for `crag tidy`.
+    fn afterwards(&mut self) {
+        let after = std::mem::take(&mut self.after);
+        let by = self.caller();
+        let Some(ledger) = self.ledger.as_ref() else {
+            return;
+        };
+        let conn = &ledger.conn;
+        if ledger.keeps && (after.searched || !after.shown.is_empty()) {
+            let kept = crag_core::store::together(conn, |conn| {
+                moments::shown(conn, &by, &after.shown)?;
+                if after.searched {
+                    usage::add(conn, &usage::today(), "recall\tagent", 1)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = kept {
+                eprintln!("crag: what was shown was not kept: {e:#}");
+            }
+        }
+        if after.searched && self.cores.is_behind(conn) {
+            self.cores.catch_up(Duration::ZERO);
+        }
+        if let Some(note) = after.wrote {
+            // Until the encoder has read it, a note is found by its own words.
+            let encoder = index::notes::Encoder::open();
+            if let Err(e) = index::read_some(conn, &encoder, READ_AFTER_SAVE, 1) {
+                eprintln!("crag: reading the note: {e:#}");
+            }
+            if crate::sync::is_shared(conn, note) {
+                // Saves come in bursts: one sync after the burst carries them all.
+                self.cores.catch_up(Duration::from_secs(2));
+            }
+        }
+        if ledger.keeps && (after.wrote.is_some() || after.searched) {
+            open::empty_log(conn, &self.db, Who::Bridge);
+            if crate::tidy::due(conn).unwrap_or(false) {
+                let _ = crate::tidy::start(&self.db);
+            }
+        }
+    }
 }
+
+/// How many notes the encoder reads after a save, newest first: the one just
+/// saved, and a few that came from elsewhere. A twentieth of a second each.
+const READ_AFTER_SAVE: usize = 4;
 
 /// The harness an `initialize` request names, from the protocol's own
 /// `params.clientInfo.name`.
@@ -113,43 +308,8 @@ fn initialize() -> Value {
     })
 }
 
-fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Value> {
-    let params = req.get("params").cloned().unwrap_or(json!({}));
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    if let Some(refused) = unknown_arguments(name, &args) {
-        return Ok(tool_error(refused));
-    }
-    if let Some(refused) = missing_arguments(name, &args) {
-        return Ok(tool_error(refused));
-    }
-
-    let Some((route, _)) = crate::daemon::CALLS
-        .iter()
-        .find(|(_, call)| *call == name && AGENT_TOOLS.contains(call))
-    else {
-        return Ok(tool_error(format!("unknown tool {name:?}")));
-    };
-
-    match post(daemon_url, route, &args, harness) {
-        Ok(body) => {
-            let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            Ok(json!({
-                "content": [{ "type": "text", "text": render(name, &args, &body, ok) }],
-                "isError": !ok,
-            }))
-        }
-        Err(e) => Ok(tool_error(format!(
-            "crag daemon unreachable at {daemon_url}: {e}. Is `crag daemon` running?"
-        ))),
-    }
-}
-
-/// What one tool call's reply reads as to the agent: plain text, rendered
-/// from the daemon's JSON ([`crag_core::text`]),
+/// What one tool call's reply reads as to the agent: plain text
+/// ([`crag_core::text`]).
 fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     use crag_core::text;
     let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
@@ -164,9 +324,8 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
 }
 
 /// Why a call is refused for an argument its tool does not take, or `None`.
-/// The daemon serves the operator and the hooks more than an agent may do
-/// (`checks`, `source_id` on save, `check_id` on recall): the bridge passes
-/// on only what the agent's schema names.
+/// The calls take more than an agent may ask (`source_id` on save): the bridge
+/// passes on only what the agent's schema names.
 fn unknown_arguments(tool: &str, args: &Value) -> Option<String> {
     let defs = tool_defs();
     let def = defs.iter().find(|d| d["name"] == tool)?;
@@ -210,221 +369,5 @@ fn tool_error(message: String) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
 }
 
-/// The request one tool call is forwarded as: the route, and the client's
-/// harness name when it gave one.
-fn forward(daemon_url: &str, path: &str, harness: Option<&str>) -> ureq::Request {
-    let req = crate::auth::signed(
-        ureq::post(&format!("{daemon_url}{path}")).timeout(std::time::Duration::from_secs(30)),
-        daemon_url,
-    );
-    let req = match harness {
-        Some(h) => req.set(crate::daemon::HARNESS_HEADER, h),
-        None => req,
-    };
-    // A harness starts this bridge where the agent is working. Sending that
-    // directory lets the daemon default a call's project to the repository
-    // the agent is standing in — which is what `save` and `recall` promise.
-    // A path a header cannot carry is not sent; the call is then unscoped.
-    match std::env::current_dir()
-        .ok()
-        .and_then(|d| d.to_str().map(str::to_string))
-        .filter(|d| d.is_ascii() && !d.chars().any(char::is_control))
-    {
-        Some(cwd) => req.set(crate::daemon::CWD_HEADER, &cwd),
-        None => req,
-    }
-}
-
-fn post(daemon_url: &str, path: &str, body: &Value, harness: Option<&str>) -> Result<Value> {
-    let resp = forward(daemon_url, path, harness).send_json(body.clone());
-    match resp {
-        Ok(r) => Ok(r.into_json()?),
-        Err(ureq::Error::Status(_, r)) => Ok(r.into_json()?),
-        Err(e) => Err(e.into()),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_notification_gets_no_reply() {
-        // No "id" field at all means the caller does not want one — replying
-        // would itself be a protocol violation.
-        let req = json!({ "jsonrpc": "2.0", "method": "tools/list" });
-        assert!(handle(&req, "http://x", &mut None).is_none());
-    }
-
-    #[test]
-    fn a_method_not_served_is_method_not_found_and_ping_is_empty() {
-        // Codex asks `server/discover` before `initialize` and falls back
-        // only on -32601; an empty success failed its handshake.
-        let req = json!({ "jsonrpc": "2.0", "id": 0, "method": "server/discover" });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        assert_eq!(resp["error"]["code"], -32601);
-        assert!(resp.get("result").is_none());
-        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        assert_eq!(resp["result"], json!({}));
-    }
-
-    #[test]
-    fn initialize_and_list_need_no_daemon() {
-        let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
-
-        let req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        let tools = resp["result"]["tools"].as_array().unwrap();
-        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        // The exact list is guarded once, by
-        // `the_agent_surface_contains_the_daemons_five_calls_and_nothing_harness_internal`
-        // — pinning it again here would mean updating two tests every time
-        // the tool list grows. This test's own job is narrower: both calls answer
-        // without ever reaching the daemon at an address nothing listens on.
-        assert!(names.contains(&"save"), "tools/list returned nothing real");
-    }
-
-    #[test]
-    fn calling_an_unknown_tool_is_a_tool_error_not_a_protocol_error() {
-        let req = json!({
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": { "name": "promote_insight", "arguments": {} }
-        });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        // A protocol-level error would have no "result" at all. This tool
-        // existed in the retired 21-tool surface; the model should
-        // learn that from the tool's own response, not from a broken pipe.
-        assert!(resp.get("result").is_some());
-        assert_eq!(resp["result"]["isError"], true);
-        assert!(resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("unknown tool"));
-    }
-
-    #[test]
-    fn an_unreachable_daemon_is_a_tool_error_naming_the_daemon() {
-        let req = json!({
-            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": { "name": "recall", "arguments": { "query": "x" } }
-        });
-        // Port 1 is privileged and unbound in any normal environment.
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        assert_eq!(resp["result"]["isError"], true);
-        assert!(resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("crag daemon"));
-    }
-
-    /// Initialize as a client naming itself `client` (or not naming itself),
-    /// then return the harness header the next forwarded call would carry.
-    fn declared_after_initialize(client: Option<&str>) -> Option<String> {
-        let mut harness = None;
-        let mut init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
-        if let Some(name) = client {
-            init["params"]["clientInfo"] = json!({ "name": name, "version": "9.9.9" });
-        }
-        let resp = handle(&init, "http://127.0.0.1:1", &mut harness).unwrap();
-        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
-        forward("http://127.0.0.1:1", "/report", harness.as_deref())
-            .header(crate::daemon::HARNESS_HEADER)
-            .map(str::to_string)
-    }
-
-    #[test]
-    fn the_client_named_at_initialize_is_declared_on_every_forwarded_call() {
-        // A name in crag's harness table arrives as that harness's own name.
-        assert_eq!(
-            declared_after_initialize(Some("claude-code")).as_deref(),
-            Some("claude-code")
-        );
-        assert_eq!(
-            declared_after_initialize(Some("Claude-Code")).as_deref(),
-            Some("claude-code")
-        );
-        // Any other name is reported as given, trimmed and bounded — never
-        // mapped onto a harness it might be.
-        assert_eq!(
-            declared_after_initialize(Some("  some-editor  ")).as_deref(),
-            Some("some-editor")
-        );
-        let long = "x".repeat(200);
-        assert_eq!(
-            declared_after_initialize(Some(&long)).map(|h| h.len()),
-            Some(crate::calls::PROVENANCE_MAX_CHARS)
-        );
-        // A client that never named itself declares nothing.
-        assert_eq!(declared_after_initialize(None), None);
-    }
-
-    #[test]
-    fn a_later_tools_call_still_carries_the_name_given_at_initialize() {
-        // The name is connection state: given once, held for every call.
-        let mut harness = None;
-        let init = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "clientInfo": { "name": "codex", "version": "1" } }
-        });
-        handle(&init, "http://127.0.0.1:1", &mut harness).unwrap();
-        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-        handle(&list, "http://127.0.0.1:1", &mut harness).unwrap();
-        assert_eq!(harness.as_deref(), Some("codex"));
-    }
-
-    #[test]
-    fn the_agent_surface_is_save_and_recall_and_both_are_daemon_calls() {
-        let names: Vec<String> = tool_defs()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(names, AGENT_TOOLS);
-        for tool in AGENT_TOOLS {
-            assert!(
-                crate::daemon::CALLS.iter().any(|(_, c)| *c == tool),
-                "{tool}"
-            );
-        }
-        // A call the daemon still serves for the operator's CLI is not the
-        // agent's: asked for, it is an unknown tool.
-        let req = json!({
-            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-            "params": { "name": "propose", "arguments": {} }
-        });
-        let resp = handle(&req, "http://127.0.0.1:1", &mut None).unwrap();
-        assert_eq!(resp["result"]["isError"], true);
-    }
-
-    #[test]
-    fn a_reply_is_plain_text() {
-        let hits = json!({ "ok": true, "query": "port", "project": "crag", "hits": [] });
-        assert_eq!(
-            render("recall", &json!({ "query": "port" }), &hits, true),
-            "Nothing matches \"port\" in crag."
-        );
-        let refused = json!({ "ok": false, "error": "a new note needs a story" });
-        assert_eq!(
-            render("save", &json!({}), &refused, false),
-            "a new note needs a story."
-        );
-    }
-
-    #[test]
-    fn an_argument_the_schema_does_not_name_is_refused_before_the_daemon() {
-        let refused = unknown_arguments(
-            "save",
-            &json!({ "story": "x
-refs: none", "checks": [{}], "source_id": 3 }),
-        )
-        .unwrap();
-        assert!(refused.contains("not checks, source_id"), "{refused}");
-        assert_eq!(
-            unknown_arguments("save", &json!({ "story": "x", "tags": null })),
-            None
-        );
-        assert!(unknown_arguments("recall", &json!({ "check_id": 9 })).is_some());
-    }
-}
+mod tests;

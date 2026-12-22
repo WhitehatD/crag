@@ -1,0 +1,411 @@
+{
+  "claude-code": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "cwd": "@CWD@",
+      "permission_mode": "default",
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "cwd": "@CWD@",
+      "permission_mode": "default",
+      "hook_event_name": "PostToolUse",
+      "tool_name": "Edit",
+      "tool_input": {
+        "file_path": "@FILE@",
+        "old_string": "b",
+        "new_string": "b",
+        "replace_all": false
+      },
+      "tool_use_id": "call-1",
+      "tool_response": {
+        "filePath": "@FILE@",
+        "oldString": "b",
+        "newString": "b",
+        "originalFile": "a\nb",
+        "structuredPatch": [],
+        "userModified": false,
+        "replaceAll": false
+      },
+      "duration_ms": 12
+    },
+    "ended": {
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "cwd": "@CWD@",
+      "permission_mode": "default",
+      "hook_event_name": "Stop",
+      "stop_hook_active": false,
+      "last_assistant_message": "@TEXT@"
+    }
+  },
+  "codex": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "UserPromptSubmit",
+      "model": "gpt-5-codex",
+      "turn_id": "turn-1",
+      "permission_mode": "default",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "PostToolUse",
+      "model": "gpt-5-codex",
+      "turn_id": "turn-1",
+      "permission_mode": "default",
+      "tool_name": "apply_patch",
+      "tool_use_id": "call-1",
+      "tool_input": {
+        "command": "*** Begin Patch\n*** Update File: @NAME@\n@@\n-b\n+b\n*** End Patch\n"
+      },
+      "tool_response": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM @NAME@\n"
+    },
+    "ended": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "Stop",
+      "model": "gpt-5-codex",
+      "turn_id": "turn-1",
+      "permission_mode": "default",
+      "stop_hook_active": false,
+      "last_assistant_message": "@TEXT@"
+    }
+  },
+  "cursor": {
+    "prompt": {
+      "conversation_id": "@SESSION@",
+      "session_id": "@SESSION@",
+      "generation_id": "turn-1",
+      "model": "composer-2",
+      "model_id": "composer-2",
+      "model_params": [],
+      "hook_event_name": "beforeSubmitPrompt",
+      "cursor_version": "3.35.11",
+      "workspace_roots": [
+        "@CWD@"
+      ],
+      "user_email": null,
+      "prompt": "@TEXT@",
+      "attachments": []
+    },
+    "edited": {
+      "conversation_id": "@SESSION@",
+      "session_id": "@SESSION@",
+      "generation_id": "turn-1",
+      "model": "composer-2",
+      "model_id": "composer-2",
+      "model_params": [],
+      "hook_event_name": "postToolUse",
+      "cursor_version": "3.35.11",
+      "workspace_roots": [
+        "@CWD@"
+      ],
+      "user_email": null,
+      "tool_name": "Write",
+      "tool_input": {
+        "path": "@FILE@",
+        "contents": "a\nb"
+      },
+      "tool_use_id": "call-1",
+      "cwd": "@CWD@",
+      "duration": 12,
+      "tool_output": "{\"success\": true}"
+    },
+    "ended": {
+      "conversation_id": "@SESSION@",
+      "session_id": "@SESSION@",
+      "generation_id": "turn-1",
+      "model": "composer-2",
+      "model_id": "composer-2",
+      "model_params": [],
+      "hook_event_name": "afterAgentResponse",
+      "cursor_version": "3.35.11",
+      "workspace_roots": [
+        "@CWD@"
+      ],
+      "user_email": null,
+      "text": "@TEXT@"
+    }
+  },
+  "grok-build": {
+    "prompt": {
+      "hookEventName": "user_prompt_submit",
+      "hook_event_name": "UserPromptSubmit",
+      "sessionId": "@SESSION@",
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "workspaceRoot": "@CWD@",
+      "timestamp": "2026-12-22T09:00:00Z",
+      "promptId": "turn-1",
+      "permissionMode": "default",
+      "permission_mode": "default",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "hookEventName": "post_tool_use",
+      "hook_event_name": "PostToolUse",
+      "sessionId": "@SESSION@",
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "workspaceRoot": "@CWD@",
+      "timestamp": "2026-12-22T09:00:00Z",
+      "promptId": "turn-1",
+      "permissionMode": "default",
+      "permission_mode": "default",
+      "toolName": "search_replace",
+      "tool_name": "search_replace",
+      "toolUseId": "call-1",
+      "tool_use_id": "call-1",
+      "toolInput": {
+        "file_path": "@FILE@",
+        "old_string": "b",
+        "new_string": "b"
+      },
+      "toolResult": {
+        "type": "SearchReplace",
+        "EditsApplied": {
+          "old_string": "b",
+          "new_string": "b",
+          "tool_output_for_prompt": "The file @FILE@ was updated."
+        }
+      },
+      "toolInputTruncated": false,
+      "toolResultTruncated": false,
+      "durationMs": 12,
+      "duration_ms": 12,
+      "isBackgrounded": false
+    },
+    "ended": {
+      "hookEventName": "stop",
+      "hook_event_name": "Stop",
+      "sessionId": "@SESSION@",
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "workspaceRoot": "@CWD@",
+      "timestamp": "2026-12-22T09:00:00Z",
+      "promptId": "turn-1",
+      "permissionMode": "default",
+      "permission_mode": "default",
+      "reason": "end_turn",
+      "last_assistant_message": "@TEXT@"
+    }
+  },
+  "copilot": {
+    "prompt": {
+      "sessionId": "@SESSION@",
+      "timestamp": 1797930000000,
+      "cwd": "@CWD@",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "sessionId": "@SESSION@",
+      "timestamp": 1797930000000,
+      "cwd": "@CWD@",
+      "toolCallId": "call-1",
+      "toolName": "edit",
+      "toolArgs": {
+        "path": "@FILE@",
+        "old_str": "b",
+        "new_str": "b"
+      },
+      "toolResult": {
+        "resultType": "success",
+        "textResultForLlm": "File @FILE@ updated"
+      }
+    }
+  },
+  "gemini-cli": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "BeforeAgent",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "AfterTool",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "tool_name": "replace",
+      "tool_input": {
+        "file_path": "@FILE@",
+        "instruction": "Round half up",
+        "old_string": "b",
+        "new_string": "b"
+      },
+      "tool_response": {
+        "llmContent": "Successfully modified file: @FILE@ (1 replacements).",
+        "returnDisplay": ""
+      }
+    },
+    "ended": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "AfterAgent",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "prompt": "How are refunds rounded?",
+      "prompt_response": "@TEXT@",
+      "stop_hook_active": false
+    }
+  },
+  "kiro": {
+    "prompt": {
+      "hook_event_name": "UserPromptSubmit",
+      "cwd": "@CWD@",
+      "session_id": "@SESSION@",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "hook_event_name": "PostToolUse",
+      "cwd": "@CWD@",
+      "session_id": "@SESSION@",
+      "tool_name": "str_replace",
+      "tool_input": {
+        "path": "@FILE@",
+        "oldStr": "b",
+        "newStr": "b"
+      },
+      "tool_response": {
+        "success": true,
+        "result": [
+          "Replaced text"
+        ]
+      }
+    }
+  },
+  "devin": {
+    "prompt": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "source": "user",
+      "prompt": "@TEXT@",
+      "cwd": "@CWD@"
+    },
+    "edited": {
+      "hook_event_name": "PostToolUse",
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "tool_name": "edit",
+      "tool_input": {
+        "file_path": "@FILE@",
+        "old_string": "b",
+        "new_string": "b"
+      },
+      "tool_use_id": "call-1",
+      "tool_response": {
+        "success": true,
+        "output": "Edited",
+        "error": null
+      },
+      "cwd": "@CWD@"
+    },
+    "ended": {
+      "hook_event_name": "Stop",
+      "session_id": "@SESSION@",
+      "prompt_id": "turn-1",
+      "stop_hook_active": false,
+      "last_assistant_message": "@TEXT@",
+      "cwd": "@CWD@"
+    }
+  },
+  "qwen-code": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "UserPromptSubmit",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "permission_mode": "default",
+      "prompt_id": "turn-1",
+      "prompt": "@TEXT@",
+      "submitted_prompt": "@TEXT@"
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "PostToolUse",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "permission_mode": "default",
+      "prompt_id": "turn-1",
+      "tool_name": "edit",
+      "tool_input": {
+        "file_path": "@FILE@",
+        "old_string": "b",
+        "new_string": "b"
+      },
+      "tool_use_id": "call-1",
+      "tool_call_id": "call-1",
+      "tool_response": {
+        "llmContent": "The file: @FILE@ has been updated.",
+        "returnDisplay": ""
+      },
+      "duration_ms": 12
+    },
+    "ended": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "hook_event_name": "Stop",
+      "timestamp": "2026-12-22T09:00:00.000Z",
+      "permission_mode": "default",
+      "prompt_id": "turn-1",
+      "stop_hook_active": false,
+      "last_assistant_message": "@TEXT@",
+      "background_tasks": [],
+      "crons": []
+    }
+  },
+  "factory-droid": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "permission_mode": "default",
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "@TEXT@",
+      "has_images": false
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "permission_mode": "default",
+      "hook_event_name": "PostToolUse",
+      "tool_name": "Edit",
+      "tool_input": {
+        "file_path": "@FILE@",
+        "old_str": "b",
+        "new_str": "b"
+      },
+      "tool_response": "Edited"
+    }
+  },
+  "opencode": {
+    "prompt": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "prompt": "@TEXT@"
+    },
+    "edited": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "tool_name": "edit",
+      "tool_input": {
+        "filePath": "@FILE@",
+        "oldString": "b",
+        "newString": "b"
+      },
+      "tool_response": "Edit applied successfully."
+    },
+    "ended": {
+      "session_id": "@SESSION@",
+      "cwd": "@CWD@",
+      "last_assistant_message": "@TEXT@"
+    }
+  }
+}

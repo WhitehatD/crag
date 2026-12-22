@@ -50,6 +50,17 @@ pub fn ensure(conn: &Connection) -> Result<()> {
 /// How many rows wait before they are folded.
 pub const WAITING: usize = 128;
 
+/// Whether [`WAITING`] rows wait to be folded: one look at each end of the table.
+pub fn gathered(conn: &Connection) -> Result<bool> {
+    let any = conn.query_row(
+        "SELECT COALESCE((SELECT MAX(id) FROM observations)
+                       - (SELECT MIN(id) FROM observations), 0) >= ?1",
+        [WAITING as i64],
+        |r| r.get(0),
+    )?;
+    Ok(any)
+}
+
 /// One row of what was seen, whole: the columns of `observations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row {
@@ -98,6 +109,25 @@ pub fn search(_conn: &Connection, _ask: &Ask, _most: usize) -> Result<Vec<Found>
 /// and by the pieces the encoder gave them. There is no floor on the score.
 pub fn said(_conn: &Connection, _ask: &Ask, _most: usize) -> Result<Vec<Found>> {
     Err(crate::not_built(3, "what was said, by the new index"))
+}
+
+/// How many passages of what was said there are, and how many have each word of
+/// `question`, in the order [`crag_find::words::query`] gives them.
+pub fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
+    let (mut met, mut words) = (Vec::new(), Vec::new());
+    for term in crag_find::words::terms(question) {
+        crag_find::words::each(term, |word, from, to| {
+            if !met.contains(&word) {
+                met.push(word);
+                words.push(format!("\"{}\"", &term[from..to]));
+            }
+        });
+    }
+    let all = conn.query_row("SELECT COUNT(*) FROM passages", [], |r| r.get(0))?;
+    let mut has =
+        conn.prepare_cached("SELECT COUNT(*) FROM passages_fts WHERE passages_fts MATCH ?1")?;
+    let has = words.iter().map(|w| has.query_row([w], |r| r.get(0)));
+    Ok((all, has.collect::<rusqlite::Result<_>>()?))
 }
 
 /// Have the encoder read at most `most` of the rows that were said and that it

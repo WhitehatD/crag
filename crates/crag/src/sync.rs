@@ -6,15 +6,24 @@
 //! Merging is order-free ([`crag_core::entries`]), so two machines syncing at
 //! the same time cannot lose or overwrite anything. The network is used only
 //! outside a database transaction, so a slow server never holds up a save.
+//!
+//! A session's bridge keeps the shared cores of its machine in step
+//! ([`InStep`]): when it starts, shortly after a save to one, and when a search
+//! finds they were last synced a while ago. Nothing is sent anywhere from a
+//! machine that shares no core.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use crag_core::entries::{self, Entry};
 use crag_core::seal::{self, CoreKey, Keyring};
+use crag_core::store::{open, together};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// The most entries sent in one push.
 const PUSH_BATCH: usize = 500;
@@ -316,23 +325,21 @@ pub fn join(conn: &Connection, invite: &str) -> Result<Synced> {
         bail!("the invite carries no first key for {core}");
     }
     crag_core::cores::ensure(conn, &core)?;
-    let tx = conn.unchecked_transaction()?;
-    for (e, k) in &inv.keys {
-        keep_key(&tx, &core, *e, &seal::secret_from_hex(k)?)?;
-    }
-    store(
-        &tx,
-        &Remote {
-            core: core.clone(),
-            url: base(&inv.url),
-            token: inv.token,
-            label: inv.label,
-            member: seal::secret_from_hex(&inv.member)?,
-            owner: false,
-            pulled: 0,
-        },
-    )?;
-    tx.commit()?;
+    let remote = Remote {
+        core: core.clone(),
+        url: base(&inv.url),
+        token: inv.token,
+        label: inv.label,
+        member: seal::secret_from_hex(&inv.member)?,
+        owner: false,
+        pulled: 0,
+    };
+    together(conn, |conn| {
+        for (e, k) in &inv.keys {
+            keep_key(conn, &core, *e, &seal::secret_from_hex(k)?)?;
+        }
+        store(conn, &remote)
+    })?;
     sync(conn, &core)
 }
 
@@ -459,12 +466,12 @@ pub fn delete_remote(conn: &Connection, core: &str) -> Result<()> {
         &r.token,
         Some(json!({ "core": core })),
     )?;
-    let tx = conn.unchecked_transaction()?;
-    for table in ["core_remotes", "core_keys", "core_members", "core_sent"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [&core])?;
-    }
-    tx.commit()?;
-    Ok(())
+    together(conn, |conn| {
+        for table in ["core_remotes", "core_keys", "core_members", "core_sent"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [&core])?;
+        }
+        Ok(())
+    })
 }
 
 /// Pull, merge and push core `core` once.
@@ -501,22 +508,20 @@ pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
         }
     }
     out.pulled = got.len();
-    {
-        let tx = conn.unchecked_transaction()?;
-        let only: Vec<Entry> = got.iter().map(|(_, e)| e.clone()).collect();
-        out.merged = entries::merge(&tx, &r.core, &only)?;
+    let only: Vec<Entry> = got.iter().map(|(_, e)| e.clone()).collect();
+    out.merged = together(conn, |conn| {
+        let merged = entries::merge(conn, &r.core, &only)?;
         for (id, e) in &got {
-            tx.execute(
-                "INSERT OR IGNORE INTO core_sent (core, entry_id, note_key) VALUES (?1, ?2, ?3)",
-                params![r.core, id, note_key(e)],
-            )?;
+            sent_or_received(conn, &r.core, id, note_key(e).as_deref())?;
         }
-        tx.execute(
+        conn.execute(
             "UPDATE core_remotes SET pulled = ?2 WHERE core = ?1",
             params![r.core, after],
         )?;
-        tx.commit()?;
-    }
+        // Found from now on; the encoder reads them when it comes to them.
+        crag_core::index::settle(conn)?;
+        Ok(merged)
+    })?;
 
     // Forget on the server the entries of notes deleted here.
     let forget: Vec<String> = conn
@@ -565,14 +570,12 @@ pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
             &r.token,
             Some(json!({ "core": r.core, "entries": sent })),
         )?;
-        let tx = conn.unchecked_transaction()?;
-        for (id, _, nk) in batch {
-            tx.execute(
-                "INSERT OR IGNORE INTO core_sent (core, entry_id, note_key) VALUES (?1, ?2, ?3)",
-                params![r.core, id, nk],
-            )?;
-        }
-        tx.commit()?;
+        together(conn, |conn| {
+            for (id, _, nk) in batch {
+                sent_or_received(conn, &r.core, id, nk.as_deref())?;
+            }
+            Ok(())
+        })?;
         out.pushed += batch.len();
     }
     conn.execute(
@@ -580,6 +583,15 @@ pub fn sync(conn: &Connection, core: &str) -> Result<Synced> {
         params![r.core, crag_core::store::stamp::utcnow_iso()],
     )?;
     Ok(out)
+}
+
+/// Entry `id` of core `core` is on the server and here.
+fn sent_or_received(conn: &Connection, core: &str, id: &str, note: Option<&str>) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO core_sent (core, entry_id, note_key) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![core, id, note])?;
+    Ok(())
 }
 
 fn note_key(e: &Entry) -> Option<String> {
@@ -601,6 +613,138 @@ pub fn sync_all(conn: &Connection) -> Vec<(String, Result<Synced>)> {
             .collect(),
         Err(e) => vec![("(all)".into(), Err(e))],
     }
+}
+
+/// Whether note `id` is in a core this machine shares.
+pub(crate) fn is_shared(conn: &Connection, id: i64) -> bool {
+    let core = crag_core::cores::of(conn, id).ok().flatten();
+    let shared = |core: String| remote(conn, &core).ok().flatten();
+    core.and_then(shared).is_some()
+}
+
+/// How long after the last sync a search finds the shared cores behind.
+const BEHIND: Duration = Duration::from_secs(300);
+
+/// The shared cores of this machine, kept in step beside a session's calls: on a
+/// thread and a connection of their own, so that a slow or absent server never
+/// holds up an answer.
+pub(crate) struct InStep {
+    db: PathBuf,
+    /// When this session last asked for a sync. One that failed is not tried
+    /// again at every search.
+    asked: Option<Instant>,
+    /// The thread, while there is one, and how it is told to sync.
+    at_work: Option<(mpsc::Sender<Duration>, std::thread::JoinHandle<()>)>,
+}
+
+impl InStep {
+    pub(crate) fn new(db: &Path) -> Self {
+        InStep {
+            db: db.to_path_buf(),
+            asked: None,
+            at_work: None,
+        }
+    }
+
+    /// Whether some core was last synced [`BEHIND`] ago or longer.
+    pub(crate) fn is_behind(&self, conn: &Connection) -> bool {
+        let now = crag_core::store::stamp::now();
+        let before = crag_core::store::stamp::iso(now.saturating_sub(BEHIND));
+        self.asked.is_none_or(|at| at.elapsed() >= BEHIND)
+            && conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM core_remotes WHERE COALESCE(synced_at, '') < ?1)",
+                    [before],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false)
+    }
+
+    /// Sync every shared core, `wait` from now, and return at once. Asked again
+    /// before then, it is done once.
+    pub(crate) fn catch_up(&mut self, wait: Duration) {
+        self.asked = Some(Instant::now());
+        if let Some((to, _)) = &self.at_work {
+            if to.send(wait).is_ok() {
+                return;
+            }
+        }
+        let (to, asked) = mpsc::channel();
+        let db = self.db.clone();
+        let named = std::thread::Builder::new().name("crag-cores".into());
+        let thread = named.spawn(move || keep_in_step(&db, &asked));
+        if let Ok(thread) = thread {
+            let _ = to.send(wait);
+            self.at_work = Some((to, thread));
+        }
+    }
+
+    /// The session is over: what was saved to a shared core still goes out, if it
+    /// can within `most`. What does not is sent by the next session.
+    pub(crate) fn finish(self, most: Duration) {
+        let Some((to, thread)) = self.at_work else {
+            return;
+        };
+        drop(to);
+        let until = Instant::now() + most;
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Sync whenever `asked` says so, until it is closed, or until this machine turns
+/// out to share nothing.
+fn keep_in_step(db: &Path, asked: &mpsc::Receiver<Duration>) {
+    let mut over = false;
+    while !over {
+        let Ok(wait) = asked.recv() else { return };
+        let due = Instant::now() + wait;
+        // Another call only means the same sync carries more. A session that
+        // ends does not wait for the burst to be over.
+        loop {
+            match asked.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    over = true;
+                    break;
+                }
+            }
+        }
+        match sync_here(db) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => eprintln!("crag: syncing cores: {e:#}"),
+        }
+    }
+}
+
+/// Sync every shared core of the ledger at `db` once. `false` when it shares
+/// none, or is not there yet: then nothing was sent anywhere.
+fn sync_here(db: &Path) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    // An older ledger is not brought up to date for this: its first call is.
+    let ledger = open::open(db, open::Who::Hook)?;
+    if !ledger.ready || !ledger.keeps || remotes(&ledger.conn)?.is_empty() {
+        return Ok(false);
+    }
+    let conn = &ledger.conn;
+    let mut merged = 0;
+    for (core, r) in sync_all(conn) {
+        match r {
+            Ok(s) => merged += s.merged.notes + s.merged.deletions,
+            Err(e) => eprintln!("crag: syncing core {core}: {e:#}"),
+        }
+    }
+    open::empty_log(conn, db, open::Who::Hook);
+    if merged > 0 {
+        // Notes from other machines are read by the encoder next.
+        let _ = crate::tidy::start(db);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

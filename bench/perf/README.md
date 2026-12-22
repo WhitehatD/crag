@@ -28,7 +28,7 @@ say nothing about real hardware; whether it runs, what it answers and what it sa
 
 | Option | |
 |---|---|
-| `--only speed,weight,offline,tokens,quality` | some of the parts |
+| `--only speed,crowd,weight,offline,tokens,quality` | some of the parts |
 | `--sets own,silence,seen,public` | some of the parts of quality. `public` (LoCoMo, the changing facts, the strangers) needs nobody's ledger and runs on any machine; the others are asked of the owner's, and stay on it |
 | `--quick` | a look in about ten minutes; too few questions and runs to judge a change by |
 | `--work DIR` | where copies and private text are kept, outside any repository; default the system's temp |
@@ -163,6 +163,22 @@ seen live (`the daemon did not answer within 5 s`); in every other state 2 of 2,
 reads 121 MB. A median session costs 31,600 tokens: prompts 18,600, recall replies 11,100 (2,594 each),
 what every session pays 1,441, save replies 364, tool calls 101. The other guarded scores: `own-tool`
 51.0%, `seen` 92.0%, `current` 70.0%, `offtopic` 0%, `stranger` 2.5%.
+
+## Many at once, and killed at any moment
+
+`crowd.py` asks what happens when everything happens together. `perf.py run` includes it; alone, with
+any copy of a ledger, it takes about three minutes after the ledger was brought up to date:
+
+```sh
+python crowd.py --crag target/release/crag --ledger /tmp/copy.db
+```
+
+- **Crowd**: 10, 50 and 200 hooks side by side, in the mix a session makes. None may fail, and every
+  prompt, tool result and reply that was sent has to be in the ledger. A crag that answers with silence
+  under a crowd fails here.
+- **Kills**: for a minute, saves, hooks and `crag tidy` are started six at a time and half of them killed
+  within milliseconds. Every save that was answered has to be there, whole, and found again; the ledger
+  has to pass `PRAGMA integrity_check`; and in the end nothing may be left running.
 
 ## What stays private
 

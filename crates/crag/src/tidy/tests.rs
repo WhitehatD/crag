@@ -1,0 +1,215 @@
+use super::*;
+use crag_core::observe::{self, Observation, Seen, OPERATOR};
+
+fn place(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crag-tidy-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn ledger(tag: &str) -> (PathBuf, Connection) {
+    let db = place(tag).join("engine.db");
+    let conn = open::open(&db, open::Who::Bridge).unwrap().conn;
+    (db, conn)
+}
+
+fn note(conn: &Connection, story: &str) -> i64 {
+    crag_core::save_note(conn, story, Some("p"), "decision", None, None).unwrap()
+}
+
+/// Say that a run ended `ago`.
+fn rested(db: &Path, ago: Duration) {
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(lock_path(db))
+        .unwrap();
+    file.set_modified(SystemTime::now() - ago).unwrap();
+}
+
+fn message(harness: &str, session: &str, text: &str) -> Observation {
+    Observation {
+        folder: "/w".into(),
+        project: None,
+        harness: Some(harness.into()),
+        session_id: Some(session.into()),
+        seen: Seen::Message,
+        tool: None,
+        subject: None,
+        text: text.into(),
+        said_by: None,
+    }
+}
+
+#[test]
+fn one_tidies_at_a_time_and_the_next_begins_where_it_ended() {
+    let (db, _) = ledger("turn");
+    let turn = Turn::take(&db).unwrap().expect("nobody has it");
+    assert!(Turn::take(&db).unwrap().is_none());
+    assert!(last_failure(&db).0, "status says that one runs");
+    start(&db).unwrap();
+    drop(turn);
+    let mut turn = Turn::take(&db).unwrap().expect("it was let go of");
+    turn.note("2 of 7 jobs failed");
+    drop(turn);
+    assert_eq!(last_failure(&db), (false, "2 of 7 jobs failed".to_string()));
+    Turn::take(&db).unwrap().unwrap().note("");
+    assert_eq!(last_failure(&db), (false, String::new()));
+}
+
+#[test]
+fn it_is_due_when_something_gathered_and_the_last_run_is_a_while_ago_or_an_hour_passed() {
+    let (db, conn) = ledger("due");
+    assert_eq!(since_last(&db), None);
+    assert!(due(&conn).unwrap(), "none ever ran");
+    rested(&db, Duration::from_secs(120));
+    assert!(!due(&conn).unwrap(), "nothing has gathered");
+    note(&conn, "the kettle is blue");
+    assert!(due(&conn).unwrap(), "a note waits to be read");
+    rested(&db, Duration::from_secs(5));
+    assert!(!due(&conn).unwrap(), "one has just run");
+    let encoder = notes::Encoder::open();
+    while index::read_some(&conn, &encoder, 8, 1).unwrap() > 0 {}
+    rested(&db, Duration::from_secs(120));
+    assert!(!due(&conn).unwrap());
+    for n in 0..=seen::WAITING {
+        observe::record(&conn, &message("codex", "s", &format!("line {n}"))).unwrap();
+    }
+    assert!(due(&conn).unwrap(), "what was seen waits to be packed");
+    rested(&db, Duration::from_secs(5));
+    assert!(!due(&conn).unwrap());
+    rested(&db, HOUR);
+    assert!(due(&conn).unwrap(), "reports may be due");
+    // A clock that was set back.
+    let ahead = std::fs::File::options()
+        .append(true)
+        .open(lock_path(&db))
+        .unwrap();
+    ahead.set_modified(SystemTime::now() + HOUR).unwrap();
+    assert!(due(&conn).unwrap());
+    beat(&db);
+    assert!(!due(&conn).unwrap(), "a run at work says so");
+}
+
+#[test]
+fn a_report_has_its_turn_once_an_hour_and_when_the_clock_was_set_back() {
+    let (_, conn) = ledger("hourly");
+    assert!(is_time_for(&conn, "reports", HOUR).unwrap());
+    assert!(!is_time_for(&conn, "reports", HOUR).unwrap());
+    let set = |at: String| {
+        conn.execute("UPDATE jobs_done SET done_at = ?1", [at])
+            .unwrap();
+    };
+    set(stamp::utc_iso_seconds_ago(3601));
+    assert!(is_time_for(&conn, "reports", HOUR).unwrap());
+    set(stamp::iso(stamp::now() + HOUR));
+    assert!(is_time_for(&conn, "reports", HOUR).unwrap());
+    assert!(!is_time_for(&conn, "reports", HOUR).unwrap());
+}
+
+#[test]
+fn a_run_reads_the_notes_and_one_failing_job_does_not_hold_up_the_others() {
+    let (db, conn) = ledger("run");
+    let home = db.parent().unwrap().join("home");
+    for n in 0..3 {
+        note(&conn, &format!("the kettle is number {n}"));
+    }
+    let turn = Turn::take(&db).unwrap();
+    rested(&db, HOUR);
+    run(&conn, &db, &home, Deadline::never());
+    assert_eq!(notes::unread_count(&conn).unwrap(), 0);
+    // The last job came to its turn, whatever became of those before it.
+    assert!(finished(&conn, "reports").unwrap());
+    assert!(finished(&conn, "sessions_from_transcripts").unwrap());
+    assert!(since_last(&db).unwrap() < REST);
+    note(&conn, "late");
+    run(&conn, &db, &home, Deadline::within(Duration::ZERO));
+    assert_eq!(notes::unread_count(&conn).unwrap(), 0, "not indexed yet");
+    assert!(notes::waits(&conn).unwrap(), "no time, nothing done");
+    a_little(&conn, &db);
+    assert!(notes::waits(&conn).unwrap(), "another is at work");
+    drop(turn);
+    a_little(&conn, &db);
+    assert!(!notes::waits(&conn).unwrap());
+    assert_eq!(notes::unread_count(&conn).unwrap(), 0);
+}
+
+#[test]
+fn messages_get_the_author_their_records_say_once_per_ledger() {
+    let (db, conn) = ledger("authors");
+    let home = db.parent().unwrap().join("home");
+    let dir = home.join(".claude").join("projects").join("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = |text: &str| {
+        serde_json::json!({
+            "type": "user", "promptId": "p", "sessionId": "s", "origin": { "kind": "human" },
+            "timestamp": "2026-12-20T10:00:00Z", "message": { "content": text },
+        })
+        .to_string()
+    };
+    let transcript = dir.join("s.jsonl");
+    std::fs::write(&transcript, line("keep going")).unwrap();
+    observe::record(&conn, &message("claude-code", "s", "keep going")).unwrap();
+    let by = || -> Vec<Option<String>> {
+        let mut q = conn
+            .prepare("SELECT said_by FROM observations ORDER BY id")
+            .unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let encoder = notes::Encoder::open();
+    let work = Work {
+        conn: &conn,
+        db: &db,
+        home: &home,
+        encoder: &encoder,
+        until: Deadline::never(),
+    };
+    let mut pieces = 0;
+    while authors(&work).unwrap() {
+        pieces += 1;
+    }
+    assert_eq!(pieces, crate::harness::Harness::ALL.len(), "one a harness");
+    assert_eq!(by(), [Some(OPERATOR.to_string())]);
+    // Every turn's end has seen to its own since.
+    observe::record(&conn, &message("claude-code", "s", "and then")).unwrap();
+    std::fs::write(&transcript, line("and then")).unwrap();
+    assert!(!authors(&work).unwrap());
+    assert_eq!(by()[1], None);
+}
+
+#[test]
+fn an_old_note_gets_the_session_whose_transcript_shows_it_saved() {
+    let (db, conn) = ledger("sessions");
+    let home = db.parent().unwrap().join("home");
+    let dir = home.join(".claude").join("projects").join("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = note(&conn, "the kettle is blue");
+    let at = stamp::utcnow_iso();
+    let lines = [
+        serde_json::json!({
+            "type": "assistant", "sessionId": "S1", "timestamp": at,
+            "message": { "content": [{ "type": "tool_use", "id": "t", "name": "mcp__crag__save" }] },
+        }),
+        serde_json::json!({
+            "type": "user", "sessionId": "S1", "timestamp": at,
+            "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "t", "content": format!("Saved #{id} in p."),
+            }] },
+        }),
+    ];
+    std::fs::write(dir.join("s.jsonl"), lines.map(|l| l.to_string()).join("\n")).unwrap();
+    let encoder = notes::Encoder::open();
+    let work = Work {
+        conn: &conn,
+        db: &db,
+        home: &home,
+        encoder: &encoder,
+        until: Deadline::never(),
+    };
+    assert!(!sessions(&work).unwrap(), "all in one piece");
+    let origin = crag_core::origin::of(&conn, id).unwrap().unwrap();
+    assert_eq!(origin.session_id.as_deref(), Some("S1"));
+    assert!(finished(&conn, "sessions_from_transcripts").unwrap());
+}

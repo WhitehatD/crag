@@ -74,10 +74,21 @@ pub fn nearest(text: &str, question: &str) -> Option<(usize, usize)> {
     let often: Vec<f32> = (0..asked.len())
         .map(|i| has.iter().filter(|h| h[i]).count() as f32)
         .collect();
+    let whole: Vec<f32> = has
+        .iter()
+        .map(|has| {
+            let mine = has.iter().zip(&often).filter(|(h, _)| **h);
+            mine.fold(0.0, |s, (_, n)| s + 1.0 / n)
+        })
+        .collect();
+    let most = whole.iter().fold(0.0, |a: f32, b| a.max(*b));
     let mut best = (0.0, None);
-    for (&(a, b), has) in spans.iter().zip(&has) {
-        let whole = has.iter().zip(&often).filter(|(h, _)| **h);
-        let whole = whole.fold(0.0, |s, (_, n)| s + 1.0 / n);
+    for (&(a, b), &whole) in spans.iter().zip(&whole) {
+        // All its pieces cannot make up for this many words: a sentence is only
+        // cut into pieces, which is most of the work, while it can still win.
+        if whole + 1.0 < most {
+            continue;
+        }
         let own = wordpiece::pieces(&text[a..b], 512);
         let shared = pieces.iter().filter(|p| own.contains(&p.0));
         let score = whole + shared.fold(0.0, |s, p| s + f32::from(p.1)) / all;

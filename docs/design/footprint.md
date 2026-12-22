@@ -150,7 +150,7 @@ moved out of older tables.
 | `seen_block` | rows of `observations`, packed 128 KB at a time |
 | `seen_part`, `seen_list` | the word index of those rows, and the learned terms of what was said |
 | `seen_new`, `seen_folder` | what was said and is not in a part yet, with its terms; the number each folder goes by |
-| `session_now` | one row a session: files touched, last reply, searches, notes already shown |
+| `session_now` | one row a session: files touched, last prompt and reply, searches |
 | `attic` | rows of tables only the retired engine read, packed whole |
 
 `insights`, `note_refs`, `note_files`, `note_origin` and the other tables notes live in do not change.
@@ -418,6 +418,104 @@ one built the same way, without the model.
   words. That is why 3 comes before 4.
 - **Git itself has no time limit.** A deadline is looked at between two questions to git, never during one, and
   `past::find` is not given one. A git that hangs still holds up the call that asked it.
+
+## What step 5 settled
+
+A hook opens the ledger, answers, keeps what it saw and ends. The bridge calls save and recall itself. What the
+daemon did beside that is `crag tidy`. Nothing runs when no session is open.
+
+All figures but the Windows ones are from Daytona sandboxes (Linux, 4 vCPU), on a made-up ledger of 5,590 notes
+and 38,892 things seen, brought to rest first. "Joined" is steps 2, 3, 4, 7, 5 and 6 merged for the trial,
+without the daemon. "Before" is the commit the steps began from, with its daemon, without the model. The two
+took turns in one sandbox.
+
+| Own time, p95 | Limit | Before | Joined |
+|---|---|---|---|
+| prompt | 10 ms | 37.5 | **20.0, not met** |
+| after a tool / before a tool / turn end | 10 ms | 7.7 / 4.3 / 6.6 | 3.8 / 2.2 / 6.6 |
+| prompt, 10 at once | | 386 | 48 |
+| after a tool, 10 at once | | 38.9 | 11.3 |
+| recall / save, in an open bridge | | 14.2 / 10.4 | 32.0 / 28.2 |
+
+| Many at once, and killed | Before | Joined |
+|---|---|---|
+| 1,200 hooks, 200 at a time | 292 failed, 188 of 960 things kept, slowest 24.6 s | 0 failed, 960 kept, slowest 1.0 s |
+| a minute of random kills | 0 of 3,963 answered saves lost, a process left running | 0 of 4,895 lost, nothing left running |
+| 64 MB, a tenth of a core: the same answers as with room to spare | | 5 runs out of 5, 0 of 675 calls failed |
+| step 8's 20 places | 17, given a home folder | 20, without one |
+| 10 sessions at once in 64 MB with a tenth of a core | prompts lost in 4 of 10 runs | nothing lost in 10 of 10 |
+
+**This step changes no answer.** With step 4 alone beside it, the public sets give the same first note on all of
+1,360 questions, and no guarded measure moves. The quicker choice of sentences changes no word of 200 prompts
+and 100 searches.
+
+**The prompt is over its limit because of what it asks for, not of how.** One prompt is 79 million instructions.
+Opening the ledger, the session's row, the answer and the write are about 5 million of them. The rest is recall:
+50 million to find what was said, 11 million to find the notes, 10 million to choose their sentences. The
+prototype's whole prompt took a fifth of the processor time. Three places to begin:
+
+- `say::PROMPT_ASKS.said` asks for eight passages, and a prompt quotes one. Each unpacks a block of 128 KB: 15
+  million. The session's own words are passed over before they are counted now, so two or three are enough.
+- `crag_find::rank` sorts every note and passage that shares a word with the prompt. Only the best few are read.
+- The word pieces of every sentence that may win are looked up one by one.
+
+A bridge's save is slower since each waits until the encoder has read the note before it (12 ms).
+
+**On Windows**, one short run with turbo off, on a laptop that was 10 to 25% busy with other work, 24 to 40 calls of
+each: a prompt has an own p50 of 21 ms, the other hooks 5 to 7. The p95 of a prompt (80 to 120 ms) says more about
+the laptop than about crag, but the limit of 10 ms is not met there either.
+
+**A session is pointed to the last one only when its first prompt goes on with it**
+(`crag-core/src/session/goes_on.rs`). Before, every first prompt was, and agents followed the pointer on
+prompts that had nothing to do with it. It is given when the prompt names a file the last session touched,
+shares a word with it that is not common, or has no subject of its own. The index says which words are
+common, so it works in any language; a nearly empty ledger tells every session, as before.
+
+On the owner's real first prompts, through the joined program on a copy of the ledger as it is now, with a
+last session in the folder (n=80):
+
+| | Before | Now |
+|---|---|---|
+| given | 80 | 36 |
+| of those, the prompt did go on with it | 28 | 25 |
+| of those, it did not | 52 | 11 |
+| left out though it did | 0 | 3 |
+
+- One reader judged them, and had read the prompts before the limits were chosen, so these numbers are a
+  little kind. The limits hardly matter: rare at 1 in 33, 50 or 100 changes one or two answers.
+- Two of the three left out do ask where the last session left off, and name a subject beside it that nothing
+  kept of that session mentions. The notes and the quote still come.
+- With the ledger as it was before each prompt, the rule gives it to 37 (by a copy of the rule, not the program).
+- Cursor, Grok Build and Copilot drop what a prompt hook prints, so there nobody can be pointed anywhere.
+  Copilot, Kiro and Factory Droid send no reply: of their sessions the files, searches and last prompt are known.
+
+What was found on the way, beside the rules above:
+
+- **A crowd needs a line.** With only SQLite's waits, 12 of 960 things were lost: some asked again and again and
+  were passed over for 3 s. Hooks now lock the file `<ledger>-line` first. The system wakes them one at a time
+  in the order they came, and one that dies gives its place up. A bridge and `crag tidy` do not stand in it: they
+  have 10 s.
+- **Waits grow** from 0.2 to about 8 ms. Two hundred that ask every half millisecond leave no processor to the
+  one that writes.
+- **Emptying the log waits for the disk twice**, 6.5 ms. A turn's end does it past 512 KB, a hook somebody waits for
+  only past 1 MB. One hook adds 40 to 60 KB.
+- **A sandbox holds a crowd back.** Daytona stops all processes for the rest of a tenth of a second once four
+  processors' worth is used. That is what the 60 to 90 ms at 10 at once are.
+- **No home folder is not the current folder.** A prompt without `HOME` was answered with nothing.
+- **musl's memory** cost 1,871 system calls a prompt and 4 ms of processor. With `heap.rs`, 303.
+
+Changed at the seams:
+
+- `moments::first_prompt` is two: `begun` writes that a session began, `handoff` reads the last one's.
+- `session::did(conn, session, folder, at, &Did)` reads the row again and changes it, in the caller's transaction, so
+  two hooks of one session lose nothing of each other's.
+- Hooks no longer write `tool_calls`: which tool was called, and on what, is in what was seen. `arrival::link_resumed`
+  reads `session_now`.
+- `index::notes::held` and `index::seen::held` are new: how many notes, and passages, have each word. The second
+  reads today's `passages` and is written again for `seen_list` when step 3 is merged.
+- Before a tool nothing is written, so usage reports no longer count those runs, unless one failed.
+- `crates/crag/src/stand_in.rs` is for this branch's own tests and goes when step 4 is merged; `daemon.rs`, `auth.rs`,
+  `wire.rs` and the feature `daemon` go when step 6 is.
 
 ## The steps
 
