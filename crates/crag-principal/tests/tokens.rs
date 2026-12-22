@@ -5,8 +5,8 @@ mod common;
 use common::{at, jwks, Key, Web, NOW, SERVER};
 use crag_crypto::encoding::{base64url, unbase64url};
 use crag_crypto::{hmac_sha256, Message};
-use crag_principal::server::{Error, Fetch, Organisation, Verified, Verifier};
-use crag_principal::{evidence_digest, Kind, Method, Vouch};
+use crag_principal::server::{Core, Error, Fetch, Organisation, Policies, Verified, Verifier};
+use crag_principal::{evidence_digest, Action, Kind, Method, Vouch};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -436,10 +436,12 @@ fn a_token_that_does_not_say_who_acts_for_its_subject_is_refused() {
     ];
     assert_eq!(links, expected);
     assert_eq!(chain.links()[1].attributes["iss"], "https://a.example");
-    assert!(chain
-        .links()
-        .iter()
-        .all(|l| l.vouch == chain.links()[0].vouch));
+    let methods = chain.links().iter().map(|link| match &link.vouch {
+        Vouch::Issuer { method, .. } => *method,
+        Vouch::SelfAsserted => panic!("{link:?}"),
+    });
+    let expected = [Method::Oidc, Method::PriorActor, Method::Oidc];
+    assert!(methods.eq(expected));
 
     let nobody = s
         .key
@@ -448,6 +450,58 @@ fn a_token_that_does_not_say_who_acts_for_its_subject_is_refused() {
         s.server.verify(&organisation, &nobody, at(NOW)),
         Err(Error::Chain(_))
     ));
+}
+
+/// RFC 8693, section 4.1: earlier actors "are informational only and are not to
+/// be considered in access control decisions".
+#[test]
+fn an_actor_gets_nothing_for_who_acted_before() {
+    let s = setup();
+    let organisation = acme("actor_kind = 'agent'");
+    let own = r#"
+        @id("by-name") permit (principal in Crag::Agent::"deploy-bot",
+                               action == Crag::Action::"admin", resource);
+        @id("by-link") permit (principal, action == Crag::Action::"admin", resource)
+        when { principal has vouched.agent && principal.vouched.agent.subject == "deploy-bot" };
+        @id("not-for-interns") forbid (principal in Crag::Agent::"intern", action, resource);
+    "#;
+    let policies = Policies::from_cedar(own).unwrap();
+    let core = Core {
+        name: "acme/notes".into(),
+        organisation: "acme".into(),
+        personal: false,
+    };
+    // Whoever acts now is first, as the token has them.
+    let may = |actors: &[&str], action| {
+        let act = actors.iter().rev().fold(json!(null), |before, sub| {
+            let mut act = json!({ "sub": sub });
+            if !before.is_null() {
+                act["act"] = before;
+            }
+            act
+        });
+        let mut claims = claims_with("act", act);
+        claims["jti"] = format!("{actors:?} {action}").into();
+        let verified = s
+            .server
+            .verify(&organisation, &s.key.token(&claims), at(NOW));
+        let chain = verified.unwrap().chain;
+        assert_eq!(
+            chain.links().len(),
+            1 + actors.len(),
+            "all are in the record"
+        );
+        let decision = policies.evaluate(&chain, action, &core, at(NOW));
+        decision.unwrap().allowed
+    };
+    assert!(may(&["deploy-bot"], Action::Admin));
+    assert!(may(&["deploy-bot", "helper"], Action::Admin));
+    assert!(!may(&["helper", "deploy-bot"], Action::Admin));
+    assert!(!may(&["helper", "helper", "deploy-bot"], Action::Admin));
+    assert!(may(&["helper", "deploy-bot"], Action::Read));
+    // Nor does it lose anything.
+    assert!(!may(&["intern"], Action::Read));
+    assert!(may(&["helper", "intern"], Action::Read));
 }
 
 #[test]
@@ -585,6 +639,16 @@ fn keys_that_may_not_sign_tokens_are_passed_over() {
         );
         let server = Verifier::new(SERVER, web);
         assert!(server.verify(&acme(""), &token, at(NOW)).is_ok(), "{bad}");
+    }
+}
+
+#[test]
+fn a_key_with_a_name_too_long_to_keep_is_passed_over() {
+    for (length, expected) in [(256, Ok(())), (257, Err(Error::UnknownKey))] {
+        let key = Key::es256(&"k".repeat(length));
+        let server = Verifier::new(SERVER, Web::of(ISSUER, &[&key]));
+        let result = server.verify(&acme(""), &key.token(&claims()), at(NOW));
+        assert_eq!(result.map(|_| ()), expected, "{length}");
     }
 }
 

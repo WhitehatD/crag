@@ -25,6 +25,13 @@ const MIN_INTERVAL: i64 = 30;
 /// Many more than any issuer has. A token without a key id is tried with each.
 const MAX_KEYS: usize = 100;
 
+/// The most bytes of a key id. Platforms have a hash there, or a key's URL.
+const MAX_KEY_ID: usize = 256;
+
+/// The most characters that are kept of why a fetch failed. It can name a URL
+/// that the issuer chose.
+const MAX_REASON: usize = 500;
+
 #[derive(Debug, Clone)]
 enum PublicKey {
     Rsa(rsa::VerifyingKey),
@@ -103,7 +110,8 @@ impl Jwk {
                 let key = p384::VerifyingKey::from_sec1(&self.point(48)?);
                 (PublicKey::P384(key.ok()?), "ES384")
             }
-            ("OKP", Some("Ed25519")) => {
+            // JWT-SVID, section 2.1, lists the algorithms, and EdDSA is not one.
+            ("OKP", Some("Ed25519")) if !svid => {
                 let x = bytes(&self.x)?.try_into().ok()?;
                 let key = ed25519::VerifyingKey::from_bytes(&x);
                 (PublicKey::Ed25519(key.ok()?), "EdDSA")
@@ -145,8 +153,9 @@ pub(crate) struct KeySet {
 
 impl KeySet {
     /// Reads a JWK Set, or a SPIFFE bundle when `svid` is set. Keys of other
-    /// types and for other uses are passed over (RFC 7517, section 5). No key
-    /// at all is an answer too: the issuer has withdrawn them.
+    /// types and for other uses are passed over (RFC 7517, section 5), and so
+    /// are those too large to keep. No key at all is an answer too: the issuer
+    /// has withdrawn them.
     pub fn parse(json: &[u8], svid: bool) -> Result<KeySet, String> {
         #[derive(Deserialize)]
         struct Set {
@@ -164,6 +173,9 @@ impl KeySet {
             let Ok(jwk) = Jwk::deserialize(jwk) else {
                 continue;
             };
+            if jwk.kid.as_ref().is_some_and(|kid| kid.len() > MAX_KEY_ID) {
+                continue;
+            }
             if svid {
                 keys.authorities.extend(jwk.authority());
             }
@@ -272,7 +284,7 @@ impl KeyCache {
                 *tried = Some((now, "the last fetch did not finish".into()));
                 match fetch() {
                     Ok(keys) => *lock(&self.keys) = Some((Arc::new(keys), now)),
-                    Err(why) => *tried = Some((now, why)),
+                    Err(why) => *tried = Some((now, why.chars().take(MAX_REASON).collect())),
                 }
             }
             tried.as_ref().map(|(_, why)| why.clone())
@@ -281,6 +293,16 @@ impl KeyCache {
             Some(keys) => check(&keys),
             None => Err(Error::Keys(why.unwrap_or_default())),
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        lock(&self.keys).is_none()
+    }
+
+    /// Lets go of keys that are too old to be used.
+    pub fn forget_old(&self, now: i64) {
+        lock(&self.keys).take_if(|(_, at)| now.abs_diff(*at) > MAX_STALENESS as u64);
     }
 
     /// Ages are absolute: a clock that was set back does not make keys last.
@@ -305,6 +327,16 @@ mod tests {
     fn verify(token: &str, keys: &Value) -> Result<(), Error> {
         let keys = KeySet::parse(keys.to_string().as_bytes(), false).unwrap();
         keys.verify(&Jws::parse(token)?)
+    }
+
+    /// An issuer's metadata can name a URL of a megabyte, which does not answer.
+    #[test]
+    fn little_is_kept_of_a_long_reason() {
+        let cache = KeyCache::default();
+        let result = cache.check(0, |_| Ok(()), || Err("é".repeat(1 << 20)));
+        assert_eq!(result, Err(Error::Keys("é".repeat(MAX_REASON))));
+        let kept = lock(&cache.tried).clone().unwrap().1;
+        assert!(kept.capacity() <= 4 * MAX_REASON, "{}", kept.capacity());
     }
 
     #[test]

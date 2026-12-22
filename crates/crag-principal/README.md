@@ -35,8 +35,9 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
 
 - The kinds are `human`, `agent`, `harness`, `session`, `workload`, `ci_job`,
   `repository`, `organisation`, `device` and `sub_agent`.
-- The methods are `oidc`, `jwt_svid`, `aws_sts`, `x509_svid`, `enrolled_key`
-  and `biscuit`.
+- The methods are `oidc`, `jwt_svid`, `aws_sts`, `x509_svid`, `enrolled_key`,
+  `biscuit`, and `prior_actor` for an actor that a token names as an earlier
+  one. The rules do not see those.
 - `evidence_digest` is the SHA-256, under a crag domain, of what was signed. It
   finds the evidence in an audit store. The chain never carries it.
 
@@ -56,7 +57,8 @@ and earlier actors are nested inside it, the oldest deepest.
 
 ## Whom an organisation trusts
 
-Settings are TOML, one `[[issuer]]` for each. Nothing is trusted without one.
+Settings are TOML, one `[[issuer]]` for each and 50 at most. Nothing is trusted
+without one.
 
 ```toml
 [[issuer]]
@@ -111,7 +113,7 @@ require = {}
 | `preset` | The platform. It decides which claims become which links. |
 | `issuer` | The `iss` of its tokens, or `spiffe://` and the trust domain. Needed where each customer has another. |
 | `require` | Claims a token must have, each with one value or a list of them. A value that ends in `/*` allows everything below. A name that starts with `/` is a JSON pointer. |
-| `algorithms` | Which of `RS256`, `ES256`, `ES384` and `EdDSA` to take, in tokens and in certificates. All four when left out. |
+| `algorithms` | Which of `RS256`, `ES256`, `ES384` and `EdDSA` to take, in tokens and in certificates. All four when left out. A JWT-SVID with `EdDSA` is refused in any case, because its specification does not have it. |
 | `jwks_url`, `jwks` | Where the keys are, or the keys themselves as JSON, for an issuer the server cannot reach. Without either they come from the issuer's OpenID Connect metadata. A trust domain needs one: its bundle. |
 | `longest_lifetime_seconds` | How long a token may be good for, and how long a login with AWS or a certificate lasts. 3600 when left out, 86400 at most. |
 | `single_use` | Whether a token is taken once. The preset knows. Set it to `false` for GitLab jobs that sign in twice with one token. |
@@ -291,10 +293,16 @@ rules every core starts with, in `src/server/policy/default.cedar`:
 | An enrolled device with the role `reader`, or one these rules do not know | read, check, export | read, check, export, append |
 | An enrolled device with the role `admin` | everything | everything |
 | A sub-agent of that device | read, check, export, append | the same |
+| An enrolled device, or its sub-agent, in any core but the device's own | nothing | nothing |
 | A chain that nobody vouches for | nothing | read, check, export, append |
 
+Only a device that an administrator enrolled on this server has a role. One that
+another issuer vouches for is like everyone else an issuer vouches for, even if
+its token has a claim named `role`.
+
 An organisation adds its own with `Policies::from_cedar`. A `permit` allows
-more, and a `forbid` takes away, whatever else allows it.
+more, and a `forbid` takes away, whatever else allows it. What keeps a device to
+its own core is a `forbid`, so no `permit` changes that.
 
 ```cedar
 // Jobs append from the main branch of one repository.
@@ -319,11 +327,16 @@ permit (principal, action == Crag::Action::"append",
 
 - `principal in Crag::Repository::"octo-org/app"` is true when any vouched link
   has that kind and name. So a rule about a sub-agent holds for those it starts.
-  A name that is only claimed never counts.
+  A name that is only claimed never counts, and neither does an earlier actor in
+  a token's nested `act`: by RFC 8693, section 4.1, only who acts now does.
 - `principal.vouched` and `principal.claimed` have the links by kind, each with
   its `subject`, `issuer` and `method`, and its attributes as tags.
 - Names are the issuers'. Where two trusted issuers could use the same one for
   different things, compare `issuer` as well.
+- Of a subject and an actor, each kind of link comes from one of the two, so a
+  job's name and its `ref` are always of one token. A rule about two kinds can
+  be met by both together. That is how to ask for a person and a workload. Where
+  the two have to come from one token, compare their `issuer`.
 - An enrolled device's `subject` is its key, and its tags are the `core` and the
   `role` its administrator gave it. No tag has the name it gave itself.
 - `context.now` is the time. The schema is `src/server/policy/crag.cedarschema`.
@@ -357,7 +370,10 @@ fn ask(token_of_this_job: String) -> TokenRequest {
 
 `audience` is the core and `scope` the actions. The subject is whom it is done
 for. With an actor, who does it, the chain is the subject's links and then the
-actor's. `grant_type` is the RFC's, and its other parameters are ignored.
+actor's. The two have to vouch for links of different kinds, such as a person
+and a workload. Two CI jobs are refused, and so are a CI job and an AWS role,
+because both have an organisation. `grant_type` is the RFC's, and its other
+parameters are ignored.
 
 The server looks up the core and what its owner set, and calls `exchange`:
 
@@ -409,7 +425,9 @@ self-asserted links to the grant's.
 **The parts of it.** Make one `Verifier` when the server starts, with the
 server's own URL as the audience. Use `Https::public_only()` where customers
 write the settings, as on crag.sh, and `Https::any_address()` where the operator
-does. Check settings with `Organisation::from_toml` when they are saved.
+does. Check settings with `Organisation::from_toml` when they are saved. Where
+customers write them, limit how often: an issuer that was in them a moment ago
+still has its keys in memory, for up to an hour.
 
 ```rust,no_run
 use crag_principal::server::{Error, Organisation, Verified, Verifier};
@@ -456,7 +474,10 @@ challenge.
 
 A caller without `exchange` gives a short session for `verified.chain`, until
 `verified.expires_at` at most, and has to ask the rules itself with
-`policies.evaluate(&chain, action, &core, now)`.
+`policies.evaluate(&chain, action, &core, now)`, for each core it is used in. It
+is the rules that keep a device to its own core: `verify_device` does not know
+which one is meant. Do not join the chains of two proofs. `exchange` does that,
+and refuses those that a rule could confuse.
 
 **The store of devices.** Implement `DeviceStore` over the server's database.
 The grant and the device can be kept as JSON:
@@ -509,6 +530,12 @@ What it protects against:
   It is known by its `jti`, or by its signed text when it has none.
 - **An agent recorded as the person it acts for.** A token with an `act` gives
   a chain with the actor in it, or is refused.
+- **Two proofs that make up for what the other lacks**, such as a job in the
+  right repository and another on the right branch. See the rules above.
+- **An actor that gets what an earlier one may do.** The earlier actors in a
+  token are in the record, and no rule sees them.
+- **A device that goes to another core**, or one that another issuer calls an
+  administrator. The first rules forbid the one and do not know the other.
 - **An address nobody checked.** `email` counts only with `email_verified`.
 - **A login passed on.** What a client signs names the server it is for. One
   that was signed for another server, or for another challenge, does not verify.
@@ -529,8 +556,8 @@ What it protects against:
   and cannot take any out, and the server listens to its own block alone about
   who, where and what. A pass for another core, chain or server is refused.
 - **A sub-agent that leaves out who started it, or hides behind one of its
-  own.** Its chain has every agent before it, and the rules see them all. RFC
-  8693 calls earlier actors informational; here a rule about one counts.
+  own.** Its chain has every agent before it, and the rules see them all: this
+  server signed the pass, and each of them could only narrow it.
 - **A sub-agent that keeps the server busy.** The holder of a pass writes blocks
   that the server runs, so only cheap ones are taken: see "Sub-agents". The
   dearest one we could write within those limits takes 13 ms to check for two
@@ -543,6 +570,9 @@ What it protects against:
 - **A server used against others.** Made-up tokens and certificates cause at
   most one fetch per issuer in 30 seconds, and none for an issuer that is not
   trusted.
+- **An organisation that fills the server's memory.** It has 50 issuers at most.
+  Keys and authorities too large to keep are passed over, and all of an issuer's
+  are let go when they are an hour old.
 - **A server used against its own network.** `Https::public_only()` refuses
   private, loopback and link-local addresses after the name is resolved, and
   connects to the addresses it checked. No redirect is followed. SPIFFE
@@ -614,9 +644,9 @@ A program that reads chains both from text and from a `serde_json::Value` pays
 
 | Server | |
 | --- | --- |
-| Memory for each issuer | its keys, a few KB, and the used tokens that have not expired, at most 6 MB |
+| Memory for each issuer | its keys until they are an hour old: a few KB for the platforms above, 0.2 MB for the most and largest that are taken, so 11 MB for an organisation with 50 of those. And the used tokens that have not expired, at most 6 MB, which takes 100,000 tokens it signed. |
 | Memory for logins | the challenges used in the last five minutes, at most 6 MB. One that nobody answers takes none. |
-| Memory for the rules | 100 KB for the schema and the first rules, and 27 KB for each organisation's `Policies` that is kept |
+| Memory for the rules | 110 KB for the schema and the first rules, and 34 KB for each organisation's `Policies` that is kept |
 | Disk for each device | 164 bytes of JSON. A join token's grant is as long. |
 | Time | 0.5 ms for the exchange of a device's login, 0.8 ms for that of a pass, 0.15 ms to ask the rules once, 1 ms to read them |
 

@@ -30,7 +30,8 @@
 //! 1. It is a signed JWT of at most 16 KiB, needs no extension and does not
 //!    say it is another type.
 //! 2. Its issuer is one the organisation trusts, and its algorithm is one the
-//!    organisation allows for it: RS256, ES256, ES384 or EdDSA with Ed25519.
+//!    organisation allows for it: RS256, ES256, ES384 or EdDSA with Ed25519. A
+//!    JWT-SVID may not have the last.
 //! 3. One of that issuer's current keys, of the type for that algorithm, made
 //!    its signature.
 //! 4. It has not expired, is not from the future, and is not good for longer

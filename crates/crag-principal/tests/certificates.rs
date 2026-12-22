@@ -490,6 +490,21 @@ fn a_login_that_holds_no_certificate_is_refused() {
     assert_eq!(s.web.asked(), 1);
 }
 
+/// Whoever writes a bundle chooses how long an authority's name is.
+#[test]
+fn an_authority_too_large_to_keep_is_passed_over() {
+    for (length, expected) in [(1500, Ok(())), (2048, Err(Error::UnknownKey))] {
+        let s = setup();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let large = Signer::root(authority_params(&"x".repeat(length)), key);
+        s.web.put(BUNDLE, bundle(&[&large, &s.authority]));
+        let by = |authority: &Signer| s.verify(&[authority.issue(&s.key, |_| {})]).map(|_| ());
+        assert_eq!(by(&large), expected, "{length}");
+        // It does not spoil the one beside it.
+        assert_eq!(by(&s.authority), Ok(()));
+    }
+}
+
 /// webpki does not know constraints on URIs, and refuses what it does not
 /// know. The specification allows that (X.509-SVID, section 4.2).
 #[test]

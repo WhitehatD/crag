@@ -254,6 +254,10 @@ static SIGNATURES: [Signature; 4] = [
     },
 ];
 
+/// The most bytes that are kept of an authority: its name, its key and its name
+/// constraints. An RSA key of 8,192 bits takes half.
+const MAX_AUTHORITY: usize = 2 << 10;
+
 /// A certificate a trust domain's bundle names as one of its authorities.
 #[derive(Debug, Clone)]
 pub(super) struct Authority {
@@ -262,13 +266,16 @@ pub(super) struct Authority {
 }
 
 impl Authority {
-    /// `None` when it is no certificate, or one that may not sign others
-    /// (X.509-SVID, section 3.2).
+    /// `None` when it is no certificate, one that may not sign others
+    /// (X.509-SVID, section 3.2), or one too large to keep.
     pub fn read(certificate: &[u8]) -> Option<Authority> {
         let profile = Profile::read(certificate)?;
         let certificate = CertificateDer::from(certificate);
         let anchor = webpki::anchor_from_trusted_cert(&certificate).ok()?;
-        profile.signs_certificates().then(|| Authority {
+        let constraints = anchor.name_constraints.as_ref().map_or(0, |c| c.len());
+        let size = anchor.subject.len() + anchor.subject_public_key_info.len() + constraints;
+        let is_one = profile.signs_certificates() && size <= MAX_AUTHORITY;
+        is_one.then(|| Authority {
             anchor: anchor.to_owned(),
             valid: profile.valid,
         })

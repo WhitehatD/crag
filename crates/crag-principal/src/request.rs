@@ -111,7 +111,7 @@ impl TokenRequest {
     ///
     /// `subject` is whom it is done for. `actor`, when that is someone else, is
     /// who does it: a person's token and the token of the workload that acts
-    /// for them.
+    /// for them. Two of the same kind, such as two CI jobs, are refused.
     pub fn new(
         core: &str,
         actions: &[Action],

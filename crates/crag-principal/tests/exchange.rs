@@ -96,13 +96,17 @@ impl World {
     }
 
     fn job(&self, id: &str, lasts: i64) -> Proof {
+        self.job_of(id, "octo-org/app", "refs/heads/main", lasts)
+    }
+
+    fn job_of(&self, id: &str, repository: &str, git_ref: &str, lasts: i64) -> Proof {
         let claims = json!({
             "jti": id,
-            "repository": "octo-org/app",
+            "repository": repository,
             "repository_owner": "octo-org",
             "repository_owner_id": "123456",
             "run_id": id,
-            "ref": "refs/heads/main",
+            "ref": git_ref,
             "exp": NOW + lasts,
         });
         self.token(GITHUB, claims)
@@ -308,7 +312,7 @@ fn a_ci_job_gets_fifteen_minutes_at_most() {
     assert_eq!(ends(&w.job("2", 300)), at(NOW + 300));
 
     // So does whoever acts for one or through one.
-    let request = TokenRequest::new(CORE, &[Read], &w.job("3", 7200), Some(&w.aws_role()));
+    let request = TokenRequest::new(CORE, &[Read], &w.job("3", 7200), Some(&w.certificate()));
     assert_eq!(w.exchange(&request, NOW).unwrap().expires_at, at(NOW + 900));
     let grant = w.ask(&[Read], &w.job("4", 7200)).unwrap();
     let pass = grant.pass(&w.passes, grant.chain.clone()).unwrap();
@@ -372,6 +376,58 @@ fn an_actor_comes_after_whom_it_acts_for() {
     assert!(line(&grant.chain).ends_with("> main > biscuit:a"));
     assert!(line(&grant.chain).starts_with("oidc:alice > enrolled_key:acme >"));
     assert_eq!(grant.expires_at, at(NOW + 60));
+}
+
+/// One token has the repository a rule asks for and the other the branch. Each
+/// is refused alone, and so they are together, whichever of them acts.
+#[test]
+fn two_proofs_do_not_make_up_for_what_the_other_lacks() {
+    let w = world();
+    let (_, readme) = include_str!("../README.md").split_once("```cedar").unwrap();
+    let (readme, _) = readme.split_once("```").unwrap();
+    // The same conditions in a rule that allows something.
+    let own = r#"@id("admin-from-main")
+        permit (principal in Crag::Repository::"octo-org/app",
+                action == Crag::Action::"admin", resource)
+        when {
+          principal has vouched.ci_job &&
+          principal.vouched.ci_job.hasTag("ref") &&
+          principal.vouched.ci_job.getTag("ref") == "refs/heads/main"
+        };"#;
+    let policies = Policies::from_cedar(&format!("{readme}\n{own}")).unwrap();
+    let ask = |action, subject: &Proof, actor: Option<&Proof>| {
+        let request = TokenRequest::new(CORE, &[action], subject, actor);
+        w.exchange_with(&policies, &request, NOW)
+    };
+    // A new token each time.
+    let job = |repository, git_ref| w.job_of(&w.challenge(), repository, git_ref, 600);
+    let feature = || job("octo-org/app", "refs/heads/feature");
+    let other = || job("octo-org/other", "refs/heads/main");
+    let good = || job("octo-org/app", "refs/heads/main");
+
+    for (action, forbidden_by) in [
+        (Append, vec!["jobs-append-from-main".to_string()]),
+        (Admin, vec![]),
+    ] {
+        for alone in [feature(), other()] {
+            let policies = forbidden_by.clone();
+            let denied = Error::Denied { action, policies };
+            assert_eq!(ask(action, &alone, None), Err(denied));
+        }
+        for (subject, actor) in [(feature(), other()), (other(), feature())] {
+            let why = refused(ask(action, &subject, Some(&actor)));
+            assert!(why.contains("links of one kind"), "{action}: {why}");
+        }
+        // The one that has both is enough, and may act for a person.
+        assert!(ask(action, &good(), None).is_ok());
+        assert!(ask(action, &w.alice(), Some(&good())).is_ok());
+    }
+
+    // That goes for any kind. Here the server's name of the organisation would
+    // stand in for that of the job's.
+    let device = w.sign_in(&w.device("reader"));
+    let why = refused(ask(Read, &device, Some(&good())));
+    assert!(why.contains("links of one kind"), "{why}");
 }
 
 #[test]

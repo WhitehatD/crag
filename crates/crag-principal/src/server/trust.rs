@@ -20,6 +20,10 @@ pub(crate) const LONGEST_LIFETIME: i64 = 24 * 60 * 60;
 /// A login, which has no time of its own, is good for as long.
 pub(super) const USUAL_LIFETIME: i64 = 60 * 60;
 
+/// The most issuers an organisation can trust. What is remembered about each
+/// takes the server's memory.
+const MAX_ISSUERS: usize = 50;
+
 /// The issuers an organisation trusts. The README has the settings with an
 /// example for each platform.
 #[derive(Debug, Clone)]
@@ -89,6 +93,10 @@ impl Organisation {
     pub fn from_toml(settings: &str) -> Result<Organisation, Error> {
         let settings: Settings =
             toml::from_str(settings).map_err(|e| Error::Settings(e.to_string()))?;
+        if settings.issuer.len() > MAX_ISSUERS {
+            let why = format!("there are more than {MAX_ISSUERS} issuers");
+            return Err(Error::Settings(why));
+        }
         let mut issuers: Vec<TrustedIssuer> = Vec::new();
         for (i, entry) in settings.issuer.into_iter().enumerate() {
             let named = entry.issuer.clone();
@@ -323,16 +331,15 @@ impl TrustedIssuer {
         method: Method,
         evidence_digest: [u8; 32],
     ) -> Result<PrincipalChain, Error> {
-        let vouch = Vouch::Issuer {
-            iss: self.iss.clone(),
-            method,
-            evidence_digest,
-        };
-        let link = |kind, subject, attributes| ChainLink {
+        let link = |method, kind, subject, attributes| ChainLink {
             kind,
             subject,
             attributes,
-            vouch: vouch.clone(),
+            vouch: Vouch::Issuer {
+                iss: self.iss.clone(),
+                method,
+                evidence_digest,
+            },
         };
         let get = |name: &str| claim(claims, name).and_then(text);
 
@@ -346,7 +353,7 @@ impl TrustedIssuer {
                     attributes.insert(name.to_string(), value);
                 }
             }
-            links.push(link(map.kind, subject, attributes));
+            links.push(link(method, map.kind, subject, attributes));
         }
 
         // RFC 8693, section 4.1: a token with an `act` was given to someone who
@@ -358,14 +365,19 @@ impl TrustedIssuer {
             let attributes = custom.attributes.iter();
             let attributes = attributes.filter_map(|name| Some((name.clone(), get(name)?)));
             let subject = get("sub").ok_or_else(|| Error::Claim("sub".into()))?;
-            links.push(link(custom.subject, subject, attributes.collect()));
+            links.push(link(method, custom.subject, subject, attributes.collect()));
         }
         let kind = self.custom.as_ref().and_then(|custom| custom.actor);
-        for actor in actors {
+        for (i, actor) in actors.iter().enumerate() {
             let kind = kind.ok_or_else(|| Error::Claim("act".into()))?;
+            let method = match i + 1 == actors.len() {
+                true => method,
+                false => Method::PriorActor,
+            };
             let iss = actor.get("iss").and_then(text);
             let attributes = iss.map(|iss| ("iss".to_string(), iss)).into_iter();
             links.push(link(
+                method,
                 kind,
                 act::subject(actor)?.into(),
                 attributes.collect(),

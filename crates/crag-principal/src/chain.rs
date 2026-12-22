@@ -46,6 +46,10 @@ pub enum Method {
     /// server that made it for the links before; the name is the word of the
     /// agent before.
     Biscuit,
+    /// An OpenID Connect token that names it among those who acted before
+    /// whoever acts now (RFC 8693, section 4.1). It is for the record: the
+    /// rules do not see it.
+    PriorActor,
 }
 
 /// Who says that a link is true.

@@ -455,6 +455,31 @@ fn a_spiffe_workload_is_checked_with_the_bundle_of_its_trust_domain() {
     }
 }
 
+/// JWT-SVID, section 2.1, lists the algorithms, and EdDSA is not one. A
+/// certificate may have an Ed25519 key: that is another specification.
+#[test]
+fn a_jwt_svid_is_not_signed_with_ed25519() {
+    let (ed25519, p256) = (Key::eddsa("a"), Key::es256("b"));
+    let url = "https://bundles.example/acme";
+    let spiffe = "preset = 'spiffe'\nissuer = 'spiffe://acme.example'\nrequire = {}";
+    let web = Web::default();
+    web.put(url, bundle(&[&ed25519, &p256]));
+    let server = Verifier::new(SERVER, web);
+    let claims = json!({ "sub": "spiffe://acme.example/a", "aud": SERVER, "exp": NOW + 300 });
+    for more in ["", "\nalgorithms = ['EdDSA', 'ES256']"] {
+        let organisation = organisation(&format!("{spiffe}\njwks_url = '{url}'{more}")).unwrap();
+        let verify = |token: &str| server.verify(&organisation, token, at(NOW)).map(|_| ());
+        assert_eq!(verify(&p256.token(&claims)), Ok(()));
+        let without_kid = ed25519.token_with(&json!({ "alg": "EdDSA" }), &claims);
+        for token in [ed25519.token(&claims), without_kid] {
+            assert_eq!(verify(&token), Err(Error::UnknownKey));
+        }
+    }
+    // As the only key it could sign nothing.
+    let alone = format!("{spiffe}\njwks = '{}'", bundle(&[&ed25519]));
+    assert!(matches!(organisation(&alone), Err(Error::Settings(why)) if why.contains("no key")));
+}
+
 #[test]
 fn a_custom_issuer_says_what_its_subject_is() {
     let iss = "https://login.example";
@@ -496,6 +521,25 @@ fn the_settings_in_the_readme_are_taken() {
     let (settings, _) = rest.split_once("```").unwrap();
     assert_eq!(settings.matches("[[issuer]]").count(), 9);
     Organisation::from_toml(settings).unwrap();
+}
+
+/// What is remembered about each takes the server's memory.
+#[test]
+fn an_organisation_trusts_fifty_issuers_at_most() {
+    let issuers = |count: usize| {
+        let issuer = |i| {
+            format!(
+                "[[issuer]]\npreset = 'custom'\nissuer = 'https://login.example/{i}'\n\
+                 kind = 'human'\nrequire = {{}}\n"
+            )
+        };
+        Organisation::from_toml(&(0..count).map(issuer).collect::<String>()).map(|_| ())
+    };
+    assert_eq!(issuers(50), Ok(()));
+    let Err(Error::Settings(why)) = issuers(51) else {
+        panic!("51 were taken")
+    };
+    assert!(why.contains("more than 50"), "{why}");
 }
 
 /// Each would trust more than it seems to say, or nothing at all.

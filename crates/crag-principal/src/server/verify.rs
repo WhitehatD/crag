@@ -23,6 +23,9 @@ const LEEWAY: i64 = 60;
 /// it was remembered for has expired.
 const KEEP: i64 = 2 * LONGEST_LIFETIME;
 
+/// How often old keys and forgotten issuers are cleared out.
+const CLEAR: i64 = 60;
+
 /// Checks tokens and logins for one server. It keeps the issuers' keys and
 /// which tokens and challenges were used, all in memory, so a server has one
 /// and shares it.
@@ -35,7 +38,13 @@ pub struct Verifier {
     pub(super) audience: String,
     pub(super) fetch: Box<dyn Fetch>,
     pub(super) challenges: Challenges,
-    issuers: Mutex<HashMap<[u8; 32], Arc<Issuer>>>,
+    issuers: Mutex<Issuers>,
+}
+
+#[derive(Default)]
+struct Issuers {
+    by_id: HashMap<[u8; 32], Arc<Issuer>>,
+    last_cleared: i64,
 }
 
 /// What is remembered about an issuer, for all organisations that trust it.
@@ -134,10 +143,14 @@ impl Verifier {
 
     pub(super) fn issuer(&self, id: [u8; 32], now: i64) -> Arc<Issuer> {
         let mut issuers = lock(&self.issuers);
-        if !issuers.contains_key(&id) {
-            issuers.retain(|_, issuer| now.abs_diff(issuer.last_asked.load(Relaxed)) < KEEP as u64);
+        if now.abs_diff(issuers.last_cleared) >= CLEAR as u64 {
+            issuers.last_cleared = now;
+            issuers.by_id.retain(|_, issuer| {
+                issuer.keys.forget_old(now);
+                now.abs_diff(issuer.last_asked.load(Relaxed)) < KEEP as u64
+            });
         }
-        let issuer = issuers.entry(id).or_default();
+        let issuer = issuers.by_id.entry(id).or_default();
         issuer.last_asked.store(now, Relaxed);
         issuer.clone()
     }
@@ -163,4 +176,57 @@ fn check_times(claims: &Map<String, Value>, longest: i64, now: i64) -> Result<i6
         return Err(Error::Lifetime(longest));
     }
     Ok(expires)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crag_crypto::encoding::base64url;
+
+    const NOW: i64 = 1_800_000_000;
+
+    /// Answers every request with one key.
+    struct Web;
+
+    impl Fetch for Web {
+        fn get(&self, _: &str) -> Result<Vec<u8>, String> {
+            let rfc = include_str!("../../tests/vectors/rfc.json");
+            let rfc: Value = serde_json::from_str(rfc).unwrap();
+            Ok(serde_json::json!({ "keys": [rfc["rfc7515_a3"]["jwk"]] })
+                .to_string()
+                .into_bytes())
+        }
+    }
+
+    /// A token that nobody signed is enough to have an issuer's keys fetched.
+    #[test]
+    fn keys_that_are_too_old_to_use_take_no_memory() {
+        let server = Verifier::new("https://crag.example", Web);
+        let ask = |issuer: &str, now: i64| {
+            let settings = format!(
+                "[[issuer]]\npreset = 'custom'\nkind = 'human'\nrequire = {{}}\n\
+                 issuer = '{issuer}'\njwks_url = '{issuer}'"
+            );
+            let organisation = Organisation::from_toml(&settings).unwrap();
+            let part = |json: &str| base64url(json.as_bytes());
+            let claims = part(&format!(r#"{{"iss":"{issuer}"}}"#));
+            let unsigned = format!("{}.{claims}.", part(r#"{"alg":"ES256"}"#));
+            let result = server.verify(&organisation, &unsigned, at(now));
+            assert_eq!(result, Err(Error::Signature));
+            // How many are remembered, and of how many the keys are there.
+            let issuers = lock(&server.issuers);
+            let with_keys = |issuer: &&Arc<Issuer>| !issuer.keys.is_empty();
+            let with_keys = issuers.by_id.values().filter(with_keys).count();
+            (issuers.by_id.len(), with_keys)
+        };
+        assert_eq!(ask("https://a.example", NOW), (1, 1));
+        assert_eq!(ask("https://b.example", NOW + 3000), (2, 2));
+        // An hour is how long they are good for.
+        assert_eq!(ask("https://b.example", NOW + 3600), (2, 2));
+        assert_eq!(ask("https://b.example", NOW + 3660), (2, 1));
+        assert_eq!(ask("https://b.example", NOW + KEEP - 1), (2, 1));
+        assert_eq!(ask("https://b.example", NOW + KEEP + CLEAR), (1, 1));
+        // It can come back.
+        assert_eq!(ask("https://a.example", NOW + KEEP + CLEAR), (2, 2));
+    }
 }

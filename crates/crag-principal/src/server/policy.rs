@@ -2,7 +2,7 @@
 //! (<https://docs.cedarpolicy.com>).
 
 use super::{since_1970, Error};
-use crate::{Action, ChainLink, Kind, PrincipalChain, Vouch};
+use crate::{Action, ChainLink, Kind, Method, PrincipalChain, Vouch};
 use cedar_policy::{
     Authorizer, Context, Entities, Entity, EntityId, EntityTypeName, EntityUid, Policy, PolicyId,
     PolicySet, Request, RestrictedExpression as Value, Schema, ValidationMode, Validator,
@@ -96,6 +96,7 @@ impl Policies {
         let resource = uid("Core", &core.name)?;
         let mut entities = links(chain, &principal)?;
         let attributes = [
+            ("name", Value::new_string(core.name.clone())),
             ("organisation", Value::new_string(core.organisation.clone())),
             ("personal", Value::new_bool(core.personal)),
         ];
@@ -153,6 +154,12 @@ fn links(chain: &PrincipalChain, uid_of_chain: &EntityUid) -> Result<Vec<Entity>
     for (i, link) in chain.links().iter().enumerate() {
         let uid_of_link = uid("Link", &i.to_string())?;
         let half = match link.vouch {
+            // RFC 8693, section 4.1: earlier actors "are informational only and
+            // are not to be considered in access control decisions".
+            Vouch::Issuer {
+                method: Method::PriorActor,
+                ..
+            } => continue,
             Vouch::Issuer { .. } => {
                 names.insert(uid(type_of(link.kind), &link.subject)?);
                 &mut vouched

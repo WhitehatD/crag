@@ -16,7 +16,8 @@ namespace Crag {
          CiJob, Repository, Organisation, Device, SubAgent;
 
   // The links by their kind. Of two of one kind it is the one nearer to who
-  // acts; `principal in` sees both.
+  // acts; `principal in` sees both. An actor that a token names as an earlier
+  // one is in neither.
   type Links = {
     human?: Link,
     agent?: Link,
@@ -40,6 +41,8 @@ namespace Crag {
   } tags String;
 
   entity Core = {
+    // Such as `acme/notes`. It is also the core's id.
+    name: String,
     // The owner's name on this server, which no issuer chose.
     organisation: String,
     // Whether it belongs to one person and not to a team.

@@ -132,6 +132,9 @@ impl Verifier {
 
     /// Checks the login of an enrolled device, and uses up the challenge. This
     /// server is the one that vouches for it.
+    ///
+    /// It does not say for which core. The device's link does, and the
+    /// [rules](super::Policies) refuse it in any other: ask them.
     pub fn verify_device(
         &self,
         store: &dyn DeviceStore,

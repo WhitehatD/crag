@@ -286,6 +286,43 @@ fn the_name_a_device_gives_itself_opens_nothing() {
     }
 }
 
+/// `exchange` refuses it before the rules are asked. A server that asks them
+/// itself, with the chain of a session, gets the same answer.
+#[test]
+fn a_device_gets_nothing_in_a_core_it_was_not_enrolled_for() {
+    use Action::{Admin, Append, Check, Export, Read};
+    let s = setup();
+    let key = Memory::new();
+    let mut device = s.enrolled(&key);
+    device.scope.role = "admin".into();
+    s.store.put_device(&device);
+    let chain = s.sign_in(&key).unwrap().chain;
+
+    let all = r#"@id("all") permit (principal, action, resource);"#;
+    for own in ["", all] {
+        let policies = Policies::from_cedar(own).unwrap();
+        for (name, organisation, is_its_own) in [
+            ("backend", "acme", true),
+            ("notes", "acme", false),
+            ("backend", "other", false),
+        ] {
+            for personal in [false, true] {
+                let core = Core {
+                    name: name.into(),
+                    organisation: organisation.into(),
+                    personal,
+                };
+                for action in [Read, Append, Admin, Check, Export] {
+                    let decision = policies.evaluate(&chain, action, &core, at(NOW)).unwrap();
+                    assert_eq!(decision.allowed, is_its_own, "{action} in {core:?}");
+                    let forbidden = decision.policies == ["crag-device-core"];
+                    assert_eq!(forbidden, !is_its_own, "{decision:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_device_waits_for_approval_where_the_token_says_so() {
     let s = setup();

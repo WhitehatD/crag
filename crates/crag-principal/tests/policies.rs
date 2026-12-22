@@ -10,10 +10,14 @@ use Action::{Admin, Append, Check, Export, Read};
 const ALL: [Action; 5] = [Read, Append, Admin, Check, Export];
 
 fn vouched(kind: Kind, subject: &str, attributes: &[(&str, &str)]) -> ChainLink {
+    vouched_by(Method::Oidc, kind, subject, attributes)
+}
+
+fn vouched_by(method: Method, kind: Kind, subject: &str, attributes: &[(&str, &str)]) -> ChainLink {
     let mut link = ChainLink::self_asserted(kind, subject);
     link.vouch = Vouch::Issuer {
         iss: "https://issuer.example".into(),
-        method: Method::Oidc,
+        method,
         evidence_digest: evidence_digest(b"a token"),
     };
     let attributes = attributes.iter();
@@ -40,9 +44,16 @@ fn job(git_ref: &str) -> Vec<ChainLink> {
 }
 
 fn device(role: &str) -> Vec<ChainLink> {
+    let enrolled = |kind, subject, attributes: &[(&str, &str)]| {
+        vouched_by(Method::EnrolledKey, kind, subject, attributes)
+    };
     vec![
-        vouched(Kind::Organisation, "acme", &[]),
-        vouched(Kind::Device, "ed25519:AAAA", &[("role", role)]),
+        enrolled(Kind::Organisation, "acme", &[]),
+        enrolled(
+            Kind::Device,
+            "ed25519:AAAA",
+            &[("core", "acme/notes"), ("role", role)],
+        ),
         claimed(Kind::Agent, "main"),
     ]
 }
@@ -81,6 +92,13 @@ fn the_first_rules_say_who_may_do_what() {
         ("a writer", device("writer"), &writes, &writes),
         ("an admin", device("admin"), &ALL, &ALL),
         ("another role", device("Admin"), &reads, &writes),
+        // Its issuer chose the role, and no administrator of this server.
+        (
+            "an issuer's device",
+            vec![vouched(Kind::Device, "laptop-7", &[("role", "admin")])],
+            &writes,
+            &writes,
+        ),
         (
             "an admin's sub-agent",
             with(device("admin"), &sub_agent),
