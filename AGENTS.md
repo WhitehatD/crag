@@ -11,7 +11,7 @@ are the daemon's only calls.
 
 ## Layout
 
-- One Cargo workspace, seven crates, one binary named `crag`.
+- One Cargo workspace, nine crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
 - `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules.

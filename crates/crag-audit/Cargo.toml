@@ -1,0 +1,23 @@
+[package]
+name = "crag-audit"
+description = "For a crag server: what retention and legal holds allow it to destroy, and its audit log as an OCSF feed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The base64 of a cursor.
+crag-crypto = { path = "../crag-crypto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# What destroys the keys of the entries that may go.
+crag-keys = { path = "../crag-keys" }
+# An audit log as a server would have it.
+rusqlite.workspace = true

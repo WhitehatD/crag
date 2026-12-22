@@ -19,33 +19,9 @@ use zeroize::Zeroizing;
 const CALLER_IDENTITY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
 const FORM: &str = "application/x-www-form-urlencoded";
 
-/// The URL of the STS endpoint of a region, in the region's own partition.
-///
-/// A region is two or more words and a number, such as `eu-west-1`. Any other
-/// name is refused, because it can lead to a host that is not STS:
-/// `sts.s3-us-west-2.amazonaws.com` is the S3 bucket named `sts`.
+/// The URL of the STS endpoint of a region: [`crate::endpoint`] of `sts`.
 pub fn endpoint(region: &str) -> Result<String, Error> {
-    let word = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_lowercase());
-    let number = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
-    let parts: Vec<&str> = region.split('-').collect();
-    if !matches!(parts.as_slice(), [words @ .., last]
-        if words.len() >= 2 && words.iter().all(|part| word(part)) && number(last))
-    {
-        return Err(Error::Request("not the name of an AWS region".into()));
-    }
-    let partitions = [
-        ("cn-", "amazonaws.com.cn"),
-        ("eusc-", "amazonaws.eu"),
-        ("us-iso-", "c2s.ic.gov"),
-        ("us-isob-", "sc2s.sgov.gov"),
-        ("us-isof-", "csp.hci.ic.gov"),
-        ("eu-isoe-", "cloud.adc-e.uk"),
-    ];
-    let domain = partitions
-        .iter()
-        .find(|(start, _)| region.starts_with(start))
-        .map_or("amazonaws.com", |(_, domain)| domain);
-    Ok(format!("https://sts.{region}.{domain}/"))
+    crate::endpoint("sts", region)
 }
 
 /// A signed `sts:GetCallerIdentity` request that is not sent: the caller hands
