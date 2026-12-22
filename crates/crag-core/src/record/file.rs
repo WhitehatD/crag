@@ -13,6 +13,16 @@ use std::io::{BufRead, Read, Seek, Write};
 /// Writes core `core` as a file, as it is at one moment. Every entry's words are
 /// checked against what was signed on the way. Returns how many there are.
 pub fn export(conn: &Connection, core: i64, out: &mut impl Write) -> Result<usize> {
+    export_some(conn, core, out, |_| true)
+}
+
+/// [`export`] of the entries whose number is one to `keep`.
+pub fn export_some(
+    conn: &Connection,
+    core: i64,
+    out: &mut impl Write,
+    keep: impl Fn(i64) -> bool,
+) -> Result<usize> {
     let _one_moment = one_moment(conn)?;
     let Some(id) = core_id(conn, core)? else {
         bail!("nothing in {} is signed yet", core_name(conn, core)?);
@@ -23,7 +33,11 @@ pub fn export(conn: &Connection, core: i64, out: &mut impl Write) -> Result<usiz
     let mut rows = stmt.query([core])?;
     let mut written = 0;
     while let Some(row) = rows.next()? {
-        out.write_all(&line::write(&entry_of(conn, row.get(0)?)?))?;
+        let n = row.get(0)?;
+        if !keep(n) {
+            continue;
+        }
+        out.write_all(&line::write(&entry_of(conn, n)?))?;
         out.write_all(b"\n")?;
         written += 1;
     }

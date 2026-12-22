@@ -298,3 +298,52 @@ fn a_log_makes_bundles_of_its_own_history_only() {
         assert!(matches!(refused, Err(LogError::Checkpoint(_))));
     }
 }
+
+/// Each leaf of each choice of leaves of each small tree: the proof that is left is the
+/// one the log itself gives for that leaf.
+#[test]
+fn one_leaf_can_be_taken_out_of_a_bundle() {
+    let (log, _) = log_of(0);
+    for size in 1..=9_u64 {
+        let head = grow(&log, size);
+        for choice in 1..1_u64 << size {
+            let chosen: Vec<u64> = (0..size).filter(|i| choice >> i & 1 == 1).collect();
+            let bundle = log.bundle(&head.note, chosen.iter().copied()).unwrap();
+            let all = leaves(&bundle);
+            let all: Vec<_> = all.iter().map(Vec::as_slice).collect();
+            for &one in &chosen {
+                let alone = bundle.only(one, &all).unwrap();
+                assert_eq!(alone, log.bundle(&head.note, [one]).unwrap());
+            }
+            let missing = (0..size + 1).find(|i| !chosen.contains(i)).unwrap();
+            assert_eq!(bundle.only(missing, &all), Err(Error::Proof));
+        }
+    }
+}
+
+#[test]
+fn a_leaf_taken_out_of_a_false_bundle_does_not_hold() {
+    let dir = TempDir::new();
+    let (log, note) = cosigned_at_7(&dir);
+    let bundle = log.bundle(&note, [2, 5]).unwrap();
+    let right = leaves(&bundle);
+    let right: Vec<_> = right.iter().map(Vec::as_slice).collect();
+    let alone = bundle.only(5, &right).unwrap();
+    assert!(verify(&alone, &[leaf(5)], &policy()).is_ok());
+    assert!(verify(&alone, &[leaf(2)], &policy()).is_err());
+    // The other leaf is not the one it was made with.
+    let alone = bundle.only(5, &[b"leaf 3", b"leaf 5"]).unwrap();
+    let refused = verify(&alone, &[leaf(5)], &policy());
+    assert_eq!(refused, Err(Error::Proof));
+    assert_eq!(bundle.only(5, &right[..1]), Err(Error::Proof));
+    // A proof with a hash too many or too few is none.
+    let text = bundle.to_string();
+    let hash = proof(&bundle)[0].clone() + "\n";
+    for text in [
+        text.replacen(&hash, "", 1),
+        text.replacen(&hash, &hash.repeat(2), 1),
+    ] {
+        let other: Bundle = text.parse().unwrap();
+        assert_eq!(other.only(5, &right), Err(Error::Proof));
+    }
+}

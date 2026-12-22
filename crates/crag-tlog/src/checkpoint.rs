@@ -85,6 +85,12 @@ fn parse(text: &str) -> Option<(&str, Checkpoint)> {
     Some((origin, Checkpoint { tree, extensions }))
 }
 
+/// The size a checkpoint gives, which nobody has checked.
+pub(crate) fn size(note: &[u8]) -> Option<u64> {
+    let note = Unverified::parse(note).ok()?;
+    Some(parse(note.text)?.1.tree.size)
+}
+
 /// A hash in base64, as a checkpoint or a proof has it on a line.
 pub(crate) fn hash(text: &str) -> Option<Hash> {
     unbase64(text).ok()?.try_into().ok()

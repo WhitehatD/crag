@@ -5,6 +5,7 @@
 //! Each command makes its text before it prints any of it, so the texts are
 //! tested as they are read.
 
+use crate::sync::public_log::proof::{self, Moment};
 use crate::sync::{self, Grant, Joined, Synced};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::clock::local_minute;
@@ -33,8 +34,10 @@ USAGE:
     crag core delete-note <#id>    Erase a note's words here, and from every copy
                                    of its core when that gets the deletion
     crag core writers <name>       Who may write, their keys, and forks
-    crag core export <name> [<file>]
-                                   Every entry of a core as one file
+    crag core export <name> [<file>] [--at <date>]
+                                   Every entry of a core as one file. With --at,
+                                   what was on the public list by that date, and
+                                   the proof of it in <file>.proof
     crag core import <file> [--core <id>]
                                    Merge an export into its core; a core this
                                    machine does not have is added
@@ -42,7 +45,12 @@ USAGE:
                                    Check every signature, link and word. Exits 1
                                    when something does not verify, when the core is
                                    not the one with this id, and with --complete
-                                   when an entry waits for one that is missing
+                                   when an entry waits for one that is missing. It
+                                   checks a page of `crag core prove` as well
+    crag core prove <#id> [<file>] [--on <date>]
+                                   A page to give to somebody else: the note, who
+                                   signed it, and proof of when it was there. For a
+                                   note that was shared or synced
 
 Sharing a core between machines and people, through a `crag serve` server:
     crag core share <owner/name> [--server <url> [--admin-token <token>]]
@@ -55,6 +63,10 @@ Sharing a core between machines and people, through a `crag serve` server:
                                    once, within 7 days: pass it on privately
     crag core join <invite>        Add a shared core here and take in what it holds
     crag core sync [<owner/name>]  Take in and send now (the daemon also does)
+    crag core take-list <owner/name>
+                                   Take the public list of the core's server as it
+                                   is now. Only when a sync said that it is another
+                                   one, and whoever runs the server said why
     crag core remove-member <owner/name> <label> [--last <entry>]...
                                    End a member's seat, and give the core a new
                                    key. With --last, nothing it signed after that
@@ -93,10 +105,12 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("export") => here.export(rest),
         Some("import") => here.import(rest),
         Some("verify") => return here.verify(rest).map(|(text, code)| shown(&text, code)),
+        Some("prove") => here.prove(rest),
         Some("share") => here.share(rest),
         Some("invite") => here.invite(rest),
         Some("join") => here.join(rest),
         Some("sync") => return here.sync(rest).map(|(text, code)| shown(&text, code)),
+        Some("take-list") => here.take_list(rest),
         Some("remove-member") => here.remove_member(rest),
         Some("restore") => here.restore(rest),
         Some("log") => here.log(rest),
@@ -130,6 +144,8 @@ struct Given<'a> {
     admin: Option<&'a str>,
     label: Option<&'a str>,
     last: Vec<&'a str>,
+    /// The date after `--at` or `--on`.
+    date: Option<Moment>,
 }
 
 impl<'a> Given<'a> {
@@ -164,6 +180,7 @@ impl<'a> Given<'a> {
                 "--admin-token" => given.admin = Some(value),
                 "--label" => given.label = Some(value),
                 "--last" => given.last.push(value),
+                "--at" | "--on" => given.date = Some(Moment::read(value)?),
                 other => unreachable!("no command takes {other}"),
             }
         }
@@ -454,12 +471,17 @@ impl Here<'_> {
     }
 
     fn export(&self, args: &[String]) -> Result<String> {
-        let shape = "export <name> [<file>]";
-        let (name, file) = match Given::read(args, &[], shape)?.words[..] {
+        let shape = "export <name> [<file>] [--at <date>]";
+        let given = Given::read(args, &["--at"], shape)?;
+        let (name, file) = match given.words[..] {
             [name] => (name, None),
             [name, file] => (name, Some(Path::new(file))),
             _ => bail!("crag core {shape}\n\n{USAGE}"),
         };
+        if let Some(at) = &given.date {
+            let file = file.context("with --at name a file: the proof goes beside it")?;
+            return self.export_at(name, file, at);
+        }
         let conn = self.open_to_sign()?;
         let core = self.core(&conn, name)?;
         self.sign(&conn, Scope::Core(core))?;
@@ -480,6 +502,36 @@ impl Here<'_> {
             many(written, "entry"),
             file.display()
         ))
+    }
+
+    /// A core as far as it was on a public list by a moment, and the proof of that.
+    fn export_at(&self, name: &str, file: &Path, at: &Moment) -> Result<String> {
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let proofs = proof::beside(file);
+        let done = write_whole(&proofs, |proofs| {
+            write_whole(file, |out| proof::export_at(&conn, core, at, out, proofs))
+        })?;
+        let mut out = format!(
+            "{} of {name} written to {}, and the proof that they were there by then to {}. Keep \
+             the two together. `crag core verify {1}` checks both.\n",
+            many(done.entries, "entry"),
+            file.display(),
+            proofs.display(),
+        );
+        if done.later > 0 {
+            let line = format!(
+                "{} left out: nothing shows that {} there by then.",
+                many(done.later, "entry"),
+                if done.later == 1 {
+                    "it was"
+                } else {
+                    "they were"
+                }
+            );
+            out.push_str(&wrapped(0, &line));
+        }
+        Ok(out)
     }
 
     fn import(&self, args: &[String]) -> Result<String> {
@@ -552,10 +604,17 @@ impl Here<'_> {
                         Path::new(word).is_file(),
                         "{word:?} is no core on this machine and no file"
                     );
-                    let (imported, checked) =
+                    if let Some(page) = page_in(Path::new(word))? {
+                        return proof::check_page(&page, ours.as_ref())
+                            .map_err(|why| anyhow!("{word}: {why:#}"));
+                    }
+                    let (imported, mut checked) =
                         record::verify_file(Path::new(word), ours.as_ref(), meant)
                             .map_err(|why| anyhow!("{why:#}. The file does not verify."))?;
-                    found.push((checked, String::new()));
+                    let (list, broken) = dated(Path::new(word), ours.as_ref())?;
+                    checked.damaged += broken.len();
+                    checked.damage.extend(broken);
+                    found.push((checked, list));
                     if !imported.is_vouched {
                         out = which_core_text(&imported.id);
                     }
@@ -575,7 +634,64 @@ impl Here<'_> {
         Ok((text + &out, code))
     }
 
+    /// One note as a page for somebody else, on the screen or in a file.
+    fn prove(&self, args: &[String]) -> Result<String> {
+        let shape = "prove <#id> [<file>] [--on <date>]";
+        let given = Given::read(args, &["--on"], shape)?;
+        let (id, file) = match given.words[..] {
+            [id] => (number(id)?, None),
+            [id, file] => (number(id)?, Some(Path::new(file))),
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        };
+        let conn = self.open_to_sign()?;
+        let (page, also) = proof::of_note(&conn, self.install, id, given.date)?;
+        // Not on the page: it is for whoever is about to give that away.
+        eprint!("{also}");
+        let Some(file) = file else {
+            return Ok(page);
+        };
+        write_whole(file, |out| {
+            std::io::Write::write_all(out, page.as_bytes()).map_err(Into::into)
+        })?;
+        Ok(format!(
+            "#{id} is in {}, with the proof. Anybody can read it as it is, and `crag core verify \
+             {0}` checks it.\n",
+            file.display()
+        ))
+    }
+
     // --- Shared cores
+
+    fn take_list(&self, args: &[String]) -> Result<String> {
+        let name = Given::one(args, "take-list <owner/name>")?;
+        let conn = self.open_to_sign()?;
+        let core = self.core(&conn, name)?;
+        let name = cores::name_of(&conn, core)?;
+        let (before, now) = sync::public_log::take(&conn, core)?;
+        let mut out = match before {
+            Some(before) if before != now.key => {
+                format!("The public list of {name}'s server was\n  {before}\nand is now\n")
+            }
+            _ => format!("The public list of {name}'s server is\n"),
+        };
+        writeln!(out, "  {}", printable(&now.key))?;
+        match now.witnesses.len() {
+            0 => out.push_str("No witness countersigns it.\n"),
+            all => {
+                writeln!(
+                    out,
+                    "and {} of these {all} witnesses countersign it:",
+                    now.quorum
+                )?;
+                for witness in &now.witnesses {
+                    writeln!(out, "  {}", printable(witness))?;
+                }
+            }
+        }
+        out.push_str("What the one before proves stays proven.\n");
+        let done = sync::sync(&conn, self.install, core)?;
+        Ok(out + &synced_text(&name, &done))
+    }
 
     fn share(&self, args: &[String]) -> Result<String> {
         let shape = "share <owner/name> [--server <url> [--admin-token <token>]]";
@@ -774,6 +890,34 @@ fn plain(name: &str) -> &str {
     name.split('~').next().unwrap_or(name)
 }
 
+/// The text of a file when it is a page of `crag core prove`. An export can be any
+/// length, and no page is long.
+fn page_in(file: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let opened =
+        std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let mut text = Vec::new();
+    opened.take(PAGE_MAX).read_to_end(&mut text)?;
+    let text = String::from_utf8_lossy(&text);
+    // The first line of an export names its core, and a page starts with words.
+    let is_page = !text.starts_with('{') && proof::is_page(&text);
+    Ok(is_page.then(|| text.into_owned()))
+}
+
+/// The most bytes that are read of a page: the longest note, twice, and room.
+const PAGE_MAX: u64 = 4 << 20;
+
+/// What the file beside an export proves of when it was so, when there is one.
+fn dated(file: &Path, ours: Option<&Connection>) -> Result<(String, Vec<String>)> {
+    let read = |file: &Path| std::fs::File::open(file).map(std::io::BufReader::new);
+    let proofs = match read(&proof::beside(file)) {
+        Ok(proofs) => proofs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("opening {}.proof", file.display())),
+    };
+    proof::check_export(read(file)?, proofs, ours)
+}
+
 /// Whether a file is somewhere under a folder, however either is written.
 fn is_under(file: &Path, folder: &Path) -> bool {
     match (file.canonicalize(), folder.canonicalize()) {
@@ -829,7 +973,7 @@ pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
 }
 
 /// `text` in lines of at most 92 characters, each after `indent` spaces.
-fn wrapped(indent: usize, text: &str) -> String {
+pub(crate) fn wrapped(indent: usize, text: &str) -> String {
     let mut out = String::new();
     let mut line = String::new();
     for word in text.split(' ') {
@@ -1939,6 +2083,107 @@ mod tests {
             "            says it is person ana, machine laptop"
         );
         assert_eq!(lines.len(), 4, "{said}");
+    }
+
+    /// What somebody does who is asked what an agent knew, and what whoever gets the
+    /// answer does with it.
+    #[test]
+    fn a_note_is_shown_to_somebody_else_by_commands() {
+        let ana = Bed::new("prove", "laptop");
+        let server = ana.dir.join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        let db = server.join("cores.db");
+        let url = crate::serve::for_test_with_list(
+            &db,
+            "",
+            std::sync::Arc::new(crate::serve::Nearby::default()),
+        );
+        let all = |words: &[&str]| -> Vec<String> { words.iter().map(|w| w.to_string()).collect() };
+        ana.here().make(&args("acme/backend")).unwrap();
+        ana.save("refunds", "Refunds within 30 days.");
+        let refused = why(ana.here().prove(&args("#1")));
+        assert!(refused.contains("which is not shared"), "{refused}");
+        ana.here().move_notes(&args("acme/backend #1")).unwrap();
+        let share = [
+            "acme/backend",
+            "--server",
+            &url,
+            "--admin-token",
+            crate::serve::ADMIN,
+        ];
+        ana.here().share(&all(&share)).unwrap();
+        // It is on the list a moment after it was sent.
+        let page = (0..20).find_map(|_| ana.here().prove(&args("#1")).ok());
+        let page = page.expect("it is on the list");
+        assert!(page.contains("    Refunds within 30 days.\n"), "{page}");
+        let (said, code) = ana.here().verify(&args("acme/backend")).unwrap();
+        assert!(said.contains("No witness has countersigned that list"));
+        assert_eq!(code, 0, "{said}");
+
+        // Somebody else, with crag and nothing of ana's.
+        let ben = Bed::new("proven", "desktop");
+        let file = ben.dir.join("refund.txt");
+        let to = file.to_str().unwrap();
+        let said = ana.here().prove(&all(&["#1", to])).unwrap();
+        assert!(
+            said.starts_with(&format!("#1 is in {to}, with the proof.")),
+            "{said}"
+        );
+        let (said, code) = ben.here().verify(&all(&[to])).unwrap();
+        assert!(said.starts_with("This proof holds."), "{said}");
+        assert_eq!(code, 0);
+        assert!(!ben.db.exists(), "checking makes no ledger");
+        let other = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, other.replace("30 days", "90 days")).unwrap();
+        assert_eq!(ben.here().verify(&all(&[to])).unwrap().1, 1);
+        let cut = other.len() / 2;
+        std::fs::write(&file, &other[..other.len() - 60]).unwrap();
+        let refused = why(ben.here().verify(&all(&[to])));
+        assert!(
+            refused.contains("the proof is cut short"),
+            "{cut} {refused}"
+        );
+
+        // The whole core as it was at the end of a day.
+        let file = ben.dir.join("then.jsonl");
+        let to = file.to_str().unwrap();
+        let shape = ["acme/backend", to, "--at", "2099-01-31"];
+        let said = ana.here().export(&all(&shape)).unwrap();
+        assert!(said.contains(&format!("`crag core verify {to}`")), "{said}");
+        assert!(file.with_file_name("then.jsonl.proof").is_file());
+        let (said, code) = ben.here().verify(&all(&[to])).unwrap();
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains("was on a public list by"), "{said}");
+        assert_eq!(code, 0);
+        let refused = why(ana
+            .here()
+            .export(&all(&["acme/backend", "--at", "2099-01-31"])));
+        assert!(refused.contains("name a file"), "{refused}");
+        for bad in ["soon", "2099-02-31"] {
+            let refused = why(ana.here().export(&all(&["acme/backend", to, "--at", bad])));
+            assert!(refused.contains("is no date"), "{refused}");
+        }
+        let refused = why(ana
+            .here()
+            .export(&all(&["acme/backend", to, "--at", "2001-01-01"])));
+        assert!(refused.contains("nothing shows"), "{refused}");
+        assert_eq!(
+            ben.here().verify(&all(&[to])).unwrap().1,
+            0,
+            "it is as it was"
+        );
+        // An entry that the proof beside it says nothing of.
+        let proofs = file.with_file_name("then.jsonl.proof");
+        let first = std::fs::read_to_string(&proofs).unwrap();
+        let first = first.lines().next().unwrap().to_string();
+        std::fs::write(&proofs, first + "\n").unwrap();
+        let (said, code) = ben.here().verify(&all(&[to])).unwrap();
+        assert!(code == 1 && said.contains("have no proof"), "{said}");
+
+        let said = ana.here().take_list(&args("acme/backend")).unwrap();
+        let start = "The public list of acme/backend's server is\n  127.0.0.1:";
+        assert!(said.starts_with(start), "{said}");
+        assert!(said.contains("No witness countersigns it."), "{said}");
     }
 
     /// Every command for a shared core, with what each prints.

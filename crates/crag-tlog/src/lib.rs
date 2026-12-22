@@ -82,9 +82,9 @@ pub enum Error {
     /// for.
     #[error("cosigned by {found} of the {needed} witnesses it takes")]
     Quorum { needed: usize, found: usize },
-    /// Two witnesses share a name or a key, or there are fewer of them than
-    /// must cosign.
-    #[error("not a witness policy: a name or key twice, or too few witnesses")]
+    /// Two witnesses share a name or a key, one has the log's own key, or there
+    /// are fewer of them than must cosign.
+    #[error("not a witness policy: a name or key twice, the log's own key, or too few witnesses")]
     Policy,
 }
 

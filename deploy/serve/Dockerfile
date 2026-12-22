@@ -19,6 +19,19 @@
 #                           whose signed grants may make cores
 #   CRAG_SERVE_ACCOUNTS_URL where that account service is reached, to ask it
 #                           about plans and to tell it what happened
+#   CRAG_SERVE_WITNESSES    a file with a line for each witness of the public
+#                           list: its key, then the https:// address it is
+#                           asked at. Without one the times on the list are
+#                           this server's word, and every device says so
+#   CRAG_SERVE_QUORUM       how many of them have to sign (more than half;
+#                           that is also what is taken when it is not set)
+#
+# With CRAG_SERVE_URL set the server keeps a public list: a code for every
+# entry, never its words. Its files are list/, list.key and list.pub in /data,
+# and list.pub is what a witness is given. Keep all of them in the same backup
+# as cores.db. A list that is put back to an earlier day would contradict what
+# devices were shown, so the server stops it and says so in its log; notes go
+# on syncing. To start another list, move the three away.
 
 FROM rust:1.99.1-bookworm AS build
 WORKDIR /src

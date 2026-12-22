@@ -41,7 +41,7 @@ has them. 65 to 69 are feat/optimise's.
 
 | | Ledger | Server, `tables` of your module |
 |---|---|---|
-| **A** | 70: `public_logs`, `record_proofs` | `log_leaves`, `log_checkpoints`, and the list's files in `<data>/list/` |
+| **A** | 70: `public_logs`, `list_proofs`, `record_proofs` (built) | `log_leaves`, `log_checkpoints`, `log_list`, and the list's files in `<data>/list/`, with its key for witnesses in `<data>/list.pub` (built) |
 | **B** | 71: `core_sign_ins` | `member_accounts` (built), `sessions`, and what approving a device needs |
 | **C** | 72: `core_teams`, and the folder `<ledger>.team/<core id>/` | crag-mls's own (built), `team_cores` |
 | **D** | none | `entry_locks` (built), `audit`, `holds`, `core_orgs` (built), `account_ends`, and what the keys of companies and destroying need |
@@ -56,7 +56,7 @@ Read them in `open` of your module with `Setup::setting`, and make a key with
 
 | | Settings | Keys |
 |---|---|---|
-| **A** | `CRAG_SERVE_WITNESSES`, a file of URLs and keys; `CRAG_SERVE_QUORUM`. No list without `CRAG_SERVE_URL` | `list` |
+| **A** | `CRAG_SERVE_WITNESSES`, a file with a key and a URL on each line; `CRAG_SERVE_QUORUM`. No list without `CRAG_SERVE_URL` | `list` |
 | **B** | `CRAG_SERVE_TRUST`, a TOML file, for a server without an account service; `CRAG_SERVE_RULES`, a Cedar file | `passes` |
 | **D** | `CRAG_SERVE_ACCOUNTS_URL` (built); `CRAG_SERVE_COMPANY_KEYS`, a TOML file | `destroyed` |
 

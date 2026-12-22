@@ -1910,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_with_nothing_new_asks_twice_and_writes_nothing() {
+    fn a_sync_with_nothing_new_asks_three_times_and_writes_nothing() {
         let bed = Bed::new("quiet");
         let between = Between::new(&bed.url);
         let laptop = bed.machine("laptop", "backend");
@@ -1926,13 +1926,14 @@ mod tests {
         between.asked();
         let before: i64 = laptop.one("SELECT total_changes() - ?1", 0);
         laptop.synced();
-        assert_eq!(between.asked(), ["/v2/keys", "/v2/pull"]);
+        assert_eq!(between.asked(), ["/v2/keys", "/v2/pull", "/v2/proofs"]);
         let written: i64 = laptop.one("SELECT total_changes() - ?1", before);
         assert_eq!(written, 1, "when it synced");
         laptop.save("s", "another");
         assert!(has_news(&laptop.conn).unwrap());
         laptop.synced();
-        assert_eq!(between.asked(), ["/v2/keys", "/v2/pull", "/v2/push"]);
+        let asked = ["/v2/keys", "/v2/pull", "/v2/push", "/v2/proofs"];
+        assert_eq!(between.asked(), asked);
     }
 
     // --- Invites

@@ -50,7 +50,7 @@ mod tests;
 pub use accept::{accept, Taken};
 pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
 pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
-pub use file::{export, import, Imported, Meant};
+pub use file::{export, export_some, import, Imported, Meant};
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Verified};
 pub use view::forget_vectors;

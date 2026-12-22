@@ -2376,6 +2376,9 @@ pub(crate) fn for_test(db: &Path) -> String {
 }
 
 #[cfg(test)]
+pub(crate) use public_log::{for_test as for_test_with_list, Nearby};
+
+#[cfg(test)]
 fn test_server(db: &Path) -> Server {
     Server::new(open_db(db).unwrap(), Some(ADMIN.into()), None, None)
 }

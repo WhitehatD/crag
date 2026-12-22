@@ -104,6 +104,57 @@ fn root_over(
     Some(node_hash(&left, &right))
 }
 
+/// The inclusion proof of leaf number `leaf`, from a proof that covers it with
+/// others (`leaves`) in a tree of `size` leaves. `None` when that is no such proof,
+/// or is not about this leaf. Whether it holds is for whoever checks the new one.
+pub(crate) fn proof_of_one(
+    proof: &[Hash],
+    leaves: &[(u64, Hash)],
+    size: u64,
+    leaf: u64,
+) -> Option<Vec<Hash>> {
+    let in_order = leaves.is_sorted_by(|a, b| a.0 < b.0);
+    let is_one = leaves.iter().any(|(i, _)| *i == leaf);
+    if !in_order || !is_one || leaves.last()?.0 >= size {
+        return None;
+    }
+    let mut rest = proof.iter();
+    let path = path_to(leaf, leaves, 0, size, &mut rest)?;
+    rest.next().is_none().then_some(path)
+}
+
+/// What [`root_over`] does, and keeps of it the sibling of each half that `leaf`,
+/// one of `leaves`, is in: the lowest first, as in its own proof.
+fn path_to(
+    leaf: u64,
+    leaves: &[(u64, Hash)],
+    from: u64,
+    to: u64,
+    proof: &mut std::slice::Iter<'_, Hash>,
+) -> Option<Vec<Hash>> {
+    if to - from == 1 {
+        return Some(Vec::new());
+    }
+    let middle = from + split(to - from);
+    let (left, right) = leaves.split_at(leaves.partition_point(|(i, _)| *i < middle));
+    let (mut path, sibling) = if leaf < middle {
+        let path = path_to(leaf, left, from, middle, proof)?;
+        let sibling = match right {
+            [] => *proof.next()?,
+            _ => root_over(right, middle, to, proof)?,
+        };
+        (path, sibling)
+    } else if left.is_empty() {
+        let path = path_to(leaf, right, middle, to, proof)?;
+        (path, *proof.next()?)
+    } else {
+        let sibling = root_over(left, from, middle, proof)?;
+        (path_to(leaf, right, middle, to, proof)?, sibling)
+    };
+    path.push(sibling);
+    Some(path)
+}
+
 /// The largest power of two smaller than `leaves`, which is at least 2: where
 /// a tree of that many parts in its two halves (RFC 9162 section 2.1.1).
 pub(crate) fn split(leaves: u64) -> u64 {
