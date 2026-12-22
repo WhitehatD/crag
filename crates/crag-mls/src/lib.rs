@@ -97,7 +97,8 @@ struct Readme;
 /// behind this trait.
 ///
 /// A [`Client`] makes the calls that change something, except for
-/// [`create`](GroupKeys::create) and [`forget`](GroupKeys::forget).
+/// [`create`](GroupKeys::create), [`set_aside`](GroupKeys::set_aside) and
+/// [`forget`](GroupKeys::forget).
 ///
 /// Every method that changes something saves it before it returns, all of it
 /// or nothing: after an error the state is what it was. Processes that share
@@ -106,20 +107,30 @@ pub trait GroupKeys {
     /// This member, as others have to know it to let it in.
     fn member(&self) -> Member;
 
-    /// Makes a set of key packages to publish: what others need to add this
-    /// member to a core while it is offline. They last a year, and for that
-    /// long the secret halves stay here, even if a new set takes this one's
-    /// place. That of a one-time package goes when it is used.
-    fn key_packages(&self) -> Result<KeyPackages, Error>;
-
-    /// Whether the set with this name was made here in the last three months.
-    /// If not, a new one is due.
-    fn is_current(&self, set: &[u8]) -> Result<bool, Error>;
+    /// The key packages to leave with a core's server, which says that it has
+    /// the set with this name and `one_time_left` of its one-time packages.
+    /// Others need them to add this member while it is offline. Nothing if what
+    /// the server has will do.
+    ///
+    /// A set that did not arrive is given again. A new one is made when the
+    /// last is three months old, or used up and an hour old. That keeps a
+    /// server that always says it has none left from filling the disk, and a
+    /// member who takes them all.
+    ///
+    /// They last a year, and for that long the secret halves stay here, even if
+    /// a new set takes this one's place, but for no more than eight sets a
+    /// core. That of a one-time package goes when it is used.
+    fn key_packages(
+        &self,
+        core: &str,
+        set: &[u8],
+        one_time_left: u64,
+    ) -> Result<Option<KeyPackages>, Error>;
 
     /// Starts the keys of a new core, with this member alone in it, at epoch
     /// 0. The cipher suite follows from the member's key (see [`MemberKey`])
     /// and holds for the core's life. What the device has of an earlier core
-    /// with this name it must [forget](GroupKeys::forget) first.
+    /// with this name it must [set aside](GroupKeys::set_aside) first.
     fn create(&self, core: &str) -> Result<(), Error>;
 
     /// Makes the commit that adds `member`, whose key package the server gave.
@@ -149,10 +160,18 @@ pub trait GroupKeys {
     fn pending(&self, core: &str) -> Result<Option<Commit>, Error>;
 
     /// Drops this commit if it is the pending one. Only for one the server
-    /// said it does not have and will not take: if it does have it, this
-    /// device cannot follow the core any more and must be removed and added
-    /// again.
+    /// does not have and will not get: if it does have it, this device cannot
+    /// follow the core any more and must be removed and added again.
     fn discard(&self, core: &str, commit: &Commit) -> Result<(), Error>;
+
+    /// The changes a commit was made for here that are not made yet. Another
+    /// member's commit takes the place of the pending one and leaves the change
+    /// in this list, so that a crash right then does not lose it.
+    fn wanted(&self, core: &str) -> Result<Vec<Wanted>, Error>;
+
+    /// Takes a change off that list, because it is made or will not be. Not if
+    /// its commit is the pending one: another process wants it again.
+    fn give_up(&self, core: &str, op: &Op) -> Result<(), Error>;
 
     /// Joins a core from the commit that added this member, if its
     /// [`op`](Commit::op) says that it did and `approve` accepts who is in the
@@ -169,8 +188,9 @@ pub trait GroupKeys {
     ) -> Result<Change, Error>;
 
     /// Applies the commit that follows the current epoch, if it does what its
-    /// [`op`](Commit::op) says and `approve` accepts it. `approve` is not asked
-    /// about a commit made here. It must not change anything through this
+    /// [`op`](Commit::op) says and `approve` accepts it. `approve` is asked
+    /// about a commit made here as well: the others will be, and this device
+    /// must not go where they do not. It must not change anything through this
     /// trait: the directory is locked while it runs.
     ///
     /// A commit that removes this member is applied too: from then on it has
@@ -195,8 +215,33 @@ pub trait GroupKeys {
     /// Everyone who holds the current key.
     fn members(&self, core: &str) -> Result<Vec<Member>, Error>;
 
-    /// Deletes what this device has of a core, its keys included.
+    /// Takes this device out of a core and keeps every key it had, for
+    /// [`old_keys`](GroupKeys::old_keys). It can then make the core again, or
+    /// be removed and added again, whatever keys the core has by then. What it
+    /// was changing is dropped.
+    fn set_aside(&self, core: &str) -> Result<(), Error>;
+
+    /// The keys that this device had for an epoch each time it set the core
+    /// aside. An entry that [`core_key`](GroupKeys::core_key) does not open was
+    /// sealed with one of them, if the core's history was cut off after it.
+    fn old_keys(&self, core: &str, epoch: u64) -> Result<Vec<Secret<[u8; 32]>>, Error>;
+
+    /// Deletes every key this device has of a core, those set aside too. What
+    /// was written with them can then be read on other devices alone, if they
+    /// have the keys.
     fn forget(&self, core: &str) -> Result<(), Error>;
+}
+
+/// A change of members that was asked for on this device and is not made yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub op: Op,
+    /// The epoch in which it was last decided on: up to here nobody else had
+    /// changed the same member since it was asked for.
+    pub asked: u64,
+    /// The key package to add the member with. No commit with it was accepted,
+    /// so it still serves, and the server need not be asked for another.
+    pub key_package: Option<Vec<u8>>,
 }
 
 /// Someone who holds a core's keys: one device of a person, an agent, a CI
@@ -295,11 +340,28 @@ pub enum Error {
     /// The member to add has left no key packages for this core.
     #[error("that member's device has not asked to be let in yet")]
     NoKeyPackage,
-    /// This device's epochs are not the server's. One of them lost its state
-    /// or was put back from a backup, or the server dropped commits.
+    /// The server has changes of the core that this device cannot get. The
+    /// device's directory is new, or the server keeps something back. What the
+    /// device has is not in the way: joining again takes it over.
     #[error(
-        "this device and the server have different histories of the core: \
-         forget the core here, then have this device removed and added again"
+        "this device is behind and the server has nothing to catch up with: \
+         have this device removed from the core and added again"
+    )]
+    LeftBehind,
+    /// The server's history of the core ends before this device's, or before
+    /// where the core is [known](AuthenticationService::reached) to have been,
+    /// or is another one. It lost commits, was put back from a backup, or
+    /// means to deceive.
+    ///
+    /// It may be so for every device, and then their keys are the only ones
+    /// left. So nothing may be deleted here:
+    /// [`set_aside`](GroupKeys::set_aside) takes the device out of the core and
+    /// keeps them.
+    #[error(
+        "the server does not have the history of the core that this device knows of. \
+         Keep the keys on this device: they may be the only ones left. If another device is \
+         still in step with the server, set the core aside on this one, and have it removed \
+         and added again; if none is, the core has to be made again"
     )]
     OutOfStep,
     /// The server could not be reached, or refused.

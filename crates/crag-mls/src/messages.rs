@@ -19,6 +19,20 @@ impl Op {
             Op::Add(member) | Op::Remove(member) => member,
         }
     }
+
+    pub(crate) fn added(&self) -> &[Member] {
+        match self {
+            Op::Add(member) => std::slice::from_ref(member),
+            Op::Remove(_) => &[],
+        }
+    }
+
+    pub(crate) fn removed(&self) -> &[Member] {
+        match self {
+            Op::Add(_) => &[],
+            Op::Remove(member) => std::slice::from_ref(member),
+        }
+    }
 }
 
 /// A change of members, made. The server keeps one for each epoch of a core.

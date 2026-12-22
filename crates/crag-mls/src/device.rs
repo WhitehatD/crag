@@ -4,16 +4,18 @@ use crate::disk::{Dir, Lock};
 use crate::history::{self, KEY};
 use crate::provider::{Provider, Signing};
 use crate::storage::{pack, unpack, Store, StoreError};
-use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, MemberKey, Op};
+use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, MemberKey, Op, Wanted};
 use crag_crypto::encoding::hex;
 use crag_crypto::{ct_eq, sha256, Domain, Secret};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
-    BasicCredential, Capabilities, Credential, CredentialWithKey, GroupId, KeyPackage, LeafNode,
-    LeafNodeIndex, Lifetime, MlsGroup, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
-    MlsMessageOut, OpenMlsProvider, ProcessedMessageContent, Proposal, ProtocolMessage,
-    ProtocolVersion, Sender, StagedCommit, StagedWelcome,
+    BasicCredential, Capabilities, Credential, CredentialWithKey, GroupId, KeyPackage,
+    KeyPackageBundle, KeyPackageRef, LeafNode, LeafNodeIndex, Lifetime, MlsGroup,
+    MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider,
+    ProcessedMessageContent, Proposal, ProtocolMessage, ProtocolVersion, Sender, StagedCommit,
+    StagedWelcome,
 };
+use openmls_traits::storage::StorageProvider as _;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::path::Path;
@@ -25,6 +27,9 @@ const LABEL: &str = "crag core key";
 
 /// Names the file of a core.
 const CORE_FILE: Domain = Domain::new("crag-mls/core-file/v1");
+
+/// Names the files of a member's key packages for a core.
+const PACKAGES_FILE: Domain = Domain::new("crag-mls/packages-file/v1");
 
 /// The first byte of every file, to tell a later format by.
 const FORMAT: u8 = 1;
@@ -38,12 +43,18 @@ const FORMAT: u8 = 1;
 ///
 /// The secret half is kept for as long, that of a last resort too. RFC 9750
 /// (section 5.1) would delete that one when a new one takes its place. But a
-/// welcome made with it may be waiting, and new key packages are for one core:
-/// for the others the server still hands out the old ones.
+/// welcome made with it may be waiting.
 const LIFETIME: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// How old a set of key packages gets before a new one takes its place.
 const CURRENT: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// How old a set is at the least when a new one takes its place because the
+/// server says that it is used up. Until then there is its last resort.
+const USED_UP: Duration = Duration::from_secs(3600);
+
+/// The most sets kept for a core. In a year at rest it comes to five.
+const SETS: usize = 8;
 
 /// One-time key packages in a set: one for the addition, and one for a member
 /// who asks at the same time and comes second. A set is for one core.
@@ -70,8 +81,12 @@ pub struct OpenMls {
 
 impl OpenMls {
     /// Opens a member's directory, or makes it, readable by the current user
-    /// only. `name` and `key` are how the cores know this member; the key is
-    /// not stored here, and must be the same each time.
+    /// only. One that belongs to another user or that others can open is
+    /// refused. Nobody else may be able to rename things where it is, or they
+    /// could put a directory of theirs in its place.
+    ///
+    /// `name` and `key` are how the cores know this member; the key is not
+    /// stored here, and must be the same each time.
     pub fn open(dir: &Path, name: &str, key: MemberKey) -> Result<OpenMls, Error> {
         Ok(OpenMls {
             dir: Dir::open(dir)?,
@@ -87,14 +102,32 @@ impl OpenMls {
         }
     }
 
-    /// Makes a key package of a kind, [`PACKAGE`] or [`LAST_RESORT`], and saves
-    /// its secret half. Returns its reference and itself.
-    fn new_key_package(
-        &self,
-        lock: &Lock,
-        kind: &str,
-        lifetime: Duration,
-    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    /// Makes a set of key packages for a core and saves it.
+    fn new_set(&self, lock: &Lock, core: &str, lifetime: Duration) -> Result<Set, Error> {
+        let set = Set {
+            one_time: (0..ONE_TIME)
+                .map(|_| self.new_key_package(lifetime))
+                .collect::<Result<_, Error>>()?,
+            // A key package like any other. The server is told which it is.
+            last_resort: self.new_key_package(lifetime)?,
+        };
+        let file = self.set_file(core, set.last_resort.reference.as_slice());
+        self.write(lock, &file, &set)?;
+        Ok(set)
+    }
+
+    /// How the files begin that have this member's key packages for a core. One
+    /// that comes back with a new key leaves new ones.
+    fn sets(&self, core: &str) -> String {
+        let whose = [core.as_bytes(), self.name.as_bytes(), &self.key.public()];
+        format!("{SET}{}-", hex(&sha256(PACKAGES_FILE.over(&whose))))
+    }
+
+    fn set_file(&self, core: &str, set: &[u8]) -> String {
+        self.sets(core) + &hex(set)
+    }
+
+    fn new_key_package(&self, lifetime: Duration) -> Result<Package, Error> {
         let provider = Provider::default();
         let package = KeyPackage::builder()
             .key_package_lifetime(Lifetime::new(lifetime.as_secs()))
@@ -107,21 +140,15 @@ impl OpenMls {
             )
             .map_err(invalid)?
             .into_key_package();
-
-        // Each has a file of its own, which joining a core turns into the
-        // core's file.
         let reference = package.hash_ref(provider.crypto()).map_err(invalid)?;
-        let reference = reference.as_slice().to_vec();
-        self.write(lock, &package_file(kind, &reference), &provider.store)?;
-        Ok((reference, to_bytes(package.into())?))
+        Ok(Package {
+            reference,
+            store: provider.store,
+        })
     }
 
     fn write(&self, lock: &Lock, file: &str, value: &impl Serialize) -> Result<(), Error> {
-        let packed = pack(value)?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(1 + packed.len()));
-        bytes.push(FORMAT);
-        bytes.extend_from_slice(&packed);
-        Ok(self.dir.write(lock, file, &bytes)?)
+        Ok(self.dir.write(lock, file, &to_file(value)?)?)
     }
 
     fn read<T: for<'a> Deserialize<'a>>(&self, file: &str) -> Result<Option<T>, Error> {
@@ -152,6 +179,7 @@ impl OpenMls {
             group,
             provider,
             pending: place.pending,
+            wanted: saved.wanted,
         })
     }
 
@@ -172,20 +200,22 @@ impl OpenMls {
         let saved = Saved {
             keys: state.keys,
             place: Some(place),
+            wanted: state.wanted,
         };
         self.write(lock, &core_file(core), &saved)
     }
 
-    /// Makes a commit and saves it as pending.
+    /// Makes a commit and saves it as pending, and next to it what it is for.
     fn commit(
         &self,
         lock: &Lock,
         core: &str,
         mut state: State,
-        op: Op,
+        wanted: Wanted,
         add: Option<KeyPackage>,
         remove: Option<LeafNodeIndex>,
     ) -> Result<Commit, Error> {
+        let op = wanted.op.clone();
         let (group, provider) = (&mut state.group, &state.provider);
         // A removal always gives the members left a fresh secret (RFC 9420,
         // section 12.4). An addition does not need one, and without it the
@@ -222,6 +252,8 @@ impl OpenMls {
             op,
         };
         state.pending = Some(commit.clone());
+        state.wanted.retain(|other| other.op != wanted.op);
+        state.wanted.push(wanted);
         self.save(lock, core, state)?;
         Ok(commit)
     }
@@ -251,27 +283,41 @@ impl GroupKeys for OpenMls {
         }
     }
 
-    fn key_packages(&self) -> Result<KeyPackages, Error> {
-        let lock = self.dir.lock()?;
-        for kind in [PACKAGE, LAST_RESORT] {
-            self.dir.remove_older(&lock, kind, LIFETIME)?;
+    fn key_packages(
+        &self,
+        core: &str,
+        set: &[u8],
+        one_time_left: u64,
+    ) -> Result<Option<KeyPackages>, Error> {
+        let theirs = self.set_file(core, set);
+        let younger = |age: Option<Duration>, than| age.is_some_and(|age| age < than);
+        // As nearly always, and it takes no lock.
+        if one_time_left > 0 && younger(self.dir.age(&theirs)?, CURRENT) {
+            return Ok(None);
         }
-        let one_time = (0..ONE_TIME)
-            .map(|_| Ok(self.new_key_package(&lock, PACKAGE, LIFETIME)?.1))
-            .collect::<Result<_, Error>>()?;
-        // A last resort is a key package like any other. The server is told
-        // which it is, and here its file's name says so.
-        let (set, last_resort) = self.new_key_package(&lock, LAST_RESORT, LIFETIME)?;
-        Ok(KeyPackages {
-            one_time,
-            last_resort,
-            set,
-        })
-    }
 
-    fn is_current(&self, set: &[u8]) -> Result<bool, Error> {
-        let age = self.dir.age(&package_file(LAST_RESORT, set))?;
-        Ok(age.is_some_and(|age| age < CURRENT))
+        let lock = self.dir.lock()?;
+        let (all, prefix) = (self.dir.list(SET)?, self.sets(core));
+        let ours = all.iter().filter(|(file, _)| file.starts_with(&prefix));
+        let mut ours = Vec::from_iter(ours);
+        if let Some((newest, age)) = ours.first() {
+            if *newest != theirs && younger(*age, CURRENT) {
+                // It did not arrive, or the server has lost it.
+                let set = self.read::<Set>(newest)?;
+                return set.map(|set| set.public()).transpose();
+            }
+            if younger(*age, USED_UP) {
+                return Ok(None);
+            }
+        }
+        // What has run out goes for every core, and what is too much for this.
+        ours.drain(..ours.len().min(SETS - 1));
+        for file in &all {
+            if ours.contains(&file) || file.1.is_some_and(|age| age > LIFETIME) {
+                self.dir.remove(&lock, &file.0)?;
+            }
+        }
+        Ok(Some(self.new_set(&lock, core, LIFETIME)?.public()?))
     }
 
     fn create(&self, core: &str) -> Result<(), Error> {
@@ -299,6 +345,7 @@ impl GroupKeys for OpenMls {
             group,
             provider,
             pending: None,
+            wanted: Vec::new(),
         };
         self.save(&lock, core, state)
     }
@@ -321,14 +368,12 @@ impl GroupKeys for OpenMls {
         if added_member(&package)? != *member {
             return Err(Error::Refused);
         }
-        self.commit(
-            &lock,
-            core,
-            state,
-            Op::Add(member.clone()),
-            Some(package),
-            None,
-        )
+        let wanted = Wanted {
+            op: Op::Add(member.clone()),
+            asked: at,
+            key_package: Some(key_package.to_vec()),
+        };
+        self.commit(&lock, core, state, wanted, Some(package), None)
     }
 
     fn remove_member(&self, core: &str, at: u64, member: &Member) -> Result<Commit, Error> {
@@ -340,8 +385,12 @@ impl GroupKeys for OpenMls {
             .find(|m| m.signature_key == member.key)
             .filter(|m| m.credential.serialized_content() == member.name.as_bytes())
             .ok_or_else(|| invalid("no such member"))?;
-        let op = Op::Remove(member.clone());
-        self.commit(&lock, core, state, op, None, Some(leaf.index))
+        let wanted = Wanted {
+            op: Op::Remove(member.clone()),
+            asked: at,
+            key_package: None,
+        };
+        self.commit(&lock, core, state, wanted, None, Some(leaf.index))
     }
 
     fn pending(&self, core: &str) -> Result<Option<Commit>, Error> {
@@ -359,6 +408,22 @@ impl GroupKeys for OpenMls {
         self.save(&lock, core, state)
     }
 
+    fn wanted(&self, core: &str) -> Result<Vec<Wanted>, Error> {
+        Ok(self.saved(core)?.wanted)
+    }
+
+    fn give_up(&self, core: &str, op: &Op) -> Result<(), Error> {
+        let lock = self.dir.lock()?;
+        let mut saved = self.saved(core)?;
+        let pending = saved.place.as_ref().and_then(|p| p.pending.as_ref());
+        let again = pending.is_some_and(|commit| commit.op == *op);
+        if again || saved.wanted.iter().all(|wanted| wanted.op != *op) {
+            return Ok(());
+        }
+        saved.wanted.retain(|wanted| wanted.op != *op);
+        self.write(&lock, &core_file(core), &saved)
+    }
+
     fn join(
         &self,
         core: &str,
@@ -366,28 +431,35 @@ impl GroupKeys for OpenMls {
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error> {
         let lock = self.dir.lock()?;
-        let before = match self.saved(core) {
-            Err(Error::NotAMember) => Keys::default(),
+        let (before, wanted) = match self.saved(core) {
+            Err(Error::NotAMember) => Default::default(),
             Err(error) => return Err(error),
             Ok(saved) if saved.place.is_some() && saved.keys.epochs() > commit.epoch => {
                 return Err(Error::AlreadyAMember(saved.keys.epochs() - 1));
             }
-            Ok(saved) => saved.keys,
+            Ok(saved) => (saved.keys, saved.wanted),
         };
         let welcome = commit.welcome.as_deref().unwrap_or_default();
         let MlsMessageBodyIn::Welcome(welcome) = message(welcome)? else {
             return Err(invalid("not a welcome"));
         };
+        let asked = |package: &Package| {
+            let mut secrets = welcome.secrets().iter();
+            secrets.any(|secret| secret.new_member() == package.reference)
+        };
         let mut package = None;
-        for secrets in welcome.secrets() {
-            for kind in [PACKAGE, LAST_RESORT] {
-                let file = package_file(kind, secrets.new_member().as_slice());
-                if let Some(store) = self.read::<Store>(&file)? {
-                    package = Some((kind, file, store));
-                }
+        for (file, _) in self.dir.list(&self.sets(core))? {
+            let Some(mut set) = self.read::<Set>(&file)? else {
+                continue;
+            };
+            if let Some(i) = set.one_time.iter().position(asked) {
+                let store = set.one_time.remove(i).store;
+                package = Some((store, Some((file, set))));
+            } else if asked(&set.last_resort) {
+                package = Some((set.last_resort.store, None));
             }
         }
-        let Some((kind, file, store)) = package else {
+        let Some((store, used)) = package else {
             return Err(invalid("the welcome is for no key package of this device"));
         };
         let provider = Provider { store };
@@ -441,10 +513,11 @@ impl GroupKeys for OpenMls {
             group: staged.into_group(&provider).map_err(invalid)?,
             provider,
             pending: None,
+            wanted,
         };
         self.save(&lock, core, state)?;
-        if kind == PACKAGE {
-            self.dir.remove(&lock, &file)?;
+        if let Some((file, rest)) = used {
+            self.dir.edit(&lock, &file, &to_file(&rest)?)?;
         }
         Ok(change)
     }
@@ -462,17 +535,28 @@ impl GroupKeys for OpenMls {
             core_key(staged.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))
         };
 
+        let agreed = |change: &Change| {
+            // The server decided whether to take the commit by what it was
+            // told.
+            if change.added != commit.op.added() || change.removed != commit.op.removed() {
+                return Err(invalid("a commit that does not do what it says"));
+            }
+            approve(change).then_some(()).ok_or(Error::Refused)
+        };
+
         // MLS cannot open a commit its own member made, so that one is known
-        // by its bytes. It was checked when it was made.
+        // by its bytes.
         let own = state
             .pending
             .take()
             .filter(|own| own.commit == commit.commit);
-        if let (Some(_), Some(staged)) = (own, group.pending_commit()) {
+        if let (Some(own), Some(staged)) = (own, group.pending_commit()) {
             let change = change(group, staged, group.own_leaf_index())?;
+            agreed(&change)?;
             let key = export(staged)?;
             group.merge_pending_commit(provider).map_err(invalid)?;
             state.keys = state.keys.and(&key);
+            state.wanted.retain(|wanted| wanted.op != own.op);
             self.save(&lock, core, state)?;
             return Ok(change);
         }
@@ -494,23 +578,14 @@ impl GroupKeys for OpenMls {
             return Err(invalid("not a commit"));
         };
         let change = change(group, &staged, by)?;
-        // The server decided whether to take the commit by what it was told.
-        let (added, removed) = match &commit.op {
-            Op::Add(member) => (std::slice::from_ref(member), &[][..]),
-            Op::Remove(member) => (&[][..], std::slice::from_ref(member)),
-        };
-        if change.added != added || change.removed != removed {
-            return Err(invalid("a commit that does not do what it says"));
-        }
-        if !approve(&change) {
-            return Err(Error::Refused);
-        }
+        agreed(&change)?;
 
         // Of a core it was removed from, a device keeps the keys it had.
         if staged.self_removed() {
             let saved = Saved {
                 keys: state.keys,
                 place: None,
+                wanted: state.wanted,
             };
             self.write(&lock, &core_file(core), &saved)?;
             return Ok(change);
@@ -539,18 +614,40 @@ impl GroupKeys for OpenMls {
 
     fn core_key(&self, core: &str, epoch: u64) -> Result<Secret<[u8; 32]>, Error> {
         let keys = self.saved(core)?.keys;
-        let key = usize::try_from(epoch)
-            .ok()
-            .and_then(|epoch| keys.0.as_chunks::<KEY>().0.get(epoch));
-        key.map(|key| Secret::new(*key)).ok_or(Error::NoKey(epoch))
+        keys.of(epoch).ok_or(Error::NoKey(epoch))
     }
 
     fn members(&self, core: &str) -> Result<Vec<Member>, Error> {
         members(self.state(core)?.group.members())
     }
 
+    fn set_aside(&self, core: &str) -> Result<(), Error> {
+        let lock = self.dir.lock()?;
+        let file = core_file(core);
+        if self.dir.read(&file)?.is_none() {
+            return Err(Error::NotAMember);
+        }
+        // The file as it is, so that nothing in it can be lost on the way. They
+        // are only ever deleted together, so the number is a new one.
+        let number = self.dir.list(&old_files(core))?.len();
+        let old = format!("{}{number}", old_files(core));
+        Ok(self.dir.rename(&lock, &file, &old)?)
+    }
+
+    fn old_keys(&self, core: &str, epoch: u64) -> Result<Vec<Secret<[u8; 32]>>, Error> {
+        let mut keys = Vec::new();
+        for (file, _) in self.dir.list(&old_files(core))? {
+            let old = self.read::<Saved>(&file)?;
+            keys.extend(old.and_then(|old| old.keys.of(epoch)));
+        }
+        Ok(keys)
+    }
+
     fn forget(&self, core: &str) -> Result<(), Error> {
         let lock = self.dir.lock()?;
+        for (file, _) in self.dir.list(&old_files(core))? {
+            self.dir.remove(&lock, &file)?;
+        }
         Ok(self.dir.remove(&lock, &core_file(core))?)
     }
 }
@@ -561,6 +658,8 @@ struct Saved {
     keys: Keys,
     /// Nothing once the member was removed.
     place: Option<Place>,
+    /// What this member was changing, whether or not it still has a place.
+    wanted: Vec<Wanted>,
 }
 
 /// A member's place in a core's group.
@@ -578,6 +677,42 @@ struct State {
     group: MlsGroup,
     provider: Provider,
     pending: Option<Commit>,
+    wanted: Vec<Wanted>,
+}
+
+/// A set of key packages a member left with a core's server, with their secret
+/// halves: a file. It is as old as the set.
+#[derive(Serialize, Deserialize)]
+struct Set {
+    /// Those not used yet.
+    one_time: Vec<Package>,
+    last_resort: Package,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Package {
+    /// What a welcome made with it calls it.
+    reference: KeyPackageRef,
+    store: Store,
+}
+
+impl Set {
+    fn public(&self) -> Result<KeyPackages, Error> {
+        let one_time = self.one_time.iter().map(Package::public);
+        Ok(KeyPackages {
+            one_time: one_time.collect::<Result<_, Error>>()?,
+            last_resort: self.last_resort.public()?,
+            set: self.last_resort.reference.as_slice().to_vec(),
+        })
+    }
+}
+
+impl Package {
+    fn public(&self) -> Result<Vec<u8>, Error> {
+        let package: Option<KeyPackageBundle> = self.store.key_package(&self.reference)?;
+        let package = package.ok_or_else(|| StoreError("a key package is missing".into()))?;
+        to_bytes(package.key_package().clone().into())
+    }
 }
 
 /// The core keys of every epoch from 0 on, one after another.
@@ -587,6 +722,12 @@ struct Keys(Zeroizing<Vec<u8>>);
 impl Keys {
     fn epochs(&self) -> u64 {
         (self.0.len() / KEY) as u64
+    }
+
+    fn of(&self, epoch: u64) -> Option<Secret<[u8; KEY]>> {
+        let epoch = usize::try_from(epoch).ok()?;
+        let key = self.0.as_chunks::<KEY>().0.get(epoch)?;
+        Some(Secret::new(*key))
     }
 
     fn and(self, next: &Secret<[u8; KEY]>) -> Keys {
@@ -610,17 +751,27 @@ impl<'de> Deserialize<'de> for Keys {
     }
 }
 
-/// The two kinds of key packages, as their files' names begin.
-const PACKAGE: &str = "package-";
-const LAST_RESORT: &str = "last-resort-";
-
-fn package_file(kind: &str, reference: &[u8]) -> String {
-    format!("{kind}{}", hex(reference))
-}
+/// How the files with key packages begin, whichever core they are for.
+const SET: &str = "packages-";
 
 fn core_file(core: &str) -> String {
     let name = sha256(CORE_FILE.over(&[core.as_bytes()]));
     format!("core-{}", hex(&name))
+}
+
+/// How the files begin that a core's file was turned into by setting it aside.
+/// A number follows.
+fn old_files(core: &str) -> String {
+    format!("old-{}-", core_file(core))
+}
+
+/// What a file has: the format's number, and the value.
+fn to_file(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let packed = pack(value)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(1 + packed.len()));
+    bytes.push(FORMAT);
+    bytes.extend_from_slice(&packed);
+    Ok(bytes)
 }
 
 fn invalid(why: impl Display) -> Error {
@@ -766,18 +917,32 @@ mod tests {
 
     fn package(device: &Device, lifetime: Duration) -> Vec<u8> {
         let lock = device.keys.dir.lock().unwrap();
-        let made = device.keys.new_key_package(&lock, PACKAGE, lifetime);
-        made.unwrap().1
+        let set = device.keys.new_set(&lock, CORE, lifetime).unwrap();
+        set.public().unwrap().one_time.remove(0)
+    }
+
+    /// Makes the device's key packages older than they are.
+    fn older(device: &Device, by: Duration) {
+        for (file, age) in device.keys.dir.list(SET).unwrap() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(device.dir.path().join(file));
+            let time = std::time::SystemTime::now() - age.unwrap() - by;
+            file.unwrap().set_modified(time).unwrap();
+        }
     }
 
     /// `by` adds `new` with a key package that lasts for `lifetime`.
     fn add(by: &Device, new: &Device, lifetime: Duration) -> Commit {
-        let package = package(new, lifetime);
-        let at = by.keys.epoch(CORE).unwrap();
-        let commit = by.keys.add_member(CORE, at, &new.keys.member(), &package);
-        let commit = commit.unwrap();
+        let commit = add_with(by, new, &package(new, lifetime));
         follow(by, &commit).unwrap();
         commit
+    }
+
+    fn add_with(by: &Device, new: &Device, package: &[u8]) -> Commit {
+        let at = by.keys.epoch(CORE).unwrap();
+        let commit = by.keys.add_member(CORE, at, &new.keys.member(), package);
+        commit.unwrap()
     }
 
     /// Emily starts the core and adds Ben.
@@ -1014,44 +1179,88 @@ mod tests {
     #[test]
     fn a_last_resort_stays_for_as_long_as_it_lasts() {
         let (emily, ben) = (device("emily"), device("ben"));
-        assert!(!ben.keys.is_current(b"").unwrap());
-        let first = ben.keys.key_packages().unwrap();
-        assert!(ben.keys.is_current(&first.set).unwrap());
-        assert!(!emily.keys.is_current(&first.set).unwrap());
+        let leaves = |set: &[u8], left| ben.keys.key_packages(CORE, set, left).unwrap();
+        let first = leaves(b"", 0).unwrap();
+        assert_eq!(leaves(&first.set, 1), None);
 
-        // It is good for more than one core.
-        let join = |core: &str| {
-            emily.keys.create(core).unwrap();
-            let package = &first.last_resort;
-            let commit = emily.keys.add_member(core, 0, &ben.keys.member(), package);
-            ben.keys.join(core, &commit.unwrap(), &all)
+        // It serves more than once.
+        let join = || {
+            for device in [&emily, &ben] {
+                device.keys.forget(CORE).unwrap();
+            }
+            emily.keys.create(CORE).unwrap();
+            join(&ben, &add_with(&emily, &ben, &first.last_resort))
         };
-        join("acme/one").unwrap();
-        join("acme/two").unwrap();
+        join().unwrap();
+        join().unwrap();
 
         // After three months it is time for another. Whoever has the old one
         // can still add Ben with it, until it runs out.
-        let is_now = |age: Duration| {
-            let file = package_file(LAST_RESORT, &first.set);
-            let file = std::fs::File::options()
-                .write(true)
-                .open(ben.dir.path().join(file));
-            let time = std::time::SystemTime::now() - age - CLOCK_SKEW;
-            file.unwrap().set_modified(time).unwrap();
-        };
-        is_now(CURRENT);
-        assert!(!ben.keys.is_current(&first.set).unwrap());
-        let second = ben.keys.key_packages().unwrap();
-        assert!(ben.keys.is_current(&second.set).unwrap());
-        join("acme/three").unwrap();
+        older(&ben, CURRENT);
+        let second = leaves(&first.set, 1).unwrap();
+        assert_ne!(second.set, first.set);
+        assert_eq!(leaves(&second.set, 1), None);
+        join().unwrap();
+        older(&ben, LIFETIME - CURRENT);
+        assert!(leaves(&second.set, 1).is_some());
+        refused(join(), "no key package of this device");
+        assert_eq!(ben.keys.dir.list(SET).unwrap().len(), 2);
+    }
 
-        let files = || std::fs::read_dir(ben.dir.path()).unwrap().count();
-        let before = files();
-        is_now(LIFETIME);
-        ben.keys.key_packages().unwrap();
-        refused(join("acme/four"), "no key package of this device");
-        // One new set for one last resort.
-        assert_eq!(files(), before + ONE_TIME);
+    /// One server says that it has no key packages, whatever it is given.
+    /// Another says that they are used up as soon as it has them, which a
+    /// member who takes them all brings about with an honest one.
+    #[test]
+    fn nobody_fills_a_disk_with_key_packages() {
+        const OTHER: &str = "acme/other";
+        let (emily, ben) = (device("emily"), device("ben"));
+        let leaves = |set: &[u8]| ben.keys.key_packages(CORE, set, 0).unwrap();
+        let sets = || ben.keys.dir.list(SET).unwrap().len();
+        let first = leaves(b"").unwrap();
+        for _ in 0..50 {
+            assert_eq!(leaves(b""), Some(first.clone()));
+        }
+        assert_eq!(sets(), 1);
+
+        let other = ben.keys.key_packages(OTHER, b"", 0).unwrap().unwrap();
+        let mut last = first.clone();
+        for _ in 0..20 {
+            assert_eq!(leaves(&last.set), None);
+            older(&ben, USED_UP);
+            let next = leaves(&last.set).unwrap();
+            assert_ne!(next.set, last.set);
+            last = next;
+        }
+        assert_eq!(sets(), SETS + 1);
+
+        // What the server handed out last is still good, and so is what it has
+        // for a core where nothing of this happened.
+        for (core, package) in [(CORE, &last.last_resort), (OTHER, &other.one_time[0])] {
+            emily.keys.create(core).unwrap();
+            let commit = emily.keys.add_member(core, 0, &ben.keys.member(), package);
+            ben.keys.join(core, &commit.unwrap(), &all).unwrap();
+        }
+    }
+
+    /// The server lost its database, and is given again what it had, but for
+    /// what was used: a welcome made with that could not be opened.
+    #[test]
+    fn a_used_key_package_is_not_left_again() {
+        let (emily, ben) = (device("emily"), device("ben"));
+        let leaves = |set: &[u8], left| ben.keys.key_packages(CORE, set, left).unwrap();
+        let first = leaves(b"", 0).unwrap();
+        older(&ben, CURRENT - CLOCK_SKEW);
+        emily.keys.create(CORE).unwrap();
+        join(&ben, &add_with(&emily, &ben, &first.one_time[0])).unwrap();
+        let again = KeyPackages {
+            one_time: vec![first.one_time[1].clone()],
+            ..first.clone()
+        };
+        assert_eq!(leaves(b"", 0), Some(again));
+        // The set is as old as it was.
+        assert_eq!(leaves(&first.set, 1), None);
+        older(&ben, CLOCK_SKEW);
+        assert!(leaves(&first.set, 1).is_some());
     }
 
     #[test]
@@ -1068,14 +1277,19 @@ mod tests {
         // The keys it has are still there to read with.
         assert!(other.core_key(CORE, 1).is_ok());
 
-        // A key package made before the change does not let the new one in.
+        // A key package made before the change does not let the new one in, and
+        // is not left as the new one's.
         dan.keys.create(CORE).unwrap();
         let commit = dan.keys.add_member(CORE, 0, &ben.keys.member(), &package);
         let commit = commit.unwrap();
         ben.keys.forget(CORE).unwrap();
         let other = OpenMls::open(&place(&ben), "ben", key(9)).unwrap();
-        let joined = other.join(CORE, &commit, &all);
-        assert!(matches!(joined, Err(Error::Storage(_))));
+        refused(
+            other.join(CORE, &commit, &all),
+            "no key package of this device",
+        );
+        let leaves = |keys: &OpenMls| keys.key_packages(CORE, b"", 0).unwrap().unwrap();
+        assert_ne!(leaves(&ben.keys).set, leaves(&other).set);
         join(&ben, &commit).unwrap();
     }
 
@@ -1101,6 +1315,37 @@ mod tests {
 
     fn ben_as_saved() -> Device {
         with_key("ben", SigningKey::from_seed(&[2; 32]).unwrap())
+    }
+
+    /// Everyone else judges Ben's commit, so his own device does too. It would
+    /// otherwise be alone where it goes.
+    #[test]
+    fn a_device_judges_its_own_commit_like_another() {
+        let (emily, ben) = two();
+        let dan = device("dan");
+        let commit = add_with(&ben, &dan, &package(&dan, LIFETIME));
+        let shown = std::cell::RefCell::new(None);
+        let no = |change: &Change| {
+            *shown.borrow_mut() = Some(change.clone());
+            false
+        };
+        for device in [&emily, &ben] {
+            let refused = device.keys.process(CORE, &commit, &no);
+            assert!(matches!(refused, Err(Error::Refused)));
+            assert_eq!(shown.take().unwrap().by, ben.keys.member());
+        }
+        assert_eq!(ben.keys.epoch(CORE).unwrap(), 1);
+        assert_eq!(ben.keys.pending(CORE).unwrap(), Some(commit.clone()));
+        // Nor does the server tell it that it did something else.
+        let lie = Commit {
+            op: Op::Remove(emily.keys.member()),
+            ..commit.clone()
+        };
+        refused(follow(&ben, &lie), "does not do what it says");
+        let wants = || ben.keys.wanted(CORE).unwrap();
+        assert_eq!((wants().len(), &wants()[0].op), (1, &commit.op));
+        follow(&ben, &commit).unwrap();
+        assert_eq!(wants(), []);
     }
 
     /// A member's file as the first version wrote it, and the commit that came

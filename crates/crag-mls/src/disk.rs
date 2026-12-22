@@ -18,19 +18,36 @@ pub(crate) struct Dir(PathBuf);
 pub(crate) struct Lock(#[allow(dead_code)] File);
 
 impl Dir {
-    /// Opens the directory, or makes it. It is closed to other users before
-    /// the lock file is made, so a directory that has one is known to be.
+    /// Opens the directory, or makes it.
+    ///
+    /// What is in it says nothing about who made it. So each time it is looked
+    /// at whose it is, because its owner can let anyone in later, and whether
+    /// others can open it now.
     pub fn open(path: &Path) -> io::Result<Dir> {
-        let dir = Dir(path.to_owned());
-        let lock = dir.0.join("lock");
-        if !lock.exists() {
-            on_file("make", &lock, || {
+        let lock = path.join("lock");
+        on_file("open", path, || {
+            let new = !lock.exists();
+            if new {
                 fs::create_dir_all(path)?;
+            }
+            let refused = |why| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+            if !access(path)?.ours {
+                return refused("it belongs to another user");
+            }
+            if new {
                 owner_only(path)?;
-                create(&lock)
-            })?;
-        }
-        Ok(dir)
+            }
+            if !access(path)?.closed {
+                return refused("other users can open it");
+            }
+            // Last, so that a crash before it has all of this done again.
+            // Another process may have made it by now.
+            if new {
+                new_file().create(true).open(&lock)?;
+            }
+            Ok(())
+        })?;
+        Ok(Dir(path.to_owned()))
     }
 
     pub fn lock(&self) -> io::Result<Lock> {
@@ -65,13 +82,40 @@ impl Dir {
     /// Replaces a file. After a crash or a power cut it is the old one or the
     /// new one, whole.
     pub fn write(&self, _: &Lock, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let (partial, path) = (self.0.join("partial"), self.0.join(name));
+        self.put(name, bytes, None)
+    }
+
+    /// Replaces a file by one that counts as old as it was.
+    pub fn edit(&self, _: &Lock, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let path = self.0.join(name);
+        let written = on_file("read", &path, || fs::metadata(&path)?.modified())?;
+        self.put(name, bytes, Some(written))
+    }
+
+    fn put(&self, name: &str, bytes: &[u8], written: Option<SystemTime>) -> io::Result<()> {
+        let partial = self.0.join("partial");
         on_file("write", &partial, || {
-            let mut file = create(&partial)?;
+            // Never into one that is there: a crash left it, or someone who
+            // could write here before and has it open.
+            remove(&partial)?;
+            let mut file = new_file().create_new(true).open(&partial)?;
             file.write_all(bytes)?;
+            if let Some(written) = written {
+                file.set_modified(written)?;
+            }
             file.sync_all()
         })?;
-        on_file("replace", &path, || fs::rename(&partial, &path))?;
+        self.name(&partial, name)
+    }
+
+    /// Gives a file another name.
+    pub fn rename(&self, _: &Lock, from: &str, to: &str) -> io::Result<()> {
+        self.name(&self.0.join(from), to)
+    }
+
+    fn name(&self, file: &Path, name: &str) -> io::Result<()> {
+        let path = self.0.join(name);
+        on_file("replace", &path, || fs::rename(file, &path))?;
         // On Unix the new name is on disk only once the directory is.
         #[cfg(unix)]
         on_file("save", &self.0, || File::open(&self.0)?.sync_all())?;
@@ -80,25 +124,21 @@ impl Dir {
 
     pub fn remove(&self, _: &Lock, name: &str) -> io::Result<()> {
         let path = self.0.join(name);
-        match on_file("remove", &path, || fs::remove_file(&path)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+        on_file("remove", &path, || remove(&path))
     }
 
-    /// Removes the files whose name starts with `prefix` and that were last
-    /// written longer than `age` ago.
-    pub fn remove_older(&self, lock: &Lock, prefix: &str, age: Duration) -> io::Result<()> {
+    /// The files whose name starts with `prefix`, and the [age](Dir::age) of
+    /// each. The last one written comes first, and any without an age last.
+    pub fn list(&self, prefix: &str) -> io::Result<Vec<(String, Option<Duration>)>> {
+        let mut files = Vec::new();
         for entry in on_file("read", &self.0, || fs::read_dir(&self.0))? {
             let name = entry?.file_name();
-            let Some(name) = name.to_str().filter(|name| name.starts_with(prefix)) else {
-                continue;
-            };
-            if self.age(name)?.is_some_and(|written| written > age) {
-                self.remove(lock, name)?;
+            if let Some(name) = name.to_str().filter(|name| name.starts_with(prefix)) {
+                files.push((name.to_owned(), self.age(name)?));
             }
         }
-        Ok(())
+        files.sort_by_key(|(_, age)| age.unwrap_or(Duration::MAX));
+        Ok(files)
     }
 }
 
@@ -125,19 +165,156 @@ fn on_file<T>(what: &str, path: &Path, step: impl Fn() -> io::Result<T>) -> io::
     }
 }
 
-/// An empty file only its owner can read.
-fn create(path: &Path) -> io::Result<File> {
+/// To write to a file that, if it is made, only its owner can read.
+fn new_file() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
+    options
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Who can get into a directory.
+struct Access {
+    /// It belongs to the user this process runs as.
+    ours: bool,
+    /// Nobody but that user can open it.
+    closed: bool,
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn access(path: &Path) -> io::Result<Access> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fs::metadata(path)?;
+    // SAFETY: it takes nothing and always succeeds.
+    let user = unsafe { libc::geteuid() };
+    Ok(Access {
+        ours: dir.uid() == user,
+        closed: dir.mode() & 0o077 == 0,
+    })
 }
 
 #[cfg(unix)]
 fn owner_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+/// The user this process runs as: Windows' TOKEN_USER, which points to the
+/// user's identifier further on in the same bytes. An identifier is at most 68
+/// bytes, and words keep the pointer aligned.
+#[cfg(windows)]
+struct User(Box<[u64; 16]>);
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl User {
+    fn current() -> io::Result<User> {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut user = Box::new([0u64; 16]);
+        let (mut token, mut used) = (null_mut(), 0);
+        // SAFETY: both calls write to the buffers given, which outlive them,
+        // and the second is told the true size of its own.
+        unsafe {
+            check(OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY,
+                &mut token,
+            ))?;
+            let got = check(GetTokenInformation(
+                token,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                size_of_val(&*user) as u32,
+                &mut used,
+            ));
+            CloseHandle(token);
+            got?;
+        }
+        Ok(User(user))
+    }
+
+    fn sid(&self) -> windows_sys::Win32::Security::PSID {
+        use windows_sys::Win32::Security::TOKEN_USER;
+        // SAFETY: `current` had Windows fill the bytes with this type.
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+#[cfg(windows)]
+fn check(succeeded: i32) -> io::Result<()> {
+    match succeeded {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Closed is what [`owner_only`] makes: one entry in the access list, that
+/// lets this user in. What a program with an administrator's rights makes
+/// belongs to all administrators, who can open anything as it is.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn access(path: &Path) -> io::Result<Access> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+    /// The kind of an entry that allows something.
+    const ALLOWED: u8 = 0;
+
+    let user = User::current()?;
+    let (mut owner, mut list) = (null_mut(), null_mut());
+    let (mut descriptor, mut entry) = (null_mut(), null_mut());
+    // SAFETY: the first call points `owner` and `list` into `descriptor`, which
+    // is freed after their last use. A list that is not there is a null
+    // pointer. An entry is read as one that allows something only after its
+    // header, which all kinds begin with, says so.
+    unsafe {
+        match GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut list,
+            null_mut(),
+            &mut descriptor,
+        ) {
+            0 => {}
+            code => return Err(io::Error::from_raw_os_error(code as i32)),
+        }
+        let ours = EqualSid(owner, user.sid()) != 0
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+        let closed =
+            !list.is_null() && (*list).AceCount == 1 && GetAce(list, 0, &mut entry) != 0 && {
+                let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+                (*entry).Header.AceType == ALLOWED
+                    && EqualSid((&raw mut (*entry).SidStart).cast(), user.sid()) != 0
+            };
+        LocalFree(descriptor);
+        Ok(Access { ours, closed })
+    }
 }
 
 /// Gives the directory an access list with one entry, for the user this
@@ -147,53 +324,20 @@ fn owner_only(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn owner_only(path: &Path) -> io::Result<()> {
-    use std::mem::size_of_val;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAceEx, GetTokenInformation, InitializeAcl, TokenUser, ACL, ACL_REVISION,
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        AddAccessAllowedAceEx, InitializeAcl, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    fn check(succeeded: i32) -> io::Result<()> {
-        match succeeded {
-            0 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
-        }
-    }
-
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // A user's identifier is at most 68 bytes; both buffers hold one and the
-    // header before it, aligned as the pointers and words in them need.
-    let mut user = [0u64; 16];
+    let user = User::current()?;
+    // Room for the list's header and an entry with the longest identifier.
     let mut acl = [0u64; 16];
-    // SAFETY: every pointer is to a buffer above that outlives the call, given
-    // with its true size, and is read as a type only after the call that
-    // fills it with that type succeeded. `sid` points into `user`.
+    // SAFETY: every pointer is to a buffer that outlives the call, given with
+    // its true size.
     unsafe {
-        let mut token = null_mut();
-        check(OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY,
-            &mut token,
-        ))?;
-        let mut used = 0;
-        let got = check(GetTokenInformation(
-            token,
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            size_of_val(&user) as u32,
-            &mut used,
-        ));
-        CloseHandle(token);
-        got?;
-        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-
         let list = acl.as_mut_ptr().cast::<ACL>();
         check(InitializeAcl(list, size_of_val(&acl) as u32, ACL_REVISION))?;
         check(AddAccessAllowedAceEx(
@@ -201,10 +345,10 @@ fn owner_only(path: &Path) -> io::Result<()> {
             ACL_REVISION,
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
             FILE_ALL_ACCESS,
-            sid,
+            user.sid(),
         ))?;
         match SetNamedSecurityInfoW(
-            path.as_ptr(),
+            wide(path).as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
@@ -256,20 +400,99 @@ mod tests {
     }
 
     #[test]
-    fn only_old_files_of_the_kind_are_removed() {
+    fn files_of_a_kind_come_newest_first_and_an_edited_one_stays_as_old() {
         let (_temp, path) = dir();
         let dir = Dir::open(&path).unwrap();
         let lock = dir.lock().unwrap();
-        let day = Duration::from_secs(24 * 3600);
-        for (name, days) in [("a-old", 3), ("a-new", 1), ("b-old", 3)] {
+        const DAY: Duration = Duration::from_secs(24 * 3600);
+        let now = SystemTime::now();
+        for (name, time) in [
+            ("a-old", now - DAY * 3),
+            ("a-new", now - DAY),
+            ("b-old", now - DAY * 3),
+            ("a-ahead", now + DAY),
+        ] {
             dir.write(&lock, name, b"").unwrap();
             let file = OpenOptions::new().write(true).open(path.join(name));
-            let time = SystemTime::now() - day * days;
             file.unwrap().set_modified(time).unwrap();
         }
-        dir.remove_older(&lock, "a-", day * 2).unwrap();
-        let left = ["a-old", "a-new", "b-old"].map(|name| dir.read(name).unwrap().is_some());
-        assert_eq!(left, [false, true, true]);
+        dir.edit(&lock, "a-old", b"changed").unwrap();
+        assert_eq!(**dir.read("a-old").unwrap().unwrap(), *b"changed");
+        let days = |age: Option<Duration>| age.map(|age| age.as_secs() / DAY.as_secs());
+        let list = dir.list("a-").unwrap();
+        let list: Vec<_> = list.iter().map(|(n, age)| (&**n, days(*age))).collect();
+        assert_eq!(
+            list,
+            [("a-new", Some(1)), ("a-old", Some(3)), ("a-ahead", None)]
+        );
+
+        dir.rename(&lock, "a-old", "b-old").unwrap();
+        assert!(dir.read("a-old").unwrap().is_none());
+        assert_eq!(**dir.read("b-old").unwrap().unwrap(), *b"changed");
+    }
+
+    fn refused(path: &Path, why: &str) {
+        let error = Dir::open(path).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = error.to_string();
+        assert!(
+            error.starts_with("cannot open") && error.ends_with(why),
+            "{error}"
+        );
+    }
+
+    /// Someone who made the directory first, with a lock file in it so that it
+    /// looks like one of ours, could read everything that was put there.
+    #[test]
+    fn a_directory_others_can_open_is_refused() {
+        let (_temp, path) = dir();
+        fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(path.join("lock"), b"").unwrap();
+        refused(&path, "other users can open it");
+
+        // One without a lock file is this user's to close, and stays closed.
+        fs::remove_file(path.join("lock")).unwrap();
+        Dir::open(&path).unwrap();
+        Dir::open(&path).unwrap();
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_refused_and_left_as_it_is() {
+        #[cfg(windows)]
+        let theirs = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        #[cfg(unix)]
+        let theirs = PathBuf::from("/usr");
+        // In a container everything may be root's, who can give things away.
+        #[cfg(unix)]
+        let (_temp, given) = dir();
+        #[cfg(unix)]
+        let theirs = match access(&theirs).unwrap().ours {
+            true => {
+                fs::create_dir_all(&given).unwrap();
+                std::os::unix::fs::chown(&given, Some(65534), None).unwrap();
+                given
+            }
+            false => theirs,
+        };
+        refused(&theirs, "it belongs to another user");
+        assert!(!theirs.join("lock").exists());
+    }
+
+    /// Whoever could write here before may have left a file and kept it open.
+    #[test]
+    fn nothing_is_written_into_a_file_that_was_there() {
+        let (_temp, path) = dir();
+        let dir = Dir::open(&path).unwrap();
+        fs::write(path.join("partial"), b"before").unwrap();
+        fs::hard_link(path.join("partial"), path.join("theirs")).unwrap();
+        dir.write(&dir.lock().unwrap(), "x", b"secret").unwrap();
+        assert_eq!(fs::read(path.join("theirs")).unwrap(), b"before");
+        assert_eq!(fs::read(path.join("x")).unwrap(), b"secret");
     }
 
     #[test]

@@ -131,8 +131,13 @@ pub fn members(db: &Connection, core: &str) -> rusqlite::Result<Vec<Member>> {
 /// section 5.3). End the author's rights in the same transaction.
 ///
 /// A device that did apply one of them gets [`crate::Error::OutOfStep`]. It
-/// forgets the core, and then it is removed and added again. An entry sealed
-/// under an epoch taken back is readable to such devices alone.
+/// [sets the core aside](crate::GroupKeys::set_aside), and then it is removed
+/// and added again. An entry sealed under an epoch taken back is readable to
+/// such devices alone, with the keys they set aside.
+///
+/// The devices are told too if the owner's record says that the core was past
+/// `epoch` ([`reached`](crate::AuthenticationService::reached)): they cannot
+/// know that the owner wanted this until the record says so.
 pub fn rewind(tx: &Transaction<'_>, core: &str, epoch: u64) -> rusqlite::Result<()> {
     let sql = "DELETE FROM mls_commits WHERE core = ?1 AND epoch > ?2";
     tx.execute(sql, params![core, epoch]).map(|_| ())

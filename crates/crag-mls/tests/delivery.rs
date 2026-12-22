@@ -11,11 +11,15 @@ use crag_mls::{
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs::File;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 const CORE: &str = "acme/notes";
+
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// Whose each key is, as the core's owner signed it, and who may change the
 /// members. A device's name is its person's, a slash, and what it is.
@@ -26,6 +30,18 @@ struct Team {
     readers: RwLock<Vec<(&'static str, u64)>>,
     /// Who may add devices of their own, and change nothing else.
     own_only: RwLock<Vec<&'static str>>,
+    /// The latest epoch the owner's record speaks of, or an invitation.
+    reached: RwLock<u64>,
+}
+
+impl Team {
+    /// The same devices, and no rule about what they may do.
+    fn lax(&self) -> Arc<Team> {
+        Arc::new(Team {
+            known: self.known.read().unwrap().clone().into(),
+            ..Team::default()
+        })
+    }
 }
 
 impl AuthenticationService for Team {
@@ -46,6 +62,10 @@ impl AuthenticationService for Team {
         let own_only = self.own_only.read().unwrap().iter().any(|who| who == by);
         let own = matches!(op, Op::Add(member) if person(member) == *by);
         !reads && (own || !own_only)
+    }
+
+    fn reached(&self, _core: &str) -> u64 {
+        *self.reached.read().unwrap()
     }
 }
 
@@ -70,6 +90,29 @@ impl Server {
         server::create_tables(&db).unwrap();
         server::create_tables(&db).unwrap();
         server
+    }
+
+    /// One that has what this one has now, goes its own way from here, and
+    /// lets every device do anything.
+    fn crooked(&self) -> Server {
+        let copy = Server {
+            dir: tempfile::tempdir().unwrap(),
+            team: self.team.lax(),
+        };
+        let file = copy.dir.path().join("cores.db");
+        let sql = "VACUUM INTO ?1";
+        self.connect()
+            .execute(sql, [file.to_str().unwrap()])
+            .unwrap();
+        copy
+    }
+
+    /// Drops every commit after `epoch`.
+    fn rewind(&self, epoch: u64) {
+        let mut db = self.connect();
+        let tx = db.transaction().unwrap();
+        server::rewind(&tx, CORE, epoch).unwrap();
+        tx.commit().unwrap();
     }
 
     /// Each device has a connection of its own, as each process would.
@@ -186,16 +229,41 @@ impl Device {
     }
 
     /// Makes everything the device has on disk this old.
-    fn ages(&self, days: u32) {
-        let time = SystemTime::now() - Duration::from_secs(24 * 3600) * days;
-        for file in std::fs::read_dir(self.dir.path()).unwrap() {
-            let file = File::options().write(true).open(file.unwrap().path());
+    fn ages(&self, age: Duration) {
+        let time = SystemTime::now() - age;
+        for file in self.files() {
+            let file = File::options().write(true).open(file);
             file.unwrap().set_modified(time).unwrap();
         }
     }
 
+    fn files(&self) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(self.dir.path()).unwrap();
+        files.map(|file| file.unwrap().path()).collect()
+    }
+
+    /// The same device, with another server and other beliefs.
+    fn moved(self, server: &Server, team: Arc<Team>) -> Device {
+        Device {
+            line: Line::new(server, self.keys.member()),
+            team,
+            ..self
+        }
+    }
+
+    fn wants(&self) -> Vec<Op> {
+        let wanted = self.keys.wanted(CORE).unwrap();
+        wanted.into_iter().map(|wanted| wanted.op).collect()
+    }
+
     fn epoch(&self) -> u64 {
         self.keys.epoch(CORE).unwrap()
+    }
+
+    /// The keys it set aside for an epoch.
+    fn old(&self, epoch: u64) -> Vec<[u8; 32]> {
+        let keys = self.keys.old_keys(CORE, epoch).unwrap();
+        keys.iter().map(|key| *key.expose()).collect()
     }
 
     fn core_keys(&self) -> Vec<[u8; 32]> {
@@ -223,14 +291,18 @@ fn assert_together(server: &Server, devices: &[&Device]) {
 #[derive(Clone, Copy, PartialEq)]
 enum Trouble {
     None,
-    /// A commit never arrives.
-    PostLost,
+    /// It never arrives.
+    Lost(Request),
     /// A commit arrives, and the answer does not.
     AnswerLost,
     /// Commits arrive backwards, twice, and without the second of them.
     Shuffled,
     /// The server says there is more and does not give it.
     Withheld,
+    /// The server says that it is at this epoch.
+    Boasts(u64),
+    /// The server says that it has no key packages.
+    Emptied,
 }
 
 /// In the order they are counted in.
@@ -295,8 +367,17 @@ impl Line {
         std::mem::replace(&mut *self.trouble.lock().unwrap(), trouble)
     }
 
-    fn count(&self, kind: Request) {
+    /// Counts a request, which gets lost if that is its trouble.
+    fn count(&self, kind: Request) -> Result<(), ServerError> {
         self.requests.lock().unwrap()[kind as usize] += 1;
+        let mut trouble = self.trouble.lock().unwrap();
+        match *trouble == Trouble::Lost(kind) && kind != Request::Post {
+            true => {
+                *trouble = Trouble::None;
+                Err("no route".into())
+            }
+            false => Ok(()),
+        }
     }
 
     fn meanwhile(&self, kind: Request, others: impl FnOnce() + Send + 'static) {
@@ -321,7 +402,7 @@ fn sent<T: Serialize + DeserializeOwned>(value: &T) -> T {
 impl DeliveryService for Line {
     fn fetch(&self, core: &str, at: Option<u64>) -> Result<News, ServerError> {
         assert_eq!(core, self.core);
-        self.count(Request::Fetch);
+        self.count(Request::Fetch)?;
         let mut news = sent(&self.ask(|session, tx| session.fetch(tx, at))?);
         if let Some(op) = &*self.says.lock().unwrap() {
             news.commits.iter_mut().for_each(|c| c.op = op.clone());
@@ -335,6 +416,8 @@ impl DeliveryService for Line {
                 news.commits.reverse();
             }
             Trouble::Withheld => news.commits.clear(),
+            Trouble::Boasts(epoch) => news.epoch = Some(epoch),
+            Trouble::Emptied => (news.one_time_left, news.set) = (0, Vec::new()),
             _ => {}
         }
         self.wait(Request::Fetch);
@@ -342,22 +425,22 @@ impl DeliveryService for Line {
     }
 
     fn publish(&self, _core: &str, packages: &KeyPackages) -> Result<(), ServerError> {
-        self.count(Request::Publish);
+        self.count(Request::Publish)?;
         Ok(self.ask(|session, tx| session.publish(tx, &sent(packages)))?)
     }
 
     fn key_package(&self, _core: &str, member: &Member) -> Result<Option<Vec<u8>>, ServerError> {
-        self.count(Request::KeyPackage);
+        self.count(Request::KeyPackage)?;
         let package = self.ask(|session, tx| session.key_package(tx, &sent(member)))?;
         self.wait(Request::KeyPackage);
         Ok(package)
     }
 
     fn post(&self, _core: &str, commit: &Commit) -> Result<Posted, ServerError> {
-        self.count(Request::Post);
+        self.count(Request::Post)?;
         self.wait(Request::Post);
         match self.will(Trouble::None) {
-            Trouble::PostLost => return Err("no route".into()),
+            Trouble::Lost(Request::Post) => return Err("no route".into()),
             Trouble::AnswerLost => {
                 self.ask(|session, tx| session.post(tx, commit))?;
                 return Err("timed out".into());
@@ -501,7 +584,7 @@ fn a_key_package_is_handed_out_once() {
     let take = |by: &Device| by.line.key_package(CORE, &member).unwrap();
     assert_eq!(take(&emily), None);
 
-    let packages = dan.keys.key_packages().unwrap();
+    let packages = dan.keys.key_packages(CORE, b"", 0).unwrap().unwrap();
     dan.line.publish(CORE, &packages).unwrap();
     let first = take(&emily).unwrap();
     assert_eq!(first, packages.one_time[0]);
@@ -514,7 +597,11 @@ fn a_key_package_is_handed_out_once() {
         assert_eq!(take(by).unwrap(), packages.last_resort);
     }
 
-    // Dan's device sees that they are used up, and leaves others.
+    // Dan's device sees that they are used up, and leaves others when they
+    // have been there for an hour.
+    dan.sync();
+    assert_eq!(dan.line.requests()[1], 2);
+    dan.ages(HOUR);
     dan.sync();
     assert_eq!(dan.line.requests()[1], 3);
     let fresh = take(&emily).unwrap();
@@ -566,6 +653,7 @@ fn a_last_resort_serves_more_than_once() {
     emily.remove(&dan).unwrap();
     emily.add(&dan).unwrap();
     let published = dan.line.requests()[1];
+    dan.ages(HOUR);
     dan.sync();
     // It was used, so there is a new one.
     assert_eq!(dan.line.requests()[1], published + 1);
@@ -593,7 +681,7 @@ fn a_last_resort_opens_a_welcome_that_waited() {
         cat.line.key_package(CORE, &dan.keys.member()).unwrap();
     }
     emily.add(&dan).unwrap();
-    dan.ages(95);
+    dan.ages(DAY * 95);
     let published = dan.line.requests()[1];
     assert_eq!(dan.sync().len(), 1);
     assert_eq!(dan.line.requests()[1], published + 1);
@@ -624,7 +712,7 @@ fn a_last_resort_outlives_new_key_packages_for_another_core() {
     for _ in 0..2 {
         cat.line.key_package(CORE, &dan.keys.member()).unwrap();
     }
-    dan.ages(91);
+    dan.ages(DAY * 91);
     other.sync(OTHER).unwrap();
     assert_eq!((line.requests()[1], dan.line.requests()[1]), (2, 1));
 
@@ -672,7 +760,7 @@ fn commits_are_applied_in_order_however_they_come() {
 
     // A server that keeps something back does not keep a device asking.
     megan.line.will(Trouble::Withheld);
-    assert!(matches!(megan.client().sync(CORE), Err(Error::OutOfStep)));
+    assert!(matches!(megan.client().sync(CORE), Err(Error::LeftBehind)));
     megan.line.will(Trouble::None);
     ben.sync();
     megan.sync();
@@ -688,7 +776,7 @@ fn a_removed_members_commits_are_refused() {
     megan.sync();
     // Cat and Ben each have a commit from before that has not arrived.
     let early = [&cat, &ben].map(|device| {
-        device.line.will(Trouble::PostLost);
+        device.line.will(Trouble::Lost(Request::Post));
         assert!(matches!(device.add(&dan), Err(Error::Server(_))));
         device.keys.pending(CORE).unwrap().unwrap()
     });
@@ -757,14 +845,14 @@ fn a_change_survives_a_lost_request_or_answer() {
     dan.sync();
 
     // It did not arrive.
-    ben.line.will(Trouble::PostLost);
+    ben.line.will(Trouble::Lost(Request::Post));
     assert!(matches!(ben.remove(&cat), Err(Error::Server(_))));
     assert_eq!(server.epoch(), Some(3));
     assert_eq!(ben.sync()[0].removed, [cat.keys.member()]);
     assert_eq!(server.epoch(), Some(4));
 
     // It did not, and meanwhile someone else's did.
-    ben.line.will(Trouble::PostLost);
+    ben.line.will(Trouble::Lost(Request::Post));
     assert!(matches!(ben.remove(&dan), Err(Error::Server(_))));
     emily.add(&megan).unwrap();
     let changes = ben.sync();
@@ -772,7 +860,7 @@ fn a_change_survives_a_lost_request_or_answer() {
     assert_eq!(changes[1].removed, [dan.keys.member()]);
 
     // A new change of the same device waits for the old one.
-    ben.line.will(Trouble::PostLost);
+    ben.line.will(Trouble::Lost(Request::Post));
     assert!(matches!(ben.add(&cat), Err(Error::Server(_))));
     let changes = ben.add(&dan).unwrap();
     let added: Vec<_> = changes.iter().map(|c| c.added[0].name.as_str()).collect();
@@ -783,6 +871,94 @@ fn a_change_survives_a_lost_request_or_answer() {
     assert_together(&server, &[&emily, &ben, &cat, &dan, &megan]);
 }
 
+/// Ben's first attempt is lost on the way, Emily's commit takes its epoch, and
+/// then something goes wrong again. What he asked for is still known.
+#[test]
+fn a_change_survives_losing_its_turn_and_then_a_request() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
+    let (gus, hal) = (server.device("gus/pc"), server.device("hal/pc"));
+    for device in [&dan, &megan, &gus, &hal] {
+        device.sync();
+    }
+    let loses = |changed: Result<Vec<Change>, Error>| {
+        assert!(matches!(changed, Err(Error::Server(_))));
+    };
+
+    // He has Dan's key package already, and needs no other.
+    ben.line.will(Trouble::Lost(Request::Post));
+    loses(ben.add(&dan));
+    emily.add(&megan).unwrap();
+    ben.line.will(Trouble::Lost(Request::KeyPackage));
+    let changes = ben.sync();
+    assert_eq!(changes[0].added, [megan.keys.member()]);
+    assert_eq!(changes[1].added, [dan.keys.member()]);
+    assert_eq!(ben.wants(), []);
+
+    // His process ends right after it applied Emily's.
+    ben.line.will(Trouble::Lost(Request::Post));
+    loses(ben.remove(&cat));
+    emily.add(&gus).unwrap();
+    let news = ben.line.fetch(CORE, Some(4)).unwrap();
+    ben.keys
+        .process(CORE, &news.commits[0], &|_: &Change| true)
+        .unwrap();
+    assert_eq!(ben.keys.pending(CORE).unwrap(), None);
+    assert_eq!(ben.wants(), [Op::Remove(cat.keys.member())]);
+    assert_eq!(ben.sync()[0].removed, [cat.keys.member()]);
+    assert_eq!(ben.wants(), []);
+
+    // The second request for commits is lost, when he has applied one of two.
+    ben.line.will(Trouble::Lost(Request::Post));
+    loses(ben.remove(&gus));
+    emily.add(&hal).unwrap();
+    emily.remove(&megan).unwrap();
+    let ben = Arc::new(ben);
+    ben.line.will(Trouble::Shuffled);
+    ben.line.meanwhile(Request::Fetch, {
+        let ben = ben.clone();
+        move || {
+            ben.line.will(Trouble::Lost(Request::Fetch));
+        }
+    });
+    let at = ben.epoch();
+    loses(ben.client().sync(CORE));
+    assert_eq!((ben.epoch(), server.epoch()), (at + 1, Some(at + 2)));
+    assert_eq!(ben.sync()[1].removed, [gus.keys.member()]);
+
+    for device in [&emily, &dan, &hal] {
+        device.sync();
+    }
+    assert_together(&server, &[&emily, &ben, &dan, &hal]);
+}
+
+/// A change that lost its turn is made with the key package it had. If that
+/// ran out in the meantime, it is not tried for ever.
+#[test]
+fn a_change_that_cannot_be_made_any_more_is_given_up() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
+    dan.sync();
+    megan.sync();
+    ben.line.will(Trouble::Lost(Request::Post));
+    assert!(matches!(ben.add(&dan), Err(Error::Server(_))));
+    // Emily's commit comes first, and then the team no longer knows Dan.
+    emily.add(&megan).unwrap();
+    let dans = dan.keys.member();
+    let mut known = server.team.known.write().unwrap();
+    known.retain(|member| *member != dans);
+    drop(known);
+    let error = ben.client().sync(CORE).unwrap_err();
+    assert!(matches!(error, Error::Credential { name, .. } if name == "dan/pc"));
+    assert_eq!((ben.epoch(), ben.wants()), (3, vec![]));
+    assert!(ben.sync().is_empty());
+    cat.sync();
+    megan.sync();
+    assert_together(&server, &[&emily, &ben, &cat, &megan]);
+}
+
 #[test]
 fn a_change_others_made_or_undid_is_not_made_again() {
     let server = Server::new();
@@ -790,19 +966,19 @@ fn a_change_others_made_or_undid_is_not_made_again() {
     let dan = server.device("dan/pc");
     dan.sync();
     // Ben's request is lost, and Emily does the same.
-    ben.line.will(Trouble::PostLost);
+    ben.line.will(Trouble::Lost(Request::Post));
     ben.add(&dan).unwrap_err();
     emily.add(&dan).unwrap();
     assert_eq!(ben.sync().len(), 1);
     assert_eq!(server.epoch(), Some(3));
 
     // Emily removes Dan. Ben wanted that too, and then she changed her mind.
-    ben.line.will(Trouble::PostLost);
+    ben.line.will(Trouble::Lost(Request::Post));
     ben.remove(&dan).unwrap_err();
     emily.remove(&dan).unwrap();
     emily.add(&dan).unwrap();
     assert!(matches!(ben.client().sync(CORE), Err(Error::Overtaken)));
-    assert_eq!(server.epoch(), Some(5));
+    assert_eq!((server.epoch(), ben.wants()), (Some(5), vec![]));
     // He is up to date, and if he still wants it he says so.
     assert!(ben.sync().is_empty());
     ben.remove(&dan).unwrap();
@@ -848,11 +1024,7 @@ fn the_team_decides_on_the_server_and_on_every_device() {
     assert!(packages.unwrap_err().to_string().contains("may not"));
 
     // One that was tampered with does, and the server refuses it.
-    let known = server.team.known.read().unwrap().clone();
-    let lax = Arc::new(Team {
-        known: known.into(),
-        ..Team::default()
-    });
+    let lax = server.team.lax();
     ben.team = lax.clone();
     let commit = ben
         .keys
@@ -862,6 +1034,7 @@ fn the_team_decides_on_the_server_and_on_every_device() {
     assert!(matches!(&error, Error::Server(why) if why.to_string().contains("may not")));
     // The device is not left with a commit that will never be taken.
     assert_eq!(ben.keys.pending(CORE).unwrap(), None);
+    assert_eq!(ben.wants(), []);
     assert_eq!(server.epoch(), Some(2));
 
     // A server that was tampered with takes it, and no other device does.
@@ -900,11 +1073,7 @@ fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
     assert!(matches!(ben.add(&dan), Err(Error::Refused)));
 
     let package = emily.line.key_package(CORE, &dan.keys.member()).unwrap();
-    let known = server.team.known.read().unwrap().clone();
-    ben.line.team = Arc::new(Team {
-        known: known.into(),
-        ..Team::default()
-    });
+    ben.line.team = server.team.lax();
     let commit = ben
         .keys
         .add_member(CORE, ben.epoch(), &dan.keys.member(), &package.unwrap());
@@ -1021,7 +1190,7 @@ fn a_change_the_same_device_undid_is_not_made_again() {
     for heard in [true, false] {
         let server = Server::new();
         let (emily, [daemon, hook], dan) = server.two_processes();
-        daemon.line.will(Trouble::PostLost);
+        daemon.line.will(Trouble::Lost(Request::Post));
         assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
         hook.line.meanwhile(Request::Fetch, move || {
             assert_eq!(daemon.sync()[0].added, [dan.keys.member()]);
@@ -1188,7 +1357,7 @@ fn what_is_not_a_commit_is_refused() {
         .commits
         .is_empty());
 
-    let good_set = dan.keys.key_packages().unwrap();
+    let good_set = dan.keys.key_packages(CORE, b"", 0).unwrap().unwrap();
     type Spoil = fn(&mut KeyPackages);
     let spoils: [Spoil; 6] = [
         |p| p.set.clear(),
@@ -1248,7 +1417,7 @@ fn a_welcome_waits_for_the_one_it_is_for() {
         dir,
         ..megan
     };
-    assert!(matches!(empty.client().sync(CORE), Err(Error::OutOfStep)));
+    assert!(matches!(empty.client().sync(CORE), Err(Error::LeftBehind)));
     // Someone removes and adds her. The key packages she left before are of no
     // use to anyone, and she has replaced them already.
     emily.remove(&empty).unwrap();
@@ -1293,10 +1462,7 @@ fn a_device_ahead_of_the_server_is_told() {
     dan.sync();
     emily.add(&dan).unwrap();
     cat.sync();
-    let mut db = server.connect();
-    let tx = db.transaction().unwrap();
-    server::rewind(&tx, CORE, 2).unwrap();
-    tx.commit().unwrap();
+    server.rewind(2);
 
     let lost = |device: &Device| {
         assert!(matches!(device.client().sync(CORE), Err(Error::OutOfStep)));
@@ -1312,15 +1478,300 @@ fn a_device_ahead_of_the_server_is_told() {
     lost(&emily);
     assert!(matches!(cat.add(&dan), Err(Error::OutOfStep)));
 
-    // They forget it, and he lets them in again.
+    // They set it aside, and he lets them in again. What was written in the
+    // epoch that is gone can still be read where it was.
+    let gone = emily.core_keys()[3];
     for device in [&emily, &cat] {
-        device.keys.forget(CORE).unwrap();
+        device.keys.set_aside(CORE).unwrap();
         ben.remove(device).unwrap();
         ben.add(device).unwrap();
         device.sync();
+        assert_eq!(device.old(3), [gone]);
     }
     emily.sync();
     assert_together(&server, &[&emily, &ben, &cat]);
+}
+
+/// The server's database comes from an old backup, and every device is past
+/// it. Each has the only keys there are to what was written since, and does as
+/// the error says.
+#[test]
+fn no_key_is_lost_if_every_device_is_ahead_of_the_server() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    emily.lets_in(&dan);
+    let devices = [&emily, &ben, &cat, &dan];
+    for device in devices {
+        device.sync();
+    }
+    let keys = emily.core_keys();
+    assert_eq!(keys.len(), 4);
+
+    // Ben is still a member there, and Cat and Dan are not.
+    server.rewind(1);
+    for device in devices {
+        let error = device.client().sync(CORE).unwrap_err();
+        assert!(matches!(error, Error::OutOfStep));
+        let says = error.to_string();
+        assert!(says.contains("Keep the keys") && says.contains("set the core aside"));
+        assert!(!says.contains("forget"));
+        // It has lost nothing by asking.
+        assert_eq!(device.core_keys(), keys);
+    }
+
+    // Emily makes the core again.
+    for device in devices {
+        device.keys.set_aside(CORE).unwrap();
+        assert!(matches!(device.keys.epoch(CORE), Err(Error::NotAMember)));
+    }
+    let mut db = server.connect();
+    let tx = db.transaction().unwrap();
+    server::delete_core(&tx, CORE).unwrap();
+    tx.commit().unwrap();
+    emily.keys.create(CORE).unwrap();
+    emily.line.ask(|session, tx| session.start(tx)).unwrap();
+    for device in [&ben, &cat, &dan] {
+        emily.lets_in(device);
+    }
+    for device in devices {
+        device.sync();
+    }
+    assert_together(&server, &devices);
+    for device in devices {
+        for (epoch, key) in keys.iter().enumerate() {
+            assert_eq!(device.old(epoch as u64), [*key]);
+            assert_ne!(device.core_keys()[epoch], *key);
+        }
+    }
+}
+
+/// Cat kept a copy of her directory from before she was removed. A server that
+/// is in on it goes back to what it had then, and she lets Dan in there. He has
+/// never seen the core, and his invitation is all that he can tell it by.
+#[test]
+fn a_removed_member_cannot_let_a_new_device_in() {
+    for (reached, boasts) in [(0, false), (4, false), (4, true)] {
+        let server = Server::new();
+        let (emily, ben) = (server.core(), server.device("ben/pc"));
+        emily.lets_in(&ben);
+        let seed = *ed25519::SigningKey::generate().unwrap().expose_seed();
+        let key = || MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
+        let cat = server.device_with("cat/pc", key());
+        emily.lets_in(&cat);
+
+        let crooked = server.crooked();
+        let copy = crooked.process(Arc::new(tempfile::tempdir().unwrap()), "cat/pc", key());
+        for file in cat.files() {
+            std::fs::copy(&file, copy.dir.path().join(file.file_name().unwrap())).unwrap();
+        }
+        // Her rights end with epoch 4. The copy is from epoch 2, so what she
+        // makes with it is from when she still had them.
+        emily.lets_in(&server.device("megan/pc"));
+        emily.remove(&cat).unwrap();
+        server.team.readers.write().unwrap().push(("cat", 4));
+
+        // Dan is invited after that.
+        let dan = server.device("dan/pc");
+        crooked.team.known.write().unwrap().push(dan.keys.member());
+        let believes = Arc::new(Team {
+            readers: server.team.readers.read().unwrap().clone().into(),
+            reached: reached.into(),
+            ..Team::default()
+        });
+        *believes.known.write().unwrap() = server.team.known.read().unwrap().clone();
+        let dan = dan.moved(&crooked, believes.clone());
+        assert!(dan.sync().is_empty());
+        copy.add(&dan).unwrap();
+        assert_eq!(crooked.epoch(), Some(3));
+        if boasts {
+            dan.line.will(Trouble::Boasts(9));
+        }
+        let joined = dan.client().sync(CORE);
+        if reached == 0 {
+            // This is what the epoch in the invitation is for.
+            joined.unwrap();
+            let (epoch, key) = dan.client().sealing_key(CORE).unwrap();
+            assert_eq!((epoch, *key.expose()), (3, copy.core_keys()[3]));
+            continue;
+        }
+
+        // He does not join, or it takes a server that says it is further. Then
+        // he sees that it is not, and has nothing to seal with.
+        let sealing = dan.client().sealing_key(CORE);
+        match boasts {
+            false => {
+                assert!(matches!(joined, Err(Error::OutOfStep)));
+                assert!(matches!(sealing, Err(Error::NotAMember)));
+            }
+            true => {
+                assert!(matches!(joined, Err(Error::LeftBehind)));
+                assert!(matches!(sealing, Err(Error::NoKey(4))));
+                dan.keys.set_aside(CORE).unwrap();
+            }
+        }
+        // With an honest server he gets where he was invited to.
+        let dan = dan.moved(&server, believes);
+        emily.lets_in(&dan);
+        assert_eq!(dan.core_keys(), emily.core_keys());
+        let (epoch, key) = dan.client().sealing_key(CORE).unwrap();
+        assert_eq!((epoch, *key.expose()), (5, emily.core_keys()[5]));
+    }
+}
+
+/// The owner's record speaks of an epoch that the server hides.
+#[test]
+fn a_member_is_told_if_the_server_is_behind_the_record() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let crooked = server.crooked();
+    emily.remove(&cat).unwrap();
+    let ben = ben.moved(&crooked, server.team.clone());
+    assert!(ben.sync().is_empty());
+    *server.team.reached.write().unwrap() = 3;
+    assert!(matches!(ben.client().sync(CORE), Err(Error::OutOfStep)));
+    assert!(matches!(ben.remove(&cat), Err(Error::OutOfStep)));
+    let sealing = ben.client().sealing_key(CORE);
+    assert!(matches!(sealing, Err(Error::NoKey(3))));
+    // Cat is out, and what she is told is that.
+    assert_eq!(cat.sync()[0].removed, [cat.keys.member()]);
+
+    let ben = ben.moved(&server, server.team.clone());
+    ben.sync();
+    assert_eq!(ben.client().sealing_key(CORE).unwrap().0, 3);
+    assert_together(&server, &[&emily, &ben]);
+}
+
+/// The server takes no key packages from Ben, for whatever reason. He hears all
+/// the same that Cat is out.
+#[test]
+fn key_packages_that_do_not_arrive_hold_nothing_up() {
+    let server = Server::new();
+    let (emily, ben, cat) = server.three();
+    let dan = server.device("dan/pc");
+    dan.sync();
+    ben.ages(DAY * 100);
+    emily.remove(&cat).unwrap();
+    let (files, asked) = (ben.files().len(), ben.line.requests());
+    for _ in 0..3 {
+        ben.line.will(Trouble::Lost(Request::Publish));
+        let error = ben.client().sync(CORE).unwrap_err();
+        assert!(matches!(error, Error::Server(why) if why.to_string() == "no route"));
+        assert_eq!(ben.epoch(), 3);
+    }
+    // Nor does it keep him from a change of his own.
+    ben.line.will(Trouble::Lost(Request::Publish));
+    assert_eq!(ben.add(&dan).unwrap()[0].added, [dan.keys.member()]);
+
+    // It is one set that he tries to leave each time, and then does.
+    assert_eq!(ben.files().len(), files + 1);
+    ben.sync();
+    ben.sync();
+    let publish = Request::Publish as usize;
+    assert_eq!(ben.line.requests()[publish], asked[publish] + 5);
+    assert_eq!(ben.files().len(), files + 1);
+    emily.remove(&ben).unwrap();
+    emily.add(&ben).unwrap();
+    ben.sync();
+    dan.sync();
+    assert_together(&server, &[&emily, &ben, &dan]);
+}
+
+/// The server always says that it has none, so Ben's device leaves them at
+/// every sync. It does not make new ones for that.
+#[test]
+fn a_server_that_says_it_has_no_key_packages_does_not_fill_the_disk() {
+    let server = Server::new();
+    let (emily, ben, _cat) = server.three();
+    let files = ben.files().len();
+    ben.line.will(Trouble::Emptied);
+    for _ in 0..30 {
+        ben.ages(HOUR * 2);
+        ben.sync();
+    }
+    assert_eq!(ben.files().len(), files);
+    ben.line.will(Trouble::None);
+    emily.remove(&ben).unwrap();
+    emily.add(&ben).unwrap();
+    ben.sync();
+    assert_eq!(ben.core_keys(), emily.core_keys());
+}
+
+/// Ben's right to change the members ends, and the server has not heard. It
+/// would take what every device then refuses, and the core would be stuck.
+#[test]
+fn a_change_is_made_again_only_if_its_author_still_may() {
+    let server = Server::new();
+    let (emily, mut ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
+    dan.sync();
+    megan.sync();
+    ben.line.team = server.team.lax();
+
+    // It ends in the epoch between his two attempts.
+    server.team.readers.write().unwrap().push(("ben", 4));
+    let (emily, dan) = (Arc::new(emily), Arc::new(dan));
+    ben.line.meanwhile(Request::Post, {
+        let (emily, dan) = (emily.clone(), dan.clone());
+        move || assert_eq!(emily.add(&dan).unwrap()[0].epoch, 3)
+    });
+    assert!(matches!(ben.add(&megan), Err(Error::Refused)));
+    assert_eq!((server.epoch(), ben.epoch()), (Some(3), 3));
+    assert_eq!(
+        (ben.keys.pending(CORE).unwrap(), ben.wants()),
+        (None, vec![])
+    );
+    assert!(ben.sync().is_empty());
+
+    // Or while a commit of his waits that did not arrive.
+    let mut readers = server.team.readers.write().unwrap();
+    *readers = vec![("ben", 5)];
+    drop(readers);
+    ben.line.will(Trouble::Lost(Request::Post));
+    assert!(matches!(ben.add(&megan), Err(Error::Server(_))));
+    *server.team.readers.write().unwrap() = vec![("ben", 4)];
+    assert!(matches!(ben.client().sync(CORE), Err(Error::Refused)));
+    assert_eq!(server.epoch(), Some(3));
+    assert_eq!(
+        (ben.keys.pending(CORE).unwrap(), ben.wants()),
+        (None, vec![])
+    );
+
+    cat.sync();
+    dan.sync();
+    assert!(ben.sync().is_empty());
+    assert_together(&server, &[&emily, &ben, &cat, &dan]);
+}
+
+/// The server took Ben's commit, and the record says that he had no right to
+/// it any more. His device does not follow it either, so that it is where the
+/// others are once the owner has it dropped.
+#[test]
+fn a_device_does_not_go_alone_where_its_commit_leads() {
+    let server = Server::new();
+    let (emily, mut ben, cat) = server.three();
+    let megan = server.device("megan/pc");
+    megan.sync();
+    ben.line.team = server.team.lax();
+    ben.line.will(Trouble::AnswerLost);
+    assert!(matches!(ben.add(&megan), Err(Error::Server(_))));
+    server.team.readers.write().unwrap().push(("ben", 3));
+    for device in [&emily, &ben, &cat] {
+        assert!(matches!(device.client().sync(CORE), Err(Error::Refused)));
+        assert_eq!(device.epoch(), 2);
+    }
+    // It is in the server's log, so the device keeps it for now.
+    assert!(ben.keys.pending(CORE).unwrap().is_some());
+
+    server.rewind(2);
+    emily.remove(&cat).unwrap();
+    assert!(matches!(ben.client().sync(CORE), Err(Error::Refused)));
+    assert_eq!(
+        (ben.keys.pending(CORE).unwrap(), ben.wants()),
+        (None, vec![])
+    );
+    assert!(ben.sync().is_empty());
+    assert_together(&server, &[&emily, &ben]);
 }
 
 #[test]
@@ -1345,8 +1796,8 @@ fn a_core_made_again_does_not_take_commits_of_the_first() {
     ben.keys.forget(CORE).unwrap();
     ben.keys.create(CORE).unwrap();
     ben.line.ask(|session, tx| session.start(tx)).unwrap();
-    let emilys = emily.keys.key_packages().unwrap();
-    emily.line.publish(CORE, &emilys).unwrap();
+    let emilys = emily.keys.key_packages(CORE, b"", 0).unwrap();
+    emily.line.publish(CORE, &emilys.unwrap()).unwrap();
     ben.add(&emily).unwrap();
     let dan = server.device("dan/pc");
     ben.lets_in(&dan);

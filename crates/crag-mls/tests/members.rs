@@ -71,7 +71,13 @@ impl Device {
     }
 
     fn package(&self) -> Vec<u8> {
-        self.keys.key_packages().unwrap().one_time.remove(0)
+        self.package_for(CORE)
+    }
+
+    /// One it has not used yet.
+    fn package_for(&self, core: &str) -> Vec<u8> {
+        let set = self.keys.key_packages(core, b"", 0).unwrap();
+        set.unwrap().one_time.remove(0)
     }
 
     /// The core keys of epochs 0 to `last`.
@@ -515,13 +521,20 @@ fn what_the_server_changes_is_refused() {
 fn a_welcome_is_for_the_core_it_names() {
     let (_server, emily, _ben, _cat) = three(Suite::X25519);
     let dan = Device::new(Suite::X25519, "dan");
-    emily.keys.create("acme/other").unwrap();
-    let package = dan.package();
-    let commit = emily
-        .keys
-        .add_member("acme/other", 0, &dan.keys.member(), &package);
-    let commit = commit.unwrap();
-    assert!(matches!(dan.join(&commit), Err(Error::Invalid(_))));
+    let adds = |package: &[u8]| {
+        emily.keys.forget("acme/other").unwrap();
+        emily.keys.create("acme/other").unwrap();
+        let added = emily
+            .keys
+            .add_member("acme/other", 0, &dan.keys.member(), package);
+        added.unwrap()
+    };
+    // It gave Emily the key package Dan left for the first core.
+    let refused = dan.join(&adds(&dan.package()));
+    assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("another core")));
+    let commit = adds(&dan.package_for("acme/other"));
+    let refused = dan.join(&commit);
+    assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("no key package")));
     dan.keys.join("acme/other", &commit, &all).unwrap();
     assert!(matches!(dan.keys.epoch(CORE), Err(Error::NotAMember)));
 
@@ -549,9 +562,9 @@ fn a_key_package_serves_once() {
     let again = dan.package();
     let added = emily.keys.add_member(CORE, 3, &dan.keys.member(), &again);
     assert!(matches!(added, Err(Error::Invalid(_))));
-    // Two published at once do not get in each other's way.
+    // Those for two cores do not get in each other's way.
     let megan = Device::new(Suite::X25519, "megan");
-    let packages = [(); 2].map(|_| megan.package());
+    let packages = [CORE, "acme/other"].map(|core| megan.package_for(core));
     emily.keys.create("acme/other").unwrap();
     for (core, package) in [CORE, "acme/other"].into_iter().zip(&packages) {
         let at = emily.keys.epoch(core).unwrap();
@@ -585,7 +598,8 @@ fn a_device_that_cannot_follow_is_added_again() {
 }
 
 /// A core deleted and made again under its old name has other keys. A device
-/// does not go from one to the other without being told to.
+/// does not go from one to the other without being told to, and keeps the first
+/// ones to read with until it is told to forget them.
 #[test]
 fn a_core_made_again_is_another_core() {
     let (_server, emily, ben, _cat) = three(Suite::X25519);
@@ -593,7 +607,15 @@ fn a_core_made_again_is_another_core() {
         emily.keys.create(CORE),
         Err(Error::AlreadyAMember(2))
     ));
-    emily.keys.forget(CORE).unwrap();
+    let first = emily.core_keys(2);
+    let old = |device: &Device, epoch| {
+        let keys = device.keys.old_keys(CORE, epoch).unwrap();
+        keys.iter().map(|key| *key.expose()).collect::<Vec<_>>()
+    };
+    assert_eq!(old(&emily, 0), [[0; 32]; 0]);
+    emily.keys.set_aside(CORE).unwrap();
+    let nothing = emily.keys.set_aside(CORE);
+    assert!(matches!(nothing, Err(Error::NotAMember)));
     assert!(matches!(emily.keys.epoch(CORE), Err(Error::NotAMember)));
     assert!(matches!(
         emily.keys.core_key(CORE, 0),
@@ -608,9 +630,21 @@ fn a_core_made_again_is_another_core() {
     let commit = emily.keys.add_member(CORE, 3, &ben.keys.member(), &package);
     let commit = commit.unwrap();
     assert!(matches!(ben.join(&commit), Err(Error::History)));
-    ben.keys.forget(CORE).unwrap();
+    ben.keys.set_aside(CORE).unwrap();
     ben.join(&commit).unwrap();
     assert_eq!(ben.keys.epoch(CORE).unwrap(), 4);
+
+    // It may happen more than once.
+    emily.keys.set_aside(CORE).unwrap();
+    for (epoch, key) in first.iter().enumerate() {
+        assert_eq!(old(&ben, epoch as u64), [*key]);
+        assert_eq!(old(&emily, epoch as u64).len(), 2);
+        assert!(old(&emily, epoch as u64).contains(key));
+    }
+    assert_eq!((old(&emily, 3).len(), old(&emily, 4).len()), (1, 0));
+    ben.keys.forget(CORE).unwrap();
+    assert_eq!(old(&ben, 0), [[0; 32]; 0]);
+    assert!(matches!(ben.keys.epoch(CORE), Err(Error::NotAMember)));
 }
 
 #[test]

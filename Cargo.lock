@@ -481,6 +481,7 @@ version = "1.0.8"
 dependencies = [
  "crag-crypto",
  "crag-mls",
+ "libc",
  "openmls",
  "openmls_traits",
  "postcard",
