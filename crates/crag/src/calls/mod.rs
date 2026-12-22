@@ -18,6 +18,11 @@ pub(crate) mod past;
 pub(crate) mod recall;
 pub(crate) mod save;
 
+#[cfg(test)]
+pub(crate) mod bed;
+#[cfg(test)]
+mod tests;
+
 use crag_core::store::DeviceRoots;
 use rusqlite::Connection;
 
@@ -73,6 +78,11 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Refuse a call, saying `why`.
+pub(crate) fn refuse<T>(why: impl Into<String>) -> anyhow::Result<T> {
+    Err(Refused(why.into()).into())
+}
 
 /// Longest a caller-declared harness or session value is stored at. Anything
 /// longer is cut here rather than refused: the value is provenance, and a

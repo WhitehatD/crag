@@ -1,8 +1,9 @@
 # crag serve: the server shared memory cores sync through.
 #
 # The same image runs on crag.sh and on a company's own machine. It builds
-# crag without the embedding model (the server never searches), and runs it
-# as a non-root user in a distroless image: no shell, no package manager.
+# crag with the server and without what only a device needs (the daemon, the
+# embedding model: the server never searches), and runs it as a non-root user
+# in a distroless image: no shell, no package manager.
 #
 #   docker build -f deploy/serve/Dockerfile -t crag-serve .
 #   docker run -d -p 127.0.0.1:8790:8790 -v crag-cores:/data \
@@ -18,7 +19,7 @@ FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p crag --no-default-features
+RUN cargo build --release --locked -p crag --no-default-features --features server
 RUN strip target/release/crag && mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot

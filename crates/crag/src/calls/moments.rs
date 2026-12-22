@@ -1,6 +1,6 @@
 //! The moments of a session: what a hook reads and records at each.
 
-use super::{Caller, Refused};
+use super::{refuse, Caller};
 use anyhow::Result;
 use crag_core::observe::author;
 use crag_core::read::tool_log::{Touch, Touched};
@@ -120,7 +120,8 @@ pub(crate) fn after(
         };
         if let Some(h) = crag_core::recall::by_id(conn, id)? {
             let mut hit = super::recall::hit_json(&h, conn);
-            super::recall::detail_hit(&mut hit, conn, &t.path);
+            let until = Deadline::within(super::recall::RECALL_WAIT);
+            super::recall::detail_hit(&mut hit, conn, &t.path, until);
             return Ok(Some(hit));
         }
     }
@@ -225,7 +226,7 @@ impl Authors {
     /// that records no author.
     pub(crate) fn record(&self) -> Result<Option<author::Record>> {
         let Some(harness) = crate::harness::Harness::parse(&self.harness) else {
-            return Err(Refused(format!("no harness {:?}", self.harness)).into());
+            return refuse(format!("no harness {:?}", self.harness));
         };
         Ok(match harness.dialect().author {
             crate::harness::Author::Recorded(record) => Some(record),
@@ -299,3 +300,6 @@ pub(crate) fn sighting(conn: &Connection, run: &Sighting) -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests;

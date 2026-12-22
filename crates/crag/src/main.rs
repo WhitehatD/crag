@@ -5,11 +5,20 @@
 //! again when the ground moves under a question, and writes whether each rule
 //! still holds into the instruction file the agent reads while standing there.
 
+// Until the hooks and the bridge call them (step 5 of docs/design/footprint.md),
+// only the daemon does.
+#![cfg_attr(
+    not(any(feature = "daemon", test)),
+    allow(dead_code, reason = "what only the daemon calls yet")
+)]
+
 mod account;
 mod arrival;
+#[cfg(any(feature = "daemon", test))]
 mod auth;
 mod calls;
 mod core_cmd;
+#[cfg(any(feature = "daemon", test))]
 mod daemon;
 mod gates;
 mod harness;
@@ -18,6 +27,7 @@ mod instructions;
 mod mcp;
 mod moving;
 mod say;
+#[cfg(any(feature = "server", test))]
 mod serve;
 mod service;
 mod standing;
@@ -25,6 +35,11 @@ mod status;
 mod sync;
 mod telemetry;
 mod tidy;
+mod wire;
+
+// What a hook or the bridge would say to a daemon keeps its name without one.
+#[cfg(not(any(feature = "daemon", test)))]
+use {wire as auth, wire as daemon};
 
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -57,7 +72,9 @@ USAGE:
                                             which one a repository saves to
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
-                                            it stores sealed entries it cannot read
+                                            it stores sealed entries it cannot read.
+                                            A program of its own: the image
+                                            ghcr.io/whitehatd/crag-serve
     crag status    [--db <path>]            The ledger, the daemon, and how the
                                             hooks are doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
@@ -127,6 +144,7 @@ fn main() -> Result<()> {
             )
         }
         // Step 6 turns this into `moving::end_service`; its flags are then ignored.
+        #[cfg(any(feature = "daemon", test))]
         Some("daemon") => {
             let args = parse_args(&args[1..])?;
             daemon::serve(
@@ -172,6 +190,14 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             core_cmd::command(&rest, &db)
         }
+        #[cfg(not(any(feature = "daemon", test)))]
+        Some("daemon") => bail!("this crag was built without its daemon"),
+        #[cfg(not(any(feature = "server", test)))]
+        Some("serve" | "serve-health") => bail!(
+            "crag serve is a program of its own: run the image ghcr.io/whitehatd/crag-serve, \
+             or build crag with the feature `server`"
+        ),
+        #[cfg(any(feature = "server", test))]
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
             let data = flag(&args[1..], "--data")
@@ -187,6 +213,7 @@ fn main() -> Result<()> {
             serve::run(data, port, &bind, args.iter().any(|a| a == "--open"))
         }
         // The container's health probe: the image has no shell or wget.
+        #[cfg(any(feature = "server", test))]
         Some("serve-health") => {
             let url = args
                 .get(1)
