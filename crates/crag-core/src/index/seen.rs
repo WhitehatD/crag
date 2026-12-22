@@ -50,6 +50,17 @@ pub fn ensure(conn: &Connection) -> Result<()> {
 /// How many rows wait before they are folded.
 pub const WAITING: usize = 128;
 
+/// Whether [`WAITING`] rows wait to be folded: one look at each end of the table.
+pub fn gathered(conn: &Connection) -> Result<bool> {
+    let any = conn.query_row(
+        "SELECT COALESCE((SELECT MAX(id) FROM observations)
+                       - (SELECT MIN(id) FROM observations), 0) >= ?1",
+        [WAITING as i64],
+        |r| r.get(0),
+    )?;
+    Ok(any)
+}
+
 /// One row of what was seen, whole: the columns of `observations`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row {

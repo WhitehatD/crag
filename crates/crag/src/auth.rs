@@ -71,6 +71,7 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
 
 /// The token of the daemon at `url`, read now: a daemon that restarted has a
 /// new one. `None` when no daemon on that port has written one.
+#[cfg(test)]
 pub fn token_for(home: &Path, url: &str) -> Option<String> {
     let port = url
         .trim_end_matches('/')
@@ -82,14 +83,6 @@ pub fn token_for(home: &Path, url: &str) -> Option<String> {
         .ok()?;
     let token = std::fs::read_to_string(token_path(home, port)).ok()?;
     Some(token.trim().to_string()).filter(|t| !t.is_empty())
-}
-
-/// `req` with the token of the daemon at `url`, when there is one.
-pub fn signed(req: ureq::Request, url: &str) -> ureq::Request {
-    match token_for(&crate::home_dir(), url) {
-        Some(token) => req.set("authorization", &format!("{BEARER}{token}")),
-        None => req,
-    }
 }
 
 /// What the daemon on `port` with `token` lets through.

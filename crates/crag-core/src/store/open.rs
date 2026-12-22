@@ -4,8 +4,9 @@
 use super::schema;
 use anyhow::{Context, Result};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
+use std::cell::Cell;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Who opens it: what it may cost, and how long it waits for others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +38,7 @@ pub fn open(path: &Path, who: Who) -> Result<Opened> {
             std::fs::create_dir_all(dir).with_context(named)?;
         }
         let conn = Connection::open(path).with_context(named)?;
-        // Two that make it at once: the second waits for the first.
-        conn.busy_timeout(Duration::from_secs(10))?;
-        write_ahead(&conn)?;
-        schema::ensure(&conn)?;
-        tune(&conn, who)?;
+        make(&conn, who).with_context(named)?;
         return Ok(Opened {
             conn,
             keeps: true,
@@ -52,16 +49,37 @@ pub fn open(path: &Path, who: Who) -> Result<Opened> {
         Ok(conn) => (conn, true),
         Err(why) => (to_read(path).map_err(|_| why).with_context(named)?, false),
     };
-    let mut ready = schema::user_version(&conn)? >= schema::latest();
+    let version = schema::user_version(&conn)?;
+    let mut ready = version >= schema::latest();
+    if !ready && keeps && version == 0 && !schema::is_established(&conn) {
+        // Another process is making it at this moment. There is nothing in it to
+        // move, so nobody has to come back later.
+        make(&conn, who).with_context(named)?;
+        ready = true;
+    }
     if !ready && keeps && who == Who::Bridge {
-        schema::ensure(&conn)?;
+        let older = || format!("bringing {} up to date", path.display());
+        schema::ensure(&conn).with_context(older)?;
         ready = true;
     }
     Ok(Opened { conn, keeps, ready })
 }
 
+/// Give a new file its tables, all at once: nobody ever finds it half made.
+/// Several may do so together, and each waits for the one before it. There is
+/// nothing to lose yet, so it does not wait for the disk.
+fn make(conn: &Connection, who: Who) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(10))?;
+    write_ahead(conn)?;
+    conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+    super::together(conn, schema::ensure)?;
+    tune(conn, who)
+}
+
 fn to_write(path: &Path, who: Who) -> Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // One thread has it, so SQLite takes no lock of its own around every call.
+    let alone = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, alone)?;
     tune(&conn, who)?;
     write_ahead(&conn)?;
     // Where the folder cannot be written, this is what fails.
@@ -82,7 +100,9 @@ fn to_read(path: &Path) -> Result<Connection> {
     };
     let conn = Connection::open_with_flags(
         format!("file:{root}{p}?immutable=1"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
     Ok(conn)
@@ -119,20 +139,29 @@ fn tune(conn: &Connection, who: Who) -> Result<()> {
 
 fn take_turns(conn: &Connection, who: Who) -> Result<()> {
     conn.busy_handler(Some(match who {
-        Who::Hook => |n| wait(n, 700),
-        Who::Bridge => |n| wait(n, 1400),
+        Who::Hook => |n| wait(n, Duration::from_secs(3)),
+        Who::Bridge => |n| wait(n, Duration::from_secs(10)),
     }))?;
     Ok(())
 }
 
+thread_local! {
+    /// Since when this thread waits for its turn.
+    static SINCE: Cell<Instant> = Cell::new(Instant::now());
+}
+
 /// Wait for another's write, which takes well under a millisecond: short
-/// waits, each a little different, so that many do not wake together.
-fn wait(n: i32, most: i32) -> bool {
-    let n = n.unsigned_abs();
-    let apart = (u64::from(std::process::id()) * 7919 + u64::from(n) * 104_729) % 600;
-    let each = 200 + apart + u64::from(n / 50) * 500;
-    std::thread::sleep(Duration::from_micros(each));
-    n < most.unsigned_abs()
+/// waits, each a little different, so that many do not wake together. They grow
+/// to about 8 ms, for a crowd that kept looking would leave the one that writes
+/// no processor to finish with.
+fn wait(n: i32, most: Duration) -> bool {
+    if n == 0 {
+        SINCE.set(Instant::now());
+    }
+    let n = u64::from(n.unsigned_abs());
+    let apart = (u64::from(std::process::id()) * 7919 + n * 104_729) % 600;
+    std::thread::sleep(Duration::from_micros((200 + apart) * (1 + n / 4).min(16)));
+    SINCE.get().elapsed() < most
 }
 
 /// How long the log may grow before it is copied back, in bytes.
@@ -140,16 +169,27 @@ const LOG: u64 = 512 << 10;
 
 /// Copy the write-ahead log back into the ledger and empty it, once it is long.
 /// Whoever wrote calls this after its commit.
-///
+pub fn empty_log(conn: &Connection, path: &Path, who: Who) {
+    empty_log_past(conn, path, who, LOG);
+}
+
+/// [`empty_log`], by somebody whose harness is waiting to go on: only once the
+/// log is twice as long. Emptying it waits for the disk twice, which is most of
+/// what such a call would take, and at a turn's end nobody is waiting. Up to
+/// this length reading the log costs less than emptying it does.
+pub fn empty_long_log(conn: &Connection, path: &Path, who: Who) {
+    empty_log_past(conn, path, who, 2 * LOG);
+}
+
 /// Left to itself SQLite copies back and keeps the log, and how far it had
 /// copied is forgotten with the last process that has the ledger open: with
 /// none, every open reads the whole log again. Copying holds up nobody; only
 /// emptying takes the writer's place, for an instant, and gives way to others.
-pub fn empty_log(conn: &Connection, path: &Path, who: Who) {
+fn empty_log_past(conn: &Connection, path: &Path, who: Who, most: u64) {
     let mut log = path.as_os_str().to_owned();
     log.push("-wal");
     let long = std::fs::metadata(&log).map_or(0, |m| m.len());
-    if long < LOG {
+    if long < most {
         return;
     }
     let copied = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
@@ -209,7 +249,9 @@ mod tests {
         let db = place("older");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let old = Connection::open(&db).unwrap();
-        old.execute_batch("CREATE TABLE anything (x)").unwrap();
+        schema::ensure(&old).unwrap();
+        old.execute_batch("DROP TABLE session_now; PRAGMA user_version = 66")
+            .unwrap();
         drop(old);
         let hook = open(&db, Who::Hook).unwrap();
         assert!(hook.keeps && !hook.ready);
@@ -219,15 +261,47 @@ mod tests {
     }
 
     #[test]
+    fn many_that_make_a_ledger_at_once_make_one() {
+        let db = place("at-once");
+        let one = |n: usize| {
+            let who = [Who::Hook, Who::Bridge][n % 2];
+            let o = open(&db, who).unwrap();
+            assert!(o.keeps && o.ready, "{n}");
+            crate::save_note(&o.conn, &format!("note {n}"), None, "decision", None, None).unwrap();
+        };
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                s.spawn(move || one(n));
+            }
+        });
+        let o = open(&db, Who::Bridge).unwrap();
+        let ask = |sql: &str| {
+            o.conn
+                .query_row(sql, [], |r| r.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(ask("SELECT CAST(COUNT(*) AS TEXT) FROM insights"), "16");
+        assert_eq!(ask("PRAGMA integrity_check"), "ok");
+    }
+
+    #[test]
     fn a_long_log_is_emptied_by_whoever_wrote() {
         let db = place("log");
         let o = open(&db, Who::Hook).unwrap();
         let log = || std::fs::metadata(db.with_file_name("engine.db-wal")).map_or(0, |m| m.len());
+        empty_log(&o.conn, &db, Who::Hook);
         o.conn
-            .execute_batch("CREATE TABLE big AS SELECT randomblob(1000000) AS b")
+            .execute_batch("CREATE TABLE big AS SELECT randomblob(600000) AS b")
             .unwrap();
-        assert!(log() > LOG, "{}", log());
+        assert!(log() > LOG && log() < 2 * LOG, "{}", log());
+        empty_long_log(&o.conn, &db, Who::Hook);
+        assert!(log() > LOG, "left for whoever nobody waits for");
         empty_log(&o.conn, &db, Who::Hook);
         assert_eq!(log(), 0);
+        o.conn
+            .execute_batch("INSERT INTO big SELECT randomblob(1200000)")
+            .unwrap();
+        empty_long_log(&o.conn, &db, Who::Hook);
+        assert_eq!(log(), 0, "but not for ever");
     }
 }

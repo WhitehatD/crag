@@ -20,6 +20,8 @@ mod moving;
 mod say;
 mod serve;
 mod service;
+#[cfg(test)]
+mod stand_in;
 mod standing;
 mod status;
 mod sync;
@@ -47,19 +49,22 @@ USAGE:
     crag daemon    [--db <path>] [--roots <file>] [--port N] [--ledgers <dir>]
                                             The one process that writes the
                                             ledger, on 127.0.0.1
-    crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
-    crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
+    crag mcp       [--db <path>] [--roots <file>]
+                                            The two tools, over stdio, for as long
+                                            as a session lasts
+    crag hook <prompt|post-tool|pre-tool|reply> [--db <path>] [--roots <file>]
                                             What a harness runs at each moment
-    crag index     [--db <path>]            Have the encoder read every note it has
-                                            not read yet, at idle priority
+    crag tidy      [--db <path>]            Put what has gathered in its place. A
+                                            session starts it by itself
+    crag index     [--db <path>]            The same, waited for and to the end
     crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
-    crag status    [--db <path>]            The ledger, the daemon, and how the
-                                            hooks are doing. Read-only
+    crag status    [--db <path>]            The ledger, and how the hooks are
+                                            doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
@@ -71,8 +76,8 @@ USAGE:
                                             and whether reports are sent
     crag --version                          The version of this binary
 
-Everything else goes through the agent: save and recall are the daemon's two
-calls, reached through `crag mcp`.
+Everything else goes through the agent: save and recall are its two tools,
+reached through `crag mcp`.
 ";
 
 fn main() -> Result<()> {
@@ -98,9 +103,14 @@ fn main() -> Result<()> {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(&args[1..]),
         Some("connect") => connect(&args[1..]),
-        Some("mcp") => mcp::run(
-            &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
-        ),
+        // An entry an older `crag init` wrote also names a daemon (`--url`),
+        // here and for a hook: there is none to ask any more.
+        Some("mcp") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            mcp::run(&db, flag(&args[1..], "--roots").map(PathBuf::from))
+        }
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
                 // The two moments crag no longer has: a config written before
@@ -110,7 +120,7 @@ fn main() -> Result<()> {
                     args.get(1).map(String::as_str),
                     Some("session-start" | "session-end")
                 ) {
-                    eprintln!("crag hook: expected prompt|post-tool");
+                    eprintln!("crag hook: expected prompt|post-tool|pre-tool|reply");
                 }
                 return Ok(());
             };
@@ -123,7 +133,6 @@ fn main() -> Result<()> {
                 &db,
                 flag(&args[2..], "--roots").map(PathBuf::from),
                 Some(&captures_dir()),
-                &flag(&args[2..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )
         }
         // Step 6 turns this into `moving::end_service`; its flags are then ignored.
@@ -207,10 +216,7 @@ fn main() -> Result<()> {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
-            std::process::exit(status::run(
-                &db,
-                &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
-            )?)
+            std::process::exit(status::run(&db)?)
         }
         Some("-V") | Some("--version") | Some("version") => {
             println!("crag {}", env!("CARGO_PKG_VERSION"));
@@ -337,9 +343,40 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// crag's own directory: the ledger, the installed binary, the one setting.
+/// crag's own directory: the ledger, the installed binary, the one setting. In
+/// the home folder; where nobody has said which that is (a container, a cloud
+/// function), a folder of this account's own among the temporary ones.
 pub(crate) fn crag_home() -> PathBuf {
-    home_dir().join(".crag")
+    let said = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    match said("HOME") || said("USERPROFILE") {
+        true => home_dir().join(".crag"),
+        false => temporary_home(),
+    }
+}
+
+/// A folder under the temporary one that only this account can look into. On a
+/// machine several people use, one of that name that is somebody else's is not
+/// taken: what is remembered then lasts as long as this process.
+fn temporary_home() -> PathBuf {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: a question without arguments that cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let private = |dir: PathBuf| {
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+            // Asked of the name itself: a link would lead somewhere else.
+            let mine = std::fs::symlink_metadata(&dir)
+                .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0);
+            mine.then_some(dir)
+        };
+        private(temp.join(format!("crag-{me}")))
+            .unwrap_or_else(|| temp.join(format!("crag-{me}-{}", std::process::id())))
+    }
+    // Windows gives every account a temporary folder of its own.
+    #[cfg(not(unix))]
+    temp.join("crag")
 }
 
 /// The file that records which ledger this machine uses.
@@ -373,7 +410,7 @@ fn models_dir() -> PathBuf {
 /// see. A machine whose ledger lives somewhere unusual would then have its
 /// daemon writing to one file and its hooks to another, both succeeding, for
 /// as long as it took someone to notice. A file on disk is read at the moment
-/// it is needed and has no such window.
+/// it is needed and has no such window. The default is in [`crag_home`].
 pub(crate) fn default_db() -> PathBuf {
     if let Some(env) = std::env::var_os("CRAG_DB") {
         return PathBuf::from(env);
@@ -381,7 +418,14 @@ pub(crate) fn default_db() -> PathBuf {
     if let Some(configured) = configured_db(&config_file()) {
         return configured;
     }
-    crag_home().join("engine.db")
+    let home = crag_home();
+    let db = home.join("engine.db");
+    // A home folder can be one nothing can be made in: `/`, in a container
+    // whose root is only to be read.
+    if db.exists() || std::fs::create_dir_all(&home).is_ok() {
+        return db;
+    }
+    temporary_home().join("engine.db")
 }
 
 /// The `db` key of a config file, if it has one. Never an error: an

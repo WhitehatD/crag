@@ -1402,17 +1402,21 @@ pub fn user_version(conn: &Connection) -> Result<u32> {
 
 /// Apply every migration in `migrations` above the ledger's version, each in
 /// its own transaction with the version bump inside it, so a migration that
-/// fails leaves the ledger exactly at the version before it.
+/// fails leaves the ledger exactly at the version before it. Several processes
+/// may find an older ledger at once: each waits for the writer's place, and then
+/// looks again whether the migration is still to be done.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
-    let current = user_version(conn)?;
     for (version, name, apply) in migrations {
-        if *version <= current {
+        if *version <= user_version(conn)? {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
-        apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
-        tx.pragma_update(None, "user_version", version)?;
-        tx.commit()?;
+        super::together(conn, |conn| {
+            if *version <= user_version(conn)? {
+                return Ok(());
+            }
+            apply(conn).with_context(|| format!("migration {version} ({name})"))?;
+            Ok(conn.pragma_update(None, "user_version", version)?)
+        })?;
     }
     Ok(())
 }

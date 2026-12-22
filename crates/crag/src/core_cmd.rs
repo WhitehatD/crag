@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use crag_core::cores;
+use crag_core::store::{open as ledger, together};
 use std::path::Path;
 
 pub const USAGE: &str = "\
@@ -34,7 +35,7 @@ Sharing a core between machines and people, through a `crag serve` server:
                                    One line for another machine or teammate;
                                    it holds the core's key, pass it privately
     crag core join <invite> Add a shared core here and pull it
-    crag core sync [<owner/name>]  Pull and push now (the daemon also does)
+    crag core sync [<owner/name>]  Pull and push now (every session also does)
     crag core log <owner/name>     Who made, invited, removed, changed the
                                    key and deleted entries, and when (owner)
     crag core delete <owner/name>  Delete the core on its server (owner);
@@ -47,6 +48,20 @@ Without .crag/core a note goes to the core `personal`.
 ";
 
 pub fn command(args: &[String], db: &Path) -> Result<()> {
+    let done = run(args, db);
+    // An import or a join writes a lot, and nobody else is there to put it in
+    // its place.
+    let there = db.exists().then(|| ledger::open(db, ledger::Who::Hook));
+    if let Some(Ok(o)) = there {
+        ledger::empty_log(&o.conn, db, ledger::Who::Hook);
+        if o.ready && o.keeps && crate::tidy::due(&o.conn).unwrap_or(false) {
+            let _ = crate::tidy::start(db);
+        }
+    }
+    done
+}
+
+fn run(args: &[String], db: &Path) -> Result<()> {
     let cwd = std::env::current_dir().context("reading the current folder")?;
     match args.first().map(String::as_str) {
         Some("list") | None => {
@@ -100,19 +115,22 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             if ids.is_empty() {
                 bail!("name the notes to move: crag core move {name} #12 #34");
             }
+            let ids = ids
+                .iter()
+                .map(|raw| note_number(raw))
+                .collect::<Result<Vec<_>>>()?;
             let conn = open(db)?;
-            let tx = conn.unchecked_transaction()?;
-            let mut moved = 0;
-            for raw in ids {
-                let id: i64 = raw
-                    .trim_start_matches('#')
-                    .parse()
-                    .with_context(|| format!("{raw:?} is not a note number"))?;
-                cores::put(&tx, id, name)?;
-                moved += 1;
-            }
-            tx.commit()?;
-            println!("{moved} notes are now in {}.", cores::normalise(name)?);
+            together(&conn, |conn| {
+                for id in &ids {
+                    cores::put(conn, *id, name)?;
+                }
+                Ok(())
+            })?;
+            println!(
+                "{} notes are now in {}.",
+                ids.len(),
+                cores::normalise(name)?
+            );
             Ok(())
         }
         Some("export") => {
@@ -180,15 +198,14 @@ pub fn command(args: &[String], db: &Path) -> Result<()> {
             Ok(())
         }
         Some("delete-note") => {
-            let raw = one(args, "delete-note <#id>")?;
-            let id: i64 = raw
-                .trim_start_matches('#')
-                .parse()
-                .with_context(|| format!("{raw:?} is not a note number"))?;
+            let id = note_number(one(args, "delete-note <#id>")?)?;
             let conn = open(db)?;
-            let tx = conn.unchecked_transaction()?;
-            let key = crag_core::entries::delete(&tx, id)?;
-            tx.commit()?;
+            let key = together(&conn, |conn| {
+                let key = crag_core::entries::delete(conn, id)?;
+                // Its words leave the index in the same moment.
+                crag_core::index::settle(conn)?;
+                Ok(key)
+            })?;
             println!(
                 "#{id} ({key}) is deleted: its words are gone here, and go from every copy of its core at the next merge."
             );
@@ -348,12 +365,20 @@ fn one<'a>(args: &'a [String], shape: &str) -> Result<&'a str> {
     }
 }
 
-/// The ledger, writable, waiting for the daemon's writer when it holds the
-/// lock, and brought to the shape this binary reads.
+fn note_number(raw: &str) -> Result<i64> {
+    let digits = raw.trim_start_matches('#');
+    digits
+        .parse()
+        .with_context(|| format!("{raw:?} is not a note number"))
+}
+
+/// The ledger, brought to the shape this binary reads. A command waits for
+/// others to have written, and says so when it cannot write itself.
 fn open(db: &Path) -> Result<rusqlite::Connection> {
-    let conn = rusqlite::Connection::open(db)
-        .with_context(|| format!("opening the ledger at {}", db.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    crag_core::store::schema::ensure(&conn)?;
-    Ok(conn)
+    use crag_core::store::open::{open, Who};
+    let ledger = open(db, Who::Bridge)?;
+    if !ledger.keeps {
+        eprintln!("crag: {} can only be read", db.display());
+    }
+    Ok(ledger.conn)
 }

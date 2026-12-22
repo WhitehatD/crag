@@ -260,6 +260,19 @@ pub fn waits(conn: &Connection) -> Result<bool> {
     Ok(any)
 }
 
+/// Whether the notes wait for [`super::read_some`]: one is marked or was not read,
+/// or enough of them were to be folded.
+pub fn gathered(conn: &Connection) -> Result<bool> {
+    let any = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM note_changed)
+             OR EXISTS (SELECT 1 FROM note_new WHERE read = 0)
+             OR (SELECT COUNT(*) FROM note_new) >= ?1",
+        [WAITING as i64],
+        |r| r.get(0),
+    )?;
+    Ok(any)
+}
+
 /// How many notes the encoder has yet to read.
 pub fn unread_count(conn: &Connection) -> Result<i64> {
     let n = conn.query_row("SELECT COUNT(*) FROM note_new WHERE read = 0", [], |r| {

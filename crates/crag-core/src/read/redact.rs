@@ -50,10 +50,46 @@ fn patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
+/// What a text has to hold for one of [`patterns`] to match it. Making the
+/// patterns costs more than everything else a hook does, and next to no text
+/// needs them.
+const SIGNS: [&str; 13] = [
+    "AKIA",
+    "sk_live_",
+    "pk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "PRIVATE KEY-----",
+    "xox",
+    "Bearer",
+    "sk-",
+];
+
+/// Whether `text` holds one of [`SIGNS`], or the word `password` in any case, in
+/// one pass over its bytes.
+fn may_hold_a_secret(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(i, b)| match b {
+        b'A' | b's' | b'p' | b'P' | b'g' | b'x' | b'B' => {
+            let rest = &bytes[i..];
+            let word = rest.get(..8);
+            SIGNS.iter().any(|s| rest.starts_with(s.as_bytes()))
+                || word.is_some_and(|w| w.eq_ignore_ascii_case(b"password"))
+        }
+        // The long s, which a pattern that ignores case takes for an s.
+        0xC5 => bytes.get(i + 1) == Some(&0xBF),
+        _ => false,
+    })
+}
+
 /// The matched pattern name if `content` looks like it embeds a live
 /// credential, else `None`.
 pub fn scan_content_secrets(content: &str) -> Option<&'static str> {
-    if content.is_empty() {
+    if !may_hold_a_secret(content) {
         return None;
     }
     patterns()
@@ -135,6 +171,23 @@ mod tests {
             "sk-ant-0123456789abcdefghijk",
         ] {
             assert!(scan_content_secrets(probe).is_some(), "missed: {probe}");
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_passed_over_matches_no_pattern() {
+        for text in [
+            "plain words, a path src/main.rs and a price of 5",
+            "akia AKI ghp gh_ github pat private key bearer xo sk pass word",
+            "日本語 é ü ş",
+            "",
+        ] {
+            assert!(!may_hold_a_secret(text), "{text}");
+            assert!(!patterns().iter().any(|(_, rx)| rx.is_match(text)));
+        }
+        for text in ["x PaSsWoRd=hunter22", "pa\u{17f}\u{17f}word = hunter22"] {
+            let found = scan_content_secrets(text);
+            assert_eq!(found, Some("generic_password_assign"), "{text}");
         }
     }
 
