@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn bytes_are_base64_in_json_and_as_they_are_on_disk() {
         let member = Member {
-            name: "ana".into(),
+            name: "emily".into(),
             key: vec![1, 2, 3],
         };
         let commit = Commit {
@@ -177,13 +177,13 @@ mod tests {
             fingerprint: vec![4; 2],
         };
         let json = serde_json::to_string(&commit).unwrap();
-        let expected = r#"{"epoch":7,"op":{"add":{"name":"ana","key":"AQID"}},"commit":"////","welcome":"AA==","history":"","fingerprint":"BAQ="}"#;
+        let expected = r#"{"epoch":7,"op":{"add":{"name":"emily","key":"AQID"}},"commit":"////","welcome":"AA==","history":"","fingerprint":"BAQ="}"#;
         assert_eq!(json, expected);
         assert_eq!(serde_json::from_str::<Commit>(&json).unwrap(), commit);
         let packed = crate::storage::pack(&commit).unwrap();
         assert_eq!(
             packed[..],
-            *b"\x07\0\x03ana\x03\x01\x02\x03\x03\xff\xff\xff\x01\x01\0\0\x02\x04\x04"
+            *b"\x07\0\x05emily\x03\x01\x02\x03\x03\xff\xff\xff\x01\x01\0\0\x02\x04\x04"
         );
         assert_eq!(crate::storage::unpack::<Commit>(&packed).unwrap(), commit);
 

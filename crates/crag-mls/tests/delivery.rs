@@ -112,31 +112,31 @@ impl Server {
         std::array::from_fn(|_| Arc::new(self.process(dir.clone(), name, key())))
     }
 
-    /// Ana's core with Ben in it, whose device runs two processes, and Dan, who
+    /// Emily's core with Ben in it, whose device runs two processes, and Dan, who
     /// waits to be let in.
     fn two_processes(&self) -> (Arc<Device>, [Arc<Device>; 2], Arc<Device>) {
-        let (ana, bens) = (self.core(), self.processes("ben/pc"));
+        let (emily, bens) = (self.core(), self.processes("ben/pc"));
         let dan = self.device("dan/pc");
-        ana.lets_in(&bens[0]);
+        emily.lets_in(&bens[0]);
         dan.sync();
-        (Arc::new(ana), bens, Arc::new(dan))
+        (Arc::new(emily), bens, Arc::new(dan))
     }
 
-    /// Ana's laptop makes the core.
+    /// Emily's laptop makes the core.
     fn core(&self) -> Device {
-        let ana = self.device("ana/laptop");
-        ana.keys.create(CORE).unwrap();
-        ana.line.ask(|session, tx| session.start(tx)).unwrap();
-        ana
+        let emily = self.device("emily/laptop");
+        emily.keys.create(CORE).unwrap();
+        emily.line.ask(|session, tx| session.start(tx)).unwrap();
+        emily
     }
 
-    /// Ana makes the core and adds Ben, then Cat.
+    /// Emily makes the core and adds Ben, then Cat.
     fn three(&self) -> (Device, Device, Device) {
-        let (ana, ben, cat) = (self.core(), self.device("ben/pc"), self.device("cat/pc"));
-        ana.lets_in(&ben);
-        ana.lets_in(&cat);
+        let (emily, ben, cat) = (self.core(), self.device("ben/pc"), self.device("cat/pc"));
+        emily.lets_in(&ben);
+        emily.lets_in(&cat);
         ben.sync();
-        (ana, ben, cat)
+        (emily, ben, cat)
     }
 
     fn members(&self) -> Vec<String> {
@@ -383,33 +383,33 @@ fn a_core_from_its_first_day() {
             }
             false => server.device(name),
         };
-        let (ana, ben, cat) = (device("ana/pc"), device("ben/pc"), device("cat/pc"));
-        ana.keys.create(CORE).unwrap();
+        let (emily, ben, cat) = (device("emily/pc"), device("ben/pc"), device("cat/pc"));
+        emily.keys.create(CORE).unwrap();
         // The first answer was lost.
         for _ in 0..2 {
-            ana.line.ask(|session, tx| session.start(tx)).unwrap();
+            emily.line.ask(|session, tx| session.start(tx)).unwrap();
         }
-        assert_together(&server, &[&ana]);
+        assert_together(&server, &[&emily]);
         let taken = ben.line.ask(|session, tx| session.start(tx));
         assert!(matches!(taken, Err(server::Error::Refused(_))));
 
         // Ben cannot be added before his device has asked, and until he is, he
         // waits.
-        assert!(matches!(ana.add(&ben), Err(Error::NoKeyPackage)));
+        assert!(matches!(emily.add(&ben), Err(Error::NoKeyPackage)));
         assert!(ben.sync().is_empty());
         assert!(matches!(ben.keys.epoch(CORE), Err(Error::NotAMember)));
-        let changes = ana.add(&ben).unwrap();
+        let changes = emily.add(&ben).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].added, [ben.keys.member()]);
-        assert_eq!(ben.sync()[0].by, ana.keys.member());
-        assert_together(&server, &[&ana, &ben]);
+        assert_eq!(ben.sync()[0].by, emily.keys.member());
+        assert_together(&server, &[&emily, &ben]);
 
         // Ben may add as well, and a second time changes nothing.
         cat.sync();
         assert_eq!(ben.add(&cat).unwrap().len(), 1);
         assert!(ben.add(&cat).unwrap().is_empty());
-        assert_eq!((ana.sync().len(), cat.sync().len()), (1, 1));
-        assert_together(&server, &[&ana, &ben, &cat]);
+        assert_eq!((emily.sync().len(), cat.sync().len()), (1, 1));
+        assert_together(&server, &[&emily, &ben, &cat]);
 
         // Nothing new is one request.
         let before = cat.line.requests();
@@ -419,47 +419,47 @@ fn a_core_from_its_first_day() {
             [fetches + 1, others[0], others[1], others[2]]
         });
 
-        assert_eq!(ana.remove(&cat).unwrap()[0].removed, [cat.keys.member()]);
+        assert_eq!(emily.remove(&cat).unwrap()[0].removed, [cat.keys.member()]);
         assert_eq!(cat.sync()[0].removed, [cat.keys.member()]);
         assert!(matches!(cat.keys.epoch(CORE), Err(Error::Removed)));
         assert!(cat.sync().is_empty());
         ben.sync();
-        assert_together(&server, &[&ana, &ben]);
+        assert_together(&server, &[&emily, &ben]);
         // She is let in again without doing anything.
         ben.add(&cat).unwrap();
         cat.sync();
-        ana.sync();
-        assert_together(&server, &[&ana, &ben, &cat]);
+        emily.sync();
+        assert_together(&server, &[&emily, &ben, &cat]);
     }
 }
 
 #[test]
 fn of_two_commits_at_once_one_wins_and_the_other_is_made_again() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
-    let (dan, eve) = (server.device("dan/pc"), server.device("eve/pc"));
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
     dan.sync();
-    eve.sync();
+    megan.sync();
 
-    // Both are at epoch 2 when they make theirs. Ana's arrives first.
-    let (ana, dan) = (Arc::new(ana), Arc::new(dan));
+    // Both are at epoch 2 when they make theirs. Emily's arrives first.
+    let (emily, dan) = (Arc::new(emily), Arc::new(dan));
     ben.line.meanwhile(Request::Post, {
-        let (ana, dan) = (ana.clone(), dan.clone());
-        move || assert_eq!(ana.add(&dan).unwrap()[0].epoch, 3)
+        let (emily, dan) = (emily.clone(), dan.clone());
+        move || assert_eq!(emily.add(&dan).unwrap()[0].epoch, 3)
     });
-    let changes = ben.add(&eve).unwrap();
+    let changes = ben.add(&megan).unwrap();
     let what: Vec<_> = changes
         .iter()
         .map(|c| (c.epoch, &*c.added[0].name))
         .collect();
-    assert_eq!(what, [(3, "dan/pc"), (4, "eve/pc")]);
+    assert_eq!(what, [(3, "dan/pc"), (4, "megan/pc")]);
     // One key package was enough for Ben's two attempts.
     assert_eq!(ben.line.requests()[2..], [1, 2]);
 
-    for device in [&ana, &cat, &dan, &eve] {
+    for device in [&emily, &cat, &dan, &megan] {
         device.sync();
     }
-    assert_together(&server, &[&ana, &ben, &cat, &dan, &eve]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan, &megan]);
 }
 
 /// Four members, each on a connection of its own, add someone and remove them
@@ -467,10 +467,10 @@ fn of_two_commits_at_once_one_wins_and_the_other_is_made_again() {
 #[test]
 fn everyone_at_once() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
-    ana.lets_in(&dan);
-    let team = [&ana, &ben, &cat, &dan];
+    emily.lets_in(&dan);
+    let team = [&emily, &ben, &cat, &dan];
     let guests = ["gus/pc", "hal/pc", "ivy/pc", "joe/pc"].map(|name| server.device(name));
     guests.iter().for_each(|guest| {
         guest.sync();
@@ -495,29 +495,29 @@ fn everyone_at_once() {
 #[test]
 fn a_key_package_is_handed_out_once() {
     let server = Server::new();
-    let (ana, ben, _cat) = server.three();
+    let (emily, ben, _cat) = server.three();
     let dan = server.device("dan/pc");
     let member = dan.keys.member();
     let take = |by: &Device| by.line.key_package(CORE, &member).unwrap();
-    assert_eq!(take(&ana), None);
+    assert_eq!(take(&emily), None);
 
     let packages = dan.keys.key_packages().unwrap();
     dan.line.publish(CORE, &packages).unwrap();
-    let first = take(&ana).unwrap();
+    let first = take(&emily).unwrap();
     assert_eq!(first, packages.one_time[0]);
     // Dan's device did not hear that the first request arrived, and sends it
     // again. That does not bring the first one back.
     dan.line.publish(CORE, &packages).unwrap();
     assert_eq!(take(&ben).unwrap(), packages.one_time[1]);
     // The last resort is for when there are no others, and stays.
-    for by in [&ana, &ben, &ana] {
+    for by in [&emily, &ben, &emily] {
         assert_eq!(take(by).unwrap(), packages.last_resort);
     }
 
     // Dan's device sees that they are used up, and leaves others.
     dan.sync();
     assert_eq!(dan.line.requests()[1], 3);
-    let fresh = take(&ana).unwrap();
+    let fresh = take(&emily).unwrap();
     assert!(!packages.one_time.contains(&fresh) && fresh != packages.last_resort);
     dan.sync();
     assert_eq!(dan.line.requests()[1], 3);
@@ -525,58 +525,60 @@ fn a_key_package_is_handed_out_once() {
     // Whoever kept the first and uses it twice makes a welcome that nobody can
     // open.
     let post = |commit: &Commit| {
-        assert_eq!(ana.line.post(CORE, commit).unwrap(), Posted::Accepted);
-        ana.sync();
+        assert_eq!(emily.line.post(CORE, commit).unwrap(), Posted::Accepted);
+        emily.sync();
     };
     post(
-        &ana.keys
-            .add_member(CORE, ana.epoch(), &member, &first)
+        &emily
+            .keys
+            .add_member(CORE, emily.epoch(), &member, &first)
             .unwrap(),
     );
     dan.sync();
-    ana.remove(&dan).unwrap();
+    emily.remove(&dan).unwrap();
     dan.sync();
     post(
-        &ana.keys
-            .add_member(CORE, ana.epoch(), &member, &first)
+        &emily
+            .keys
+            .add_member(CORE, emily.epoch(), &member, &first)
             .unwrap(),
     );
     let refused = dan.client().sync(CORE);
     assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("no key package")));
     // Removed and added as it should be, he is in.
-    ana.remove(&dan).unwrap();
-    ana.add(&dan).unwrap();
+    emily.remove(&dan).unwrap();
+    emily.add(&dan).unwrap();
     dan.sync();
-    assert_eq!(dan.core_keys(), ana.core_keys());
+    assert_eq!(dan.core_keys(), emily.core_keys());
 }
 
 /// Someone took all of Dan's key packages while his device was off.
 #[test]
 fn a_last_resort_serves_more_than_once() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     for _ in 0..5 {
         cat.line.key_package(CORE, &dan.keys.member()).unwrap();
     }
-    ana.add(&dan).unwrap();
-    ana.remove(&dan).unwrap();
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
+    emily.remove(&dan).unwrap();
+    emily.add(&dan).unwrap();
     let published = dan.line.requests()[1];
     dan.sync();
     // It was used, so there is a new one.
     assert_eq!(dan.line.requests()[1], published + 1);
     ben.sync();
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan]);
 
     // The same key gets him in after that too.
-    ana.remove(&dan).unwrap();
+    emily.remove(&dan).unwrap();
     dan.sync();
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
     dan.sync();
-    assert_eq!(dan.core_keys(), ana.core_keys());
+    assert_eq!(dan.core_keys(), emily.core_keys());
 }
 
 /// Dan's device was off for months when it finds the welcome, and by then its
@@ -584,20 +586,20 @@ fn a_last_resort_serves_more_than_once() {
 #[test]
 fn a_last_resort_opens_a_welcome_that_waited() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     for _ in 0..2 {
         cat.line.key_package(CORE, &dan.keys.member()).unwrap();
     }
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
     dan.ages(95);
     let published = dan.line.requests()[1];
     assert_eq!(dan.sync().len(), 1);
     assert_eq!(dan.line.requests()[1], published + 1);
     ben.sync();
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan]);
 }
 
 /// Dan's device leaves new key packages for another core. Until it does so for
@@ -606,7 +608,7 @@ fn a_last_resort_opens_a_welcome_that_waited() {
 fn a_last_resort_outlives_new_key_packages_for_another_core() {
     const OTHER: &str = "acme/other";
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     let line = Line {
         core: OTHER,
@@ -626,23 +628,23 @@ fn a_last_resort_outlives_new_key_packages_for_another_core() {
     other.sync(OTHER).unwrap();
     assert_eq!((line.requests()[1], dan.line.requests()[1]), (2, 1));
 
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
     assert_eq!(dan.sync().len(), 1);
     ben.sync();
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan]);
 }
 
 #[test]
 fn commits_are_applied_in_order_however_they_come() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
-    let (dan, eve) = (server.device("dan/pc"), server.device("eve/pc"));
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
     dan.sync();
-    ana.add(&dan).unwrap();
-    ana.remove(&cat).unwrap();
-    ana.lets_in(&eve);
-    ana.remove(&dan).unwrap();
+    emily.add(&dan).unwrap();
+    emily.remove(&cat).unwrap();
+    emily.lets_in(&megan);
+    emily.remove(&dan).unwrap();
 
     // Ben gets 6, 5, 3, 6, 5, 3 and then, when he asks again, 4 to 6.
     ben.line.will(Trouble::Shuffled);
@@ -651,14 +653,14 @@ fn commits_are_applied_in_order_however_they_come() {
     let epochs: Vec<_> = changes.iter().map(|change| change.epoch).collect();
     assert_eq!(epochs, [3, 4, 5, 6]);
     assert_eq!(ben.line.requests()[0], fetches + 2);
-    eve.sync();
-    assert_together(&server, &[&ana, &ben, &eve]);
+    megan.sync();
+    assert_together(&server, &[&emily, &ben, &megan]);
 
     // The one who joins gets the same treatment. Dan was added at 3 and removed
     // at 6, and is added again at 7: the welcome is for that.
-    ana.add(&dan).unwrap();
-    ana.remove(&ben).unwrap();
-    ana.add(&ben).unwrap();
+    emily.add(&dan).unwrap();
+    emily.remove(&ben).unwrap();
+    emily.add(&ben).unwrap();
     dan.line.will(Trouble::Shuffled);
     let epochs: Vec<_> = dan.sync().iter().map(|change| change.epoch).collect();
     assert_eq!(epochs, [7, 8, 9]);
@@ -669,28 +671,28 @@ fn commits_are_applied_in_order_however_they_come() {
     assert!(matches!(cat.keys.epoch(CORE), Err(Error::Removed)));
 
     // A server that keeps something back does not keep a device asking.
-    eve.line.will(Trouble::Withheld);
-    assert!(matches!(eve.client().sync(CORE), Err(Error::OutOfStep)));
-    eve.line.will(Trouble::None);
+    megan.line.will(Trouble::Withheld);
+    assert!(matches!(megan.client().sync(CORE), Err(Error::OutOfStep)));
+    megan.line.will(Trouble::None);
     ben.sync();
-    eve.sync();
-    assert_together(&server, &[&ana, &ben, &dan, &eve]);
+    megan.sync();
+    assert_together(&server, &[&emily, &ben, &dan, &megan]);
 }
 
 #[test]
 fn a_removed_members_commits_are_refused() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
-    let (dan, eve) = (server.device("dan/pc"), server.device("eve/pc"));
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
     dan.sync();
-    eve.sync();
+    megan.sync();
     // Cat and Ben each have a commit from before that has not arrived.
     let early = [&cat, &ben].map(|device| {
         device.line.will(Trouble::PostLost);
         assert!(matches!(device.add(&dan), Err(Error::Server(_))));
         device.keys.pending(CORE).unwrap().unwrap()
     });
-    ana.remove(&cat).unwrap();
+    emily.remove(&cat).unwrap();
 
     // Ben only came too late, and is told where the core is. Cat is out.
     let stale = Posted::Stale { current: 3 };
@@ -707,9 +709,9 @@ fn a_removed_members_commits_are_refused() {
     };
     refused(cat.line.post(CORE, &later).unwrap(), "not a member");
     // Nor does she get anyone's key packages, or anything from later.
-    let package = cat.line.key_package(CORE, &eve.keys.member());
+    let package = cat.line.key_package(CORE, &megan.keys.member());
     assert!(package.unwrap_err().to_string().contains("not a member"));
-    ana.add(&eve).unwrap();
+    emily.add(&megan).unwrap();
     for (at, commits) in [(None, 0), (Some(1), 2), (Some(2), 1), (Some(3), 0)] {
         let news = cat.line.fetch(CORE, at).unwrap();
         assert_eq!((news.epoch, news.commits.len()), (None, commits));
@@ -721,7 +723,7 @@ fn a_removed_members_commits_are_refused() {
     assert_eq!(server.epoch(), Some(4));
     for at in 1..=5 {
         assert_eq!(fingerprint(&cat, at).is_some(), at < 3, "{at}");
-        assert_eq!(fingerprint(&ana, at).is_some(), at < 5, "{at}");
+        assert_eq!(fingerprint(&emily, at).is_some(), at < 5, "{at}");
     }
 
     // Her device finds out, and sends nothing any more.
@@ -732,19 +734,19 @@ fn a_removed_members_commits_are_refused() {
     assert_eq!(cat.line.requests()[3], posts);
     // Ben's makes its change after all.
     ben.sync();
-    for device in [&ana, &dan, &eve] {
+    for device in [&emily, &dan, &megan] {
         device.sync();
     }
-    assert_together(&server, &[&ana, &ben, &dan, &eve]);
+    assert_together(&server, &[&emily, &ben, &dan, &megan]);
 }
 
 #[test]
 fn a_change_survives_a_lost_request_or_answer() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
-    let (dan, eve) = (server.device("dan/pc"), server.device("eve/pc"));
+    let (emily, ben, cat) = server.three();
+    let (dan, megan) = (server.device("dan/pc"), server.device("megan/pc"));
     dan.sync();
-    eve.sync();
+    megan.sync();
 
     // It arrived, and is not made twice.
     ben.line.will(Trouble::AnswerLost);
@@ -764,9 +766,9 @@ fn a_change_survives_a_lost_request_or_answer() {
     // It did not, and meanwhile someone else's did.
     ben.line.will(Trouble::PostLost);
     assert!(matches!(ben.remove(&dan), Err(Error::Server(_))));
-    ana.add(&eve).unwrap();
+    emily.add(&megan).unwrap();
     let changes = ben.sync();
-    assert_eq!(changes[0].added, [eve.keys.member()]);
+    assert_eq!(changes[0].added, [megan.keys.member()]);
     assert_eq!(changes[1].removed, [dan.keys.member()]);
 
     // A new change of the same device waits for the old one.
@@ -775,57 +777,57 @@ fn a_change_survives_a_lost_request_or_answer() {
     let changes = ben.add(&dan).unwrap();
     let added: Vec<_> = changes.iter().map(|c| c.added[0].name.as_str()).collect();
     assert_eq!(added, ["cat/pc", "dan/pc"]);
-    for device in [&ana, &cat, &dan, &eve] {
+    for device in [&emily, &cat, &dan, &megan] {
         device.sync();
     }
-    assert_together(&server, &[&ana, &ben, &cat, &dan, &eve]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan, &megan]);
 }
 
 #[test]
 fn a_change_others_made_or_undid_is_not_made_again() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
-    // Ben's request is lost, and Ana does the same.
+    // Ben's request is lost, and Emily does the same.
     ben.line.will(Trouble::PostLost);
     ben.add(&dan).unwrap_err();
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
     assert_eq!(ben.sync().len(), 1);
     assert_eq!(server.epoch(), Some(3));
 
-    // Ana removes Dan. Ben wanted that too, and then she changed her mind.
+    // Emily removes Dan. Ben wanted that too, and then she changed her mind.
     ben.line.will(Trouble::PostLost);
     ben.remove(&dan).unwrap_err();
-    ana.remove(&dan).unwrap();
-    ana.add(&dan).unwrap();
+    emily.remove(&dan).unwrap();
+    emily.add(&dan).unwrap();
     assert!(matches!(ben.client().sync(CORE), Err(Error::Overtaken)));
     assert_eq!(server.epoch(), Some(5));
     // He is up to date, and if he still wants it he says so.
     assert!(ben.sync().is_empty());
     ben.remove(&dan).unwrap();
-    ana.sync();
+    emily.sync();
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat]);
+    assert_together(&server, &[&emily, &ben, &cat]);
 }
 
 #[test]
 fn a_key_is_its_owners_alone() {
     let server = Server::new();
-    let (ana, ben, _cat) = server.three();
+    let (emily, ben, _cat) = server.three();
     let open = |caller: &str, member: &Member| {
         let opened = Session::open(&*server.team, CORE, &caller.to_string(), member);
         opened.map(|_| ()).map_err(|error| error.to_string())
     };
-    open("ana", &ana.keys.member()).unwrap();
-    let error = open("ben", &ana.keys.member()).unwrap_err();
+    open("emily", &emily.keys.member()).unwrap();
+    let error = open("ben", &emily.keys.member()).unwrap_err();
     assert_eq!(error, "the key is another's");
     // Her name with his key is nobody.
     let mixed = Member {
-        name: ana.keys.member().name,
+        name: emily.keys.member().name,
         key: ben.keys.member().key,
     };
-    assert_eq!(open("ana", &mixed).unwrap_err(), "no such device");
+    assert_eq!(open("emily", &mixed).unwrap_err(), "no such device");
     assert_eq!(open("ben", &mixed).unwrap_err(), "no such device");
 }
 
@@ -833,12 +835,12 @@ fn a_key_is_its_owners_alone() {
 #[test]
 fn the_team_decides_on_the_server_and_on_every_device() {
     let server = Server::new();
-    let (ana, mut ben, mut cat) = server.three();
+    let (emily, mut ben, mut cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     // Ben may only read. His device does not even make the change.
     server.team.readers.write().unwrap().push(("ben", 3));
-    let package = ana.line.key_package(CORE, &dan.keys.member()).unwrap();
+    let package = emily.line.key_package(CORE, &dan.keys.member()).unwrap();
     let posts = ben.line.requests()[3];
     assert!(matches!(ben.add(&dan), Err(Error::Refused)));
     assert_eq!(ben.line.requests()[3], posts);
@@ -865,9 +867,9 @@ fn the_team_decides_on_the_server_and_on_every_device() {
     // A server that was tampered with takes it, and no other device does.
     ben.line.team = lax.clone();
     assert_eq!(ben.line.post(CORE, &commit).unwrap(), Posted::Accepted);
-    assert!(matches!(ana.client().sync(CORE), Err(Error::Refused)));
+    assert!(matches!(emily.client().sync(CORE), Err(Error::Refused)));
     assert!(matches!(dan.client().sync(CORE), Err(Error::Refused)));
-    assert_eq!(ana.epoch(), 2);
+    assert_eq!(emily.epoch(), 2);
     assert!(matches!(dan.keys.epoch(CORE), Err(Error::NotAMember)));
     // The same for someone nobody knows, and the device says who.
     server.team.readers.write().unwrap().clear();
@@ -889,15 +891,15 @@ fn the_team_decides_on_the_server_and_on_every_device() {
 #[test]
 fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
     let server = Server::new();
-    let (ana, mut ben, _cat) = server.three();
+    let (emily, mut ben, _cat) = server.three();
     let (dan, phone) = (server.device("dan/pc"), server.device("ben/phone"));
     dan.sync();
     server.team.own_only.write().unwrap().push("ben");
     ben.lets_in(&phone);
-    ana.sync();
+    emily.sync();
     assert!(matches!(ben.add(&dan), Err(Error::Refused)));
 
-    let package = ana.line.key_package(CORE, &dan.keys.member()).unwrap();
+    let package = emily.line.key_package(CORE, &dan.keys.member()).unwrap();
     let known = server.team.known.read().unwrap().clone();
     ben.line.team = Arc::new(Team {
         known: known.into(),
@@ -908,7 +910,7 @@ fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
         .add_member(CORE, ben.epoch(), &dan.keys.member(), &package.unwrap());
     let posted = ben.line.post(CORE, &commit.unwrap()).unwrap();
     assert_eq!(posted, Posted::Accepted);
-    for device in [&ana, &dan] {
+    for device in [&emily, &dan] {
         assert!(matches!(device.client().sync(CORE), Err(Error::Refused)));
         *device.line.says.lock().unwrap() = Some(Op::Add(phone.keys.member()));
         match device.client().sync(CORE) {
@@ -916,7 +918,7 @@ fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(ana.epoch(), 3);
+    assert_eq!(emily.epoch(), 3);
     assert!(matches!(dan.keys.epoch(CORE), Err(Error::NotAMember)));
 }
 
@@ -924,30 +926,30 @@ fn a_right_is_to_what_was_done_and_not_to_what_the_server_says() {
 #[test]
 fn a_right_ends_with_an_epoch_for_everyone() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     ben.add(&dan).unwrap();
     server.team.readers.write().unwrap().push(("ben", 4));
     assert!(matches!(ben.remove(&dan), Err(Error::Refused)));
-    ana.remove(&ben).unwrap();
+    emily.remove(&ben).unwrap();
     assert_eq!(cat.sync().len(), 2);
     dan.sync();
-    assert_together(&server, &[&ana, &cat, &dan]);
+    assert_together(&server, &[&emily, &cat, &dan]);
 }
 
 /// Each with its own idea of where the device is.
 #[test]
 fn processes_of_one_device_share_the_work() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let guests = ["gus/pc", "hal/pc", "ivy/pc"].map(|name| server.device(name));
     guests.iter().for_each(|guest| {
         guest.sync();
     });
     let dans: [_; 3] = server.processes("dan/pc");
     dans[0].sync();
-    ana.add(&dans[0]).unwrap();
+    emily.add(&dans[0]).unwrap();
     std::thread::scope(|scope| {
         for (process, guest) in dans.iter().zip(&guests) {
             scope.spawn(move || {
@@ -959,7 +961,7 @@ fn processes_of_one_device_share_the_work() {
             });
         }
     });
-    let everyone: Vec<_> = [&ana, &ben, &cat, &*dans[0]]
+    let everyone: Vec<_> = [&emily, &ben, &cat, &*dans[0]]
         .into_iter()
         .chain(&guests)
         .collect();
@@ -970,16 +972,16 @@ fn processes_of_one_device_share_the_work() {
     assert_together(&server, &everyone);
 }
 
-/// Ben added Dan, and Ana removed him. One of Ben's processes hears both while
+/// Ben added Dan, and Emily removed him. One of Ben's processes hears both while
 /// the other waits for the server. That one finds the device further on and
 /// nothing left to apply, and must not take it that nothing happened.
 #[test]
 fn a_member_removed_while_a_process_waited_stays_out() {
     let server = Server::new();
-    let (ana, [daemon, hook], dan) = server.two_processes();
+    let (emily, [daemon, hook], dan) = server.two_processes();
     daemon.line.will(Trouble::AnswerLost);
     assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
-    ana.remove(&dan).unwrap();
+    emily.remove(&dan).unwrap();
     hook.line.meanwhile(Request::Fetch, move || {
         let told = daemon.client().sync(CORE);
         assert!(matches!(told, Err(Error::Overtaken)));
@@ -987,26 +989,26 @@ fn a_member_removed_while_a_process_waited_stays_out() {
     // Ben has been told, so the hook has nothing to say.
     assert!(hook.sync().is_empty());
     assert_eq!(server.epoch(), Some(3));
-    assert_together(&server, &[&ana, &hook]);
+    assert_together(&server, &[&emily, &hook]);
 
     // The one that asks for the change is told itself, wherever it waited.
     for during in [Request::KeyPackage, Request::Post] {
         let server = Server::new();
-        let (ana, [daemon, hook], dan) = server.two_processes();
-        let (anas, dans) = (ana.clone(), dan.clone());
+        let (emily, [daemon, hook], dan) = server.two_processes();
+        let (emilys, dans) = (emily.clone(), dan.clone());
         hook.line.meanwhile(during, move || {
             daemon.add(&dans).unwrap();
-            anas.remove(&dans).unwrap();
+            emilys.remove(&dans).unwrap();
             daemon.sync();
         });
         assert!(matches!(hook.add(&dan), Err(Error::Overtaken)));
         assert_eq!(server.epoch(), Some(3), "{during:?}");
-        assert_together(&server, &[&ana, &hook]);
+        assert_together(&server, &[&emily, &hook]);
         // If Ben wants it all the same, he says so.
         hook.add(&dan).unwrap();
-        ana.sync();
+        emily.sync();
         dan.sync();
-        assert_together(&server, &[&ana, &hook, &dan]);
+        assert_together(&server, &[&emily, &hook, &dan]);
     }
 }
 
@@ -1015,7 +1017,7 @@ fn a_member_removed_while_a_process_waited_stays_out() {
 #[test]
 fn a_change_the_same_device_undid_is_not_made_again() {
     let server = Server::new();
-    let (ana, [daemon, hook], dan) = server.two_processes();
+    let (emily, [daemon, hook], dan) = server.two_processes();
     daemon.line.will(Trouble::PostLost);
     assert!(matches!(daemon.add(&dan), Err(Error::Server(_))));
     hook.line.meanwhile(Request::Fetch, move || {
@@ -1024,29 +1026,29 @@ fn a_change_the_same_device_undid_is_not_made_again() {
     });
     assert!(hook.sync().is_empty());
     assert_eq!(server.epoch(), Some(3));
-    ana.sync();
-    assert_together(&server, &[&ana, &hook]);
+    emily.sync();
+    assert_together(&server, &[&emily, &hook]);
 }
 
-/// Ana took Dan out again, and Ben's device for a while. It joins without
+/// Emily took Dan out again, and Ben's device for a while. It joins without
 /// hearing what was done before, so it neither puts Dan back nor drops the
 /// change without a word.
 #[test]
 fn a_device_that_was_added_again_does_not_make_an_old_change() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     ben.line.will(Trouble::AnswerLost);
     assert!(matches!(ben.add(&dan), Err(Error::Server(_))));
-    ana.remove(&dan).unwrap();
-    ana.remove(&ben).unwrap();
-    ana.add(&ben).unwrap();
+    emily.remove(&dan).unwrap();
+    emily.remove(&ben).unwrap();
+    emily.add(&ben).unwrap();
     assert!(matches!(ben.client().sync(CORE), Err(Error::Overtaken)));
     assert_eq!(server.epoch(), Some(6));
     assert!(ben.sync().is_empty());
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat]);
+    assert_together(&server, &[&emily, &ben, &cat]);
 }
 
 /// What another process applied is no reason not to make a change that it has
@@ -1054,21 +1056,21 @@ fn a_device_that_was_added_again_does_not_make_an_old_change() {
 #[test]
 fn a_change_is_made_on_top_of_what_another_process_applied() {
     let server = Server::new();
-    let (ana, [daemon, hook], dan) = server.two_processes();
-    let eve = Arc::new(server.device("eve/pc"));
-    eve.sync();
-    let (anas, eves) = (ana.clone(), eve.clone());
+    let (emily, [daemon, hook], dan) = server.two_processes();
+    let megan = Arc::new(server.device("megan/pc"));
+    megan.sync();
+    let (emilys, megans) = (emily.clone(), megan.clone());
     hook.line.meanwhile(Request::KeyPackage, move || {
-        anas.add(&eves).unwrap();
+        emilys.add(&megans).unwrap();
         assert_eq!(daemon.sync().len(), 1);
     });
     let changes = hook.add(&dan).unwrap();
     assert_eq!((changes.len(), changes[0].epoch), (1, 3));
     assert_eq!(hook.line.requests()[Request::KeyPackage as usize], 1);
-    for device in [&ana, &dan, &eve] {
+    for device in [&emily, &dan, &megan] {
         device.sync();
     }
-    assert_together(&server, &[&ana, &hook, &dan, &eve]);
+    assert_together(&server, &[&emily, &hook, &dan, &megan]);
 }
 
 /// A process has to ask what another one applied. The server can keep that
@@ -1077,20 +1079,20 @@ fn a_change_is_made_on_top_of_what_another_process_applied() {
 fn the_server_cannot_hide_a_removal_from_a_process() {
     for lies in [false, true] {
         let server = Server::new();
-        let (ana, [daemon, hook], dan) = server.two_processes();
+        let (emily, [daemon, hook], dan) = server.two_processes();
         match lies {
             true => {
-                let other = Op::Add(server.device("eve/pc").keys.member());
+                let other = Op::Add(server.device("megan/pc").keys.member());
                 *hook.line.says.lock().unwrap() = Some(other);
             }
             false => {
                 hook.line.will(Trouble::Withheld);
             }
         }
-        let (anas, dans) = (ana.clone(), dan.clone());
+        let (emilys, dans) = (emily.clone(), dan.clone());
         hook.line.meanwhile(Request::KeyPackage, move || {
             daemon.add(&dans).unwrap();
-            anas.remove(&dans).unwrap();
+            emilys.remove(&dans).unwrap();
             daemon.sync();
         });
         match hook.add(&dan) {
@@ -1099,18 +1101,18 @@ fn the_server_cannot_hide_a_removal_from_a_process() {
             other => panic!("{other:?}"),
         }
         assert_eq!(server.epoch(), Some(3));
-        assert_together(&server, &[&ana, &hook]);
+        assert_together(&server, &[&emily, &hook]);
     }
 }
 
 #[test]
 fn what_is_not_a_commit_is_refused() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
-    let package = ana.line.key_package(CORE, &dan.keys.member()).unwrap();
-    let good = ana
+    let package = emily.line.key_package(CORE, &dan.keys.member()).unwrap();
+    let good = emily
         .keys
         .add_member(CORE, 2, &dan.keys.member(), &package.unwrap());
     let good = good.unwrap();
@@ -1156,11 +1158,11 @@ fn what_is_not_a_commit_is_refused() {
         })
     };
     let bad = bad.into_iter().chain([
-        (removal(&ana), "cannot remove itself"),
+        (removal(&emily), "cannot remove itself"),
         (removal(&dan), "no such member"),
     ]);
     for (commit, reason) in bad {
-        match ana.line.post(CORE, &commit).unwrap() {
+        match emily.line.post(CORE, &commit).unwrap() {
             Posted::Refused { why } => assert!(why.contains(reason), "{reason}: {why}"),
             other => panic!("{reason}: {other:?}"),
         }
@@ -1171,8 +1173,8 @@ fn what_is_not_a_commit_is_refused() {
         c.epoch = u64::MAX;
         c.commit[31..39].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
     });
-    assert_ne!(ana.line.post(CORE, &absurd).unwrap(), Posted::Accepted);
-    assert!(ana
+    assert_ne!(emily.line.post(CORE, &absurd).unwrap(), Posted::Accepted);
+    assert!(emily
         .line
         .fetch(CORE, Some(u64::MAX))
         .unwrap()
@@ -1198,79 +1200,79 @@ fn what_is_not_a_commit_is_refused() {
 
     // The good one is still taken, twice if need be.
     for _ in 0..2 {
-        assert_eq!(ana.line.post(CORE, &good).unwrap(), Posted::Accepted);
+        assert_eq!(emily.line.post(CORE, &good).unwrap(), Posted::Accepted);
     }
-    for device in [&ana, &ben, &cat, &dan] {
+    for device in [&emily, &ben, &cat, &dan] {
         device.sync();
     }
-    assert_together(&server, &[&ana, &ben, &cat, &dan]);
+    assert_together(&server, &[&emily, &ben, &cat, &dan]);
 }
 
 #[test]
 fn a_welcome_waits_for_the_one_it_is_for() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
-    ana.add(&dan).unwrap();
-    ana.remove(&cat).unwrap();
+    emily.add(&dan).unwrap();
+    emily.remove(&cat).unwrap();
     let welcomes = |device: &Device, at| {
         let news = device.line.fetch(CORE, at).unwrap();
         let commits = news.commits.iter();
         commits.filter(|commit| commit.welcome.is_some()).count()
     };
     // Nobody else sees it, and Dan does for as long as he has not joined.
-    assert_eq!((welcomes(&ben, Some(2)), welcomes(&ana, Some(2))), (0, 0));
+    assert_eq!((welcomes(&ben, Some(2)), welcomes(&emily, Some(2))), (0, 0));
     assert_eq!((welcomes(&dan, None), welcomes(&dan, None)), (1, 1));
     assert_eq!(dan.sync().len(), 2);
     assert_eq!(welcomes(&dan, Some(4)), 0);
     assert_eq!(welcomes(&dan, None), 0);
 
-    // His disk is new. The server cannot help him, and says so.
+    // Megan's disk is new. The server cannot help her, and says so.
     let secret = ed25519::SigningKey::generate().unwrap();
     let seed = *secret.expose_seed();
-    let eve = server.device_with("eve/pc", MemberKey::Ed25519(secret));
-    ana.lets_in(&eve);
-    eve.sync();
+    let megan = server.device_with("megan/pc", MemberKey::Ed25519(secret));
+    emily.lets_in(&megan);
+    megan.sync();
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let key = MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
     let empty = Device {
-        keys: OpenMls::open(dir.path(), "eve/pc", key).unwrap(),
+        keys: OpenMls::open(dir.path(), "megan/pc", key).unwrap(),
         dir,
-        ..eve
+        ..megan
     };
     assert!(matches!(empty.client().sync(CORE), Err(Error::OutOfStep)));
-    // Someone removes and adds him. The key packages he left before are of no
-    // use to anyone, and he has replaced them already.
-    ana.remove(&empty).unwrap();
-    ana.add(&empty).unwrap();
+    // Someone removes and adds her. The key packages she left before are of no
+    // use to anyone, and she has replaced them already.
+    emily.remove(&empty).unwrap();
+    emily.add(&empty).unwrap();
     empty.sync();
     ben.sync();
     dan.sync();
-    assert_together(&server, &[&ana, &ben, &dan, &empty]);
+    assert_together(&server, &[&emily, &ben, &dan, &empty]);
 }
 
 /// Ben's device posts what nobody can read. The owner has the server drop it.
 #[test]
 fn a_commit_nobody_can_apply_is_taken_back() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let mut commit = ben.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
     *commit.commit.last_mut().unwrap() ^= 1;
     assert_eq!(ben.line.post(CORE, &commit).unwrap(), Posted::Accepted);
-    for device in [&ana, &cat] {
+    for device in [&emily, &cat] {
         assert!(matches!(device.client().sync(CORE), Err(Error::Invalid(_))));
     }
-    assert_eq!(server.members(), ["ana/laptop", "ben/pc"]);
+    assert_eq!(server.members(), ["emily/laptop", "ben/pc"]);
 
     let mut db = server.connect();
     let tx = db.transaction().unwrap();
     server::rewind(&tx, CORE, 2).unwrap();
     server.team.readers.write().unwrap().push(("ben", 3));
     tx.commit().unwrap();
-    ana.remove(&ben).unwrap();
+    emily.remove(&ben).unwrap();
     cat.sync();
-    assert_together(&server, &[&ana, &cat]);
+    assert_together(&server, &[&emily, &cat]);
 }
 
 /// The server lost its last commits, or was made to drop them. Whoever had
@@ -1279,10 +1281,10 @@ fn a_commit_nobody_can_apply_is_taken_back() {
 #[test]
 fn a_device_ahead_of_the_server_is_told() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
-    ana.add(&dan).unwrap();
+    emily.add(&dan).unwrap();
     cat.sync();
     let mut db = server.connect();
     let tx = db.transaction().unwrap();
@@ -1293,32 +1295,35 @@ fn a_device_ahead_of_the_server_is_told() {
         assert!(matches!(device.client().sync(CORE), Err(Error::OutOfStep)));
     };
     lost(&cat);
-    lost(&ana);
+    lost(&emily);
     // Ben was not there yet, and carries on from where the server is: Cat is
     // out at the epoch she believes to be in.
     ben.remove(&cat).unwrap();
     assert_eq!((cat.epoch(), ben.epoch()), (3, 3));
     assert_ne!(cat.core_keys()[3], ben.core_keys()[3]);
     lost(&cat);
-    lost(&ana);
+    lost(&emily);
     assert!(matches!(cat.add(&dan), Err(Error::OutOfStep)));
 
     // They forget it, and he lets them in again.
-    for device in [&ana, &cat] {
+    for device in [&emily, &cat] {
         device.keys.forget(CORE).unwrap();
         ben.remove(device).unwrap();
         ben.add(device).unwrap();
         device.sync();
     }
-    ana.sync();
-    assert_together(&server, &[&ana, &ben, &cat]);
+    emily.sync();
+    assert_together(&server, &[&emily, &ben, &cat]);
 }
 
 #[test]
 fn a_core_made_again_does_not_take_commits_of_the_first() {
     let server = Server::new();
-    let (ana, ben, _cat) = server.three();
-    let old = ana.keys.remove_member(CORE, 2, &ben.keys.member()).unwrap();
+    let (emily, ben, _cat) = server.three();
+    let old = emily
+        .keys
+        .remove_member(CORE, 2, &ben.keys.member())
+        .unwrap();
     let mut db = server.connect();
     let tx = db.transaction().unwrap();
     server::delete_core(&tx, CORE).unwrap();
@@ -1327,37 +1332,37 @@ fn a_core_made_again_does_not_take_commits_of_the_first() {
     let refused = |posted: Posted, reason: &str| {
         assert!(matches!(posted, Posted::Refused { why } if why.contains(reason)));
     };
-    refused(ana.line.post(CORE, &old).unwrap(), "not a member");
+    refused(emily.line.post(CORE, &old).unwrap(), "not a member");
 
-    // Ben makes it again, adds Ana, and removes and adds Dan.
+    // Ben makes it again, adds Emily, and removes and adds Dan.
     ben.keys.forget(CORE).unwrap();
     ben.keys.create(CORE).unwrap();
     ben.line.ask(|session, tx| session.start(tx)).unwrap();
-    let anas = ana.keys.key_packages().unwrap();
-    ana.line.publish(CORE, &anas).unwrap();
-    ben.add(&ana).unwrap();
+    let emilys = emily.keys.key_packages().unwrap();
+    emily.line.publish(CORE, &emilys).unwrap();
+    ben.add(&emily).unwrap();
     let dan = server.device("dan/pc");
     ben.lets_in(&dan);
-    // Ana is a member at epoch 2 of both. Only the group tells them apart.
-    assert_eq!((server.epoch(), ana.epoch()), (Some(2), 2));
-    refused(ana.line.post(CORE, &old).unwrap(), "an earlier core");
-    assert!(matches!(ana.client().sync(CORE), Err(Error::OutOfStep)));
+    // Emily is a member at epoch 2 of both. Only the group tells them apart.
+    assert_eq!((server.epoch(), emily.epoch()), (Some(2), 2));
+    refused(emily.line.post(CORE, &old).unwrap(), "an earlier core");
+    assert!(matches!(emily.client().sync(CORE), Err(Error::OutOfStep)));
 }
 
 /// More than the server gives at once.
 #[test]
 fn a_long_absence_is_caught_up_with() {
     let server = Server::new();
-    let (ana, ben, cat) = server.three();
+    let (emily, ben, cat) = server.three();
     let dan = server.device("dan/pc");
     dan.sync();
     for _ in 0..60 {
-        ana.add(&dan).unwrap();
-        ana.remove(&dan).unwrap();
+        emily.add(&dan).unwrap();
+        emily.remove(&dan).unwrap();
     }
     let fetches = ben.line.requests()[0];
     assert_eq!(ben.sync().len(), 120);
     assert_eq!(ben.line.requests()[0], fetches + 2);
     cat.sync();
-    assert_together(&server, &[&ana, &ben, &cat]);
+    assert_together(&server, &[&emily, &ben, &cat]);
 }

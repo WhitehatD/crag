@@ -780,12 +780,12 @@ mod tests {
         commit
     }
 
-    /// Ana starts the core and adds Ben.
+    /// Emily starts the core and adds Ben.
     fn two() -> (Device, Device) {
-        let (ana, ben) = (device("ana"), device("ben"));
-        ana.keys.create(CORE).unwrap();
-        join(&ben, &add(&ana, &ben, LIFETIME)).unwrap();
-        (ana, ben)
+        let (emily, ben) = (device("emily"), device("ben"));
+        emily.keys.create(CORE).unwrap();
+        join(&ben, &add(&emily, &ben, LIFETIME)).unwrap();
+        (emily, ben)
     }
 
     /// A commit by `by` that says it does `op`, with whatever `build` puts in
@@ -833,26 +833,26 @@ mod tests {
 
     #[test]
     fn a_member_cannot_take_another_name() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let mut credential = ben.keys.credential();
-        credential.credential = ana.keys.credential().credential;
-        let commit = forge(&ben, Op::Remove(ana.keys.member()), None, |commit| {
+        credential.credential = emily.keys.credential().credential;
+        let commit = forge(&ben, Op::Remove(emily.keys.member()), None, |commit| {
             let leaf = LeafNodeParameters::builder().with_credential_with_key(credential);
             commit.leaf_node_parameters(leaf.build())
         });
-        refused(follow(&ana, &commit), "another name or key");
+        refused(follow(&emily, &commit), "another name or key");
     }
 
     #[test]
     fn a_commit_does_what_it_says_and_no_more() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let (cat, dan) = (device("cat"), device("dan"));
         let says = |device: &Device| Op::Add(device.keys.member());
         let commit = forge(&ben, says(&cat), None, |commit| {
             let none = Extensions::empty();
             commit.propose_group_context_extensions(none).unwrap()
         });
-        refused(follow(&ana, &commit), "more than add and remove");
+        refused(follow(&emily, &commit), "more than add and remove");
 
         // Nothing but new keys for its author, someone else, and two at once.
         let [cats, dans] = [&cat, &dan].map(|device| validated(&package(device, LIFETIME)));
@@ -860,17 +860,17 @@ mod tests {
             let commit = forge(&ben, says(&cat), None, |commit| {
                 commit.propose_adds(adds).force_self_update(true)
             });
-            refused(follow(&ana, &commit), "does not do what it says");
+            refused(follow(&emily, &commit), "does not do what it says");
         }
         let removes = Op::Remove(cat.keys.member());
         let commit = forge(&ben, removes, None, |commit| {
             commit.propose_adds([cats.clone()])
         });
-        refused(follow(&ana, &commit), "does not do what it says");
-        assert_eq!(ana.keys.epoch(CORE).unwrap(), 1);
+        refused(follow(&emily, &commit), "does not do what it says");
+        assert_eq!(emily.keys.epoch(CORE).unwrap(), 1);
 
         let commit = forge(&ben, says(&cat), None, |commit| commit.propose_adds([cats]));
-        let change = follow(&ana, &commit).unwrap();
+        let change = follow(&emily, &commit).unwrap();
         assert_eq!(change.by, ben.keys.member());
         assert_eq!(change.added, [cat.keys.member()]);
     }
@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn a_commit_is_never_sent_in_the_open() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let lock = ben.keys.dir.lock().unwrap();
         let mut state = ben.keys.state(CORE).unwrap();
         let open = MlsGroupJoinConfig::builder()
@@ -894,15 +894,15 @@ mod tests {
         let store = &state.provider.store;
         state.group.set_configuration(store, &open).unwrap();
         ben.keys.save(&lock, CORE, state).unwrap();
-        let op = Op::Remove(ana.keys.member());
+        let op = Op::Remove(emily.keys.member());
         let commit = forge(&ben, op, None, |commit| commit.force_self_update(true));
-        refused(follow(&ana, &commit), "not a commit");
+        refused(follow(&emily, &commit), "not a commit");
     }
 
     /// The new member could not tell, so everyone else does.
     #[test]
     fn a_member_cannot_pass_on_false_keys() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let cat = device("cat");
         let package = validated(&package(&cat, LIFETIME));
         let forge = |earlier| {
@@ -912,26 +912,29 @@ mod tests {
         };
         for false_keys in [&[7; 2 * KEY][..], &[7; KEY], &[]] {
             let commit = forge(Some(false_keys));
-            assert!(matches!(follow(&ana, &commit), Err(Error::History)));
+            assert!(matches!(follow(&emily, &commit), Err(Error::History)));
         }
         // Nor a fingerprint by which everyone would seem to be elsewhere.
         let mut commit = forge(None);
         commit.fingerprint[0] ^= 1;
-        assert!(matches!(follow(&ana, &commit), Err(Error::History)));
-        assert_eq!(ana.keys.epoch(CORE).unwrap(), 1);
+        assert!(matches!(follow(&emily, &commit), Err(Error::History)));
+        assert_eq!(emily.keys.epoch(CORE).unwrap(), 1);
     }
 
     /// Everything a removed member has, tried on everything that came after.
     #[test]
     fn a_removed_members_keys_open_nothing_later() {
-        let (ana, _ben) = two();
+        let (emily, _ben) = two();
         let cat = device("cat");
-        join(&cat, &add(&ana, &cat, LIFETIME)).unwrap();
+        join(&cat, &add(&emily, &cat, LIFETIME)).unwrap();
         let mut state = cat.keys.state(CORE).unwrap();
 
-        let removal = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
-        follow(&ana, &removal).unwrap();
-        let addition = add(&ana, &device("dan"), LIFETIME);
+        let removal = emily
+            .keys
+            .remove_member(CORE, 2, &cat.keys.member())
+            .unwrap();
+        follow(&emily, &removal).unwrap();
+        let addition = add(&emily, &device("dan"), LIFETIME);
         for commit in [&removal, &addition] {
             for key in state.keys.0.as_chunks::<KEY>().0 {
                 let key = Secret::new(*key);
@@ -959,10 +962,10 @@ mod tests {
 
     #[test]
     fn a_key_package_lasts_a_year_at_most() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let dan = device("dan");
         let package = package(&dan, LIFETIME * 2);
-        let added = ana.keys.add_member(CORE, 1, &dan.keys.member(), &package);
+        let added = emily.keys.add_member(CORE, 1, &dan.keys.member(), &package);
         refused(added.map(|_| unreachable!()), "longer than a year");
 
         // Whoever adds it all the same is not followed.
@@ -970,54 +973,57 @@ mod tests {
         let commit = forge(&ben, Op::Add(dan.keys.member()), None, |commit| {
             commit.propose_adds([package])
         });
-        refused(follow(&ana, &commit), "longer than a year");
+        refused(follow(&emily, &commit), "longer than a year");
     }
 
     /// Ben's key package runs out after he was added. That keeps nobody out
     /// but a device that was off all the while, and it can be added again.
     #[test]
     fn a_core_outlives_its_members_key_packages() {
-        let (ana, eve) = two();
+        let (emily, megan) = two();
         let ben = device("ben 2");
-        let late = add(&ana, &ben, Duration::from_secs(2));
+        let late = add(&emily, &ben, Duration::from_secs(2));
         join(&ben, &late).unwrap();
         std::thread::sleep(Duration::from_secs(3));
 
         let expired = package(&ben, Duration::ZERO);
-        let again = ana.keys.add_member(CORE, 2, &ben.keys.member(), &expired);
+        let again = emily.keys.add_member(CORE, 2, &ben.keys.member(), &expired);
         assert!(matches!(again, Err(Error::Invalid(_))));
 
         let dan = device("dan");
-        let commit = add(&ana, &dan, LIFETIME);
+        let commit = add(&emily, &dan, LIFETIME);
         join(&dan, &commit).unwrap();
         follow(&ben, &commit).unwrap();
 
-        assert!(matches!(follow(&eve, &late), Err(Error::Invalid(_))));
-        let removal = ana.keys.remove_member(CORE, 3, &eve.keys.member()).unwrap();
-        for device in [&ana, &ben, &dan] {
+        assert!(matches!(follow(&megan, &late), Err(Error::Invalid(_))));
+        let removal = emily
+            .keys
+            .remove_member(CORE, 3, &megan.keys.member())
+            .unwrap();
+        for device in [&emily, &ben, &dan] {
             follow(device, &removal).unwrap();
         }
-        join(&eve, &add(&ana, &eve, LIFETIME)).unwrap();
-        assert_eq!(eve.keys.epoch(CORE).unwrap(), 5);
+        join(&megan, &add(&emily, &megan, LIFETIME)).unwrap();
+        assert_eq!(megan.keys.epoch(CORE).unwrap(), 5);
         for epoch in 0..=5 {
-            let [a, b] = [&ana, &eve].map(|d| d.keys.core_key(CORE, epoch).unwrap());
+            let [a, b] = [&emily, &megan].map(|d| d.keys.core_key(CORE, epoch).unwrap());
             assert_eq!(a.expose(), b.expose());
         }
     }
 
     #[test]
     fn a_last_resort_stays_for_as_long_as_it_lasts() {
-        let (ana, ben) = (device("ana"), device("ben"));
+        let (emily, ben) = (device("emily"), device("ben"));
         assert!(!ben.keys.is_current(b"").unwrap());
         let first = ben.keys.key_packages().unwrap();
         assert!(ben.keys.is_current(&first.set).unwrap());
-        assert!(!ana.keys.is_current(&first.set).unwrap());
+        assert!(!emily.keys.is_current(&first.set).unwrap());
 
         // It is good for more than one core.
         let join = |core: &str| {
-            ana.keys.create(core).unwrap();
+            emily.keys.create(core).unwrap();
             let package = &first.last_resort;
-            let commit = ana.keys.add_member(core, 0, &ben.keys.member(), package);
+            let commit = emily.keys.add_member(core, 0, &ben.keys.member(), package);
             ben.keys.join(core, &commit.unwrap(), &all)
         };
         join("acme/one").unwrap();
@@ -1050,12 +1056,12 @@ mod tests {
 
     #[test]
     fn a_directory_is_for_one_name_and_key() {
-        let (ana, ben) = two();
+        let (emily, ben) = two();
         let dan = device("dan");
         let package = package(&ben, LIFETIME);
         let place = |device: &Device| device.dir.path().to_owned();
         let key = |seed| MemberKey::Ed25519(SigningKey::from_seed(&[seed; 32]).unwrap());
-        let other = OpenMls::open(&place(&ana), "ana", key(9)).unwrap();
+        let other = OpenMls::open(&place(&emily), "emily", key(9)).unwrap();
         let remove = other.remove_member(CORE, 1, &ben.keys.member());
         assert!(matches!(remove, Err(Error::Storage(_))));
         assert!(matches!(other.members(CORE), Err(Error::Storage(_))));
@@ -1075,16 +1081,16 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_an_error() {
-        let (ana, _ben) = two();
+        let (emily, _ben) = two();
         let file = core_file(CORE);
-        let whole = ana.keys.dir.read(&file).unwrap().unwrap();
+        let whole = emily.keys.dir.read(&file).unwrap().unwrap();
         let other_format = [&[FORMAT + 1], &whole[1..]].concat();
         for bytes in [&[], &whole[..whole.len() / 2], &other_format[..]] {
-            let lock = ana.keys.dir.lock().unwrap();
-            ana.keys.dir.write(&lock, &file, bytes).unwrap();
+            let lock = emily.keys.dir.lock().unwrap();
+            emily.keys.dir.write(&lock, &file, bytes).unwrap();
             drop(lock);
-            assert!(matches!(ana.keys.epoch(CORE), Err(Error::Storage(_))));
-            assert!(matches!(ana.keys.create(CORE), Err(Error::Storage(_))));
+            assert!(matches!(emily.keys.epoch(CORE), Err(Error::Storage(_))));
+            assert!(matches!(emily.keys.create(CORE), Err(Error::Storage(_))));
         }
     }
 
@@ -1133,14 +1139,17 @@ mod tests {
     #[test]
     #[ignore = "writes the file the test above reads: for a new FORMAT only"]
     fn save_a_file_for_later_versions() {
-        let (ana, ben, cat) = (device("ana"), ben_as_saved(), device("cat"));
-        ana.keys.create(CORE).unwrap();
-        join(&ben, &add(&ana, &ben, LIFETIME)).unwrap();
-        follow(&ben, &add(&ana, &cat, LIFETIME)).unwrap();
+        let (emily, ben, cat) = (device("emily"), ben_as_saved(), device("cat"));
+        emily.keys.create(CORE).unwrap();
+        join(&ben, &add(&emily, &ben, LIFETIME)).unwrap();
+        follow(&ben, &add(&emily, &cat, LIFETIME)).unwrap();
         let file = ben.keys.dir.read(&core_file(CORE)).unwrap().unwrap();
-        let commit = ana.keys.remove_member(CORE, 2, &cat.keys.member()).unwrap();
-        follow(&ana, &commit).unwrap();
-        let key = ana.keys.core_key(CORE, 3).unwrap();
+        let commit = emily
+            .keys
+            .remove_member(CORE, 2, &cat.keys.member())
+            .unwrap();
+        follow(&emily, &commit).unwrap();
+        let key = emily.keys.core_key(CORE, 3).unwrap();
         let saved = std::collections::BTreeMap::from([
             ("file", hex(&file)),
             ("commit", hex(&commit.commit)),

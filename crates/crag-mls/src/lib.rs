@@ -44,22 +44,22 @@
 //!     team: &impl AuthenticationService,
 //!     dir: &std::path::Path,
 //! ) -> Result<(), Error> {
-//!     // Ana made the core: on her device first, and then on the server.
-//!     let ana = OpenMls::open(&dir.join("ana"), "ana", MemberKey::Ed25519(SigningKey::generate()?))?;
-//!     ana.create("acme/notes")?;
+//!     // Emily made the core: on her device first, and then on the server.
+//!     let emily = OpenMls::open(&dir.join("emily"), "emily", MemberKey::Ed25519(SigningKey::generate()?))?;
+//!     emily.create("acme/notes")?;
 //!
 //!     // Ben's device is not in it yet. It leaves its key packages.
 //!     let ben = OpenMls::open(&dir.join("ben"), "ben", MemberKey::Ed25519(SigningKey::generate()?))?;
 //!     let bens = Client { keys: &ben, server, team };
 //!     bens.sync("acme/notes")?;
 //!
-//!     let anas = Client { keys: &ana, server, team };
-//!     anas.change("acme/notes", &Op::Add(ben.member()))?;
+//!     let emilys = Client { keys: &emily, server, team };
+//!     emilys.change("acme/notes", &Op::Add(ben.member()))?;
 //!
 //!     // Ben joins, and has the keys from before he did.
 //!     bens.sync("acme/notes")?;
 //!     for epoch in 0..=1 {
-//!         let (a, b) = (ana.core_key("acme/notes", epoch)?, ben.core_key("acme/notes", epoch)?);
+//!         let (a, b) = (emily.core_key("acme/notes", epoch)?, ben.core_key("acme/notes", epoch)?);
 //!         assert_eq!(a.expose(), b.expose());
 //!     }
 //!     Ok(())
