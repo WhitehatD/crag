@@ -1,15 +1,17 @@
-//! `crag check`: the decisions about the files a change touches, and who has to
-//! answer before it is merged.
+//! `crag check`: the notes about the files a change touches, and who asked to be asked
+//! before it is merged.
 //!
 //! It reads this machine's ledger, or a file `crag core export` wrote, and writes
 //! to neither. No daemon has to run. The rules are in [`crag_core::check`], what
 //! git knows is asked in `compare`, and `print` says what came of it. `github` does
 //! the same for the pull requests of a repository on GitHub, with the calls in
-//! `api`, and reads the record from the team's server. `setup` gets a repository
+//! `api`, and reads the record from the team's server. `app` gets the token it writes
+//! there with. `setup` gets a repository
 //! ready for that, and `page` writes what was decided for somebody who opens a file
 //! and types nothing.
 
 mod api;
+mod app;
 mod compare;
 mod github;
 mod page;
@@ -35,7 +37,7 @@ use std::io::{BufRead, Seek};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-crag check: the decisions about the files a change touches, and who has to answer
+crag check: the notes about the files a change touches, and who asked to be asked first
 
 USAGE:
     crag check                     What a pull request from this folder would wait
@@ -48,15 +50,15 @@ What to compare:
                                    default branch
     --head <commit>                The change, when it is not the files here
 
-Where the decisions are:
+Where the notes are:
     --db <ledger>                  A ledger, when it is not this machine's
     --record <file>                A file that `crag core export` wrote
     --core <id>                    Which core is meant, when .crag/core does not say
 
 Who has answered, by their names on GitHub:
     --author <name>                Who opened the pull request
-    --opened <time>                When, as in 2026-12-21T09:30:00Z. A decision that
-                                   whoever made it replaces after that is answered
+    --opened <time>                When, as in 2026-12-21T09:30:00Z. Whoever stopped
+                                   asking after that is named
     --approved-by <name>[@<commit>]
                                    Who approves it, and the version they looked at.
                                    It counts while the files are as they were then.
@@ -70,13 +72,13 @@ To read everything that was decided:
                                    with it
 
 What to print:
-    --warn                         Show the decisions and hold nothing back
     --json                         For a program
     --markdown                     For a comment on the pull request
 
-It exits with 0 when nobody has to answer, with 1 while it waits for somebody, and
-with 2 when it could not look. With --warn all three are 0. A flag it does not know
-is always 2.
+It waits only for somebody who said \"ask me first\" about a note, until they approve or
+no longer ask. Every other note is shown and holds nothing up. It exits with 0 when
+nobody has to answer, with 1 while it waits, and with 2 when it could not look or does
+not know a flag.
 
 On GitHub, where it answers with one comment and one status on each pull request:
 
@@ -90,10 +92,10 @@ On GitHub, where it answers with one comment and one status on each pull request
                                    Make a key that reads a shared core and can do
                                    nothing else, for the repository's secret
                                    CRAG_CHECK_KEY (owner)
-    crag check --github [--record <file>] [--warn] [--show-words]
+    crag check --github [--record <file>] [--show-words]
                                    What the GitHub Action runs. Here --record is a
                                    file on the default branch, for a team without a
-                                   server. --show-words writes what was decided in a
+                                   server. --show-words writes what the notes say in a
                                    public repository too. It exits with 0 once every
                                    pull request has its answer, whatever that is
 
@@ -107,11 +109,7 @@ Who is who on GitHub is in .crag/check.toml on the default branch:
     stand_in = [\"joshmiller\"]              # who may answer while she is away
 
     [files]
-    ignore = [\"**/*.lock\"]                 # paths that bring no decision up
-
-    [decisions]
-    wait_for = [\"*\"]                       # subjects that wait, the others are shown
-    only_show = [\"progress.*\"]            # subjects that hold nothing back
+    ignore = [\"**/*.lock\"]                 # paths that bring no note up
 ";
 
 /// What it exits with while it waits for somebody, and when it could not look.
@@ -215,7 +213,6 @@ struct Asked {
     opened: Option<u64>,
     /// Each with the version they looked at, when that was said.
     approved_by: Vec<(String, Option<String>)>,
-    warn: bool,
     form: Form,
     on_github: bool,
     show_words: bool,
@@ -280,7 +277,6 @@ struct Asks {
     helped: Vec<String>,
     opened: Option<u64>,
     reviews: Vec<Reviewed>,
-    warn: bool,
 }
 
 /// What somebody said about a change.
@@ -302,10 +298,6 @@ impl Asked {
                 "--page" => {
                     let file = args.next_if(|next| !next.starts_with("--"));
                     asked.page = Some(file.map(PathBuf::from));
-                    continue;
-                }
-                "--warn" => {
-                    asked.warn = true;
                     continue;
                 }
                 "--github" => {
@@ -360,7 +352,7 @@ impl Asked {
         }
         ensure!(
             asked.db.is_none() || asked.record.is_none(),
-            "--db and --record both say where the decisions are. Give one of them"
+            "--db and --record both say where the notes are. Give one of them"
         );
         ensure!(
             asked.on_github || !asked.show_words,
@@ -368,15 +360,14 @@ impl Asked {
         );
         let with_github = Asked {
             record: asked.record.clone(),
-            warn: asked.warn,
             on_github: true,
             show_words: asked.show_words,
             ..Asked::default()
         };
         ensure!(
             !asked.on_github || asked == with_github,
-            "--github reads from GitHub what else there is to know. It goes with --record, \
-             --warn and --show-words"
+            "--github reads from GitHub what else there is to know. It goes with --record and \
+             --show-words"
         );
         let with_page = Asked {
             repo: asked.repo.clone(),
@@ -396,7 +387,7 @@ impl Asked {
 
     /// What to print, and the exit code.
     fn answer(&self, here: &Path, default_db: impl FnOnce() -> PathBuf) -> (String, i32) {
-        let (text, code) = match self.look(here, default_db) {
+        match self.look(here, default_db) {
             Ok(shown) => {
                 let code = if shown.report.is_waiting() { WAITS } else { 0 };
                 let text = match self.form {
@@ -408,13 +399,12 @@ impl Asked {
             }
             Err(Failed { says, why }) => {
                 let text = match self.form {
-                    Form::Json => print::failed_json(says, &why, self.warn),
+                    Form::Json => print::failed_json(says, &why),
                     Form::Text | Form::Markdown => print::failed_text(says, &why),
                 };
                 (text, UNSEEN)
             }
-        };
-        (text, if self.warn { 0 } else { code })
+        }
     }
 
     fn look(
@@ -455,7 +445,6 @@ impl Asked {
             helped: Vec::new(),
             opened: self.opened,
             reviews: reviews.collect(),
-            warn: self.warn,
         };
         let project = basis.project.as_deref();
         basis.record.must_be_whole().map_err(unreadable)?;
@@ -573,8 +562,8 @@ impl Asked {
         let name = crag_core::paths::slash(db);
         ensure!(
             db.is_file(),
-            "There is no ledger at {name}. Name one with --db, or a file with --record. To have \
-             the pull requests of a repository wait, run crag check setup"
+            "There is no ledger at {name}. Name one with --db, or a file with --record. For the \
+             pull requests of a repository, run crag check setup"
         );
         let store = Store::open_anywhere(db)?;
         let conn = store.conn();
@@ -618,14 +607,15 @@ fn meant(asked: Option<Id>, named: Option<&Named>) -> Result<Option<Id>> {
 }
 
 impl Record {
-    /// An error when some of it is known to be missing. A decision can be among that,
-    /// and without it the change would pass.
+    /// An error when some of it is known to be missing. That somebody asked to be asked
+    /// first can be among that, and without it the change would pass.
     fn must_be_whole(&self) -> Result<()> {
         let wait = if self.waiting == 1 { "waits" } else { "wait" };
         ensure!(
             self.waiting == 0,
-            "The record is not complete. {} {wait} for others that are missing, and a decision \
-             can be among them. Have everybody who writes in the core run crag core sync",
+            "The record is not complete. {} {wait} for others that are missing, and somebody can \
+             have asked to be asked first in those. Have everybody who writes in the core run \
+             crag core sync",
             many(self.waiting, "entry")
         );
         Ok(())
@@ -684,7 +674,7 @@ impl Merged {
 }
 
 impl Asks {
-    /// Says where every decision about a file of the change stands with it.
+    /// Says who asked to be asked first about the change, and where it stands with them.
     fn answer(
         &self,
         repo: &Repo,
@@ -714,16 +704,12 @@ impl Asks {
         let mut sides = self.reviews(repo, settings)?;
         let names = Names::of(repo, base, named, &forks, &mut change, &mut sides)?;
         change.reviews = sides.into_iter().map(|(review, _)| review).collect();
-        let began = repo.began(base, &last, &forks, self.opened)?;
         let look = |meets: &dyn Fn(&str) -> bool| {
-            record::decisions(conn, record.core, project, began, meets).map_err(unreadable)
+            record::decisions(conn, record.core, project, meets).map_err(unreadable)
         };
         let mut found = look(&|path| names.meets(path))?;
         names.name_now(repo, &mut found);
         let mut report = judge(&found, &change, settings);
-        if self.warn {
-            report.warn_only();
-        }
         report.remarks.extend(record.remarks.iter().cloned());
         let plain = crate::core_cmd::plain(&core);
         let mut asides = Vec::new();
@@ -737,7 +723,9 @@ impl Asks {
         }
         if !names.lost.is_empty() {
             let of_these = look(&|path| names.lost.contains(path))?;
-            asides.extend(lost(&of_these.current, &names.lost));
+            let asks = of_these.asks.iter().flat_map(|asked| &asked.files);
+            let notes = of_these.notes.iter().flat_map(|note| &note.files);
+            asides.extend(lost(asks.chain(notes), &names.lost));
         }
         let read = [SETTINGS, CORE_FILE].into_iter();
         for path in read.chain(record.file.as_deref()) {
@@ -755,7 +743,7 @@ impl Asks {
             core: plain.into(),
             base: forks.first().cloned().unwrap_or_default(),
             head: self.head.clone(),
-            is_warning: self.warn,
+            settings: settings.clone(),
             is_numbered: record.is_ledger,
         })
     }
@@ -795,23 +783,22 @@ impl Asks {
     }
 }
 
-/// What is said about files decisions name that nobody can find.
-fn lost(decisions: &[Decision], lost: &HashSet<String>) -> Option<String> {
-    let files = decisions.iter().flat_map(|decision| &decision.files);
+/// What is said about files notes name that nobody can find.
+fn lost<'f>(files: impl Iterator<Item = &'f NamedFile>, lost: &HashSet<String>) -> Option<String> {
     let mut files: Vec<&str> = files.map(|file| file.path.as_str()).collect();
     files.retain(|path| lost.contains(*path));
     files.sort_unstable();
     files.dedup();
     let first = printable(files.first()?);
     let (what, one) = match files.len() {
-        1 => (format!("{first}, which a decision names"), "it has"),
+        1 => (format!("{first}, which a note names"), "it has"),
         n => (
-            format!("{} that decisions name, such as {first}", many(n, "file")),
+            format!("{} that notes name, such as {first}", many(n, "file")),
             "one of them has",
         ),
     };
     Some(format!(
-        "crag cannot tell what became of {what}. If {one} another name by now, save the decision \
+        "crag cannot tell what became of {what}. If {one} another name by now, save the note \
          again with that name."
     ))
 }
@@ -887,11 +874,27 @@ impl Names {
         self.history.borrow().can_be(path, &is_changed)
     }
 
-    /// Says what the files of each decision are called now.
+    /// Says what the files of each note are called now.
     fn name_now(&self, repo: &Repo, found: &mut record::Decisions) {
-        let replaced = found.replaced.iter_mut().map(|old| &mut old.decision);
-        let decisions = found.current.iter_mut().chain(replaced);
-        name_now(repo, &self.history.borrow(), decisions);
+        let history = self.history.borrow();
+        name_now(repo, &history, found.notes.iter_mut());
+        for asked in &mut found.asks {
+            let notes = [&mut asked.marked].into_iter().chain(&mut asked.current);
+            name_now(repo, &history, notes);
+            let notes = || [&asked.marked].into_iter().chain(&asked.current);
+            for file in &mut asked.files {
+                let is_it = |known: &&NamedFile| known.path == file.path;
+                let known = notes().flat_map(|note| &note.files).find(is_it);
+                // One of a note in between has the date of the first.
+                file.now = match known {
+                    Some(known) => known.now.clone(),
+                    None => {
+                        let named = When::Named(file, asked.marked.saved_at);
+                        history.now(repo, &file.path, named)
+                    }
+                };
+            }
+        }
     }
 }
 

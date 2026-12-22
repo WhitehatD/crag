@@ -5,8 +5,6 @@
 use super::hub::{green, red, Hub, REPO};
 use super::*;
 
-const NONE: &str = "No decision applies";
-
 impl Bed {
     fn head(&self) -> String {
         self.git(1, &["rev-parse", "HEAD"])
@@ -25,7 +23,7 @@ impl Bed {
         self.write(path, &text);
     }
 
-    /// Adds a file on a branch, with a decision of Emily's about it.
+    /// Adds a file on a branch, about which Emily wants to be asked.
     fn decided_on_a_branch(&self, path: &str) {
         self.git(15, &["checkout", "-q", "-b", "feature"]);
         self.write_lines(path, 200..240);
@@ -80,8 +78,8 @@ fn a_commit_that_moves_more_than_git_compares_is_not_passed_over_in_silence() {
     bed.branch("rework");
     bed.add_to("app/7/7.ts", "changed");
     bed.commit(21);
-    let says = "crag cannot tell what became of src/7/7.ts, which a decision names. If it has \
-                another name by now, save the decision again with that name.";
+    let says = "crag cannot tell what became of src/7/7.ts, which a note names. If it has \
+                another name by now, save the note again with that name.";
     assert_eq!(bed.remarks(&[]), [says]);
 }
 
@@ -167,9 +165,8 @@ fn a_file_that_was_renamed_before_a_squash_is_followed_or_named_as_lost() {
     bed.git(21, &["clone", "-q", "--no-local", &url, &copy]);
     let value = bed.json(&["--repo", &copy, "--base", "origin/main"]);
     assert_eq!(value["says"], NONE);
-    let says =
-        "crag cannot tell what became of src/checkout/tax.ts, which a decision names. If it \
-                has another name by now, save the decision again with that name.";
+    let says = "crag cannot tell what became of src/checkout/tax.ts, which a note names. If it \
+                has another name by now, save the note again with that name.";
     assert_eq!(value["remarks"], serde_json::json!([says]));
 }
 
@@ -217,8 +214,7 @@ fn a_change_with_two_beginnings_is_compared_with_both() {
     assert_eq!(bed.files(), [file(TOTAL, "", "modified")]);
     // An approval of that version is one of both files.
     let approved = format!("emilycarter@{}", bed.head());
-    let passes = "1 decision reviewed by Emily Carter";
-    assert_eq!(bed.says(&["--approved-by", &approved]), passes);
+    assert_eq!(bed.says(&["--approved-by", &approved]), APPROVED);
 
     // One that takes both sides as they are changes nothing of either.
     merge("honest");
@@ -262,25 +258,26 @@ fn a_path_that_looks_like_what_git_says_is_a_path() {
     assert!(!ran.exists(), "a name was run");
 }
 
-/// Somebody adds a detail to a decision and names no file.
+/// Somebody adds a detail to a note and names no file.
 #[test]
 fn a_newer_note_without_files_is_about_the_same_files() {
     let bed = Bed::new("no-files");
     bed.decide(EMILY, 10, bed.note(TAX, &[TOTAL]));
     let more = "Prices include tax, and shipping too";
-    bed.decide(EMILY, 12, bed.note(more, &[]));
+    bed.save(EMILY, 12, bed.note(more, &[]));
     bed.branch("rework");
     bed.change(21);
     let value = bed.json(&[]);
     assert_eq!(value["says"], WAITS_FOR_EMILY);
-    assert_eq!(value["decisions"][0]["words"], more);
-    assert_eq!(value["decisions"][0]["files_from_earlier_note"], true);
+    let newer = &value["asks"][0]["notes"][1];
+    assert_eq!(newer["words"], more);
+    assert_eq!(newer["files_from_earlier_note"], true);
     let (comment, _) = bed.run(&["--head", "HEAD", "--markdown"]);
     let says = "\n\nIt names no file. The note before it on the same subject does.\n";
     assert!(comment.contains(says), "{comment}");
     let file = bed.export();
     assert_eq!(bed.says(&["--record", &file]), WAITS_FOR_EMILY);
-    // One that names another file has said what it is about.
+    // One she asks about that names another file has said what she means.
     bed.decide(
         EMILY,
         13,

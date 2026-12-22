@@ -9,7 +9,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "say"
     },
     {
       "id": "codex",
@@ -19,7 +20,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "say"
     },
     {
       "id": "cursor",
@@ -29,7 +31,8 @@
       "notes_after_tool": false,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": false,
+      "ask_first": "confirm"
     },
     {
       "id": "grok-build",
@@ -39,7 +42,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": false,
+      "ask_first": "confirm"
     },
     {
       "id": "copilot",
@@ -49,7 +53,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "confirm"
     },
     {
       "id": "gemini-cli",
@@ -59,7 +64,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "confirm"
     },
     {
       "id": "kiro",
@@ -69,7 +75,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "confirm"
     },
     {
       "id": "devin",
@@ -79,7 +86,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "confirm"
     },
     {
       "id": "qwen-code",
@@ -89,7 +97,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "say"
     },
     {
       "id": "factory-droid",
@@ -99,7 +108,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "confirm"
     },
     {
       "id": "opencode",
@@ -109,7 +119,8 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": true
+      "instructions": true,
+      "ask_first": "say"
     }
   ]
 }

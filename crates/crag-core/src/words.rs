@@ -106,9 +106,42 @@ pub fn clip(text: &str, n: usize) -> String {
     format!("{}...", cut.trim_end())
 }
 
+/// Whether somebody says here that they want to be asked first, or do no longer: in any
+/// case and with any space between the words.
+pub fn says_ask_me_first(text: &str) -> bool {
+    let text = one_line(text).to_lowercase();
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    ["ask me first", "asking me first"].iter().any(|phrase| {
+        text.match_indices(phrase).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + phrase.len()..]);
+            !is_word(before.chars().next_back()) && !is_word(after.chars().next())
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_me_first_is_found_as_three_words() {
+        for says in [
+            "ask me first",
+            "Prices include tax. Ask  me\nFIRST before anyone changes this.",
+            "you can stop asking me first about #12",
+        ] {
+            assert!(says_ask_me_first(says), "{says}");
+        }
+        for not in [
+            "",
+            "ask me",
+            "task me first",
+            "ask me firstly",
+            "ask me about it first",
+        ] {
+            assert!(!says_ask_me_first(not), "{not}");
+        }
+    }
 
     #[test]
     fn what_somebody_else_wrote_is_one_plain_line() {

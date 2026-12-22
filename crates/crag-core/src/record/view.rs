@@ -131,6 +131,7 @@ fn add_row(
 /// understood, and what it was shown to replace with it.
 fn drop_row(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM note_origin WHERE note_id = ?1", [id])?;
+    conn.execute("DELETE FROM asks_waiting WHERE note_id = ?1", [id])?;
     unsay(conn, id)?;
     conn.execute("DELETE FROM note_refs WHERE ref_id = ?1", [id])?;
     conn.execute("DELETE FROM insights WHERE id = ?1", [id])?;
@@ -807,6 +808,7 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
         ("note_edits", "note_id"),
         ("note_sentences", "note_id"),
         ("source_embeddings", "source_id"),
+        ("asks_waiting", "note_id"),
     ] {
         conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])?;
     }

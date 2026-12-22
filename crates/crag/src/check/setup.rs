@@ -8,7 +8,9 @@
 //! the commits here. Anybody can make up both. So a guess is marked as one in the
 //! file, and [`crag_core::check`] takes it for nothing until a person confirms it.
 
+use super::app::App;
 use super::compare::Repo;
+use super::github::NAME;
 use super::Asked;
 use crate::core_cmd::{plain, use_core, wrapped};
 use crate::sync;
@@ -26,7 +28,7 @@ const WORKFLOWS: [(&str, &str, &str); 2] = [
     (
         ".github/workflows/crag.yml",
         include_str!("../../../../check/workflows/crag.yml"),
-        "answers each pull request, and holds nothing back for now",
+        "answers each pull request",
     ),
     (
         ".github/workflows/crag-asks.yml",
@@ -55,7 +57,7 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
         }
         (None, None) => bail!(
             "This repository does not say which core it saves to, so nobody can tell whose \
-             decisions count here. Say it with crag check setup --core <owner/name>. crag core \
+             notes count here. Say it with crag check setup --core <owner/name>. crag core \
              list shows the ones on this machine"
         ),
     };
@@ -64,7 +66,7 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
     let core = cores::name_of(conn, record.core)?;
     let core = plain(&core);
     let seats = record::writers(conn, record.core)?.seats;
-    // One that was taken out before it wrote anything decided nothing.
+    // One that was taken out before it wrote anything never asked for anything.
     let writers: Vec<&WriterSeen> = seats
         .iter()
         .filter(|seat| !seat.is_removed || seat.entries > 0)
@@ -103,6 +105,7 @@ pub fn run(core: Option<&str>, here: &Path, db: &Path, install: &Install) -> Res
         branch: branch_of(&repo),
         key: key_step(conn, record.core, core, &seats)?,
         who: who_step(there.as_deref(), &team, &writers),
+        app: Some(App::known()?).filter(App::is_registered),
     };
     out.push_str("\nWhat is left to do\n");
     for (at, (title, lines)) in steps.all().iter().enumerate() {
@@ -131,8 +134,8 @@ fn odd_name(conn: &Connection, n: i64, core: &str, named: &Named) -> Result<Opti
     let project = named.project.as_deref().filter(|name| !name.is_empty());
     let Some(project) = project else {
         return Ok(Some(format!(
-            "{CORE_FILE} does not say what this repository is called in {core}, so its decisions \
-             may not be found. Run crag core use {core}, which writes it there."
+            "{CORE_FILE} does not say what this repository is called in {core}, so its notes may \
+             not be found. Run crag core use {core}, which writes it there."
         )));
     };
     let mut there = record::projects(conn, n)?;
@@ -148,7 +151,7 @@ fn odd_name(conn: &Connection, n: i64, core: &str, named: &Named) -> Result<Opti
     Ok(Some(format!(
         "No note in {core} is about a file of {}, which is what {CORE_FILE} calls this \
          repository. The notes there are about {}. If that is this one, put its name after the \
-         word project in {CORE_FILE}. Without that the check finds no decision.",
+         word project in {CORE_FILE}. Without that the check finds no note.",
         printable(project),
         listed(&there)
     )))
@@ -320,14 +323,8 @@ fn settings_text(core: &str, team: &[Member]) -> String {
     }
     out.push_str(
         "\n[files]\n\
-         # Paths that bring no decision up, for example [\"**/*.lock\", \"CHANGELOG.md\"]\n\
-         ignore = []\n\
-         \n\
-         [decisions]\n\
-         # The subjects that wait, for example [\"checkout.*\"]. The others are only shown.\n\
-         wait_for = [\"*\"]\n\
-         # Subjects that are shown and hold nothing back, for example [\"progress.*\"]\n\
-         only_show = []\n",
+         # Paths that bring no note up, for example [\"**/*.lock\", \"CHANGELOG.md\"]\n\
+         ignore = []\n",
     );
     out
 }
@@ -385,21 +382,80 @@ struct Steps {
     /// What the default branch is called.
     branch: String,
     who: Vec<Line>,
-    key: Vec<Line>,
+    key: Key,
+    /// The crag app, once it is registered.
+    app: Option<App>,
+}
+
+/// How the key gets to GitHub.
+struct Key {
+    /// What has to come first, and what the key is.
+    says: Vec<Line>,
+    /// The command that prints it. `None` when somebody else has to give it.
+    command: Option<String>,
 }
 
 impl Steps {
-    fn all(self) -> [Step; 6] {
+    fn all(self) -> Vec<Step> {
         let branch = &self.branch;
         let page = |path: &str, words: &str| match &self.web {
             Some(web) => format!("Open {web}/{path}"),
             None => format!("Open your repository on GitHub, and there {words}"),
         };
-        let keep = vec![
-            say(page("settings/environments", "Settings, Environments")),
+        let repo = self
+            .web
+            .as_deref()
+            .and_then(|web| web.strip_prefix("https://github.com/"));
+        let repo = repo.unwrap_or("OWNER/NAME");
+
+        let mut steps: Vec<Step> = Vec::new();
+        if let Some(app) = &self.app {
+            steps.push((
+                "Install the crag app",
+                vec![
+                    say(format!(
+                        "Open {}/installations/new and choose this repository. The answer then \
+                         comes from crag.",
+                        app.page()
+                    )),
+                    say(
+                        "Without it the answer comes from github-actions, and everything else is \
+                         the same.",
+                    ),
+                ],
+            ));
+        }
+
+        let mut key = self.key.says;
+        key.push(say(format!(
+            "These make a place for the key that only {branch} can use. They need gh, the command \
+             line of GitHub."
+        )));
+        let environment = format!("repos/{repo}/environments/crag");
+        key.push(Line::Paste(format!(
+            "gh api -X PUT {environment} \
+             -F \"deployment_branch_policy[protected_branches]=false\" \
+             -F \"deployment_branch_policy[custom_branch_policies]=true\"\n\
+             gh api {environment}/deployment-branch-policies -f name={branch}"
+        )));
+        let secret = format!("gh secret set CRAG_CHECK_KEY --env crag --repo {repo}");
+        match self.key.command {
+            Some(command) => {
+                key.push(say(
+                    "This makes the key and keeps it there. Nobody gets to see it.",
+                ));
+                key.push(Line::Paste(format!("{command} | {secret}")));
+            }
+            None => {
+                key.push(say("This asks for the line, and keeps it there."));
+                key.push(Line::Paste(secret));
+            }
+        }
+        key.extend([
             say(format!(
-                "Make an environment called crag, and let only {branch} use it. Add a secret \
-                 called CRAG_CHECK_KEY to it, with the line of step 2."
+                "The website can do the same. {}. Make an environment called crag, let only {branch} \
+                 use it, and add the line to it as a secret called CRAG_CHECK_KEY.",
+                page("settings/environments", "Settings, Environments")
             )),
             say(format!(
                 "A private repository on GitHub's free plan has no environments. Then add the \
@@ -408,53 +464,68 @@ impl Steps {
                  can read the key there.",
                 WORKFLOWS[0].0
             )),
-        ];
-        let merge = vec![
+        ]);
+        steps.push(("Keep the key on GitHub", key));
+
+        let mut merge = self.who;
+        merge.extend([
             say(format!(
                 "Commit {CORE_FILE}, {SETTINGS} and the two workflows, and merge them into \
-                 {branch}. Nothing is checked before that."
+                 {branch}. Nothing is checked before that. After it every pull request has its \
+                 answer within two hours, and a new one at once."
             )),
             say(format!(
                 "In a public repository GitHub does not run the first workflow until you allow it. \
                  Under Settings, Actions, Policies, allow pull_request_target for {}.",
                 WORKFLOWS[0].0
             )),
-        ];
-        let start = vec![
-            say(page("actions/workflows/crag.yml", "Actions, crag")),
-            say(
-                "Press Run workflow. Every pull request that is open gets its answer. It shows \
-                 the decisions and holds nothing back.",
-            ),
-        ];
-        let require = vec![
-            say(format!(
-                "Look at what it shows for some days. Agents save many notes, and one about \
-                 progress is no decision. {SETTINGS} says which subjects wait."
-            )),
-            say(format!(
-                "Then take the line warn: true out of {}, and run it once more.",
-                WORKFLOWS[0].0
-            )),
-            say(page("settings/rules", "Settings, Rules, Rulesets")),
-            say(format!(
-                "Make a rule for {branch} that requires the status check crag / decisions. Now \
-                 the merge button waits too."
-            )),
-        ];
-        let key_title = match self.key.iter().any(|line| matches!(line, Line::Paste(_))) {
-            true => "Make the key",
-            false => "Ask for the key",
-        };
-        [
-            ("See who is who", self.who),
-            (key_title, self.key),
-            ("Keep the key on GitHub", keep),
-            ("Merge the files", merge),
-            ("Start it once", start),
-            ("Have pull requests wait", require),
-        ]
+        ]);
+        steps.push(("See who is who, and merge", merge));
+
+        let rule = rule(self.app.as_ref());
+        steps.push((
+            "Have the merge button wait",
+            vec![
+                say(
+                    "The check is red while somebody has to be asked. The merge button waits for \
+                     it once you require it.",
+                ),
+                Line::Paste(format!(
+                    "echo '{rule}' | gh api repos/{repo}/rulesets --input -"
+                )),
+                say(format!(
+                    "The website can do the same. {}. Make a rule for {branch} that requires the \
+                     status check {NAME}. A private repository needs a paid plan of GitHub for it.",
+                    page("settings/rules", "Settings, Rules, Rulesets")
+                )),
+                say("An administrator can still merge by changing the rule."),
+            ],
+        ));
+        steps
     }
+}
+
+/// The rule for the default branch, as GitHub's API takes it. It goes to `gh` as it
+/// is: written as `-f rules[]...`, gh makes two rules of it.
+fn rule(app: Option<&App>) -> serde_json::Value {
+    let mut check = serde_json::json!({ "context": NAME });
+    if let Some(app) = app {
+        // Then a status of this name counts from nobody else.
+        check["integration_id"] = app.id.into();
+    }
+    serde_json::json!({
+        "name": "Ask me first",
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+        "rules": [{
+            "type": "required_status_checks",
+            "parameters": {
+                "strict_required_status_checks_policy": false,
+                "required_status_checks": [check],
+            },
+        }],
+    })
 }
 
 /// What a person has to look at in the settings. `there` is the text of a file that
@@ -551,30 +622,38 @@ fn listed(names: &[String]) -> String {
 
 /// How the key is made: only from the machine of the core's owner, and only of a core
 /// that is on a server.
-fn key_step(conn: &Connection, n: i64, core: &str, seats: &[WriterSeen]) -> Result<Vec<Line>> {
-    let make = Line::Paste(format!("crag check key {core}"));
-    let what = "It prints one line. The line reads what the team decided and can do nothing else.";
+fn key_step(conn: &Connection, n: i64, core: &str, seats: &[WriterSeen]) -> Result<Key> {
+    let what = "The key is one line. It reads your team's notes and can do nothing else.";
+    let command = Some(format!("crag check key {core}"));
     let remote = sync::remotes(conn)?.into_iter().find(|r| r.core == n);
     let Some(remote) = remote.filter(|remote| remote.is_ready()) else {
-        return Ok(vec![
+        let says = vec![
+            say(what),
             say(format!(
                 "{core} is only on this machine. Share it first, on crag.sh or on a server of \
-                 your own. Then make the key."
+                 your own."
             )),
             Line::Paste(format!("crag core share {core}")),
-            make,
-            say(what),
-        ]);
+        ];
+        return Ok(Key { says, command });
     };
     if remote.is_owner {
-        return Ok(vec![make, say(what)]);
+        let says = vec![say(what)];
+        return Ok(Key { says, command });
     }
     let owner = seats.iter().find(|seat| seat.is_owner && !seat.is_removed);
     let owner = owner.map_or("the owner".into(), |seat| printable(&seat.label));
-    Ok(vec![say(format!(
-        "Only {owner} can make it, whose core this is. Ask for the line that crag check key \
-         {core} prints."
-    ))])
+    let says = vec![
+        say(what),
+        say(format!(
+            "Only {owner} can make it, whose core this is. Ask for the line that crag check key \
+             {core} prints."
+        )),
+    ];
+    Ok(Key {
+        says,
+        command: None,
+    })
 }
 
 fn branch_of(repo: &Repo) -> String {
@@ -706,5 +785,62 @@ mod tests {
         let none = is(None, "sarah-laptop");
         assert_eq!(guess("sarah-laptop", Some("Sarah Jones")), none);
         assert_eq!(guess("---", None), is(None, "---"));
+    }
+
+    fn steps(app: Option<App>, command: Option<&str>) -> String {
+        let steps = Steps {
+            web: Some("https://github.com/acme/shop".into()),
+            branch: "main".into(),
+            who: vec![say("Look at the names.")],
+            key: Key {
+                says: Vec::new(),
+                command: command.map(String::from),
+            },
+            app,
+        };
+        let steps = steps.all().into_iter();
+        let text = |line: &Line| match line {
+            Line::Say(text) | Line::Paste(text) => format!("{text}\n"),
+        };
+        steps
+            .map(|(title, lines)| {
+                format!("{title}\n{}", lines.iter().map(text).collect::<String>())
+            })
+            .collect()
+    }
+
+    /// Until the app is registered nobody is sent to it.
+    #[test]
+    fn the_app_is_a_step_once_there_is_one() {
+        let without = steps(None, Some("crag check key acme/backend"));
+        assert!(without.starts_with("Keep the key on GitHub\n"), "{without}");
+        assert!(!without.contains("crag app") && !without.contains("integration_id"));
+        let app = App {
+            slug: "crag-check".into(),
+            id: 1234,
+            exchange: String::new(),
+        };
+        let with = steps(Some(app), None);
+        assert!(with.starts_with(
+            "Install the crag app\nOpen https://github.com/apps/crag-check/installations/new"
+        ));
+        for (steps, check) in [
+            (&without, r#"[{"context":"crag / decisions"}]"#),
+            (
+                &with,
+                r#"[{"context":"crag / decisions","integration_id":1234}]"#,
+            ),
+        ] {
+            let line = steps.lines().find(|line| line.starts_with("echo '"));
+            let (rule, rest) = line.unwrap()["echo '".len()..].split_once("' | ").unwrap();
+            assert_eq!(rest, "gh api repos/acme/shop/rulesets --input -");
+            // In one pair of quotes, in every shell.
+            assert!(!rule.contains('\''), "{rule}");
+            let rule: serde_json::Value = serde_json::from_str(rule).unwrap();
+            assert_eq!(rule["rules"].as_array().unwrap().len(), 1);
+            let wants = &rule["rules"][0]["parameters"]["required_status_checks"];
+            assert_eq!(wants.to_string(), check);
+        }
+        assert!(with.contains("gh secret set CRAG_CHECK_KEY --env crag --repo acme/shop\n"));
     }
 }

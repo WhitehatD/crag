@@ -1,5 +1,5 @@
 name: crag check
-description: A pull request waits for whoever decided about the files it changes.
+description: A pull request waits for whoever said "ask me first" about what it changes.
 
 # Runs in a workflow of the default branch: README.md here has it in full.
 # Everything the check does is in crag itself. This only fetches the crag of the
@@ -7,28 +7,28 @@ description: A pull request waits for whoever decided about the files it changes
 
 inputs:
   key:
-    description: The line `crag check key` printed, from a secret. It reads your team's decisions and can do nothing else.
+    description: The line `crag check key` printed, from a secret. It reads your team's notes and can do nothing else.
     required: false
   record:
     description: A file on the default branch that `crag core export` wrote, for a team without a server. Instead of a key.
     required: false
-  warn:
-    description: true to show the decisions and hold nothing back.
-    default: 'false'
   show-words:
-    description: true to write what was decided in a public repository too, where everybody can read it.
+    description: true to write what the notes say in a public repository too, where everybody can read it.
     default: 'false'
   token:
-    description: What the comment and the status are written with. The token of a GitHub App writes them in its name.
-    default: ${{ github.token }}
+    description: What the answer is written with, for a GitHub App of your own. Without it the crag app writes, where you installed it, or github-actions.
+    required: false
 
 outputs:
   state:
     description: passed, waiting, or unreadable when it could not look.
     value: ${{ steps.check.outputs.state }}
-  decisions:
-    description: How many decisions are about the files that changed.
-    value: ${{ steps.check.outputs.decisions }}
+  asks:
+    description: How often somebody asked to be asked first about the files that changed.
+    value: ${{ steps.check.outputs.asks }}
+  notes:
+    description: How many other notes are about them. They hold nothing up.
+    value: ${{ steps.check.outputs.notes }}
   waiting-for:
     description: The GitHub names of whoever is waited for, with commas between them.
     value: ${{ steps.check.outputs.waiting-for }}
@@ -49,7 +49,7 @@ runs:
       env:
         CRAG: ${{ steps.get.outputs.crag }}
         CRAG_CHECK_KEY: ${{ inputs.key }}
-        GITHUB_TOKEN: ${{ inputs.token }}
+        GITHUB_TOKEN: ${{ github.token }}
+        CRAG_TOKEN: ${{ inputs.token }}
         RECORD: ${{ inputs.record }}
-        WARN: ${{ inputs.warn }}
         SHOW_WORDS: ${{ inputs.show-words }}

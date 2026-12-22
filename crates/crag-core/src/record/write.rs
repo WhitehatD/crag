@@ -662,6 +662,7 @@ pub fn started_again(conn: &Connection) -> Result<Vec<String>> {
 /// as they were before: each keeps its number, its words, and the notes it was
 /// saved over.
 fn start_again(conn: &Connection, core: i64) -> Result<()> {
+    super::asks::keep_own(conn, core)?;
     conn.execute(
         "INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)",
         [

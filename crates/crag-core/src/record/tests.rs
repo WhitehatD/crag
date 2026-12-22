@@ -14,9 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Who asked to be asked first, and about what.
+mod asks;
 /// What an entry costs, on disk and in work.
 mod cost;
-/// The decisions about files, and what was said over them.
+/// The decisions about files.
 mod decisions;
 /// Notes that have no entry: signing, relating, deleting and moving them.
 mod enter;

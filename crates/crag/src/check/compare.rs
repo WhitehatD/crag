@@ -57,14 +57,6 @@ const BATCH_BYTES: usize = 16_000;
 /// for so many, and git's own limit is a fifth of this.
 const RENAMES: usize = 5000;
 
-/// How long before a commit, or before a pull request, the work on it can have begun,
-/// in seconds. A note about that is often saved before there is anything to commit.
-const SITTING: i64 = 86_400;
-
-/// How long before a pull request is opened its commits can have been written, in
-/// seconds. One from longer ago was taken from something else.
-const MONTH: i64 = 30 * SITTING;
-
 /// What to do about a copy that has only the newest commits.
 const SHALLOW: &str = "This copy of the repository has only its newest commits. Fetch the whole \
                        history, for example with git fetch --unshallow";
@@ -325,58 +317,6 @@ impl Repo {
     pub fn text(&self, commit: &str, path: &str) -> Result<Option<String>> {
         let file = self.file(commit, path)?;
         Ok(file.map(|file| String::from_utf8_lossy(&file).into_owned()))
-    }
-
-    /// When work on a change began, in microseconds since the epoch. `opened` is when
-    /// its pull request was opened.
-    ///
-    /// That is the date of the commit it was started from. Bringing a branch up to
-    /// date moves that commit, and GitHub has a button for it, so the change's own
-    /// commits are asked too: for the one they were first put on, and for when they
-    /// were written, which stays the same when they are put on another. Whoever makes
-    /// one new commit of them all changes that as well, and nobody can change when the
-    /// pull request was opened.
-    pub fn began(
-        &self,
-        base: &str,
-        head: &str,
-        forks: &[String],
-        opened: Option<u64>,
-    ) -> Result<u64> {
-        let opened = opened.map(|at| (at / 1_000_000) as i64);
-        let range = format!("{base}..{head}");
-        let format = "--format=%m %at %ct";
-        let log = ["log", "--no-show-signature", "--boundary", format, &range];
-        let log = self.git(&log)?;
-        let mut dates: Vec<(bool, i64, i64)> = Vec::new();
-        let mut read = |lines: &[u8]| -> Result<()> {
-            for line in String::from_utf8_lossy(lines).lines() {
-                let mut words = line.split(' ');
-                let is_own = words.next() != Some("-");
-                let mut date = || words.next().and_then(|date| date.parse::<i64>().ok());
-                let (Some(written), Some(made)) = (date(), date()) else {
-                    bail!("git gave a commit without a date");
-                };
-                dates.push((is_own, written, made));
-            }
-            Ok(())
-        };
-        read(&log)?;
-        for fork in forks {
-            let own = ["log", "-1", "--no-show-signature", "--format=- 0 %ct", fork];
-            read(&self.git(&own)?)?;
-        }
-        let newest = dates.iter().map(|(_, _, made)| *made).max();
-        let ended = opened.or(newest).unwrap_or(0);
-        let own = dates.iter().filter_map(|(is_own, written, made)| {
-            let is_other = *is_own && *written < ended - MONTH;
-            match is_own {
-                true => (!is_other).then_some(written - SITTING),
-                false => Some(*made),
-            }
-        });
-        let began = own.chain(opened.map(|at| at - SITTING)).min();
-        Ok(began.unwrap_or(0).max(0) as u64 * 1_000_000)
     }
 
     /// Who wrote the newest commits, each as a name and an address, the last first.

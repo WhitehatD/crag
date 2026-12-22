@@ -89,6 +89,60 @@ pub struct Observation {
 /// [`Observation::said_by`] for a message a person typed.
 pub const OPERATOR: &str = "operator";
 
+/// Whether the person wrote that they want to be asked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskedMeFirst {
+    Yes,
+    /// Somebody did, and the harness has not said yet who.
+    Unclear,
+    No,
+}
+
+/// How many of the last messages of a person are looked at.
+const LAST_TYPED: usize = 2;
+
+/// Looks for `ask me first` in the last two messages a person typed: in `session` of
+/// `harness`, or in any of its sessions of the last day. Only what the harness says a
+/// person typed counts, whatever a message says of itself: a file the agent read, a
+/// notice and a message from another agent can all hold the words.
+pub fn asked_me_first(
+    conn: &Connection,
+    harness: &str,
+    session: Option<&str>,
+) -> Result<AskedMeFirst> {
+    let by = match session {
+        Some(_) => "session_id = ?2",
+        None => "session_id IS NOT NULL AND seen_at >= ?2",
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT session_id, said_by, text FROM observations
+          WHERE seen = 'message' AND harness = ?1 AND {by}
+            AND (said_by IS NULL OR said_by = ?3) ORDER BY id DESC"
+    ))?;
+    let since = crate::store::stamp::utc_iso_days_ago(1);
+    let mut rows = stmt.query(params![harness, session.unwrap_or(&since), OPERATOR])?;
+    let mut typed: std::collections::HashMap<String, usize> = Default::default();
+    let mut found = AskedMeFirst::No;
+    while let Some(row) = rows.next()? {
+        let count = typed.entry(row.get(0)?).or_default();
+        if *count == LAST_TYPED {
+            if session.is_some() {
+                break;
+            }
+            continue;
+        }
+        let is_typed = row.get::<_, Option<String>>(1)?.is_some();
+        *count += usize::from(is_typed);
+        if crate::words::says_ask_me_first(&row.get::<_, String>(2)?) {
+            if is_typed {
+                return Ok(AskedMeFirst::Yes);
+            }
+            found = AskedMeFirst::Unclear;
+        }
+    }
+    Ok(found)
+}
+
 impl Observation {
     /// Whether there is nothing to keep: no text and no subject.
     pub fn is_empty(&self) -> bool {
@@ -589,6 +643,54 @@ pub fn anchored(path: &str) -> Option<Anchored> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what a person typed, only lately, and only where they are asked about.
+    #[test]
+    fn ask_me_first_counts_in_the_last_two_messages_a_person_typed() {
+        use AskedMeFirst::*;
+        const ASK: &str = "Prices include tax. Ask me first before anyone changes this.";
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let says = |session: &str, text: &str, by: Option<&str>| {
+            let said = Observation {
+                folder: "D:/w".into(),
+                project: None,
+                harness: Some("codex".into()),
+                session_id: Some(session.into()),
+                seen: Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: by.map(str::to_string),
+            };
+            record(&conn, &said).unwrap();
+        };
+        let found = |session| asked_me_first(&conn, "codex", session).unwrap();
+        assert_eq!(found(None), No);
+        // A notice, a file, and another agent can all hold the words.
+        says("s1", ASK, Some("task-notification"));
+        says("s1", ASK, Some("peer"));
+        assert_eq!((found(None), found(Some("s1"))), (No, No));
+        says("s2", ASK, None);
+        assert_eq!(found(None), Unclear);
+        says("s1", ASK, Some(OPERATOR));
+        assert_eq!((found(None), found(Some("s1"))), (Yes, Yes));
+        assert_eq!(found(Some("s2")), Unclear);
+        assert_eq!(found(Some("s3")), No);
+        assert_eq!(asked_me_first(&conn, "claude-code", None).unwrap(), No);
+        // One more message of theirs does not take it away, and two do.
+        says("s1", "and use whole cents", Some(OPERATOR));
+        says("s1", ASK, Some("task-notification"));
+        assert_eq!(found(Some("s1")), Yes);
+        says("s1", "thanks", Some(OPERATOR));
+        assert_eq!(found(Some("s1")), No);
+        // Somewhere it was said more than a day ago.
+        says("s4", ASK, Some(OPERATOR));
+        let old = "UPDATE observations SET seen_at = '2026-01-01T00:00:00.000000+00:00'
+                    WHERE session_id = 's4'";
+        conn.execute(old, []).unwrap();
+        assert_eq!((found(None), found(Some("s4"))), (Unclear, Yes));
+    }
 
     #[test]
     fn a_file_read_through_a_worktree_lasts_in_the_main_checkout() {

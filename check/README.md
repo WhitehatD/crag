@@ -1,17 +1,43 @@
-# crag check
+# Ask me first
 
-When a pull request changes a file your team made a decision about, crag shows the
-decision and waits for the person who made it. It never says that the change is wrong.
+Say "ask me first" to your agent about a decision. Every agent on your team is then told
+to ask you, and a pull request that changes the files it is about waits until you approve
+it.
 
-> **Emily Carter**, December 18, 2026. Signed
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `src/checkout/total.ts`.
 >
 > Prices include tax. Don't add it at checkout.
+>
+> It waits until Emily Carter approves this pull request or no longer asks.
 
-The check is called `crag / decisions`. It asks that person for a review, is red while it
-waits, and turns green when they approve the pull request or replace the decision with a
-newer one.
+Every other note your agents saved about those files is there too, folded away. It never
+holds anything up, whoever wrote it.
 
-## Turn it on
+crag can tell an agent to ask you. It cannot stop one. The pull request is where it waits,
+and there the check says who wants to be asked and what about. It never says that the
+change is wrong.
+
+## Mark a decision
+
+- **Say it to your agent.** "Prices include tax. Ask me first before anyone changes this."
+  The agent saves it and marks it. For a note that is there already, tell it which one.
+- **Or type it.** `crag ask-first 12` marks note 12, after you typed yes. `crag ask-first`
+  alone lists what you marked.
+- **Take it back** the same two ways. "Stop asking me first about this." or
+  `crag ask-first --stop 12`.
+
+An agent cannot mark anything by itself. One of the last two messages you typed has to say
+it. In Claude Code, Codex, Qwen Code and OpenCode crag can see who typed a message. In the
+other tools it cannot, so there the agent asks, and you say yes with `crag ask-first`.
+
+The mark stays when somebody saves a newer note about the same thing. Whoever changes the
+decision still has to ask you, and you see both notes. When you mark your own newer note,
+that one counts from then on.
+
+## Turn on the check
 
 You need a [shared core](https://crag.sh/docs/teams). In your copy of the repository,
 on a machine that has the core, run
@@ -21,12 +47,29 @@ crag check setup --core acme/backend
 ```
 
 It writes the two workflows, `.crag/core` and `.crag/check.toml`, and then says the same
-steps as here with the addresses of your repository in them. A file that is there already
-stays as it is. Run it again when somebody joins, and it shows the part to add for them.
+steps as here with the names of your repository in them. A file that is there already stays
+as it is. Run it again when somebody joins, and it shows the part to add for them.
 
-1. **See who is who.** `.crag/check.toml` has a part for each person who writes in the
-   core. `crag check setup` guesses their names on GitHub from the commits, and marks each
-   guess.
+1. **Keep the key on GitHub.** The key is one line. It reads your team's notes and can do
+   nothing else. It belongs in an environment that only your default branch can use.
+
+   ```
+   gh api -X PUT repos/acme/shop/environments/crag -F "deployment_branch_policy[protected_branches]=false" -F "deployment_branch_policy[custom_branch_policies]=true"
+   gh api repos/acme/shop/environments/crag/deployment-branch-policies -f name=main
+   crag check key acme/backend | gh secret set CRAG_CHECK_KEY --env crag --repo acme/shop
+   ```
+
+   The website can do the same. Under Settings, Environments, make an environment called
+   `crag`, allow only your default branch to use it, and add the line there as the secret
+   `CRAG_CHECK_KEY`.
+
+   Private repositories on GitHub's free plan have no environments. There, add it under
+   Settings, Secrets and variables, Actions, and take the part called `environment` out
+   of `crag.yml`. Anybody who can push to the repository can then read the key.
+
+2. **See who is who, and merge.** `.crag/check.toml` has a part for each person who writes
+   in the core. `crag check setup` guesses their names on GitHub from the commits, and marks
+   each guess.
 
    ```toml
    stand_in = []                          # who may answer for anybody
@@ -38,33 +81,13 @@ stays as it is. Run it again when somebody joins, and it shows the part to add f
    guess = true                           # take this line out when it is her
 
    [files]
-   ignore = ["**/*.lock"]                 # files that bring no decision up
-
-   [decisions]
-   wait_for = ["*"]                       # subjects that wait, the others are shown
-   only_show = ["progress.*"]             # subjects that hold nothing back
+   ignore = ["**/*.lock"]                 # files that bring no note up
    ```
 
    A guess counts for nothing. Anybody on GitHub could have that name, and would answer
    for her.
 
-2. **Make a key.** On the machine that shared the core, run
-
-   ```
-   crag check key acme/backend
-   ```
-
-   It prints one line. The line reads your team's decisions and can do nothing else.
-
-3. **Save it on GitHub.** Under Settings, Environments, make an environment called
-   `crag`, allow only your default branch to use it, and add the line there as the
-   secret `CRAG_CHECK_KEY`.
-
-   Private repositories on GitHub's free plan have no environments. There, add it under
-   Settings, Secrets and variables, Actions, and take the part called `environment` out
-   of `crag.yml`. Anybody who can push to the repository can then read the key.
-
-4. **Merge the files** into your default branch. Without crag at hand, copy
+   Then merge the files into your default branch. Without crag at hand, copy
    [`crag-asks.yml`](workflows/crag-asks.yml) and [`crag.yml`](workflows/crag.yml) to
    `.github/workflows/`.
 
@@ -72,34 +95,30 @@ stays as it is. Run it again when somebody joins, and it shows the part to add f
    allow it. Under Settings, Actions, Policies, allow `pull_request_target` for this one
    file.
 
-5. **Start it once.** Under Actions, run the workflow `crag` by hand. Every open pull
-   request gets its answer. It shows the decisions and holds nothing back.
-
-6. **Have pull requests wait.** Look at what it shows for some days first. Your agents
-   save many notes, and one about progress is no decision. Say which subjects wait under
-   `wait_for`, or which do not under `only_show`. Then take the line `warn: true` out of
-   `crag.yml`, run the workflow by hand once more, and in the rules for your default
-   branch require the status check `crag / decisions`. Now the merge button waits too.
+3. **Have the merge button wait.** The check is called `crag / decisions`. It is red while
+   somebody has to be asked. The merge button waits for it once you require it, in the rules
+   for your default branch. `crag check setup` prints the command. An administrator can
+   still merge by changing the rule.
 
 ## What counts as an answer
 
-- **An approval of whoever decided.** It counts while the files the decision is about are
-  as they were when that person approved. When one of them is changed again, or the pull
-  request goes into another branch, crag asks again. What else changes in the pull request
-  does not matter, and neither does bringing the branch up to date.
-- **A newer note of whoever decided**, on the same subject, saved while the pull request
-  is open. A newer note that names no file is about the files of the one before it.
-- **The same of somebody who stands in**, when `.crag/check.toml` names them. Nobody else
+- **An approval of whoever asked.** It counts while the files are as they were when that
+  person approved. When one of them is changed again, or the pull request goes into another
+  branch, crag asks again. What else changes in the pull request does not matter, and
+  neither does bringing the branch up to date.
+- **They no longer ask.** GitHub is not told of that. Tick "Look again now" in the comment,
+  or wait. It looks at every open pull request by itself every two hours.
+- **An approval of somebody who stands in**, when `.crag/check.toml` names them. Nobody else
   is ever asked, and nobody stands in for a pull request with their own commits in it.
 
-A newer note of anybody else is shown, and does not answer. Agents save notes while they
-work, and one that says "tests pass" was not meant as an answer.
+A newer note answers nothing, whoever saved it. Agents save notes while they work, and one
+that says "tests pass" was not meant as an answer.
 
 An approval counts only from somebody who may write in the repository. In a private one it
-is enough that they can see it. Somebody who has left the core answers for nothing.
+is enough that they can see it.
 
-Nobody is asked about a decision of their own. When it took the place of somebody else's,
-the comment says whose.
+A pull request you opened does not wait for you, also when your agent opened it in your
+name.
 
 ## Read everything that was decided
 
@@ -107,30 +126,43 @@ the comment says whose.
 crag check --page
 ```
 
-writes one page with every decision about the files of the repository. It shows who
-decided, when, whether it is signed, what is still open, and what stood before. It opens
-with a double click and needs no internet, so your agent can make one for somebody who
-never opens a terminal.
+writes one page with every note about the files of the repository. It shows who said it,
+when, whether it is signed, who wants to be asked first, what is still open, and what stood
+before. It opens with a double click and needs no internet, so your agent can make one for
+somebody who never opens a terminal.
 
 The page is a file because no server can read your notes. Only your account can read it
 where it is written. Whoever you give it to can read everything in it.
 
 ## When it waits for too long
 
-- **The person is away, or has left.** Nobody else is asked unless `.crag/check.toml`
-  names somebody under `stand_in`. An administrator of the repository can merge past a
-  required check, unless you have turned that off.
-- **The decision was replaced.** GitHub is not told of that. Tick "Look again now" in the
-  comment, or wait. It looks at every open pull request by itself every two hours.
-- **It is no decision.** Add its subject to `only_show`. The comment says what the subject
-  is.
+- **The person is away.** Nobody else is asked unless `.crag/check.toml` names somebody
+  under `stand_in`.
+- **The person has left the core.** Whoever stands in is asked. Without one nobody is, the
+  check is green, and the comment says so.
+- **crag does not know who somebody is on GitHub.** The line beside the check says it. Add
+  them to `.crag/check.toml`.
 - **Another pull request has the same commit.** The two share one status, and it is the
   worse one. Close the other one, or add a commit to yours.
 - **crag could not look.** The red line then leads to the reason. A required check stops
   every merge while the server of your core is away. A pull request that has passed stays
   green.
 
-A decision that is made after a pull request passed is asked about at its next push.
+Every look works out what is true now. When somebody says "ask me first" after a pull
+request passed, it waits from the next look on.
+
+## Who writes the comment
+
+Install the crag app for the repository, and the comment, the check and the request for a
+review come from crag. Without it they come from `github-actions`, and everything else is
+the same.
+
+The workflow says `id-token: write` for that. With it GitHub gives the run a signed line
+that says which repository it is of. Our server reads that line and gives back a token of
+the app for this one repository. crag writes the answer with it, reads nothing with it, and
+ends it when it is done. To do without, take the line out of `crag.yml`.
+
+A company can use an app of its own. Give the action its `token`.
 
 ## Settings of the action
 
@@ -138,25 +170,28 @@ A decision that is made after a pull request passed is asked about at its next p
 |---|---|---|
 | `key` | | The line `crag check key` printed, from a secret |
 | `record` | | A file on the default branch that `crag core export` wrote, instead of a key |
-| `warn` | `false` | Show the decisions and hold nothing back |
-| `show-words` | `false` | Write what was decided in a public repository too |
-| `token` | the workflow's own | The token of a GitHub App, to have the comment and the check in its name |
+| `show-words` | `false` | Write what the notes say in a public repository too |
+| `token` | | A token of your own GitHub App, to write the answer in its name |
 
-It gives `state` (`passed`, `waiting` or `unreadable`), `decisions` (how many) and
-`waiting-for` (names on GitHub). It runs on Linux x64 runners.
+It gives `state` (`passed`, `waiting` or `unreadable`), `asks` (how often somebody asked to
+be asked), `notes` (how many others there are) and `waiting-for` (names on GitHub). It runs
+on Linux x64 runners.
 
 Each look takes about a minute of GitHub Actions, the ones every two hours as well. To use
 less, change the line under `schedule` in `crag.yml`.
 
 ## Who can read what
 
-- **Everybody who can see the pull request** reads the decisions about its files, each with
-  the whole note. In a public repository that is everybody on the internet, and anybody can
-  open a pull request that touches every file. So there the comment names the person, the
-  date and the file, and leaves out what was decided until you set `show-words`.
+- **Everybody who can see the pull request** reads the notes about its files. In a public
+  repository that is everybody on the internet, and anybody can open a pull request that
+  touches every file. So there the comment names the person, the date and the file, and
+  leaves out what the note says until you set `show-words`. It writes nothing there about a
+  note nobody asked to be asked about.
 - **The key** reads every note of the core. The check opens them in memory on the machine
-  that runs the workflow, checks every signature, and keeps nothing: no file, no cache,
+  that runs the workflow, checks every signature, and keeps nothing. No file, no cache,
   nothing in the log. `crag core remove-member acme/backend github` takes the key back.
+- **Our server** learns the name of the repository when the crag app is used, and nothing of
+  what is in it.
 - **With `record`** no key is needed, and everybody who has the repository can read the
   whole core.
 
@@ -174,17 +209,17 @@ less, change the line under `schedule` in `crag.yml`.
 - **Anybody who opens a pull request can add a job called `crag / decisions`** and have it
   pass. GitHub then wants both to pass, so the red one of crag holds. Until crag has
   answered, about a minute, theirs is the only one. Somebody who can push to the repository
-  can also set a status of that name by hand. To rule both out, give the action the `token`
-  of a GitHub App of yours, and require the check from that app.
+  can also set a status of that name by hand. crag writes its own over it at the next look.
 
 ## What it cannot know
 
-- **Whoever writes in the core is trusted.** They can delete any note, and the date of a
-  note is their own word. crag asks all the same when whoever works on a pull request
-  deleted somebody else's note while it was open, and never takes a note for older than what
-  it replaces.
+- **Who sat at the computer.** A mark says that this person's computer signed it, after a
+  message that was typed there. An agent that sets out to pretend can write such a message.
+- **Whoever writes in the core is trusted.** They can delete any note. When somebody deletes
+  a note you marked, pull requests with their commits still wait for you, and on others one
+  line says that it happened.
 - **A server that holds back the newest notes** cannot be noticed. One that lost some of
   the others can, and then the check is red.
-- **Files in another repository**, also in a submodule, are not part of a decision here.
+- **Files in another repository**, also in a submodule, are not part of a note here.
 - **What became of a file** crag works out from your history. When it cannot tell, the log
-  says which file, so that somebody can save the decision again.
+  says which file, so that somebody can save the note again.

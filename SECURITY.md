@@ -68,8 +68,9 @@ crag runs on a developer's machine, as the user who installed it.
 - **`crag check --github`** runs in a workflow of the default branch and talks
   to GitHub and to the server the team's core is shared through. It sends that
   server nothing but its key. To GitHub it sends the comment, the status and a
-  request for a review: who decided about the files that changed, when, and what,
-  which in a public repository is left out unless `show-words` is on. No code of a
+  request for a review: who asked to be asked first about the files that changed, and
+  the notes about them. In a public repository what the notes say is left out unless
+  `show-words` is on, and a note nobody marked is not mentioned. No code of a
   pull request is checked out or run, and what a pull request changes in `.crag/`
   counts once it is merged. The key reads every note of the core: keep it in a GitHub
   environment that only the default branch can use.
@@ -77,10 +78,21 @@ crag runs on a developer's machine, as the user who installed it.
   What it does not stop: anybody who opens a pull request can add a job with the
   name of the check, which counts beside crag's own and is alone until crag has
   answered, and whoever may push can set a status of that name by hand. Requiring the
-  check from a GitHub App of your own rules out both. A pull request can keep crag
+  check from the crag app, or from a GitHub App of your own, rules out both. Whoever
+  may push to the default branch can change the workflow. A pull request can keep crag
   from hearing at once that an approval was taken back. crag then finds it within two
   hours. Whoever may write in the core can delete any note in it and gives each note
   its date.
+- **The crag app.** Where a workflow says `id-token: write` and the app is
+  registered, GitHub signs a line about the run, which repository it is of and who
+  started it. crag sends that line to `api.crag.sh` and gets a token for this one
+  repository, which can write comments and statuses and read no code. It is left out
+  of the log, used for the answer alone and ended with the run. Nothing about the
+  notes or the pull request goes there.
+- **"Ask me first"** is a mark that a person's computer signed after a message that
+  was typed there, or after a yes in a terminal. It does not show who sat at the
+  computer: an agent runs as the same user, and one that sets out to pretend can. crag
+  tells agents of a mark and stops none of them.
 - **`crag check setup`** guesses who is who on GitHub from the commits and from what
   each writer says of itself, and anybody can make up both. A guess is written with
   `guess = true` and lets nobody answer until a person takes that line out.

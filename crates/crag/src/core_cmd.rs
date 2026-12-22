@@ -5,6 +5,8 @@
 //! Each command makes its text before it prints any of it, so the texts are
 //! tested as they are read.
 
+pub mod ask_first;
+
 use crate::sync::{self, Grant, Joined, Synced};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::clock::local_minute;
@@ -930,6 +932,7 @@ fn imported_text(done: &record::Imported) -> String {
         (done.notes, "new note"),
         (done.relations, "relation"),
         (done.deletions, "deletion"),
+        (done.asks, "entry about who is asked first"),
         (done.others, "entry about who may write"),
     ];
     let parts: Vec<String> = parts
@@ -1355,6 +1358,22 @@ fn moved_text(moved: &[(i64, record::Moved)]) -> String {
         are(&all),
         first.to
     );
+    for (id, one) in moved.iter().filter(|(_, one)| !one.asks_left.is_empty()) {
+        // Nobody signs for somebody else, and what this machine asked went with it.
+        let who = crag_core::words::printable(&one.asks_left.join(", "));
+        let (from, asks) = (
+            &one.from,
+            if one.asks_left.len() == 1 {
+                "asks"
+            } else {
+                "ask"
+            },
+        );
+        out.push_str(&format!(
+            "{who} {asks} to be asked first about #{id}. That stays in {from} and did not come \
+             along.\n"
+        ));
+    }
     // One line for the notes that left the same core with the same result.
     let mut told: Vec<(&str, Option<&str>)> = Vec::new();
     for (_, one) in moved {
@@ -1658,13 +1677,21 @@ mod tests {
         let moved = ana.here().move_notes(&args("acme/backend #2 1")).unwrap();
         assert_eq!(moved, "#1 #2 are now in acme/backend.\n");
         assert_eq!(ids, [1, 2]);
+        let ask = record::NewAsk {
+            note: 1,
+            first: true,
+            how: Some("typed"),
+            harness: None,
+            session: None,
+        };
+        record::ask(&ana.conn(), ana.here().install, &ask).unwrap();
         let file = ana.dir.join("core.jsonl");
         let path = file.to_string_lossy().into_owned();
         let export = |name: &str| ana.here().export(&[name.into(), path.clone()]);
         let id = ana.id("acme/backend");
         let said = export("acme/backend").unwrap();
         assert!(
-            said.starts_with("4 entries of acme/backend written to "),
+            said.starts_with("5 entries of acme/backend written to "),
             "{said}"
         );
         assert!(said.contains(&id.to_string()));
@@ -1676,9 +1703,10 @@ mod tests {
         assert_eq!(
             said,
             format!(
-                "Merged into acme/backend: 2 new notes, 2 entries about who may write; 0 already \
-                 here.\nThis file's core is {id}.\nCompare that with the id from someone you \
-                 trust: the name in the file proves nothing.\n"
+                "Merged into acme/backend: 2 new notes, 1 entry about who is asked first, 2 \
+                 entries about who may write; 0 already here.\nThis file's core is {id}.\n\
+                 Compare that with the id from someone you trust: the name in the file proves \
+                 nothing.\n"
             )
         );
         // Its name is not enough for a repository to save to it.
@@ -1687,7 +1715,7 @@ mod tests {
         let said = ben.here().import(&with_id).unwrap();
         assert_eq!(
             said,
-            "Merged into acme/backend: nothing new; 4 already here.\n"
+            "Merged into acme/backend: nothing new; 5 already here.\n"
         );
         let core = ben.dir.join(cores::CORE_FILE);
         std::fs::create_dir_all(core.parent().unwrap()).unwrap();
@@ -2216,6 +2244,7 @@ mod tests {
             to: "acme/backend".into(),
             left: left.map(String::from),
             stands_again: Vec::new(),
+            asks_left: Vec::new(),
         };
         let replaced = |by: record::Moved, again: &[i64]| record::Moved {
             stands_again: again.to_vec(),
@@ -2235,6 +2264,16 @@ mod tests {
              #8 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
              #9 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
              #3 stays in acme/theirs for everybody else: its key is not in it.\n"
+        );
+
+        let theirs = record::Moved {
+            asks_left: vec!["emily".into()],
+            ..moved("acme/old", None)
+        };
+        let says = moved_text(&[(12, theirs)]);
+        assert!(
+            says.contains("emily asks to be asked first about #12. That stays in acme/old"),
+            "{says}"
         );
 
         let twice = |is_elsewhere, is_invite, seq| Twice {

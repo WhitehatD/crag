@@ -25,11 +25,14 @@
 //!   [`writers`] and [`about`] say who wrote.
 //! - [`decisions`] finds the notes about files somebody changes, for
 //!   [`crate::check`].
+//! - [`ask`] is a person's word that they want to be asked before something is
+//!   changed about a note. [`asked_first`] and [`asked_about`] say who asked.
 //!
 //! Everything takes a connection and works in a process that lives for one
 //! call. Nothing here knows the daemon.
 
 mod accept;
+mod asks;
 mod decisions;
 mod enter;
 mod file;
@@ -45,8 +48,10 @@ mod write;
 mod tests;
 
 pub use accept::{accept, Taken};
+pub use asks::{ask, asked_about, asked_first, has_asks, heard, own_asks, unclear, unheard};
+pub use asks::{AskDone, Asked, AskedAbout, Asker, NewAsk, OwnAsks, Unheard};
 pub use decisions::{decisions, named_files, projects, topics};
-pub use decisions::{Decision, Decisions, Gone, NamedFile, Newer, Replaced, Topic, Topics};
+pub use decisions::{Decision, Decisions, NamedFile, Topic, Topics};
 pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
 pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};
@@ -60,6 +65,7 @@ pub use write::{let_in, maker, newcomer, remove, take_seat, Maker, Sealer};
 pub use write::{Deleted, NewNote, Next, Saved, Writer};
 
 /// What [`crate::subject`] asks where notes stand by.
+pub(crate) use asks::learn;
 pub(crate) use place::{live, Placed, Places};
 pub(crate) use view::is_circle;
 

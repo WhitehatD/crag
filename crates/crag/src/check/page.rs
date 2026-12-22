@@ -7,9 +7,9 @@
 //! one way they get into it.
 
 use super::compare::Repo;
-use super::print::{date_of, put_here, signed};
+use super::print::{put_here, signed};
 use anyhow::{ensure, Context, Result};
-use crag_core::check::{Settings, Who, SETTINGS};
+use crag_core::check::{each_once, names, Settings, Who, SETTINGS};
 use crag_core::clock::{date, long_date};
 use crag_core::paths::slash;
 use crag_core::private_file::{self, Guard};
@@ -178,8 +178,8 @@ impl Page<'_> {
         let left_out = match left_out {
             0 => String::new(),
             n => format!(
-                "<p class=\"quiet\">{} {name} no file, so no pull request waits for {them}. {are} \
-                 not here.</p>\n",
+                "<p class=\"quiet\">{} {name} no file, so no pull request shows {them}. {are} not \
+                 here.</p>\n",
                 many(n, more)
             ),
         };
@@ -250,7 +250,21 @@ impl Page<'_> {
                 many(n, "answer")
             ),
         };
-        format!("<article class=\"topic\">\n{title}{answers}{earlier}</article>\n")
+        let first = self.first(topic);
+        format!("<article class=\"topic\">\n{first}{title}{answers}{earlier}</article>\n")
+    }
+
+    /// Who wants to be asked before this changes.
+    fn first(&self, topic: &Topic) -> String {
+        let askers = topic.askers.iter();
+        let who: Vec<Who> = askers.map(|asker| self.settings.who(&asker.name)).collect();
+        match who.is_empty() {
+            true => String::new(),
+            false => format!(
+                "<p class=\"first\">Ask {} first</p>\n",
+                text_of(&names(&each_once(who.iter())))
+            ),
+        }
     }
 
     /// One note: what stands now, or what stood before.
@@ -350,7 +364,7 @@ fn who_line(decision: &Decision, who: Option<&Who>) -> String {
     if let Some(who) = who {
         parts.push(format!("<b>{}</b>", text_of(&who.name)));
     }
-    parts.push(match date_of(decision) {
+    parts.push(match decision.saved_at {
         Some(at) => format!(
             "<time datetime=\"{}\">{}</time>",
             date(&iso_of_micros(at)),

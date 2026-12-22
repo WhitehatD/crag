@@ -3,7 +3,8 @@
 //!
 //! Every commit and every note has a date of its own in December 2026. Main has
 //! its one commit from the 14th, and a change begins on the 20th unless a test
-//! says otherwise. Notes are signed by the keys of three people in one ledger.
+//! says otherwise. Notes are signed by the keys of three people in one ledger, and those
+//! called decisions are marked by whoever wrote them, unless a test says otherwise.
 
 mod answers;
 mod hub;
@@ -15,13 +16,15 @@ mod set_up;
 use super::*;
 use crag_core::record::Next;
 use crag_crypto::ed25519::SigningKey;
-use crag_record::{FileSeen, Late, Note, Payload, Rel};
+use crag_record::{Ask, Asks, FileSeen, Late, Note, Payload, Rel};
 
 const EMILY: u8 = 1;
 const JOSH: u8 = 2;
 const SARAH: u8 = 3;
 
-const WAITS_FOR_EMILY: &str = "Waiting for Emily Carter to review 1 decision";
+const WAITS_FOR_EMILY: &str = "Ask Emily Carter first";
+const APPROVED: &str = "Emily Carter approved";
+const NONE: &str = "No notes about these files";
 const TOTAL: &str = "src/checkout/total.ts";
 const TAX: &str = "Prices include tax. Don't add it at checkout.";
 
@@ -111,7 +114,7 @@ impl Bed {
         bed
     }
 
-    /// One with Emily's decision about the total, and Josh's branch.
+    /// One where Emily wants to be asked about the total, and Josh has a branch.
     fn decided(name: &str) -> Bed {
         let bed = Bed::new(name);
         bed.decide(EMILY, 18, bed.note(TAX, &[TOTAL]));
@@ -188,8 +191,36 @@ impl Bed {
         }
     }
 
-    /// Signs a note over the ones its subject has, and says its number.
+    /// Saves a note, and the same person asks to be asked first about it. Says its number.
     fn decide(&self, key: u8, day: u32, note: Note) -> i64 {
+        let id = self.save(key, day, note);
+        self.mark(key, day, id, true);
+        id
+    }
+
+    /// Signs that somebody wants to be asked first about a note, or no longer does.
+    fn mark(&self, key: u8, day: u32, id: i64, first: bool) {
+        let before = "SELECT e.id FROM record_entries e JOIN record_writers w ON w.w = e.writer
+                       WHERE e.kind = 7 AND w.key = ?1
+                         AND e.about = (SELECT entry FROM note_origin WHERE note_id = ?2)
+                       ORDER BY e.height DESC, e.id DESC LIMIT 1";
+        let mut before = self.conn.prepare(before).unwrap();
+        let before = before.query_map((public(key), id), |r| Ok(Id(r.get(0)?)));
+        let before = before.unwrap().map(|id| id.unwrap());
+        let ask = if first { Asks::First } else { Asks::Nobody };
+        let (chain, how) = (Vec::new(), "said".to_string());
+        let payload = Payload::Ask(Ask { ask, chain, how });
+        let next = Next {
+            parents: [self.entry(id)].into_iter().chain(before).collect(),
+            created_at: micros(day),
+            ..Next::now(&payload)
+        };
+        self.sign(key, next);
+    }
+
+    /// Signs a note over the ones its subject has, and says its number. Nobody asked to be
+    /// asked about it.
+    fn save(&self, key: u8, day: u32, note: Note) -> i64 {
         let project = note.project.clone();
         let heads = note.subject.iter().flat_map(|subject| {
             crag_core::subject::heads(&self.conn, self.core, project.as_deref(), subject).unwrap()
@@ -207,12 +238,16 @@ impl Bed {
             created_at: at,
             ..Next::now(&payload)
         };
+        self.sign(key, next);
+        let newest = "SELECT MAX(id) FROM insights";
+        self.conn.query_row(newest, [], |r| r.get(0)).unwrap()
+    }
+
+    fn sign(&self, key: u8, next: Next) {
         let change = record::begin(&self.conn).unwrap();
         let mut writer = record::writer(&change, &installed(key), self.core).unwrap();
         writer.write(&change, next).unwrap();
         change.commit().unwrap();
-        let newest = "SELECT MAX(id) FROM insights";
-        self.conn.query_row(newest, [], |r| r.get(0)).unwrap()
     }
 
     fn entry(&self, id: i64) -> Id {
@@ -242,9 +277,7 @@ impl Bed {
         let value: Value = serde_json::from_str(&text).unwrap();
         let codes = [("passed", 0), ("waiting", 1), ("unreadable", 2)];
         let expected = codes.iter().find(|(state, _)| value["state"] == *state);
-        if !more.contains(&"--warn") {
-            assert_eq!(code, expected.unwrap().1, "{text}");
-        }
+        assert_eq!(code, expected.unwrap().1, "{text}");
         value
     }
 
@@ -253,11 +286,11 @@ impl Bed {
         self.json(more)["says"].as_str().unwrap().into()
     }
 
-    /// The files of the first decision that applies: what each is called, what the
+    /// The files of the first note somebody asked about: what each is called, what the
     /// note calls it when that is another name, and what the change does to it.
     fn files(&self) -> Vec<(String, String, String)> {
         let value = self.json(&[]);
-        let files = value["decisions"][0]["files"].as_array().cloned();
+        let files = value["asks"][0]["files"].as_array().cloned();
         let word = |file: &Value, key: &str| file[key].as_str().unwrap_or_default().to_string();
         let files = files.unwrap_or_default();
         let read = |file| {
@@ -279,7 +312,7 @@ impl Drop for Bed {
 
 use serde_json::Value;
 
-/// The check says that a decision applies, and never what to think of the change.
+/// The check says who asked to be asked, and never what to think of the change.
 fn assert_judges_nothing(text: &str) {
     let text = text.to_lowercase();
     for word in ["conflict", "violat", "wrong"] {
@@ -296,11 +329,11 @@ fn file(path: &str, named: &str, change: &str) -> (String, String, String) {
 // --- Which files a change touches
 
 #[test]
-fn a_decision_applies_to_a_change_of_its_own_file_only() {
+fn a_note_is_about_a_change_of_its_own_file_only() {
     let bed = Bed::decided("own-file");
     bed.add_to("src/other.ts", "changed");
     bed.commit(21);
-    assert_eq!(bed.says(&[]), "No decision applies");
+    assert_eq!(bed.says(&[]), NONE);
     assert_eq!(bed.files(), []);
     bed.change(22);
     assert_eq!(bed.says(&[]), WAITS_FOR_EMILY);
@@ -364,8 +397,7 @@ fn a_file_that_was_renamed_where_the_change_goes_is_the_same_file() {
     bed.decide(EMILY, 25, bed.note(TAX, &["src/all.ts"]));
     assert_eq!(bed.files(), [file(TOTAL, "src/all.ts", "modified")]);
     let approved = format!("emilycarter@{}", bed.git(1, &["rev-parse", "HEAD"]));
-    let passes = "1 decision reviewed by Emily Carter";
-    assert_eq!(bed.says(&["--approved-by", &approved]), passes);
+    assert_eq!(bed.says(&["--approved-by", &approved]), APPROVED);
 }
 
 /// The rename was committed on a branch before the note was saved on main, and
@@ -387,7 +419,7 @@ fn a_rename_that_is_merged_after_the_note_is_followed() {
     bed.branch("rework");
     bed.add_to("src/sum.ts", "changed");
     bed.commit(21);
-    let both = "Waiting for Emily Carter and Josh Miller to review 2 decisions";
+    let both = "Ask Emily Carter and Josh Miller first";
     assert_eq!(bed.says(&[]), both);
 }
 
@@ -452,9 +484,8 @@ fn a_file_that_was_renamed_since_the_note_is_followed() {
     bed.branch("rework");
     bed.add_to("src/checkout [new].ts", "changed");
     bed.commit(21);
-    let value = bed.json(&[]);
-    let both = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
-    assert_eq!(value["says"], both);
+    let both = "Ask Josh Miller and Emily Carter first";
+    assert_eq!(bed.says(&[]), both);
     let now = [file("src/checkout [new].ts", TOTAL, "modified")];
     assert_eq!(bed.files(), now);
     // The change renames it once more.
@@ -482,7 +513,7 @@ fn ignored_paths_and_notes_of_another_project_bring_nothing_up() {
         bed.write(path, "new\n");
     }
     bed.change(21);
-    assert_eq!(bed.says(&[]), "No decision applies");
+    assert_eq!(bed.says(&[]), NONE);
     // Only what main says is ignored.
     bed.write(SETTINGS, PEOPLE);
     bed.git(22, &["checkout", "-q", "main"]);
@@ -503,9 +534,8 @@ fn an_approval_counts_from_the_version_that_touched_the_file() {
         let approved = format!("{who}@{commit}");
         bed.says(&["--approved-by", &approved])
     };
-    let passes = "1 decision reviewed by Emily Carter";
-    assert_eq!(by("emilycarter", &late), passes);
-    assert_eq!(bed.says(&["--approved-by", "EmilyCarter"]), passes);
+    assert_eq!(by("emilycarter", &late), APPROVED);
+    assert_eq!(bed.says(&["--approved-by", "EmilyCarter"]), APPROVED);
     assert_eq!(by("joshmiller", &late), WAITS_FOR_EMILY);
     assert_eq!(by("emilycarter", &early), WAITS_FOR_EMILY);
     let gone = format!("emilycarter@{}", "ab".repeat(20));
@@ -516,39 +546,72 @@ fn an_approval_counts_from_the_version_that_touched_the_file() {
 }
 
 #[test]
-fn whoever_decided_is_not_asked_about_their_own_change() {
+fn whoever_asked_is_not_asked_about_their_own_change() {
     let bed = Bed::decided("author");
     bed.change(21);
     let own = bed.json(&["--author", "emilycarter"]);
-    assert_eq!(own["says"], "1 decision applies, made by Emily Carter");
-    assert_eq!(own["decisions"][0]["state"], "own");
+    assert_eq!(own["says"], "Emily Carter opened this");
+    assert_eq!(own["asks"][0]["state"], "own");
     assert_eq!(bed.says(&["--author", "joshmiller"]), WAITS_FOR_EMILY);
 }
 
+/// Above everything else. An agent saves a note about every file it works on, and none
+/// of them is anybody's word that they want to be asked.
 #[test]
-fn a_newer_decision_answers_after_the_change_was_opened() {
-    let bed = Bed::decided("newer");
+fn a_note_nobody_marked_is_shown_and_holds_nothing_up() {
+    let bed = Bed::new("unmarked");
+    for (n, key) in [EMILY, JOSH, SARAH].into_iter().enumerate() {
+        let mut note = bed.note(&format!("Rule {n}"), &[TOTAL]);
+        note.subject = Some(format!("rule.{n}"));
+        bed.save(key, 15, note);
+    }
+    bed.branch("rework");
     bed.change(21);
-    let opened = noon(22);
-    let asked = ["--author", "sarahjones", "--opened", &opened];
-    assert_eq!(bed.says(&asked), WAITS_FOR_EMILY);
-    bed.decide(
-        EMILY,
-        23,
-        bed.note("Show prices before tax", &["docs/tax.md"]),
-    );
+    let asked = ["--author", "joshmiller", "--opened", &noon(22)];
     let value = bed.json(&asked);
-    assert_eq!(value["says"], "1 decision replaced by Emily Carter");
-    let [judged] = &value["decisions"].as_array().unwrap()[..] else {
-        panic!("{value:#}")
-    };
-    assert_eq!(
-        (&judged["state"], &judged["words"]),
-        (&"replaced".into(), &TAX.into())
-    );
-    assert_eq!(judged["newer"]["words"], "Show prices before tax");
-    // While nothing is open nobody can have answered: what stands now applies.
-    assert_eq!(bed.says(&[]), "No decision applies");
+    assert_eq!(value["state"], "passed");
+    assert_eq!(value["says"], "3 notes about these files");
+    assert_eq!(value["asks"], serde_json::json!([]));
+    assert_eq!(value["waiting_for"], serde_json::json!([]));
+    // Nobody has to know who somebody is on GitHub for that.
+    assert_eq!(value["remarks"], serde_json::json!([]));
+    assert_eq!(bed.run(&[]).1, 0);
+}
+
+/// What holds on the subject by now answers nothing, whoever says it: she asked to be
+/// asked, and until she says otherwise she is.
+#[test]
+fn only_an_approval_or_whoever_asked_ends_it() {
+    let bed = Bed::new("ends");
+    let first = bed.decide(EMILY, 18, bed.note(TAX, &[TOTAL]));
+    bed.branch("rework");
+    bed.change(21);
+    let asked = ["--author", "sarahjones", "--opened", &noon(22)];
+    let progress = "Looked at the tax total, tests pass";
+    bed.save(SARAH, 23, bed.note(progress, &[TOTAL]));
+    assert_eq!(bed.says(&asked), WAITS_FOR_EMILY);
+    let own = "Show prices before tax";
+    let newer = bed.save(EMILY, 24, bed.note(own, &["docs/tax.md"]));
+    let value = bed.json(&asked);
+    assert_eq!(value["says"], WAITS_FOR_EMILY);
+    let notes = value["asks"][0]["notes"].as_array().unwrap();
+    let words: Vec<_> = notes.iter().map(|note| &note["words"]).collect();
+    assert_eq!(words, [TAX, own]);
+    assert_eq!(notes[1]["is_current"], true);
+    assert_eq!(value["notes"], serde_json::json!([]), "it is shown once");
+
+    bed.mark(EMILY, 25, first, false);
+    let value = bed.json(&asked);
+    assert_eq!(value["says"], "Emily Carter no longer asks");
+    assert_eq!(value["asks"][0]["state"], "taken_back");
+    // Whoever comes later never hears of it.
+    let later = ["--author", "sarahjones", "--opened", &noon(26)];
+    assert_eq!(bed.says(&later), NONE);
+    // She asks again, about the newer one alone.
+    bed.mark(EMILY, 26, newer, true);
+    assert_eq!(bed.says(&later), NONE, "that is about another file");
+    bed.mark(EMILY, 27, first, true);
+    assert_eq!(bed.says(&later), NONE);
 }
 
 /// Josh's agent saves what it does as a decision while it works, and so it stands
@@ -558,19 +621,16 @@ fn a_newer_decision_answers_after_the_change_was_opened() {
 fn the_note_of_whoever_opened_the_change_does_not_clear_it() {
     let bed = Bed::decided("by-author");
     let asked = ["--author", "joshmiller", "--opened", &noon(22)];
-    bed.decide(JOSH, 21, bed.note("Add the tax at checkout", &[TOTAL]));
+    bed.save(JOSH, 21, bed.note("Add the tax at checkout", &[TOTAL]));
     bed.change(21);
     let assert_waits = || {
-        let value = bed.json(&asked);
-        assert_eq!(value["says"], WAITS_FOR_EMILY);
-        let standing = value["decisions"].as_array().unwrap().iter();
-        let standing: Vec<_> = standing.map(|judged| judged["state"].clone()).collect();
-        assert_eq!(standing, ["waiting", "own"]);
+        assert_eq!(bed.says(&asked), WAITS_FOR_EMILY);
         let words = ["--head", "HEAD", "--markdown"];
         let (comment, _) = bed.run(&[&words[..], &asked].concat());
-        let says = "Waiting for Emily Carter. Josh Miller worked on this change and saved that \
-                    something newer holds. Emily Carter is still asked.\n";
+        let says = "\n\nJosh Miller said this about it on December 21, 2026.\n\n> Add the tax at \
+                    checkout\n";
         assert!(comment.contains(says), "{comment}");
+        assert!(comment.contains(&format!("\n> {TAX}\n")), "{comment}");
     };
     assert_waits();
     bed.git(24, &["checkout", "-q", "main"]);
@@ -582,64 +642,44 @@ fn the_note_of_whoever_opened_the_change_does_not_clear_it() {
     bed.git(24, &["checkout", "-q", "rework"]);
     bed.git(24, &["rebase", "-q", "main"]);
     assert_waits();
-
-    // By somebody else it is what stands now, and hers is history.
-    let other = ["--author", "ashleybrown", "--opened", &noon(22)];
-    let josh = "Waiting for Josh Miller to review 1 decision";
-    assert_eq!(bed.says(&other), josh);
-    // Unless nobody knows who opened it: that can be the agent whose note it is.
-    let agent = ["--author", "acme-agent[bot]", "--opened", &noon(22)];
-    let both = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
-    assert_eq!(bed.says(&agent), both);
 }
 
-/// The branch was made days before its first commit, and the note in between.
+/// Replacing a note takes nobody's mark off it, however long ago that was.
 #[test]
-fn bringing_a_branch_up_to_date_does_not_move_its_beginning() {
-    let bed = Bed::new("beginning");
-    bed.decide(EMILY, 15, bed.note(TAX, &[TOTAL]));
+fn a_mark_does_not_grow_old() {
+    let bed = Bed::new("history");
+    bed.decide(EMILY, 10, bed.note(TAX, &[TOTAL]));
+    bed.save(JOSH, 12, bed.note("Add the tax at checkout", &[TOTAL]));
     bed.branch("rework");
-    bed.decide(JOSH, 17, bed.note("Add the tax at checkout", &[TOTAL]));
     bed.change(21);
     let asked = ["--author", "joshmiller", "--opened", &noon(22)];
     assert_eq!(bed.says(&asked), WAITS_FOR_EMILY);
-    bed.git(24, &["checkout", "-q", "main"]);
-    bed.add_to("src/other.ts", "meanwhile");
-    bed.commit(24);
-    bed.git(24, &["checkout", "-q", "rework"]);
-    bed.git(24, &["merge", "-q", "-m", "up to date", "main"]);
-    assert_eq!(bed.says(&asked), WAITS_FOR_EMILY);
-}
-
-/// What Josh decided long before he began is no answer to anything.
-#[test]
-fn a_decision_that_was_replaced_before_the_change_began_is_history() {
-    let bed = Bed::new("history");
-    bed.decide(EMILY, 10, bed.note(TAX, &[TOTAL]));
-    bed.decide(JOSH, 12, bed.note("Add the tax at checkout", &[TOTAL]));
-    bed.branch("rework");
-    bed.change(21);
-    let said = bed.says(&["--author", "joshmiller", "--opened", &noon(22)]);
-    assert_eq!(said, "1 decision applies, made by Josh Miller");
 }
 
 // --- Kinds of notes
 
 #[test]
-fn every_answer_of_an_open_subject_waits_for_its_writer() {
+fn whoever_asked_about_an_answer_of_an_open_subject_is_waited_for() {
     let bed = Bed::new("open");
     bed.decide(EMILY, 17, bed.note(TAX, &[TOTAL]));
-    bed.put(JOSH, micros(18), bed.note("Add the tax", &[TOTAL]), &[]);
+    let add = bed.put(JOSH, micros(18), bed.note("Add the tax", &[TOTAL]), &[]);
     bed.branch("rework");
     bed.change(21);
     let value = bed.json(&[]);
-    let two = "Waiting for Josh Miller and Emily Carter to review 2 decisions";
-    assert_eq!(value["says"], two);
-    let [josh, emily] = &value["decisions"].as_array().unwrap()[..] else {
+    assert_eq!(value["says"], WAITS_FOR_EMILY);
+    let [tax, add_tax] = &value["asks"][0]["notes"].as_array().unwrap()[..] else {
         panic!("{value:#}")
     };
-    assert_eq!(josh["open_with"][0], emily["entry"]);
-    assert_eq!(emily["open_with"][0], josh["entry"]);
+    assert_eq!(tax["open_with"][0], add_tax["entry"]);
+    assert_eq!(add_tax["open_with"][0], tax["entry"]);
+    assert_eq!(
+        (&tax["is_current"], &add_tax["is_current"]),
+        (&true.into(), &true.into())
+    );
+    bed.mark(JOSH, 19, add, true);
+    let two = "Ask Josh Miller and Emily Carter first";
+    assert_eq!(bed.says(&[]), two);
+    bed.mark(JOSH, 20, add, false);
     let (text, _) = bed.run(&[]);
     let says = "Two answers stand, and nobody has said which holds";
     assert_eq!(text.matches(says).count(), 2, "{text}");
@@ -650,7 +690,7 @@ fn notes_without_a_subject_a_signature_or_a_place_of_their_own() {
     let bed = Bed::new("kinds");
     let mut plain = bed.note("No subject", &[TOTAL]);
     plain.subject = None;
-    let first = bed.decide(EMILY, 15, plain.clone());
+    let first = bed.save(EMILY, 15, plain.clone());
     let mut moved = bed.note("From another ledger", &[TOTAL]);
     moved.subject = Some("moved".into());
     moved.entered = Some(Late::Moved);
@@ -659,7 +699,7 @@ fn notes_without_a_subject_a_signature_or_a_place_of_their_own() {
         ("person".into(), "ashley".into()),
         ("agent".into(), "codex".into()),
     ];
-    bed.decide(JOSH, 16, moved);
+    bed.save(JOSH, 16, moved);
     let unsigned = record::NewNote {
         story: "Nobody signed this",
         subject: Some("unsigned"),
@@ -682,43 +722,42 @@ fn notes_without_a_subject_a_signature_or_a_place_of_their_own() {
     bed.change(21);
 
     let value = bed.json(&[]);
-    let two = "Waiting for Emily Carter and Josh Miller to review 2 decisions";
-    assert_eq!(value["says"], two);
-    let kinds: Vec<_> = value["decisions"].as_array().unwrap().iter().collect();
+    assert_eq!(value["says"], "3 notes about these files");
+    let kinds: Vec<_> = value["notes"].as_array().unwrap().iter().collect();
     let of = |key: &str| {
         kinds
             .iter()
-            .map(|judged| judged[key].clone())
+            .map(|note| note[key].clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(
         of("words"),
-        ["No subject", "From another ledger", "Nobody signed this"]
+        ["Nobody signed this", "No subject", "From another ledger"]
     );
-    assert_eq!(of("signed"), ["yes", "later", "no"]);
-    assert_eq!(of("state"), ["waiting", "waiting", "shown"]);
-    assert_eq!(of("date")[..2], ["2026-12-15", "2026-12-02"]);
-    assert_eq!(kinds[0]["subject"], Value::Null);
+    assert_eq!(of("signed"), ["no", "yes", "later"]);
+    assert_eq!(of("date")[1..], ["2026-12-15", "2026-12-02"]);
+    assert_eq!(kinds[1]["subject"], Value::Null);
     assert_eq!(
-        (&kinds[2]["entry"], &kinds[2]["by"]),
+        (&kinds[0]["entry"], &kinds[0]["by"]),
         (&Value::Null, &Value::Null)
     );
-    assert_eq!(kinds[2]["note"], unsigned.id);
+    assert_eq!(kinds[0]["note"], unsigned.id);
     let (text, _) = bed.run(&[]);
     assert!(
         text.contains("Josh Miller put this note here and says ashley wrote it"),
         "{text}"
     );
 
-    // The one without a subject goes when another one says so.
+    // The one without a subject goes when another one says so, and what somebody asked
+    // about it stays with that one.
+    bed.mark(EMILY, 17, first, true);
     let mut newer = bed.note("Instead", &["docs/a.md"]);
     newer.subject = None;
     newer.refs = vec![(Rel::Replaces, 0)];
     bed.put(JOSH, micros(19), newer, &[first]);
-    assert_eq!(
-        bed.says(&[]),
-        "Waiting for Josh Miller to review 1 decision"
-    );
+    let value = bed.json(&[]);
+    assert_eq!(value["says"], WAITS_FOR_EMILY);
+    assert_eq!(value["asks"][0]["notes"][1]["words"], "Instead");
 }
 
 #[test]
@@ -728,10 +767,7 @@ fn somebody_who_left_or_is_not_known_is_waited_for_and_that_is_said() {
     bed.branch("rework");
     bed.change(21);
     let value = bed.json(&[]);
-    assert_eq!(
-        value["says"],
-        "Waiting for sarah-laptop to review 1 decision"
-    );
+    assert_eq!(value["says"], "Ask sarah-laptop first");
     assert_eq!(value["waiting_for"], serde_json::json!([]));
     assert_eq!(
         value["remarks"][0],
@@ -756,23 +792,19 @@ fn somebody_who_left_or_is_not_known_is_waited_for_and_that_is_said() {
     )
     .unwrap();
     let value = bed.json(&[]);
-    assert_eq!(
-        value["says"],
-        "Waiting for Sarah Jones to review 1 decision"
-    );
-    assert_eq!(value["decisions"][0]["by"]["has_left"], true);
+    assert_eq!(value["says"], "Ask Josh Miller first");
+    assert_eq!(value["asks"][0]["by"]["has_left"], true);
     let (text, _) = bed.run(&[]);
-    let says = "\n  Waiting for Sarah Jones\n  Sarah Jones has left the team\n  Josh Miller may \
-                answer in the place of Sarah Jones\n";
+    let says = "\n  Sarah Jones has left the team\n\nAsk Josh Miller first\nIt waits until Josh \
+                Miller approves this pull request.\n";
     assert!(text.contains(says), "{text}");
     let (comment, _) = bed.run(&["--markdown"]);
-    let says = "\n\nSarah Jones has left the team. Josh Miller may answer in the place of Sarah \
-                Jones.\n\nThis check passes when Josh Miller approves the change or replaces the \
-                decision.\n";
+    let says = "\n\nSarah Jones has left the team.\n\nIt waits until Josh Miller approves this \
+                pull request.\n";
     assert!(comment.contains(says), "{comment}");
     assert_eq!(
         bed.says(&["--approved-by", "joshmiller"]),
-        "1 decision reviewed by Josh Miller for Sarah Jones"
+        "Josh Miller approved for Sarah Jones"
     );
 }
 
@@ -787,14 +819,19 @@ fn a_ledger_and_the_file_it_exports_say_the_same_byte_for_byte() {
     bed.decide(EMILY, 12, other.clone());
     bed.change(21);
     other.files.clear();
-    bed.decide(JOSH, 23, other);
+    bed.save(JOSH, 23, other);
     let file = bed.export();
     let who = ["--author", "sarahjones", "--opened", &noon(22), "--json"];
     let db = bed.run(&who);
     assert_eq!(bed.run(&[&["--record", &file], &who[..]].concat()), db);
     let value: Value = serde_json::from_str(&db.0).unwrap();
-    // Josh's newer note about rounding names no file, and is about the same one.
-    assert_eq!(value["decisions"].as_array().unwrap().len(), 4);
+    // Two answers about the tax, and Josh's newer note about rounding, which names no
+    // file and is about the same one.
+    let asks = value["asks"].as_array().unwrap();
+    let notes = asks
+        .iter()
+        .map(|ask| ask["notes"].as_array().unwrap().len());
+    assert_eq!(notes.collect::<Vec<_>>(), [2, 2]);
     assert_eq!((&value["core"], db.1), (&"acme/backend".into(), 1));
     let id = bed.id.to_string();
     assert_eq!(value["core_id"], id);
@@ -820,7 +857,7 @@ fn a_repository_no_note_is_about_is_told_so() {
     bed.branch("other");
     bed.change(21);
     let value = bed.json(&[]);
-    assert_eq!(value["says"], "No decision applies");
+    assert_eq!(value["says"], NONE);
     let says = "No note in acme/backend is about a file of back-end. That is what this repository \
                 is called there.";
     assert_eq!(value["remarks"], serde_json::json!([says]));
@@ -835,7 +872,7 @@ fn a_file_of_another_core_is_not_looked_into() {
     let (text, code) = bed.run(&["--record", &file]);
     assert_eq!(code, 2, "{text}");
     let says = format!(
-        "crag could not read your team's decisions.\nThis file is of core {}, not of {}.\n",
+        "crag could not read your team's notes.\nThis file is of core {}, not of {}.\n",
         other.id, bed.id
     );
     assert_eq!(text, says);
@@ -860,24 +897,24 @@ fn it_says_why_it_could_not_look_and_then_exits_with_2() {
     let conn = Connection::open(&old).unwrap();
     conn.pragma_update(None, "user_version", 1).unwrap();
     drop(conn);
-    let decisions = "crag could not read your team's decisions";
+    let notes = "crag could not read your team's notes";
     let change = "crag could not check this change";
     for (words, says, why) in [
         (
             &["--db", &nowhere][..],
-            decisions,
-            "/none.db. Name one with --db, or a file with --record. To have the pull requests of a \
-             repository wait, run crag check setup.\n",
+            notes,
+            "/none.db. Name one with --db, or a file with --record. For the pull requests of a \
+             repository, run crag check setup.\n",
         ),
-        (&["--record", &nowhere], decisions, "There is no file "),
+        (&["--record", &nowhere], notes, "There is no file "),
         (
             &["--record", &broken],
-            decisions,
+            notes,
             "the file ends in the middle of it.\n",
         ),
         (
             &["--db", &old],
-            decisions,
+            notes,
             "/old.db is from an older crag. Run crag core list once to bring it up to date.\n",
         ),
         (
@@ -902,8 +939,6 @@ fn it_says_why_it_could_not_look_and_then_exits_with_2() {
             let words = [words, form.as_slice()].concat();
             let (text, code) = bed.run(&words);
             assert_eq!(code, 2, "{words:?}: {text}");
-            let (warned, code) = bed.run(&[&words[..], &["--warn"]].concat());
-            assert_eq!(code, 0, "{words:?}: {warned}");
             let text = match form {
                 Some("--json") => {
                     let value: Value = serde_json::from_str(&text).unwrap();
@@ -912,10 +947,7 @@ fn it_says_why_it_could_not_look_and_then_exits_with_2() {
                     let (says, why) = (word(&value["says"]), word(&value["remarks"][0]));
                     format!("{says}.\n{why}\n")
                 }
-                _ => {
-                    assert_eq!(text, warned);
-                    text
-                }
+                _ => text,
             };
             assert!(text.starts_with(&format!("{says}.\n")), "{text}");
             assert!(text.contains(why), "{text}");
@@ -941,7 +973,7 @@ fn words_it_does_not_know_stop_it() {
             .map_err(|why| why.to_string())
     };
     for bad in [
-        &["--wran"][..],
+        &["--warn"][..],
         &["rework"],
         &["--base"],
         &["--base", ""],
@@ -958,34 +990,7 @@ fn words_it_does_not_know_stop_it() {
             2
         );
     }
-    assert_eq!(
-        read(&["--warn", "--json", "--approved-by", "emily@abc"]),
-        Ok(())
-    );
-}
-
-#[test]
-fn warn_only_mode_shows_the_same_and_holds_nothing_back() {
-    let bed = Bed::decided("warn");
-    bed.change(21);
-    let (text, code) = bed.run(&["--warn"]);
-    assert_eq!(code, 0);
-    assert!(text.contains(TAX) && !text.contains("Waiting"), "{text}");
-    assert!(
-        text.ends_with("1 decision applies, made by Emily Carter\n"),
-        "{text}"
-    );
-    let value = bed.json(&["--warn"]);
-    assert_eq!(
-        (&value["state"], &value["warn"]),
-        (&"passed".into(), &true.into())
-    );
-    assert_eq!(value["decisions"][0]["state"], "shown");
-    let (comment, _) = bed.run(&["--warn", "--markdown"]);
-    assert!(
-        comment.contains(TAX) && !comment.contains("This check passes"),
-        "{comment}"
-    );
+    assert_eq!(read(&["--json", "--approved-by", "emily@abc"]), Ok(()));
 }
 
 /// People copy it.
@@ -1008,7 +1013,7 @@ fn a_change_from_a_fork_cannot_say_who_answers_for_it() {
     let here = crag_core::paths::slash(bed.repo());
     let there = crag_core::paths::slash(&fork);
     bed.git(21, &["clone", "-q", &here, &there]);
-    let settings = "stand_in = ['mallory']\n[decisions]\nwait_for = []\n[files]\nignore = ['**']\n";
+    let settings = "stand_in = ['mallory']\n[files]\nignore = ['**']\n";
     std::fs::write(fork.join(SETTINGS), settings).unwrap();
     std::fs::write(fork.join(CORE_FILE), "mallory/core\n").unwrap();
     std::fs::write(fork.join(TOTAL), "all new\n").unwrap();
@@ -1071,13 +1076,10 @@ fn the_files_here_are_looked_at_as_they_are() {
     bed.commit(20);
     bed.git(20, &["checkout", "-q", "-b", "setup"]);
     let (text, code) = bed.run(&[]);
-    assert_eq!((text.as_str(), code), ("No decision applies\n", 0));
+    assert_eq!((text, code), (format!("{NONE}\n"), 0));
     bed.add_to(TOTAL, "not committed");
     let (text, _) = bed.run(&[]);
-    assert!(
-        text.contains("\nWaiting for emily to review 1 decision\n"),
-        "{text}"
-    );
+    assert!(text.contains("\nAsk emily first\n"), "{text}");
     bed.write(SETTINGS, PEOPLE);
     let (text, code) = bed.run(&[]);
     assert!(text.contains(WAITS_FOR_EMILY), "{text}");
@@ -1096,7 +1098,7 @@ fn the_files_here_are_looked_at_as_they_are() {
     assert!(text.contains(&format!("About {new}\n")), "{text}");
     // What is only here is not part of a commit.
     let value = bed.json(&[]);
-    assert_eq!(value["says"], "No decision applies");
+    assert_eq!(value["says"], NONE);
 }
 
 #[test]
@@ -1136,18 +1138,31 @@ fn a_person_reads_this_at_a_terminal() {
     let (text, code) = bed.run(&[]);
     assert_eq!(code, 1);
     assert_eq!(
-        text,
-        "\
-1 decision applies to this change.
-
+        format!("\n{text}"),
+        "
+  Emily Carter asked to be asked before this changes
   Prices include tax. Don't add it at checkout.
   Emily Carter, December 18, 2026. Signed. Note #2
   About src/checkout/total.ts
-  Waiting for Emily Carter
 
-Waiting for Emily Carter to review 1 decision
+Ask Emily Carter first
+It waits until Emily Carter approves this pull request or no longer asks.
 "
     );
+    let mut other = bed.note("Round at the end", &[TOTAL]);
+    other.subject = Some("rounding".into());
+    bed.save(JOSH, 19, other);
+    let (text, _) = bed.run(&[]);
+    let notes = "
+  1 more note about these files. It holds nothing up.
+
+  Round at the end
+  Josh Miller, December 19, 2026. Signed. Note #3
+  About src/checkout/total.ts
+
+Ask Emily Carter first
+";
+    assert!(text.contains(notes), "{text}");
 }
 
 #[test]
@@ -1160,17 +1175,13 @@ fn a_program_reads_this() {
         r#"{{
   "crag_check": 1,
   "state": "waiting",
-  "says": "Waiting for Emily Carter to review 1 decision",
+  "says": "Ask Emily Carter first",
   "core": "acme/backend",
   "core_id": "{core}",
   "base": "{base}",
   "head": "{head}",
-  "warn": false,
-  "decisions": [
+  "asks": [
     {{
-      "entry": "{entry}",
-      "subject": "checkout.tax",
-      "words": "Prices include tax. Don't add it at checkout.",
       "by": {{
         "name": "Emily Carter",
         "github": "emilycarter",
@@ -1178,7 +1189,24 @@ fn a_program_reads_this() {
         "has_left": false
       }},
       "date": "2026-12-18",
-      "signed": "yes",
+      "entry": "{entry}",
+      "notes": [
+        {{
+          "entry": "{entry}",
+          "subject": "checkout.tax",
+          "words": "Prices include tax. Don't add it at checkout.",
+          "by": {{
+            "name": "Emily Carter",
+            "github": "emilycarter",
+            "writer": "emily"
+          }},
+          "date": "2026-12-18",
+          "signed": "yes",
+          "files_from_earlier_note": false,
+          "open_with": [],
+          "is_current": true
+        }}
+      ],
       "files": [
         {{
           "path": "src/checkout/total.ts",
@@ -1186,17 +1214,14 @@ fn a_program_reads_this() {
           "change": "modified"
         }}
       ],
-      "files_from_earlier_note": false,
       "state": "waiting",
       "asked_for_changes": false,
-      "answered_by": null,
+      "approved_by": null,
       "stand_in": [],
-      "open_with": [],
-      "newer": null,
-      "over": null,
       "deleted": null
     }}
   ],
+  "notes": [],
   "waiting_for": [
     "emilycarter"
   ],
@@ -1226,9 +1251,10 @@ fn people_read_this_on_a_pull_request() {
         assert_no_colons(&text);
         text
     };
-    let note = "\
-> **Emily Carter**, December 18, 2026. Signed
->
+    let asks = "\
+Emily Carter asked to be asked before this changes. This pull request changes \
+                `src/checkout/total.ts`.
+
 > Prices include tax. Don't add it at checkout.
 >
 > <details><summary>Read the whole note</summary>
@@ -1238,51 +1264,42 @@ fn people_read_this_on_a_pull_request() {
 >
 > </details>
 ";
-    let first = "\
-<!-- crag check -->
-This pull request changes `src/checkout/total.ts`. Your team made a decision about that file.
-";
-    let fold = "\
-<details><summary>Is this not a decision?</summary>
-
-Agents save other notes too. To show one and hold nothing back for it, add its subject to \
-`only_show` in `.crag/check.toml`. The subject here is `checkout.tax`.
+    let waits = format!(
+        "<!-- crag check -->\n**Ask Emily Carter first**\n\n{asks}\nIt waits until Emily Carter \
+         approves this pull request or no longer asks.\n"
+    );
+    assert_eq!(comment(&[]), waits);
+    assert_eq!(
+        comment(&["--approved-by", "emilycarter"]),
+        format!("<!-- crag check -->\n**Emily Carter approved**\n\n{asks}")
+    );
+    // Whatever else is about the file is folded away, and only that when nobody asked.
+    let mut other = bed.note("Round at the end", &[TOTAL]);
+    other.subject = Some("rounding".into());
+    bed.save(JOSH, 19, other);
+    let list = "
+- **Josh Miller**, December 19, 2026, about `src/checkout/total.ts`. Round at the end
 
 </details>
 ";
-    assert_eq!(
-        comment(&[]),
-        format!(
-            "{first}\n{note}\nThis check passes when Emily Carter approves the change or replaces \
-             the decision.\n\n{fold}"
-        )
-    );
-    assert_eq!(
-        comment(&["--approved-by", "emilycarter"]),
-        format!("{first}\n{note}\nEmily Carter approved the change, so this check passes.\n")
-    );
-    assert_eq!(comment(&["--warn"]), format!("{first}\n{note}"));
-    let mut newer = bed.note("Show prices before tax. Add it at checkout.", &[TOTAL]);
-    newer.story = "Show prices before tax. Add it at checkout.".into();
-    bed.decide(EMILY, 23, newer);
-    assert_eq!(
-        comment(&[]),
-        format!(
-            "{first}\n\
-             > **Emily Carter**, December 18, 2026. Replaced\n\
-             >\n\
-             > <del>Prices include tax. Don't add it at checkout.</del>\n\
-             \n\
-             > **Emily Carter**, December 23, 2026. Signed\n\
-             >\n\
-             > Show prices before tax. Add it at checkout.\n\
-             \n\
-             Emily Carter replaced it on December 23, 2026.\n"
-        )
-    );
+    let more = "<details><summary>1 more note about these files. It holds nothing up.</summary>\n";
+    assert_eq!(comment(&[]), format!("{waits}\n{more}{list}"));
+    bed.mark(EMILY, 20, 2, false);
+    let two = "\
+<!-- crag check -->
+
+<details><summary>2 notes about these files. They hold nothing up.</summary>
+
+- **Josh Miller**, December 19, 2026, about `src/checkout/total.ts`. Round at the end
+- **Emily Carter**, December 18, 2026, about `src/checkout/total.ts`. Prices include tax. Don't \
+               add it at checkout.
+
+</details>
+";
+    assert_eq!(comment(&[]), two);
     bed.git(24, &["checkout", "-q", "main"]);
     let none = comment(&["--head", "main"]);
-    assert_eq!(none, "<!-- crag check -->\nNo decision applies.\n");
+    assert_eq!(none, format!("<!-- crag check -->\n{NONE}.\n"));
 }
 
 /// The comment's own sentences have no colon. What a note says, what a file is
@@ -1311,8 +1328,6 @@ fn a_note_stays_words_in_a_comment() {
     let (text, _) = bed.run(&["--markdown"]);
     assert_no_colons(&text);
     let expected = "\
-> **sarah-laptop**, December 17, 2026. Signed
->
 > @&#8203;emily see #&#8203;12, acme/web#&#8203;3, GH-&#8203;7 &amp; https:&#8203;//evil.example \
         &lt;img src=x&gt; !\\[p\\](http:&#8203;//a/b.png) \\[l\\](//c) \\`c\\` \\*b\\* \\_i\\_ \
         \\~\\~s\\~\\~ <span>$</span>x<span>$</span> \\| :&#8203;tada: www&#8203;.a.io \
@@ -1347,15 +1362,19 @@ fn a_note_stays_words_in_a_comment() {
 }
 
 #[test]
-fn many_decisions_fit_in_one_comment() {
+fn many_notes_fit_in_one_comment() {
     let bed = Bed::new("many");
-    for n in 0..30 {
+    let say = |n: usize, by: u8, is_asked: bool| {
         let mut note = bed.note(&format!("Rule {n}"), &[TOTAL, "src/other.ts"]);
         note.subject = Some(format!("rule.{n}"));
         note.story = "@".repeat(9_000);
-        let (by, day) = if n < 28 { (EMILY, 10) } else { (JOSH, 11) };
-        bed.decide(by, day, note);
-    }
+        match is_asked {
+            true => bed.decide(by, 10, note),
+            false => bed.save(by, 11, note),
+        };
+    };
+    (0..30).for_each(|n| say(n, EMILY, true));
+    (30..52).for_each(|n| say(n, JOSH, false));
     bed.branch("rework");
     bed.change(21);
     bed.add_to("src/other.ts", "changed");
@@ -1364,21 +1383,19 @@ fn many_decisions_fit_in_one_comment() {
     assert_no_colons(&text);
     assert!(text.len() < 65_536, "{}", text.len());
     assert!(!text.contains("Read the whole note"));
-    assert_eq!(text.matches("\n> **").count(), 20);
+    let asks = "Emily Carter asked to be asked before this changes. This pull request changes \
+                `src/checkout/total.ts` and `src/other.ts`.";
+    assert_eq!(text.matches(asks).count(), 20, "{text}");
+    let more = "\nAnd 10 more. The log of this check has them.\n";
+    assert!(text.contains(more), "{text}");
+    let last = "It waits until Emily Carter approves this pull request or no longer asks.\n";
+    assert_eq!(text.matches(last).count(), 1, "{text}");
+    // Ten of the others, and then how many there are.
+    let fold = "<summary>22 more notes about these files. They hold nothing up.</summary>";
+    assert!(text.contains(fold), "{text}");
+    assert_eq!(text.matches("\n- **Josh Miller**, ").count(), 10);
     assert!(
-        text.contains(
-            "This pull request changes `src/checkout/total.ts` and `src/other.ts`. Your team made \
-             30 decisions about those files."
-        ),
+        text.ends_with("\n\nAnd 12 more notes.\n\n</details>\n"),
         "{text}"
     );
-    let more = "\n10 more decisions apply, 10 by Emily Carter.\n";
-    assert!(text.contains(more), "{text}");
-    let last = "This check passes when Josh Miller and Emily Carter approve the change or replace \
-                the decisions.\n";
-    assert!(text.contains(last), "{text}");
-    let subjects =
-        "The subjects here are `rule.0`, `rule.1`, `rule.10`, `rule.11`, `rule.12` and 25 \
-                    more.\n";
-    assert!(text.contains(subjects), "{text}");
 }

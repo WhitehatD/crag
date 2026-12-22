@@ -1229,7 +1229,7 @@ impl Harness {
 
     /// The harness an MCP client is, by the name it gives itself, which can say
     /// more than the harness's own: Codex calls itself `codex-mcp-client`.
-    fn of_client(client: &str) -> Option<Self> {
+    pub fn of_client(client: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|h| {
             let more = client.strip_prefix(h.name());
             more.is_some_and(|more| more.is_empty() || more.starts_with(['-', '_', ' ']))
@@ -1240,6 +1240,15 @@ impl Harness {
     /// which session made it: the client itself cannot.
     pub fn says_which_session(client: &str) -> bool {
         Self::of_client(client).is_some_and(|h| Event::PostTool.key_for(h).is_some())
+    }
+
+    /// How a person asks here to be asked first: `say` it to the agent, or `confirm` what
+    /// the agent asked for with a command, where nothing shows crag who typed a message.
+    pub fn ask_first(self) -> &'static str {
+        match self.dialect().author {
+            Author::Unrecorded => "confirm",
+            Author::Typed(_) | Author::Recorded(_) => "say",
+        }
     }
 
     pub fn config_path(self, home: &Path) -> PathBuf {
@@ -1280,6 +1289,8 @@ pub fn catalog() -> Value {
                 // What it saw and did is recorded for every agent with hooks.
                 "records_session": d.event_keys.iter().any(Option::is_some),
                 "instructions": crate::instructions::path_for(h, Path::new("~")).is_some(),
+                // How a person asks to be asked first about a note.
+                "ask_first": h.ask_first(),
             })
         })
         .collect();

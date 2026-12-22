@@ -54,10 +54,12 @@ USAGE:
                                             a repository saves to, who wrote what,
                                             and checking all of it. `crag core -h`
                                             lists the commands
-    crag check     [--base <commit>] [--head <commit>] [--warn]
-                                            The decisions about the files a change
-                                            touches, and who has to answer before it
-                                            is merged. `crag check -h` lists the rest
+    crag ask-first [<#id> | --stop <#id>]   What you want to be asked about before
+                                            anybody changes it
+    crag check     [--base <commit>] [--head <commit>]
+                                            The notes about the files a change
+                                            touches, and who asked to be asked first.
+                                            `crag check -h` lists the rest
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
@@ -85,6 +87,7 @@ fn main() -> Result<()> {
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         let usage = match args[0].as_str() {
             "core" => core_cmd::USAGE,
+            "ask-first" => core_cmd::ask_first::USAGE,
             "check" => check::USAGE,
             _ => USAGE,
         };
@@ -168,6 +171,13 @@ fn main() -> Result<()> {
                 .unwrap_or_else(default_db);
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
+        }
+        Some("ask-first") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            let rest: Vec<String> = strip_flag(&args[1..], "--db");
+            std::process::exit(core_cmd::ask_first::command(&rest, &db, &install(&db))?)
         }
         Some("check") if args.get(1).is_some_and(|w| w == "key" || w == "setup") => {
             let db = default_db();

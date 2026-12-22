@@ -23,6 +23,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # `crag check setup` has these in it.
 COPY check/workflows ./check/workflows
+COPY check/app.json ./check/app.json
 RUN cargo build --release --locked -p crag --no-default-features
 RUN strip target/release/crag && mkdir /data
 

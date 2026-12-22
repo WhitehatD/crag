@@ -1,11 +1,13 @@
-"""Answer a pull request with the real program, and look for what must not come out.
+"""Say "ask me first" on one machine, and follow it to a pull request of somebody else.
 
 crag, `crag serve`, git and the scripts of the action are the real ones, each in a
-process of its own as on a runner. GitHub is this script: it answers the calls crag
-makes, and hands the repository out over HTTP to whoever has the token of the
-workflow. The tests of the crate go through every case. This is about what only the
-whole shows: the arguments of every process, the files left on the machine, and the
-commits coming over the network.
+process of its own: Emily's machine, Josh's, and a runner. The coding agents are this
+script, which starts the hooks and the bridge as they do. So is GitHub: it answers the
+calls crag makes, and hands the repository out over HTTP to whoever has the token of
+the workflow. So is the server of the crag app. The tests of the crate go through every
+case. This is about what only the whole shows: that what one person says reaches the
+next one and the pull request, the arguments of every process, the files left on the
+machine, and the commits coming over the network.
 
     python pull_request.py <crag>
 
@@ -24,6 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,11 +36,18 @@ ACTION = ROOT / "check"
 REPO = "acme/shop"
 CORE = "acme/backend"
 TOKEN = "ghs_theTokenOfThisWorkflow"
+# What the run may ask GitHub for a signed line about itself with, that line, and the
+# token of the crag app it is good for.
+MAY_ASK, LINE, APP_TOKEN = "theRunMayAskForALine", "a.signed.line", "ghs_theTokenOfTheApp"
+WORKFLOW, APP = "github-actions[bot]", "crag-check[bot]"
 ADMIN = "an admin token for a server of this test"
 TOTAL = "src/checkout/total.ts"
 TAX = "Prices include tax. Don't add it at checkout."
+NEWER = "Tax is added at checkout for business customers"
+CART = "The cart rounds once, at the end"
+ASKS = "asked to be asked before this changes"
 OTHER = "The acquisition is announced in March"
-WAITS = "Waiting for Emily Carter to review 1 decision"
+WAITS = "Ask Emily Carter first"
 OLD = 12
 
 
@@ -71,6 +81,7 @@ class GitHub:
     def __init__(self, git_root):
         self.git_root = git_root
         self.pulls, self.reviews, self.comments, self.statuses = {}, {}, [], {}
+        self.made, self.is_installed, self.ended = 0, True, 0
         self.writes, self.fetches = [], 0
         hub = self
 
@@ -96,9 +107,23 @@ class GitHub:
             if given.lower() != f"basic {login}".lower():
                 return self.reply(request, 401, b"")
             return self.git(request, path, query, body)
-        if given != f"Bearer {TOKEN}":
-            return self.reply(request, 401, b'{"message": "Bad credentials"}')
-        status, reply = self.api(request.command, path, query, json.loads(body or b"null"))
+        match request.command, path, given.removeprefix("Bearer "):
+            case "GET", "/oidc", bearer if bearer == MAY_ASK:
+                status, reply = 200, {"value": LINE}
+            case "POST", "/exchange", bearer if bearer == LINE:
+                status, reply = 404, {"error": "not_installed"}
+                if self.is_installed:
+                    status, reply = 200, {"token": APP_TOKEN, "expires_at": "2099-01-01T00:00:00Z"}
+            case "DELETE", "/installation/token", bearer if bearer == APP_TOKEN:
+                self.ended += 1
+                status, reply = 204, None
+            case method, _, bearer if bearer in (TOKEN, APP_TOKEN):
+                by = {"login": WORKFLOW if bearer == TOKEN else APP, "type": "Bot"}
+                status, reply = self.api(by, method, path, query, json.loads(body or b"null"))
+            case _:
+                status, reply = 401, {"message": "Bad credentials"}
+        if status == 204:
+            return self.reply(request, status, b"")
         self.reply(request, status, json.dumps(reply).encode())
 
     @staticmethod
@@ -126,15 +151,15 @@ class GitHub:
         status = next((int(v.split()[0]) for k, v in headers if k.lower() == "status"), 200)
         self.reply(request, status, rest, [h for h in headers if h[0].lower() != "status"])
 
-    def api(self, method, path, query, body):
+    def api(self, by, method, path, query, body):
         if path == "/graphql":
             if "viewer" in body["query"]:
-                return 200, {"data": {"viewer": {"login": "github-actions[bot]"}}}
-            by = {"commit": {"authors": {"nodes": [{"user": {"login": "joshmiller"}}]},
-                             "committer": {"user": None}}}
+                return 200, {"data": {"viewer": {"login": by["login"]}}}
+            one = {"commit": {"authors": {"nodes": [{"user": {"login": "joshmiller"}}]},
+                              "committer": {"user": None}}}
             return 200, {"data": {"repository": {"pullRequest": {
                 "timelineItems": {"nodes": []},
-                "commits": {"pageInfo": {"hasNextPage": False, "endCursor": "MQ"}, "nodes": [by]},
+                "commits": {"pageInfo": {"hasNextPage": False, "endCursor": "MQ"}, "nodes": [one]},
             }}}}
         parts = path.removeprefix(f"/repos/{REPO}/").split("/")
         first = urllib.parse.parse_qs(query).get("page", ["1"]) == ["1"]
@@ -156,38 +181,130 @@ class GitHub:
             case "GET", "issues", _, "comments":
                 return 200, self.comments
             case "POST", "issues", number, "comments":
-                n = len(self.comments) + 1
+                self.made += 1
                 self.comments.append({
-                    "id": n, "body": body["body"], "html_url": f"{self.url}/pull/{number}#{n}",
-                    "user": {"login": "github-actions[bot]", "type": "Bot"}})
+                    "id": self.made, "body": body["body"], "user": by,
+                    "html_url": f"{self.url}/pull/{number}#{self.made}"})
                 return 201, self.comments[-1]
             case "PATCH", "issues", "comments", number:
-                self.comments[int(number) - 1]["body"] = body["body"]
-                return 200, self.comments[int(number) - 1]
-            case "GET", "commits", sha, "status":
-                return 200, {"statuses": self.statuses.get(sha, [])[:1]}
+                comment = next(c for c in self.comments if c["id"] == int(number))
+                comment["body"] = body["body"]
+                return 200, comment
+            case "DELETE", "issues", "comments", number:
+                self.comments = [c for c in self.comments if c["id"] != int(number)]
+                return 204, None
+            case "GET", "commits", sha, "statuses":
+                return 200, self.statuses.get(sha, []) if first else []
             case "POST", "statuses", sha:
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                self.statuses.setdefault(sha, []).insert(0, {**body, "created_at": now})
+                self.statuses.setdefault(sha, []).insert(
+                    0, {**body, "created_at": now, "creator": by})
                 return 201, body
         fail(f"nobody expected {method} {path}")
 
 
-# --- A team, its record and its repository
+# --- Two people, each with a machine of their own
 
-class Team:
-    def __init__(self, crag, folder):
+class Machine:
+    """One person's computer: crag, a repository, and the coding agents they use."""
+
+    def __init__(self, crag, folder, name, login):
         self.crag, self.folder = crag, folder
         self.home, self.shop = folder / "home", folder / "work" / "shop"
-        for made in (self.home, self.shop):
+        for made in (self.home, self.shop.parent):
             made.mkdir(parents=True)
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(self.home), "CRAG_TELEMETRY": "off",
-            "CRAG_DB": str(folder / "team.db"), "CRAG_SERVE_ADMIN_TOKEN": ADMIN,
-            "HOSTNAME": "Emilys-MacBook", "GIT_AUTHOR_NAME": "Emily Carter",
-            "GIT_AUTHOR_EMAIL": "1234567+emilycarter@users.noreply.github.com",
+            "CRAG_DB": str(folder / "crag.db"), "CRAG_SERVE_ADMIN_TOKEN": ADMIN,
+            "HOSTNAME": f"{name.split()[0]}s-MacBook", "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": f"1234567+{login}@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
         }
+        self.turns = 0
+
+    def run(self, *args):
+        return run([self.crag, *args], self.env, self.shop)
+
+    def git(self, *args, cwd=None):
+        return run(["git", *args], self.env, cwd or self.shop).strip()
+
+    def write(self, path, text):
+        file = self.shop / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "work")
+        return self.git("rev-parse", "HEAD")
+
+    @contextmanager
+    def daemon(self):
+        port = free_port()
+        url = f"http://127.0.0.1:{port}"
+        daemon = subprocess.Popen([self.crag, "daemon", "--port", str(port)], env=self.env,
+                                  cwd=self.home, stderr=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL)
+        try:
+            wait_for(self.crag, f"{url}/health", daemon)
+            yield url
+        finally:
+            daemon.terminate()
+            daemon.wait(30)
+
+    def save(self, url, notes, tool="e2e"):
+        """Saves notes through the bridge an agent starts, and gives what it was told."""
+        calls = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                  "params": {"clientInfo": {"name": tool}}}]
+        calls += [{"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                   "params": {"name": "save", "arguments": note}}
+                  for n, note in enumerate(notes, 1)]
+        said = run([self.crag, "mcp", "--url", url], self.env, self.shop,
+                   input="".join(json.dumps(call) + "\n" for call in calls))
+        replies = {}
+        for reply in map(json.loads, said.splitlines()):
+            if "error" in reply or reply["result"].get("isError"):
+                fail(f"a note was not saved: {reply}")
+            replies[reply["id"]] = reply["result"]
+        return [replies[n]["content"][0]["text"] for n in range(1, len(notes) + 1)]
+
+    def hook(self, url, moment, tool, session, **payload):
+        """What a tool starts at one of its moments, and what comes back for the agent."""
+        payload = {"session_id": session, "cwd": str(self.shop), **payload}
+        args = [self.crag, "hook", moment, "--harness", tool, "--url", url]
+        return run(args, self.env, self.shop, input=json.dumps(payload))
+
+    def types(self, url, session, text):
+        """A message typed in Claude Code, which writes down that a person typed it."""
+        self.turns += 1
+        transcript = self.home / ".claude/projects/shop" / f"{session}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        turn = f"turn-{self.turns}"
+        with open(transcript, "a") as file:
+            file.write(json.dumps({
+                "type": "user", "sessionId": session, "promptId": turn,
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "origin": {"kind": "human"}, "cwd": str(self.shop),
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }) + "\n")
+        return self.hook(url, "prompt", "claude-code", session, prompt=text, prompt_id=turn,
+                         hook_event_name="UserPromptSubmit", transcript_path=str(transcript))
+
+    def agent_saves(self, url, session, note):
+        """A save by the agent in Claude Code: the call, and the hook after it."""
+        reply = self.save(url, [note], "claude-code")[0]
+        after = self.hook(url, "post-tool", "claude-code", session, tool_input=note,
+                          hook_event_name="PostToolUse", tool_name="mcp__crag__save",
+                          tool_response=[{"type": "text", "text": reply}])
+        return reply, after
+
+
+class Team(Machine):
+    """Emily's machine, where the core and the repository are made."""
+
+    def __init__(self, crag, folder):
+        super().__init__(crag, folder, "Emily Carter", "emilycarter")
+        self.shop.mkdir()
         self.git("init", "-q", "-b", "main")
         for path, start in ((TOTAL, 0), ("src/other.ts", 100)):
             self.write(path, "".join(f"line {start + n}\n" for n in range(40)))
@@ -204,12 +321,6 @@ class Team:
                 file.write("changed\n")
             self.commit()
 
-    def run(self, *args):
-        return run([self.crag, *args], self.env, self.shop)
-
-    def git(self, *args, cwd=None):
-        return run(["git", *args], self.env, cwd or self.shop).strip()
-
     def beside(self, folder, path, text):
         """A repository of its own with one file in it."""
         file = folder / path
@@ -220,39 +331,6 @@ class Team:
         self.git("commit", "-q", "-m", "its own", cwd=folder)
         return folder
 
-    def write(self, path, text):
-        file = self.shop / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
-
-    def commit(self):
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "work")
-        return self.git("rev-parse", "HEAD")
-
-    def save(self, notes):
-        """Saves notes through the bridge an agent starts, beside the daemon."""
-        port = free_port()
-        url = f"http://127.0.0.1:{port}"
-        daemon = subprocess.Popen([self.crag, "daemon", "--port", str(port)], env=self.env,
-                                  cwd=self.home, stderr=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL)
-        try:
-            wait_for(self.crag, f"{url}/health", daemon)
-            calls = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                      "params": {"clientInfo": {"name": "e2e"}}}]
-            calls += [{"jsonrpc": "2.0", "id": n, "method": "tools/call",
-                       "params": {"name": "save", "arguments": note}}
-                      for n, note in enumerate(notes, 1)]
-            said = run([self.crag, "mcp", "--url", url], self.env, self.shop,
-                       input="".join(json.dumps(call) + "\n" for call in calls))
-            for reply in map(json.loads, said.splitlines()):
-                if "error" in reply or reply["result"].get("isError"):
-                    fail(f"a note was not saved: {reply}")
-        finally:
-            daemon.terminate()
-            daemon.wait(30)
-
 
 def wait_for(crag, url, process):
     deadline = time.time() + 60
@@ -260,6 +338,67 @@ def wait_for(crag, url, process):
         if time.time() > deadline or process.poll() is not None:
             fail(f"nothing answers at {url}")
         time.sleep(0.2)
+
+
+def show(what, text):
+    print(f"--- {what}")
+    print("".join(f"    {line}\n" for line in text.splitlines()), end="", flush=True)
+
+
+def told(reply):
+    """What the agent reads of a hook's reply, in whichever shape its tool wants."""
+    if not reply.startswith("{"):
+        return reply
+    return json.loads(reply)["hookSpecificOutput"]["additionalContext"]
+
+
+def emily_says_it(team, url):
+    """Her agent tries it alone, then she says it."""
+    team.types(url, "emily-1", "How does the cart round?")
+    alone = {"headline": CART, "subject": "cart.rounding", "files": [TOTAL], "ask_first": True,
+             "story": f"{CART}."}
+    reply, after = team.agent_saves(url, "emily-1", alone)
+    show("Her agent marks something she never asked for", reply + told(after))
+    expect("an agent cannot mark anything by itself", "Not marked. Only a person can" in reply, reply)
+    says = "Prices include tax, so don't add it at checkout. Ask me first before anyone changes this."
+    team.types(url, "emily-1", says)
+    show("Emily types", says)
+    reply, after = team.agent_saves(url, "emily-1", {
+        "headline": TAX, "subject": "checkout.tax", "files": [TOTAL], "ask_first": True,
+        "story": f"{TAX}\nThe total was too high for every customer in Europe."})
+    show("Her agent saves it, and is told", reply)
+    expect("what she said is marked", re.search(r"Marked #\d+ ask me first\.", reply), reply)
+    expect("and nothing is taken back after it", after == "", after)
+
+
+def josh_is_told(josh, url):
+    """Three tools, three moments, one sentence."""
+    total = str(josh.shop / TOTAL)
+    prompt = f"Add the tax to the total at checkout, in {TOTAL}"
+    heard = {
+        "Claude Code, before it edits the file": josh.hook(
+            url, "pre-tool", "claude-code", "josh-1", hook_event_name="PreToolUse",
+            tool_name="Edit",
+            tool_input={"file_path": total, "old_string": "line 1", "new_string": "line 2"}),
+        "Codex, with what Josh typed": josh.hook(
+            url, "prompt", "codex", "josh-2", hook_event_name="UserPromptSubmit",
+            turn_id="turn-1", prompt=prompt),
+        "Gemini CLI, after it read the file": josh.hook(
+            url, "post-tool", "gemini-cli", "josh-3", hook_event_name="AfterTool",
+            tool_name="read_file", tool_input={"file_path": total},
+            tool_response={"llmContent": "line 0"}),
+    }
+    lines = set()
+    for tool, reply in heard.items():
+        show(tool, told(reply))
+        found = [line.strip() for line in told(reply).splitlines() if ASKS in line]
+        expect(f"Josh's agent is told in {tool}", len(found) == 1, reply)
+        lines.update(found)
+    expect("in the same words", all("Emilys-MacBook asked to be asked before this changes ("
+                                    in line for line in lines), lines)
+    again = josh.hook(url, "pre-tool", "claude-code", "josh-1", hook_event_name="PreToolUse",
+                      tool_name="Edit", tool_input={"file_path": total})
+    expect("one session is told once", ASKS not in again, again)
 
 
 # --- A runner
@@ -295,9 +434,17 @@ class Runner:
             "GITHUB_SERVER_URL": hub.url, "GITHUB_REPOSITORY": REPO, "GITHUB_RUN_ID": "77",
             "GITHUB_EVENT_PATH": str(folder / "event.json"), "RUNNER_TEMP": str(self.temp),
             "GITHUB_STEP_SUMMARY": str(folder / "summary.md"),
-            "GITHUB_OUTPUT": str(folder / "output"), "WARN": "false", "SHOW_WORDS": "false",
-            "RECORD": "",
+            "GITHUB_OUTPUT": str(folder / "output"), "SHOW_WORDS": "false", "RECORD": "",
+            "CRAG_TOKEN": "",
         }
+        self.said = []
+
+    def has_the_app(self):
+        """From now on the crag app is registered, and the workflow says `id-token: write`."""
+        app = self.folder / "app.json"
+        app.write_text(json.dumps({"slug": "crag-check", "id": 214, "exchange": f"{self.hub.url}/exchange"}))
+        self.env |= {"CRAG_APP_FILE": str(app), "ACTIONS_ID_TOKEN_REQUEST_TOKEN": MAY_ASK,
+                     "ACTIONS_ID_TOKEN_REQUEST_URL": f"{self.hub.url}/oidc?api-version=2.0"}
 
     def can_see(self):
         """A search that finds nothing has to be one that finds what is there."""
@@ -325,7 +472,11 @@ class Runner:
         env = {**self.env, "GITHUB_EVENT_NAME": name, **more}
         done = subprocess.run(["bash", str(ACTION / "run.sh")], env=env, cwd=self.home,
                               capture_output=True, text=True, timeout=120)
-        return done.returncode, done.stdout + done.stderr
+        log = done.stdout + done.stderr
+        # A runner takes these lines for itself, and what they name out of all others.
+        lines = [line for line in log.splitlines() if not line.startswith("::add-mask::")]
+        self.said += lines
+        return done.returncode, "\n".join(lines)
 
 
 def check_the_download(crag_version, folder):
@@ -382,18 +533,19 @@ def main(crag):
         lib = team.beside(team.shop.parent / "lib", TOTAL, "the library's own\n")
         team.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), "vendor/lib")
         team.commit()
-        team.save([
+        notes = [
             {"headline": "The website adds the tax itself", "subject": "website.tax",
              "files": [str(website / TOTAL)], "story": "The website adds the tax itself."},
             {"headline": "The library rounds once", "subject": "lib.rounding",
              "files": [f"vendor/lib/{TOTAL}"], "story": "The library rounds once."},
-            {"headline": TAX, "subject": "checkout.tax", "files": [TOTAL],
-             "story": f"{TAX}\nThe total was too high for every customer in Europe."},
             {"headline": OTHER, "subject": "secret.plan", "files": ["src/other.ts"],
              "story": f"{OTHER}, and nobody outside knows."},
             {"headline": "The old names", "subject": "old.names", "story": "They are kept.",
              "files": [f"old/{n}.ts" for n in range(OLD)]},
-        ])
+        ]
+        with team.daemon() as url:
+            team.save(url, notes)
+            emily_says_it(team, url)
         port = free_port()
         url = f"http://127.0.0.1:{port}"
         serve = subprocess.Popen(
@@ -402,8 +554,7 @@ def main(crag):
         wait_for(crag, f"{url}/health", serve)
         team.run("core", "share", CORE, "--server", url, "--admin-token", ADMIN)
         key = team.run("check", "key", CORE).strip()
-        said = team.run("check", "setup")
-        print("".join(f"    {line}\n" for line in said.splitlines()[:8]), end="")
+        show("crag check setup", "\n".join(team.run("check", "setup").splitlines()[:3]))
         settings = (team.shop / ".crag/check.toml").read_text()
         expect("setup guesses who she is, and says that it is a guess",
                "[people.emilycarter]" in settings and "\nguess = true\n" in settings, settings)
@@ -417,14 +568,22 @@ def main(crag):
         for allow in ("allowFilter", "allowAnySHA1InWant"):
             run(["git", "config", f"uploadpack.{allow}", "true"], team.env, there)
         hub = GitHub(folder / "github")
+
+        # Josh gets the repository and the core, and his agents hear of it.
+        josh = Machine(crag, folder / "josh", "Josh Miller", "joshmiller")
+        josh.git("clone", "-q", str(there), str(josh.shop), cwd=josh.home)
+        josh.run("core", "join", team.run("core", "invite", CORE, "--label", "josh").strip())
+        with josh.daemon() as url:
+            josh_is_told(josh, url)
+
         # A change that renames the file and writes in it: git has to look into both to
         # see that they are one, and fetches them for it.
-        team.git("checkout", "-q", "-b", "rework")
-        team.git("mv", TOTAL, "src/total.ts")
-        file = team.shop / "src/total.ts"
+        josh.git("checkout", "-q", "-b", "rework")
+        josh.git("mv", TOTAL, "src/total.ts")
+        file = josh.shop / "src/total.ts"
         file.write_text(file.read_text() + "changed\n")
-        sha = team.commit()
-        team.git("push", "-q", str(there), "HEAD:refs/pull/214/head")
+        sha = josh.commit()
+        josh.git("push", "-q", str(there), "HEAD:refs/pull/214/head")
         repo = {"full_name": REPO, "private": True, "default_branch": "main"}
         hub.pulls[214] = {
             "number": 214, "state": "open", "html_url": f"{hub.url}/pull/214",
@@ -437,7 +596,7 @@ def main(crag):
         carried = json.loads(base64.urlsafe_b64decode(key.split(":", 1)[1] + "=="))
         login = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
         secrets = [key, key[20:70], carried["token"], carried["member"], TOKEN, login, OTHER,
-                   "secret.plan"]
+                   "secret.plan", MAY_ASK, LINE, APP_TOKEN]
         runner = Runner(crag, folder / "runner", hub, key, secrets)
         runner.can_see()
 
@@ -445,7 +604,7 @@ def main(crag):
         approved = [{"user": {"login": "emilycarter"}, "state": "APPROVED", "commit_id": sha}]
         hub.reviews[214] = approved
         code, log = runner.woken(214, "pull_request_review")
-        print("".join(f"    {line}\n" for line in log.splitlines()), end="")
+        show("The check while setup's guess stands", log)
         guess = ("crag only guesses that Emilys-MacBook is Emily Carter, who is emilycarter on "
                  "GitHub.")
         expect("a guess answers for nobody", code == 0 and guess in log and
@@ -453,16 +612,14 @@ def main(crag):
         expect("and nobody is asked by a guess", not any("reviewers" in w for w in hub.writes),
                hub.writes)
         hub.reviews.clear()
-        team.git("checkout", "-q", "main")
         team.write(".crag/check.toml", settings.replace("\nguess = true\n", "\n"))
         team.commit()
         team.git("push", "-q", str(there), "main")
-        team.git("checkout", "-q", "rework")
 
         code, log = runner.woken(214, "pull_request")
-        print("".join(f"    {line}\n" for line in log.splitlines()), end="")
+        show("Josh's pull request", log)
         expect("the check looks and says so", code == 0 and WAITS in log, log)
-        expect("a file of another repository is no file of this one", "1 decision" in WAITS and
+        expect("a file of another repository is no file of this one",
                "website" not in hub.comments[0]["body"] and
                "library" not in hub.comments[0]["body"], hub.comments)
         expect("she is asked for a review", "POST pulls/214/requested_reviewers" in hub.writes,
@@ -471,10 +628,13 @@ def main(crag):
         expect("the status is red", (status["state"], status["description"]) == ("failure", WAITS), status)
         expect("there is one comment", len(hub.comments) == 1, hub.comments)
         comment = hub.comments[0]["body"]
-        print("".join(f"    {line}\n" for line in comment.splitlines()), end="")
+        show("The comment under it", comment)
         named = f"`src/total.ts`, which the note calls `{TOTAL}`"
-        expect("it has the decision, and the file by both its names",
+        expect("it has what she said, and the file by both its names",
                "Prices include tax" in comment and named in comment, comment)
+        asks, _, fold = comment.partition("It waits until Emily Carter approves")
+        expect("the note nobody marked is in the fold and holds nothing up",
+               CART not in asks and CART in fold and "It holds nothing up." in fold, comment)
         code, log = runner.woken(214, "pull_request")
         expect("a second run writes nothing", code == 0 and hub.writes == [], hub.writes)
         hub.fetches = 0
@@ -482,23 +642,64 @@ def main(crag):
         expect(f"{OLD} renames of long ago are not {OLD} questions", hub.fetches < OLD, hub.fetches)
         print(f"    git asked {hub.fetches} times")
 
+        # Josh's agent writes a newer note about the same thing.
+        with josh.daemon() as url:
+            josh.types(url, "josh-4", "Business customers pay the tax at checkout. Save that.")
+            reply, _ = josh.agent_saves(url, "josh-4", {
+                "headline": NEWER, "subject": "checkout.tax", "files": [TOTAL], "story": f"{NEWER}."})
+            heard = told(josh.hook(url, "prompt", "codex", "josh-5", turn_id="turn-1",
+                                   hook_event_name="UserPromptSubmit",
+                                   prompt=f"Who pays the tax at checkout, in {TOTAL}?"))
+        show("Josh's agent saves a newer note about it", reply)
+        show("What the next agent reads", heard)
+        expect("the next agent hears both", NEWER in heard and ASKS in heard, heard)
+        josh.run("core", "sync", CORE)
+        code, log = runner.woken(214, "pull_request")
+        comment = hub.comments[0]["body"]
+        show("The comment after that", comment)
+        expect("a newer note does not take her mark away",
+               hub.statuses[sha][0]["description"] == WAITS and hub.statuses[sha][0]["state"] == "failure"
+               and TAX.split(".")[0] in comment and NEWER in comment, comment)
+
+        # The same in the name of the crag app, once it is there.
+        runner.has_the_app()
+        code, log = runner.woken(214, "pull_request")
+        by = [(c["user"]["login"], ASKS in c["body"]) for c in hub.comments]
+        expect("the crag app writes the comment, and the old one goes", by == [(APP, True)], by)
+        status = hub.statuses[sha][0]
+        expect("and the status", (status["creator"]["login"], status["state"]) == (APP, "failure"), status)
+        expect("its token is ended", hub.ended == 1, hub.ended)
+        hub.is_installed = False
+        code, log = runner.woken(214, "pull_request")
+        show("The app is not installed any more", log)
+        status = hub.statuses[sha][0]
+        expect("without the app github-actions answers the same", code == 0 and
+               "The crag app is not installed" in log and
+               (status["creator"]["login"], status["description"]) == (WORKFLOW, WAITS), status)
+        expect("with one comment still", len(hub.comments) == 1, hub.comments)
+        hub.is_installed = True
+
         hub.reviews[214] = approved
         code, log = runner.woken(214, "pull_request_review")
+        show("Emily approves", log)
         status = hub.statuses[sha][0]
+        show("The status", f"{status['state']}: {status['description']}")
+        show("The comment", hub.comments[0]["body"])
         expect("the approval turns it green", status["state"] == "success", log)
         code, log = runner.woken(214, "pull_request_review", CRAG_CHECK_KEY="")
         print(f"    {log.strip()}")
         expect("without a key it is not green", code == 2 and
                hub.statuses[sha][0]["state"] == "error", log)
-        code, said = runner.woken(214, "pull_request", WARN="yes")
-        expect("a word for true or false that is neither stops it", code == 2 and "warn can be" in said, said)
+        code, said = runner.woken(214, "pull_request", SHOW_WORDS="yes")
+        expect("a word for true or false that is neither stops it", code == 2 and
+               "show-words can be" in said, said)
 
         # What every process was started with, and every file that is left.
         started = runner.started.read_text()
         expect("git and crag were seen", "git fetch" in started and "crag check --github" in started)
-        for told in ("A SECRET IS IN A FILE", "GIT HAS THE KEY"):
-            expect(f"never said while it ran: {told}", told not in started, started)
-        left = {runner.started: started}
+        for seen in ("A SECRET IS IN A FILE", "GIT HAS THE KEY"):
+            expect(f"never said while it ran: {seen}", seen not in started, started)
+        left = {runner.started: started, "the log": "\n".join(runner.said)}
         for file in (runner.folder).rglob("*"):
             if file.is_file() and file.name != "secrets.txt" and runner.bin not in file.parents:
                 left[file] = file.read_text(errors="replace")
@@ -507,7 +708,7 @@ def main(crag):
             for where, text in left.items():
                 if secret in text:
                     fail(f"{secret[:12]}... is in {where}")
-        expect("no secret is in an argument, a file, a comment or a status", True)
+        expect("no secret is in an argument, a file, the log, a comment or a status", True)
         expect("nothing it fetched is left", list(runner.temp.iterdir()) == [])
 
         removed = team.run("core", "remove-member", CORE, "github")

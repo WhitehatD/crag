@@ -5,8 +5,6 @@ use super::hub::{green, red, Hub, Ran, REPO};
 use super::*;
 use serde_json::json;
 
-const APPROVED: &str = "1 decision reviewed by Emily Carter";
-const NONE: &str = "No decision applies";
 const FORK: &str = "mallory/shop";
 
 impl Hub {
@@ -59,9 +57,11 @@ fn an_approval_that_was_taken_back_is_found_out() {
     hub.scheduled();
     assert_eq!(hub.says(&sha), red("Emily Carter asked for changes"));
     let comment = hub.comment(3);
-    let says =
-        "\n\nEmily Carter asked for changes.\n\nThis check passes when Emily Carter approves \
-                the change or replaces the decision.\n";
+    assert!(
+        comment.contains("\n**Emily Carter asked for changes**\n"),
+        "{comment}"
+    );
+    let says = "\n\nIt waits until Emily Carter approves this pull request or no longer asks.\n";
     assert!(comment.contains(says), "{comment}");
 }
 
@@ -86,31 +86,21 @@ fn every_pull_request_a_run_can_be_about_is_looked_at() {
     assert_eq!(hub.says(&sha).0, "failure");
 }
 
-/// A team starts with warn-only mode, and then has pull requests wait.
+/// Every look works out what is true now.
 #[test]
-fn a_run_by_hand_answers_everything_afresh() {
-    let mut hub = Hub::decided("hub-by-hand");
-    hub.flags = vec!["--warn".into()];
-    let sha = hub.bed.change(21);
+fn whoever_asks_after_a_pull_request_passed_is_waited_for() {
+    let hub = Hub::decided("hub-later");
+    hub.bed.add_to("src/other.ts", "changed");
+    let sha = hub.bed.commit(21);
     hub.pull(3, "joshmiller", REPO);
     hub.opened(3);
-    let applies = "1 decision applies, made by Emily Carter";
-    assert_eq!(hub.says(&sha), green(applies));
-    let mut later = hub.bed.note("Round at the end", &[TOTAL]);
+    assert_eq!(hub.says(&sha), green(NONE));
+    let mut later = hub.bed.note("Round at the end", &["src/other.ts"]);
     later.subject = Some("rounding".into());
     hub.decide(EMILY, 23, later);
-    let by_hand = |hub: &Hub| hub.run("workflow_dispatch", json!({}));
-    by_hand(&hub);
-    let both = "2 decisions apply, made by Emily Carter";
-    assert_eq!(hub.says(&sha), green(both));
-    assert!(hub.comment(3).contains("Round at the end"));
-    // Nothing holds this one back by itself but what stood when it passed.
-    hub.flags.clear();
     hub.scheduled();
-    assert_eq!(
-        hub.says(&sha),
-        red("Waiting for Emily Carter to review 2 decisions")
-    );
+    assert_eq!(hub.says(&sha), red(WAITS_FOR_EMILY));
+    assert!(hub.comment(3).contains("Round at the end"));
 }
 
 /// While the server is away nothing is known, and that is no reason to hold back what
@@ -166,7 +156,7 @@ fn a_pull_request_is_free_again_once_the_other_one_of_its_commit_is_closed() {
 
 /// She hears of it, once.
 #[test]
-fn whoever_decided_is_asked_for_a_review() {
+fn whoever_wants_to_be_asked_is_asked_for_a_review() {
     let hub = Hub::decided("hub-asked");
     let first = hub.bed.change(21);
     hub.pull(3, "joshmiller", REPO);
@@ -199,16 +189,13 @@ fn whoever_decided_is_asked_for_a_review() {
 }
 
 #[test]
-fn nobody_is_asked_about_a_draft_or_where_nothing_is_held_back() {
-    let mut hub = Hub::decided("hub-draft");
+fn nobody_is_asked_about_a_draft() {
+    let hub = Hub::decided("hub-draft");
     hub.bed.change(21);
     hub.pull(3, "joshmiller", REPO);
     hub.change_pull(3, |pull| pull["draft"] = true.into());
     assert_eq!(Hub::asked(&hub.opened(3)), 0);
     hub.change_pull(3, |pull| pull["draft"] = false.into());
-    hub.flags = vec!["--warn".into()];
-    assert_eq!(Hub::asked(&hub.told(3, "ready_for_review")), 0);
-    hub.flags.clear();
     assert_eq!(Hub::asked(&hub.told(3, "ready_for_review")), 1);
 }
 
@@ -242,11 +229,11 @@ fn nobody_is_called_but_those_the_settings_name() {
     hub.pull(3, "joshmiller", REPO);
     let ran = hub.opened(3);
     assert_eq!(Hub::asked(&ran), 0);
-    let says = "crag does not know who sarah-laptop is on GitHub";
+    let says = "Ask sarah-laptop first. crag does not know who that is on GitHub";
     assert_eq!(hub.says(&sha), red(says));
     let log = format!(
-        "Pull request #3. {says}. Add them to .crag/check.toml.
-"
+        "Pull request #3. {says}. crag does not know who sarah-laptop is on GitHub. Add them to \
+         .crag/check.toml.\n"
     );
     assert_eq!(ran.log, log);
     let comment = hub.comment(3);
@@ -325,7 +312,7 @@ fn nobody_stands_in_for_a_change_with_their_own_commits() {
         .wrote
         .insert(3, vec!["sarahjones"]);
     hub.reviewed(3);
-    let passes = "1 decision reviewed by Josh Miller for Emily Carter";
+    let passes = "Josh Miller approved for Emily Carter";
     assert_eq!(hub.says(&sha), green(passes));
 }
 
@@ -353,7 +340,7 @@ fn a_pull_request_that_waits_does_not_pass_by_a_new_commit() {
     hub.opened(214);
     assert_eq!(hub.says(&first), red(WAITS_FOR_EMILY));
     let own = hub.bed.note("Add the tax at checkout", &[TOTAL]);
-    hub.decide(JOSH, 23, own);
+    hub.save(JOSH, 23, own);
     hub.on_main(26, |bed| bed.add_to("src/other.ts", "meanwhile"));
     hub.bed.git(26, &["rebase", "-q", "main"]);
     hub.bed.git(26, &["reset", "-q", "--soft", "main"]);
@@ -365,7 +352,7 @@ fn a_pull_request_that_waits_does_not_pass_by_a_new_commit() {
 
 // --- What crag does not know
 
-/// The server lost an entry, and the decisions after it cannot be read.
+/// The server lost an entry, and what comes after it cannot be read.
 #[test]
 fn a_record_the_server_has_only_part_of_is_no_green_check() {
     let hub = Hub::decided("hub-part");
@@ -380,7 +367,7 @@ fn a_record_the_server_has_only_part_of_is_no_green_check() {
     let gone = server.execute("DELETE FROM entries WHERE id = ?1", [first]);
     assert_eq!(gone.unwrap(), 1);
     let ran = hub.opened(3);
-    let says = "crag could not read your team's decisions";
+    let says = "crag could not read your team's notes";
     assert_eq!(hub.says(&sha), ("error".into(), says.into()));
     assert!(
         ran.log.contains("The record is not complete."),
@@ -391,7 +378,7 @@ fn a_record_the_server_has_only_part_of_is_no_green_check() {
 
 /// `.crag/core` calls the repository otherwise than its notes do.
 #[test]
-fn a_repository_without_a_decision_says_so_beside_the_check() {
+fn a_repository_without_a_note_says_so_beside_the_check() {
     let hub = Hub::decided("hub-misnamed");
     let core = std::fs::read_to_string(hub.bed.repo().join(CORE_FILE)).unwrap();
     let core = core.replace("project backend", "project back-end");
@@ -399,7 +386,7 @@ fn a_repository_without_a_decision_says_so_beside_the_check() {
     let sha = hub.bed.change(21);
     hub.pull(3, "joshmiller", REPO);
     let ran = hub.opened(3);
-    let says = "crag found no decisions for this repository";
+    let says = "crag found no notes for this repository";
     assert_eq!(hub.says(&sha), green(says));
     let why = "No note in acme/backend is about a file of back-end.";
     assert!(ran.log.contains(why) && ran.summary.contains("back-end"));

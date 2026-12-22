@@ -14,7 +14,6 @@ is_on() {
 }
 
 args=(check --github)
-if is_on warn "${WARN:-}"; then args+=(--warn); fi
 if is_on show-words "${SHOW_WORDS:-}"; then args+=(--show-words); fi
 if [ -n "${RECORD:-}" ]; then args+=(--record "$RECORD"); fi
 exec "$CRAG" "${args[@]}"

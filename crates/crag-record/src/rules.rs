@@ -197,6 +197,14 @@ fn allowed(h: &Header, payload: Option<&[u8]>, parents: &[&Linked], seat: &Seat)
                     .all(|r| r.header.parents.starts_with(&h.parents[..2]))
         }
         Kind::Deletion => all_are(parents, &[Kind::Note, Kind::Identity]),
+        Kind::Ask => {
+            let (note, corrects) = parents.split_at(1);
+            all_are(note, &[Kind::Note])
+                && all_are(corrects, &[Kind::Ask])
+                && corrects
+                    .iter()
+                    .all(|ask| ask.header.parents.first() == h.parents.first())
+        }
         // Rule 7 looks at what a removal names. The others link to nothing.
         _ => true,
     };
@@ -205,7 +213,7 @@ fn allowed(h: &Header, payload: Option<&[u8]>, parents: &[&Linked], seat: &Seat)
     }
     let words = match payload {
         Some(bytes) => json::decode(bytes).and_then(|o| Payload::read(kind, &o, parents.len())),
-        // Erased words cannot be asked, and any writer may write a note.
+        // Erased words cannot be asked, and any writer may write a note or an ask.
         None if Kind::may_lose_words(h.kind) => return State::Counts,
         None => return State::NotUnderstood,
     };

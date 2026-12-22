@@ -90,24 +90,39 @@ update is out. Your notes stay on the machine.
 | Grok Build | | ✓ | ✓ |
 | Cursor | | | ✓ |
 
-## Pull requests wait for whoever decided
+## Ask me first
 
-When a pull request changes a file your team made a decision about, crag shows the
-decision there and waits for the person who made it.
+Mark the decisions that matter. crag tells agents to ask you first, and the pull request
+waits for you.
 
-> **Emily Carter**, December 18, 2026. Signed
+Say it to your agent. "Prices include tax. Ask me first before anyone changes this." From
+then on every agent on your team reads this beside the note.
+
+> Emily Carter asked to be asked before this changes (2026-12-22).
+
+A pull request that changes a file the note is about says the same, and asks her for a
+review. It passes once she approves it or no longer asks.
+
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `src/checkout/total.ts`.
 >
 > Prices include tax. Don't add it at checkout.
 
-crag asks her for a review. It passes once she approves the change or replaces the
-decision. It never says that the change is wrong, and no AI reads your pull request. It
-is a GitHub Action, it needs a core your team shares, and it holds nothing back until
-you say so.
+Every other note about those files is there too, folded away, and holds nothing up. An
+agent cannot mark anything by itself. crag never says that a change is wrong, and no AI
+reads your pull request.
+
+The check is a GitHub Action and needs a core your team shares. The merge button waits once
+you require the check, and an administrator can still merge. A pull request opened under
+your own name does not wait for you, also when your agent opened it.
 
 ```bash
+crag ask-first                          # what you want to be asked about
 crag check                              # what a pull request from here would wait for
 crag check setup --core acme/backend    # get this repository ready, and see what is left to do
-crag check --page                       # everything that was decided, as a page to open
+crag check --page                       # every note about these files, as a page to open
 ```
 
 The guide is in [`check/`](./check/README.md).
@@ -205,7 +220,8 @@ crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
 crag index                     embed every note now, at idle priority
 crag core                      named memories, sharing them, and who wrote what
-crag check                     the decisions about the files a change touches
+crag ask-first                 what you want to be asked about before it changes
+crag check                     the notes about the files a change touches
 crag daemon | mcp | hook       what the agent attachments run
 ```
 

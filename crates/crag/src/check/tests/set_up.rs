@@ -9,8 +9,8 @@ const ASKS: &str = ".github/workflows/crag-asks.yml";
 const EMILY_THERE: &str = "1234567+emilycarter@users.noreply.github.com";
 
 impl Bed {
-    /// One with a decision of Emily's, who has committed with an address of GitHub,
-    /// and without who is who.
+    /// One where Emily wants to be asked, who has committed with an address of GitHub, and
+    /// without who is who.
     pub fn new_here(name: &str) -> Bed {
         let bed = Bed::new(name);
         bed.git(14, &["rm", "-q", SETTINGS]);
@@ -63,31 +63,50 @@ fn a_repository_that_has_nothing_gets_everything_the_check_needs() {
     let said = bed.set_up();
     assert_judges_nothing(&said);
     let expected = "\
-.github/workflows/crag.yml is written. It answers each pull request, and holds nothing back
-for now.
+.github/workflows/crag.yml is written. It answers each pull request.
 .github/workflows/crag-asks.yml is written. It wakes the other one when somebody reviews.
 .crag/check.toml is written. It says who is who on GitHub.
 
 What is left to do
 
-1. See who is who
-   Open .crag/check.toml and go through it.
-   crag guesses that on GitHub emily is emilycarter. A guess counts for nothing until
-   somebody takes its line guess = true out.
-   crag cannot tell who josh and sarah-laptop are on GitHub. Write it there.
-
-2. Make the key
+1. Keep the key on GitHub
+   The key is one line. It reads your team's notes and can do nothing else.
+   acme/backend is only on this machine. Share it first, on crag.sh or on a server of your
+   own.
+       crag core share acme/backend
+   These make a place for the key that only main can use. They need gh, the command line of
+   GitHub.
+       gh api -X PUT repos/acme/shop/environments/crag -F \"deployment_branch_policy[protected_branches]=false\" -F \"deployment_branch_policy[custom_branch_policies]=true\"
+       gh api repos/acme/shop/environments/crag/deployment-branch-policies -f name=main
+   This makes the key and keeps it there. Nobody gets to see it.
+       crag check key acme/backend | gh secret set CRAG_CHECK_KEY --env crag --repo acme/shop
 ";
     assert!(said.starts_with(expected), "{said}");
-    for (number, page) in [
-        (3, "settings/environments"),
-        (5, "actions/workflows/crag.yml"),
-        (6, "settings/rules"),
+    let who = step(&said, 2);
+    let expected = "2. See who is who, and merge Open .crag/check.toml and go through it. crag \
+                    guesses that on GitHub emily is emilycarter. A guess counts for nothing until \
+                    somebody takes its line guess = true out. crag cannot tell who josh and \
+                    sarah-laptop are on GitHub. Write it there. Commit .crag/core, \
+                    .crag/check.toml and the two workflows, and merge them into main.";
+    assert!(who.starts_with(expected), "{who}");
+    assert!(who.contains("allow pull_request_target for .github/workflows/crag.yml"));
+    let last = step(&said, 3);
+    for says in [
+        "3. Have the merge button wait The check is red while somebody has to be asked.",
+        "\"required_status_checks\":[{\"context\":\"crag / decisions\"}]",
+        " | gh api repos/acme/shop/rulesets --input -",
+        "An administrator can still merge by changing the rule.",
     ] {
+        assert!(last.contains(says), "{last}");
+    }
+    assert!(
+        !said.contains("\n4. ") && !said.contains("crag app"),
+        "{said}"
+    );
+    for (number, page) in [(1, "settings/environments"), (3, "settings/rules")] {
         let page = format!("Open https://github.com/acme/shop/{page}");
         assert!(step(&said, number).contains(&page), "{said}");
     }
-    assert!(step(&said, 3).contains("let only main use it"), "{said}");
 
     // The workflows are the ones of the guide, byte for byte.
     let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../check/workflows");
@@ -128,18 +147,18 @@ guess = true
     bed.change(21);
     let asked = ["--approved-by", "emilycarter"];
     let value = bed.json(&asked);
-    assert_eq!(value["says"], "Waiting for emily to review 1 decision");
+    assert_eq!(value["says"], "Ask emily first");
     assert_eq!(
         value["remarks"][0],
         "crag only guesses that emily is Emily Carter, who is emilycarter on GitHub. If that is \
          right, take the line guess = true out of .crag/check.toml."
     );
-    assert_eq!(value["decisions"][0]["by"]["github"], Value::Null);
+    assert_eq!(value["asks"][0]["by"]["github"], Value::Null);
     bed.git(22, &["checkout", "-q", "main"]);
     bed.confirm();
     bed.commit(22);
     bed.git(22, &["checkout", "-q", "rework"]);
-    assert_eq!(bed.says(&asked), "1 decision reviewed by Emily Carter");
+    assert_eq!(bed.says(&asked), APPROVED);
 
     // Whoever crag cannot tell is there once a person does what it says.
     let (before, josh) = text.split_once("# [people.").unwrap();
@@ -170,7 +189,10 @@ fn a_second_time_nothing_changes() {
     let own = "# ours\nstand_in = [\"joshmiller\"]\n\n[people.emilycarter]\nwriters = \
                [\"emily\"]\n\n[people.josh-m]\nwriters = [\"josh\"]\nguess = true\n";
     bed.write(SETTINGS, own);
-    bed.write(CRAG, &bed.read(CRAG).replace("warn: true", "warn: false"));
+    bed.write(
+        CRAG,
+        &bed.read(CRAG).replace("'17 */2 * * *'", "'17 * * * *'"),
+    );
     // As git hands it out on Windows.
     bed.write(ASKS, &bed.read(ASKS).replace('\n', "\r\n"));
     let before = files.map(|path| bed.read(path));
@@ -186,7 +208,7 @@ fn a_second_time_nothing_changes() {
         line.contains("check.toml was there already and stays"),
         "{said}"
     );
-    let who = step(&said, 1);
+    let who = step(&said, 2);
     assert!(
         who.contains("crag guesses that on GitHub josh is josh-m."),
         "{said}"
@@ -201,14 +223,13 @@ fn a_second_time_nothing_changes() {
         &format!("{own}[people.sarahjones]\nwriters = ['sarah-laptop']\n")
             .replace("guess = true", ""),
     );
-    let who = step(&bed.set_up(), 1);
-    assert_eq!(
-        who,
-        "1. See who is who Everybody who writes in the core is in .crag/check.toml."
-    );
+    let who = step(&bed.set_up(), 2);
+    let all = "2. See who is who, and merge Everybody who writes in the core is in \
+               .crag/check.toml.";
+    assert!(who.starts_with(all), "{who}");
     // One that cannot be read is not written over either.
     bed.write(SETTINGS, "[people.'@emily']\n");
-    let who = step(&bed.set_up(), 1);
+    let who = step(&bed.set_up(), 2);
     assert!(who.contains("where a name on GitHub belongs"), "{who}");
     assert_eq!(bed.read(SETTINGS), "[people.'@emily']\n");
 }
@@ -251,25 +272,27 @@ fn a_repository_that_names_no_core_is_asked_for_one() {
 #[test]
 fn the_step_about_the_key_is_for_whoever_reads_it() {
     let bed = Bed::new_here("setup-key");
-    let alone = step(&bed.set_up(), 2);
-    assert!(alone.starts_with("2. Make the key acme/backend is only on this machine."));
-    assert!(alone.contains(" crag core share acme/backend crag check key acme/backend "));
+    let alone = step(&bed.set_up(), 1);
+    let share = "acme/backend is only on this machine. Share it first, on crag.sh or on a server \
+                 of your own. crag core share acme/backend ";
+    assert!(alone.contains(share), "{alone}");
     // Where nobody says that it is on GitHub, the way there is told in words.
-    let keep = step(&bed.set_up(), 3);
     let there = "Open your repository on GitHub, and there Settings, Environments";
-    assert!(keep.contains(there), "{keep}");
+    assert!(alone.contains(there), "{alone}");
+    assert!(alone.contains(" --repo OWNER/NAME "), "{alone}");
 
     let hub = Hub::new(bed);
-    let owner = step(&hub.bed.set_up(), 2);
-    assert!(
-        owner.starts_with("2. Make the key crag check key acme/backend It prints"),
-        "{owner}"
-    );
+    let owner = step(&hub.bed.set_up(), 1);
+    assert!(!owner.contains("crag core share"), "{owner}");
+    let makes = "crag check key acme/backend | gh secret set CRAG_CHECK_KEY --env crag ";
+    assert!(owner.contains(makes), "{owner}");
     let not_hers = "UPDATE core_remotes SET owner = 0";
     hub.bed.conn.execute(not_hers, []).unwrap();
-    let other = step(&hub.bed.set_up(), 2);
-    let asks = "2. Ask for the key Only emily can make it, whose core this is.";
-    assert!(other.starts_with(asks), "{other}");
+    let other = step(&hub.bed.set_up(), 1);
+    let asks = "Only emily can make it, whose core this is. Ask for the line that crag check key";
+    assert!(other.contains(asks), "{other}");
+    assert!(!other.contains(makes), "{other}");
+    assert!(other.contains("This asks for the line, and keeps it there. gh secret set "));
 }
 
 /// Otherwise every pull request would pass for ever, and nobody would know why.
@@ -284,34 +307,27 @@ fn a_name_the_notes_do_not_have_is_said_before_anything_is_merged() {
         &core.replace("project backend", "project back-end"),
     );
     let said = line(bed.set_up());
-    let says = "No note in acme/backend is about a file of back-end, which is what .crag/core calls \
+    let says =
+        "No note in acme/backend is about a file of back-end, which is what .crag/core calls \
                 this repository. The notes there are about backend. If that is this one, put its \
-                name after the word project in .crag/core. Without that the check finds no decision.";
+                name after the word project in .crag/core. Without that the check finds no note.";
     assert!(said.contains(says), "{said}");
     bed.write(CORE_FILE, &core.replace("project backend\n", ""));
     let said = line(bed.set_up());
     let says = ".crag/core does not say what this repository is called in acme/backend, so its \
-                decisions may not be found. Run crag core use acme/backend, which writes it there.";
+                notes may not be found. Run crag core use acme/backend, which writes it there.";
     assert!(said.contains(says), "{said}");
 }
 
-/// It starts by showing what would wait. A team looks at that before anything does.
+/// Nothing waits by itself, so the check starts as it stays.
 #[test]
-fn what_setup_writes_holds_nothing_back_at_first() {
-    let bed = Bed::new_here("setup-warn");
+fn what_setup_writes_is_what_a_team_goes_on_with() {
+    let bed = Bed::new_here("setup-real");
     let said = bed.set_up();
     let crag = bed.read(CRAG);
-    assert!(crag.contains("\n          warn: true\n"), "{crag}");
-    let last = step(&said, 6);
-    assert!(
-        last.starts_with("6. Have pull requests wait Look at"),
-        "{last}"
-    );
-    let out = "take the line warn: true out of .github/workflows/crag.yml, and run it once more.";
-    assert!(last.contains(out), "{last}");
+    assert!(!crag.contains("warn") && !said.contains("warn"), "{crag}");
     let text = bed.read(SETTINGS);
-    assert!(text.ends_with("\nonly_show = []\n"), "{text}");
-    assert!(step(&said, 4).contains("allow pull_request_target for .github/workflows/crag.yml"));
+    assert!(text.ends_with("\n[files]\n# Paths that bring no note up, for example [\"**/*.lock\", \"CHANGELOG.md\"]\nignore = []\n"), "{text}");
 }
 
 /// Git leaves out what it is told to, and the check would never see the file.
@@ -358,17 +374,15 @@ fn a_run_on_github_takes_the_files_as_they_are() {
     hub.review(214, "emilycarter", "APPROVED", &sha);
     let ran = hub.reviewed(214);
     assert_eq!(ran.code, 0, "{}", ran.log);
-    let waits = "crag does not know who emily is on GitHub";
+    let waits = "Ask emily first. crag does not know who that is on GitHub";
     assert_eq!(hub.says(&sha), ("failure".into(), waits.into()));
     let comment = hub.comment(214);
-    let guess = "\n\nNobody can answer yet. crag only guesses that emily is Emily Carter, who is \
+    let guess = "\n\ncrag only guesses that emily is Emily Carter, who is \
                  emilycarter on GitHub. If that is right, take the line guess = true out of \
                  .crag/check.toml.\n";
     assert!(comment.contains(guess), "{comment}");
-    assert!(!comment.contains("This check passes when"), "{comment}");
 
     hub.on_main(23, Bed::confirm);
     hub.reviewed(214);
-    let passes = "1 decision reviewed by Emily Carter";
-    assert_eq!(hub.says(&sha), ("success".into(), passes.into()));
+    assert_eq!(hub.says(&sha), ("success".into(), APPROVED.into()));
 }

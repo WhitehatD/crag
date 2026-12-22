@@ -160,7 +160,8 @@ fn tool_defs() -> Vec<Value> {
                         "items": { "type": "string" },
                         "description": "Files the note is about, from the repository root as `git status` shows them (or absolute); [] when none."
                     },
-                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." }
+                    "project": { "type": "string", "description": "Defaults to the repository you are standing in." },
+                    "ask_first": { "type": "boolean", "description": "true when the person says \"ask me first\" about this, false when they take that back; never on your own. With `note` for an existing one." }
                 },
                 "required": []
             }
@@ -538,7 +539,7 @@ refs: none", "checks": [{}], "source_id": 3 }),
         // Every session carries the tool list. The rules for answering a
         // section are fetched with the listing, when they are needed.
         let all = serde_json::to_string(&tool_defs()).unwrap();
-        assert!(all.len() < 2_400, "the tool list is {} chars", all.len());
+        assert!(all.len() < 2_600, "the tool list is {} chars", all.len());
         for t in tool_defs() {
             let d = t["description"].as_str().unwrap();
             assert!(d.len() <= 420, "{}: {} chars", t["name"], d.len());

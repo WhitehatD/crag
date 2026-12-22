@@ -130,9 +130,9 @@ fn a_file_of_another_repository_is_not_signed_as_one_of_this() {
     assert_eq!(words_of(&m, other).files, []);
     // This machine knows of both, and says no more of them than anybody else.
     assert_eq!(crate::files::of_note(&m.conn, other).unwrap().len(), 1);
-    let found = decisions(&m.conn, m.core, Some("p"), 0, &|_| true).unwrap();
+    let found = decisions(&m.conn, m.core, Some("p"), &|_| true).unwrap();
     let about: Vec<(i64, usize)> = found
-        .current
+        .notes
         .iter()
         .map(|note| (note.note, note.files.len()))
         .collect();

@@ -45,12 +45,12 @@ fn note_of<'p>(page: &'p str, words: &str) -> &'p str {
 #[test]
 fn it_has_every_decision_with_who_when_what_about_and_what_stood_before() {
     let bed = Bed::new("page");
-    bed.decide(EMILY, 2, bed.note("Add the tax at checkout", &[TOTAL]));
-    bed.decide(JOSH, 9, bed.note("Leave the tax out", &[TOTAL]));
+    bed.save(EMILY, 2, bed.note("Add the tax at checkout", &[TOTAL]));
+    bed.save(JOSH, 9, bed.note("Leave the tax out", &[TOTAL]));
     bed.decide(EMILY, 18, bed.note(TAX, &[TOTAL]));
     let mut other = bed.note("Keep the old sign-in page until March", &["src/other.ts"]);
     other.subject = Some("signin.page".into());
-    bed.decide(JOSH, 17, other);
+    bed.save(JOSH, 17, other);
     let mut plain = bed.note("We meet on Mondays", &[]);
     plain.subject = Some("meetings".into());
     bed.decide(JOSH, 17, plain);
@@ -66,11 +66,12 @@ fn it_has_every_decision_with_who_when_what_about_and_what_stood_before() {
     let text = shown(&page);
     assert_no_colons(&text);
     let start = "crag\nWhat was decided\nabout backend\n2 decisions stand.\n1 more note names no \
-                 file, so no pull request waits for it. It is not here.\n";
+                 file, so no pull request shows it. It is not here.\n";
     assert!(text.starts_with(start), "{text}");
     assert!(text.contains("Whoever has this file can read everything in it.\n"));
     let first = "\
 Decided
+Ask Emily Carter first
 Emily Carter
 December 18, 2026
 Signed
@@ -93,6 +94,11 @@ Leave the tax out
     assert!(text.contains(more), "{text}");
     assert!(text.contains("\nKeep the old sign-in page until March\n"));
     assert!(!text.contains("We meet on Mondays") && !text.contains("Still open"));
+    assert_eq!(
+        text.matches("Ask ").count(),
+        2,
+        "one more says how to renew the page"
+    );
 }
 
 #[test]
@@ -132,7 +138,7 @@ fn what_nobody_has_settled_comes_first() {
 fn a_decision_whose_newest_note_names_no_file_is_still_on_it() {
     let bed = Bed::decided("page-detail");
     let more = "Prices include tax, and shipping too";
-    bed.decide(EMILY, 19, bed.note(more, &[]));
+    bed.save(EMILY, 19, bed.note(more, &[]));
     let text = shown(&bed.page(&[]).1);
     let says = format!("\n{more}\nRead the whole note\n");
     assert!(text.contains(&says), "{text}");
@@ -349,12 +355,7 @@ fn a_file_has_the_name_it_has_now_and_a_page_without_decisions_says_so() {
 
 #[test]
 fn it_is_about_no_change() {
-    for more in [
-        &["--warn"][..],
-        &["--head", "HEAD"],
-        &["--json"],
-        &["--github"],
-    ] {
+    for more in [&["--head", "HEAD"][..], &["--json"], &["--github"]] {
         let words: Vec<String> = ["--page"]
             .iter()
             .chain(more)
@@ -365,6 +366,6 @@ fn it_is_about_no_change() {
     }
     let bed = Bed::decided("page-unread");
     let (said, code) = bed.try_page(&["--page", "--db", "/nowhere.db"]);
-    let says = "crag could not read your team's decisions.\nThere is no ledger at ";
+    let says = "crag could not read your team's notes.\nThere is no ledger at ";
     assert!(code == 2 && said.starts_with(says), "{said}");
 }

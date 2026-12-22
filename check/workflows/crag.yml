@@ -18,9 +18,9 @@ on:
   # Somebody ticked "Look again now" in the comment.
   issue_comment:
     types: [edited]
-  # GitHub is not told when somebody replaces a decision, and a pull request can keep
-  # crag from hearing that an approval was taken back. So this looks at every open one,
-  # every two hours.
+  # GitHub is not told when somebody asks to be asked first or no longer does, and a pull
+  # request can keep crag from hearing that an approval was taken back. So this looks at
+  # every open one, every two hours.
   schedule:
     - cron: '17 */2 * * *'
   workflow_dispatch:
@@ -29,10 +29,14 @@ permissions:
   contents: read
   pull-requests: write
   statuses: write
+  # The answer comes from the crag app, where you installed it. Without this line, or
+  # without the app, it comes from github-actions.
+  id-token: write
 
-# One run at a time for each pull request, and the newest is the one that counts.
+# One run at a time for each pull request, and the newest is the one that counts. A comment
+# nobody ticked starts a run as well, and that one has a group of its own.
 concurrency:
-  group: crag-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  group: crag-${{ github.event_name == 'issue_comment' && !contains(github.event.comment.body, '- [x] Look again now') && github.run_id || github.event.pull_request.number || github.event.issue.number }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
 
 jobs:
   look:
@@ -52,6 +56,3 @@ jobs:
       - uses: WhitehatD/crag/check@v1.0.8
         with:
           key: ${{ secrets.CRAG_CHECK_KEY }}
-          # Show the decisions and hold nothing back. Take this line out once what it
-          # shows are the decisions that shall wait.
-          warn: true

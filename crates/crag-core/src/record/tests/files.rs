@@ -65,7 +65,11 @@ fn a_core_comes_back_from_its_file_byte_for_byte() {
     let counts = [Kind::Note, Kind::Relation, Kind::Deletion].map(kind);
     assert_eq!([done.notes, done.relations, done.deletions], counts);
     let lines = export.lines().count() - 1;
-    assert_eq!(done.others, lines - counts.iter().sum::<usize>());
+    assert_eq!(done.asks, kind(Kind::Ask));
+    assert_eq!(
+        done.others,
+        lines - counts.iter().sum::<usize>() - done.asks
+    );
     assert_eq!(reader.export(), export);
     reader.snapshot().assert_is(&ana.snapshot(), String::new);
 

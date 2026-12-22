@@ -1,6 +1,5 @@
 //! The calls to GitHub that `crag check --github` makes: they read pull requests
-//! and who said what about them, write one comment and one status, and ask whoever
-//! decided for a review.
+//! and who said what about them, write one comment and one status, and ask for a review.
 //!
 //! Everything read here was written by somebody else, and stays data. A name is
 //! compared and never made into an address, and an id of a commit goes into one
@@ -20,6 +19,8 @@ use std::time::Duration;
 pub struct GitHub {
     /// As in `https://api.github.com/repos/acme/shop`.
     repo: String,
+    /// As in `https://api.github.com`.
+    api: String,
     owner: String,
     name: String,
     graphql: String,
@@ -107,6 +108,14 @@ pub struct Status {
     pub description: Option<String>,
     pub target_url: Option<String>,
     pub created_at: Option<String>,
+    /// Who set it. Anybody who may write in the repository can.
+    creator: Option<User>,
+}
+
+impl Status {
+    pub fn is_by(&self, me: &str) -> bool {
+        self.creator.as_ref().is_some_and(|user| user.is(me))
+    }
 }
 
 impl Pull {
@@ -196,6 +205,7 @@ impl GitHub {
             .build();
         Ok(GitHub {
             repo: format!("{api}/repos/{repo}"),
+            api: api.into(),
             owner: owner.into(),
             name: name.into(),
             graphql: graphql.unwrap_or_else(|| format!("{api}/graphql")),
@@ -266,21 +276,24 @@ impl GitHub {
         Ok(reply["data"].take())
     }
 
-    /// Every page of a list. `within` is where the list is in the reply, when it is
-    /// not the reply.
-    fn all<T: DeserializeOwned>(&self, path: &str, within: Option<&str>) -> Result<Vec<T>> {
+    /// Every page of a list.
+    fn all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        self.pages(path, |_| false)
+    }
+
+    /// The pages of a list up to the one `is_enough` says yes to.
+    fn pages<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        is_enough: impl Fn(&[T]) -> bool,
+    ) -> Result<Vec<T>> {
         let mut found = Vec::new();
         let and = if path.contains('?') { '&' } else { '?' };
         for page in 1.. {
             let url = format!("{}{path}{and}per_page={PAGE}&page={page}", self.repo);
-            let mut reply = self.get(&url)?;
-            let list = match within {
-                Some(name) => reply[name].take(),
-                None => reply,
-            };
-            let list: Vec<T> = serde_json::from_value(list)
+            let list: Vec<T> = serde_json::from_value(self.get(&url)?)
                 .with_context(|| format!("GitHub's reply about {path} is not one crag reads"))?;
-            let is_last = list.len() < PAGE;
+            let is_last = list.len() < PAGE || is_enough(&list);
             found.extend(list);
             if is_last {
                 break;
@@ -292,7 +305,7 @@ impl GitHub {
     // --- What is asked
 
     pub fn open_pulls(&self) -> Result<Vec<Pull>> {
-        self.all("/pulls?state=open&sort=created&direction=desc", None)
+        self.all("/pulls?state=open&sort=created&direction=desc")
     }
 
     pub fn pull(&self, number: u64) -> Result<Pull> {
@@ -302,7 +315,7 @@ impl GitHub {
 
     /// Everything said in the reviews of a pull request, the oldest first.
     pub fn reviews(&self, number: u64) -> Result<Vec<Review>> {
-        self.all(&format!("/pulls/{number}/reviews"), None)
+        self.all(&format!("/pulls/{number}/reviews"))
     }
 
     /// Who the token belongs to, as GitHub names them under what they write.
@@ -368,7 +381,7 @@ impl GitHub {
     /// The comments on a pull request that `me` wrote and that start with this line,
     /// the oldest first. Anybody can write the same line.
     pub fn own_comments(&self, number: u64, me: &str, first_line: &str) -> Result<Vec<Comment>> {
-        let all: Vec<Comment> = self.all(&format!("/issues/{number}/comments"), None)?;
+        let all: Vec<Comment> = self.all(&format!("/issues/{number}/comments"))?;
         let is_own = |comment: &Comment| {
             let by = comment.user.as_ref();
             let starts = comment.text().lines().next() == Some(first_line);
@@ -379,12 +392,13 @@ impl GitHub {
         Ok(own)
     }
 
-    /// The newest status of this name on a commit.
+    /// The newest status of this name on a commit, which is the one GitHub goes by. It is
+    /// looked for in the list of all of them: the short one leaves out who set it.
     pub fn status(&self, sha: &str, context: &str) -> Result<Option<Status>> {
-        let path = format!("/commits/{}/status", hex(sha)?);
-        let all: Vec<Status> = self.all(&path, Some("statuses"))?;
+        let path = format!("/commits/{}/statuses", hex(sha)?);
         // GitHub reads the name without regard to case.
         let is_this = |status: &Status| status.context.eq_ignore_ascii_case(context);
+        let all: Vec<Status> = self.pages(&path, |page: &[Status]| page.iter().any(is_this))?;
         Ok(all.into_iter().find(is_this))
     }
 
@@ -432,6 +446,12 @@ impl GitHub {
             "context": context, "state": state, "description": says, "target_url": leads_to,
         });
         needs(self.call("POST", &url, Some(&body)), "statuses").map(drop)
+    }
+
+    /// Ends the token, which has to be one of an app.
+    pub fn end_token(&self) -> Result<()> {
+        let url = format!("{}/installation/token", self.api);
+        self.call("DELETE", &url, None).map(drop)
     }
 }
 

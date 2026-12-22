@@ -672,11 +672,26 @@ fn try_run(
     // Which session saved a note is known here and nowhere else, in a folder that
     // is no project as well: the daemon waits for it to sign the note, which is
     // also about the files that session edited.
+    let mut not_so = None;
     if event == Event::PostTool {
         if let (Some(note), Some(session)) = (saved_note(&incoming), &incoming.session_id) {
-            let body = serde_json::json!({ "session_id": session, "note": note });
-            let _ = ask_daemon(to_daemon(&format!("{daemon_url}/edited")), &body);
+            let mut body = serde_json::json!({ "session_id": session, "note": note });
+            // Whether a person asked for what the save says is in what they typed there.
+            if let Some((harness, path)) = transcript_of(harness, &payload) {
+                body["harness"] = serde_json::json!(harness.name());
+                body["transcript_path"] = serde_json::json!(path);
+            }
+            let reply = ask_daemon(to_daemon(&format!("{daemon_url}/edited")), &body);
+            if let Asked::Answered(reply) = reply {
+                let shows = harness.dialect().tool_context;
+                not_so = reply["say"].as_str().filter(|_| shows).map(String::from);
+            }
         }
+    }
+
+    if let Some(says) = not_so {
+        // A save touches no file, so there is nothing else to say after it.
+        return Ok(harness::render_context(harness, event, &says));
     }
 
     let Some(here) = standing else {
@@ -696,12 +711,15 @@ fn try_run(
             // A file the agent just touched can be one another session edited
             // and saved a note about: that note, one at a time, a few a turn.
             if harness.dialect().tool_context {
-                during_turn(&store, &here, &caller, &touch, daemon_url)
+                during_turn(&store, &here, &caller, &touch, &incoming, daemon_url)
             } else {
                 String::new()
             }
         }
-        Event::PreTool => before_acting(&incoming, daemon_url),
+        Event::PreTool => {
+            let shows = harness.dialect().tool_context;
+            before_acting(&incoming, shows, daemon_url)
+        }
         // The reply is recorded above. A turn's end reads JSON on stdout in
         // Codex, plain text invalid there, so an empty object says nothing.
         Event::Reply => return Ok("{}".to_string()),
@@ -1259,15 +1277,19 @@ fn shown_this_turn(conn: &rusqlite::Connection, session: &str) -> usize {
     .map_or(0, |n| n as usize)
 }
 
-/// The note a crag `save` call saved, from its reply (`Saved #N in ...`).
+/// The note a crag `save` call saved or marked, from its reply (`Saved #N in ...`,
+/// [`crag_core::text::ask_reply`]).
 fn saved_note(incoming: &Incoming) -> Option<i64> {
     incoming
         .tool
         .as_deref()
         .filter(|t| t.ends_with("crag__save"))?;
     let reply = incoming.response.as_deref()?;
-    let at = reply.find("Saved #")? + "Saved #".len();
-    reply[at..]
+    let says = ["Saved #", "Marked #", "Marking #", "ask me first off #"];
+    let ends = says
+        .iter()
+        .filter_map(|says| Some(reply.find(says)? + says.len()));
+    reply[ends.min()?..]
         .chars()
         .take_while(char::is_ascii_digit)
         .collect::<String>()
@@ -1277,13 +1299,15 @@ fn saved_note(incoming: &Incoming) -> Option<i64> {
 
 /// After a tool call touched files: the newest note another session saved
 /// after editing one of them, while the turn has delivered fewer than
-/// [`MEMORY_NOTES`] + [`TURN_NOTES`]. Matched by path in the daemon, never
-/// searched for. Nothing for a call that touched no file, or with no daemon.
+/// [`MEMORY_NOTES`] + [`TURN_NOTES`]. One that somebody asked to be asked first about
+/// comes before it, and however many were delivered. Matched by path in the daemon,
+/// never searched for. Nothing for a call that touched no file, or with no daemon.
 fn during_turn(
     store: &Store,
     here: &Standing,
     caller: &crag_core::store::stamp::Session,
     touch: &crag_core::read::tool_log::Touch,
+    incoming: &Incoming,
     daemon_url: &str,
 ) -> String {
     let touched: Vec<_> = touch
@@ -1300,10 +1324,12 @@ fn during_turn(
     ) else {
         return String::new();
     };
-    if shown_this_turn(&conn, &here.session_id) >= MEMORY_NOTES + TURN_NOTES {
-        return String::new();
-    }
-    let body = serde_json::json!({ "session_id": here.session_id, "touched": touched });
+    let body = serde_json::json!({
+        "session_id": here.session_id,
+        "touched": touched,
+        "paths": paths_of(incoming),
+        "only_asked": shown_this_turn(&conn, &here.session_id) >= MEMORY_NOTES + TURN_NOTES,
+    });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/after")), caller),
         here.root(),
@@ -1499,6 +1525,9 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             )),
             None => out.push_str(&format!(": {}\n", crag_core::words::quote(&story))),
         }
+        for line in crag_core::text::ask_lines(&h.ask_first) {
+            out.push_str(&format!("  {line}\n"));
+        }
         // What it replaced or stands on, in those notes' own words: the
         // old value is never dropped, it is said under the new one.
         // Its subject: the key, and what the earlier notes on it said. The
@@ -1587,19 +1616,23 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
                 .map(|d| format!(", {d}"))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "#{} {}{saved}: {}\n",
+                "#{} {}{saved}: {}{}\n",
                 h.id,
                 project(h),
-                printable(h.headline.as_deref().unwrap_or_default())
+                printable(h.headline.as_deref().unwrap_or_default()),
+                crag_core::text::ask_beside(&h.ask_first)
             ));
         }
     }
     if !named.is_empty() {
         let refs: Vec<String> = named
             .iter()
-            .map(|h| match h.subject.as_deref() {
-                Some(s) => format!("#{} {}", h.id, printable(s)),
-                None => format!("#{}", h.id),
+            .map(|h| {
+                let ask = crag_core::text::ask_beside(&h.ask_first);
+                match h.subject.as_deref() {
+                    Some(s) => format!("#{} {}{ask}", h.id, printable(s)),
+                    None => format!("#{}{ask}", h.id),
+                }
             })
             .collect();
         out.push_str(&format!(
@@ -1768,6 +1801,9 @@ struct Hit {
     /// Every answer of its subject when that is open, as the daemon sends them.
     #[serde(default)]
     open_on_subject: serde_json::Value,
+    /// Who asked to be asked before it changes, as the daemon sends them.
+    #[serde(default)]
+    ask_first: serde_json::Value,
     /// Why the note is historical, when it is.
     #[serde(default)]
     historical: Option<String>,
@@ -2125,11 +2161,8 @@ fn settle_authors(
     payload: &serde_json::Value,
     incoming: &Incoming,
 ) {
-    let harness::Author::Recorded(record) = harness.dialect().author else {
-        return;
-    };
-    let (Some(path), Some(session)) = (
-        harness::field(payload, record.path_at).filter(|p| !p.is_empty()),
+    let (Some((_, path)), Some(session)) = (
+        transcript_of(harness, payload),
         incoming.session_id.as_deref(),
     ) else {
         return;
@@ -2140,6 +2173,16 @@ fn settle_authors(
     let _ = to_daemon(&format!("{daemon_url}/authors"))
         .timeout(OBSERVE_WAIT)
         .send_json(body);
+}
+
+/// Where the harness says who wrote each message of this session, for one whose
+/// transcripts say it.
+fn transcript_of(harness: Harness, payload: &serde_json::Value) -> Option<(Harness, String)> {
+    let harness::Author::Recorded(record) = harness.dialect().author else {
+        return None;
+    };
+    let path = harness::field(payload, record.path_at)?;
+    (!path.is_empty()).then_some((harness, path))
 }
 
 /// The most one observation may take from a hook's wait. An append is a
@@ -2202,7 +2245,7 @@ fn understood(event: Event, incoming: &harness::Incoming) -> bool {
 /// no longer holds. Quiet when nothing differs, when the call names nothing
 /// specific, and when no daemon answers: a pre-tool hook never stands
 /// between the agent and its work.
-fn before_acting(incoming: &Incoming, daemon_url: &str) -> String {
+fn before_acting(incoming: &Incoming, shows: bool, daemon_url: &str) -> String {
     // A call to crag's own memory acts on nothing: a note's names in a save
     // or a recall are what it is about, not what it would change.
     if incoming
@@ -2212,20 +2255,23 @@ fn before_acting(incoming: &Incoming, daemon_url: &str) -> String {
     {
         return String::new();
     }
-    // The files the tool acts on, exactly as the harness names them.
-    let paths: Vec<String> = incoming
-        .touched
-        .iter()
-        .map(crag_core::paths::slash)
-        .collect();
+    let paths = paths_of(incoming);
     if paths.is_empty() {
         return String::new();
     }
-    let body = serde_json::json!({ "paths": paths });
+    // A session is told of a mark once. Where nobody is shown this, it was not told.
+    let session = incoming.session_id.as_ref().filter(|_| shows);
+    let body = serde_json::json!({ "paths": paths, "session_id": session });
     match ask_daemon(to_daemon(&format!("{daemon_url}/before")), &body) {
         Asked::Answered(v) => v["say"].as_str().unwrap_or_default().to_string(),
         _ => String::new(),
     }
+}
+
+/// The files the tool acts on, exactly as the harness names them.
+fn paths_of(incoming: &Incoming) -> Vec<String> {
+    let touched = incoming.touched.iter();
+    touched.map(crag_core::paths::slash).collect()
 }
 
 /// How much of one payload crag read, as the harness tally counts it: not
@@ -2408,6 +2454,29 @@ mod tests {
             )),
             Some(5973)
         );
+        // Marking a note that is there is a save as well.
+        for (reply, note) in [
+            (
+                "Saved #12 in acme. Replaces #7. Marked #12 ask me first.",
+                12,
+            ),
+            ("Marked #12 ask me first. #12 names no file.", 12),
+            (
+                "Marking #12 ask me first once crag sees who wrote that.",
+                12,
+            ),
+            ("Took ask me first off #12.", 12),
+            (
+                "Taking ask me first off #12 once crag sees who wrote that.",
+                12,
+            ),
+        ] {
+            assert_eq!(
+                saved_note(&call("mcp__crag__save", reply)),
+                Some(note),
+                "{reply}"
+            );
+        }
         assert_eq!(
             saved_note(&call("mcp__crag__recall", "Saved #5973 in crag.")),
             None
@@ -2459,6 +2528,74 @@ mod tests {
             let last = says.last().unwrap();
             assert_eq!((last.kind.as_str(), last.name.as_str()), ("session", "s7"));
         }
+    }
+
+    /// The save saw that somebody said it, and only the hook knows that it was not here.
+    #[test]
+    fn a_mark_nobody_asked_for_here_is_taken_back_in_front_of_the_agent() {
+        let db = never_answered_ledger("edited-ask");
+        let url = serve(&db);
+        let send = |path: &str, body: serde_json::Value| -> serde_json::Value {
+            let sent = ureq::post(&format!("{url}{path}"))
+                .set(crate::daemon::HARNESS_HEADER, "claude-code")
+                .send_json(body);
+            sent.unwrap().into_json().unwrap()
+        };
+        send(
+            "/observe",
+            serde_json::json!({
+                "folder": "/w", "harness": "claude-code", "session_id": "s1", "seen": "message",
+                "text": "Ask me first about the tax", "said_by": "operator",
+            }),
+        );
+        let run = |session: &str| {
+            let body = serde_json::json!({ "story": "x", "headline": "h", "ask_first": true });
+            let saved = crag_core::text::saved(&send("/save", body));
+            assert!(saved.contains(" ask me first."), "{saved}");
+            let payload = serde_json::json!({
+                "session_id": session, "cwd": std::env::temp_dir(),
+                "hook_event_name": "PostToolUse", "tool_name": "mcp__crag__save",
+                "tool_input": { "story": "x", "ask_first": true }, "tool_response": saved,
+            });
+            hook_run(
+                Event::PostTool,
+                "claude-code",
+                &db,
+                &payload.to_string(),
+                &url,
+            )
+        };
+        assert_eq!(run("s1"), "");
+        let told: serde_json::Value = serde_json::from_str(&run("s2")).unwrap();
+        let says = told["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(says.starts_with("Not marked. Only a person can"), "{says}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let marks = "SELECT COUNT(*) FROM record_entries WHERE kind = 7";
+        let marks: i64 = conn.query_row(marks, [], |r| r.get(0)).unwrap();
+        assert_eq!(marks, 1);
+    }
+
+    /// Beside a note that is shown whole, one by its headline, and one by its number.
+    #[test]
+    fn whoever_wants_to_be_asked_first_is_named_with_every_note() {
+        let hit = |id: i64| -> Hit {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "project": "acme", "saved": "2026-12-22", "headline": "Prices include tax",
+                "subject": "checkout.tax",
+                "ask_first": [{ "name": "Emily Carter", "own": false, "at": "2026-12-22T10:00:00Z" }],
+            }))
+            .unwrap()
+        };
+        let hits: Vec<Hit> = (1..=10).map(hit).collect();
+        let block = memory_block(&hits, "", "c", &[]);
+        let line = "\n  Emily Carter asked to be asked before this changes (2026-12-22).\n";
+        assert_eq!(block.matches(line).count(), MEMORY_NOTES);
+        let brief = ": Prices include tax (ask Emily Carter first)\n";
+        assert_eq!(block.matches(brief).count(), BRIEF_NOTES);
+        let named = "More: #9 checkout.tax (ask Emily Carter first), #10 checkout.tax (ask Emily";
+        assert!(block.contains(named), "{block}");
     }
 
     #[test]
@@ -2688,23 +2825,40 @@ Shall I rotate the deploy key?"
             command: Some("curl http://127.0.0.1:47123/health".into()),
             ..Incoming::default()
         };
-        assert_eq!(before_acting(&incoming, &url), "crag, before this runs: x");
+        assert_eq!(
+            before_acting(&incoming, true, &url),
+            "crag, before this runs: x"
+        );
         let (_, body) = daemon.join().unwrap();
         let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(sent, serde_json::json!({ "paths": ["/repo/src/hook.rs"] }));
+        let paths = serde_json::json!(["/repo/src/hook.rs"]);
+        assert_eq!(sent["paths"], paths);
+        assert_eq!(sent["session_id"], serde_json::Value::Null);
+        // A session is told of a mark once, and only counts as told where it is shown.
+        for (shows, session) in [(true, serde_json::json!("s1")), (false, Default::default())] {
+            let (url, daemon) = serving("200 OK", r#"{"ok":true,"say":""}"#, true);
+            let incoming = Incoming {
+                session_id: Some("s1".into()),
+                ..incoming.clone()
+            };
+            before_acting(&incoming, shows, &url);
+            let (_, body) = daemon.join().unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(sent["session_id"], session);
+        }
         // A call that acts on no file asks the daemon nothing: a command's
         // words are not read for names.
         let quiet = Incoming {
             touched: Vec::new(),
             ..incoming
         };
-        assert_eq!(before_acting(&quiet, &no_daemon()), "");
+        assert_eq!(before_acting(&quiet, true, &no_daemon()), "");
         let own = Incoming {
             tool: Some("mcp__crag__save".into()),
             touched: vec![PathBuf::from("/repo/src/hook.rs")],
             ..quiet
         };
-        assert_eq!(before_acting(&own, &no_daemon()), "");
+        assert_eq!(before_acting(&own, true, &no_daemon()), "");
     }
 
     #[test]
@@ -3749,6 +3903,7 @@ mod contract {
                 "story": ends, "subject": format!("{ends}{long}"),
                 "earlier_on_subject": [{ "id": 90, "saved": "2026-12-01", "said": ends }],
                 "earlier": [{ "id": 91, "saved": "2026-12-01", "relation": "see", "story": ends }],
+                "ask_first": [{ "name": format!("{ends}{long}"), "at": "2026-12-22" }],
             });
             serde_json::from_value(hit).unwrap()
         };

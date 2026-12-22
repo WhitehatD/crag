@@ -111,6 +111,8 @@ const MIGRATIONS: &[Migration] = &[
     // what they left there.
     (62, "jobs_done", jobs_done),
     (63, "record", record),
+    // 65 to 73 belong to other branches.
+    (74, "asks", asks),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -194,6 +196,25 @@ fn record(conn: &Connection) -> Result<()> {
         [crate::origin::SETTLED, &super::stamp::utcnow_iso()],
     )?;
     Ok(())
+}
+
+/// What a person asked to be asked first about, until it is signed: `first` is 0 when
+/// they took it back, and `how` is NULL while they have to say yes to what an agent
+/// asked for. An older crag kept such an entry of somebody else without understanding
+/// it.
+fn asks(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE asks_waiting (
+             note_id    INTEGER PRIMARY KEY,
+             first      INTEGER NOT NULL,
+             how        TEXT,
+             harness    TEXT,
+             session_id TEXT,
+             created_at TEXT    NOT NULL
+         );
+         CREATE INDEX record_entries_ask ON record_entries (core) WHERE kind = 7;",
+    )?;
+    crate::record::learn(conn)
 }
 
 /// What migration 63 creates.
@@ -1803,6 +1824,7 @@ mod tests {
         assert_eq!(
             tables(&conn),
             vec![
+                "asks_waiting",
                 "check_lanes",
                 "check_results",
                 "check_sites",
@@ -2143,7 +2165,7 @@ mod tests {
         released(&conn);
         let (notes, edits) = (rows(&conn, "insights"), rows(&conn, "note_edits"));
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
         assert_eq!(rows(&conn, "insights"), notes);
         assert_eq!(rows(&conn, "note_edits"), edits);
 
@@ -2233,7 +2255,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 62).unwrap();
 
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
         assert_eq!(rows(&conn, "insights"), notes);
         let known = |id, harness: &str, session: &str| {
             (id, Some(harness.to_string()), Some(session.to_string()))
@@ -2487,7 +2509,7 @@ mod tests {
         )
         .unwrap();
         ensure(&conn).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 63);
+        assert_eq!(user_version(&conn).unwrap(), latest());
     }
 
     /// A folder for one test's ledger file, and the file.

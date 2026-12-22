@@ -9,39 +9,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `crag check` shows the decisions about the files a change touches, and waits
-  for whoever made them. It compares two commits, or the files in the folder
-  with where the branch left the default branch, and reads this machine's ledger
-  or a file `crag core export` wrote. It exits with 0 when nobody has to answer,
-  1 while it waits and 2 when it could not look; `--warn` holds nothing back.
-  `--json` and `--markdown` print the same for a program and for a comment.
-  `.crag/check.toml` on the default branch says who is who on GitHub, who may
-  stand in for whom, which paths to leave out and which subjects wait. Only
-  whoever made a decision answers for it, or somebody the settings name, and an
-  approval counts while the files are as they were then.
-- A GitHub Action, `WhitehatD/crag/check`, that runs the same check on pull
-  requests. It asks whoever decided for a review, writes one comment, which it
-  changes in place, and one status called `crag / decisions`. It runs from the
-  default branch, also for pull requests from forks, checks nothing of them out,
-  and looks at every open one again every two hours. In a public repository the
-  comment leaves out what was decided, unless `show-words` is on. `check/README.md`
-  has the guide and the two workflows to copy.
+- "Ask me first". Say it to your agent about a decision, and the agent marks the
+  note it saves with it, or an older one. Every agent on the team is then told that
+  you asked to be asked before this changes: with the prompt, before it edits a file
+  the note is about where the tool lets crag speak there, after it touched one, and
+  whenever it reads the note. crag can tell an agent. It cannot stop one. The mark is
+  a signed entry of its own, so it reaches everybody in the core, and it stays when
+  somebody saves a newer note about the same thing. You take it back the same way.
+- An agent cannot mark anything by itself. One of the last two messages a person
+  typed in the session has to say "ask me first". Claude Code, Codex, Qwen Code and
+  OpenCode show crag who typed a message. In the other tools the mark waits on your
+  computer until you say yes with `crag ask-first`, and for a week at most.
+- `crag ask-first` lists what you want to be asked about, `crag ask-first 12` marks
+  a note and `crag ask-first --stop 12` takes it back. It wants a terminal and the
+  word yes.
+- `crag check` shows the notes about the files a change touches, and waits for
+  whoever said "ask me first" about one. A note nobody marked is only shown. It
+  compares two commits, or the files in the folder with where the branch left the
+  default branch, and reads this machine's ledger or a file `crag core export` wrote.
+  It exits with 0 when nobody has to be asked, 1 while it waits and 2 when it could
+  not look. `--json` and `--markdown` print the same for a program and for a comment.
+  `.crag/check.toml` on the default branch says who is who on GitHub, who may stand in
+  for whom and which files to leave out. Whoever asked answers by approving, or
+  somebody the settings name, and an approval counts while the files are as they were
+  then. A newer note answers nothing.
+- A GitHub Action, `WhitehatD/crag/check`, that runs the same check on pull requests.
+  It asks whoever said "ask me first" for a review, writes one comment, which it
+  changes in place, and one status called `crag / decisions`. It runs from the default
+  branch, also for pull requests from forks, checks nothing of them out, and looks at
+  every open one again every two hours. In a public repository the comment leaves out
+  what the notes say, unless `show-words` is on. A pull request opened in your name
+  does not wait for you, also when your agent opened it. `check/README.md` has the
+  guide and the two workflows to copy.
+- The action can answer as a GitHub app and not as `github-actions`. With
+  `id-token: write` in the workflow it asks `api.crag.sh` for a token of the crag app
+  for this one repository, writes the comment, the status and the request for a review
+  with it, and ends it. Where the app is not installed or our server does not answer,
+  `github-actions` writes the same, and the log says why. The app is not registered
+  yet, so until then nothing is asked. `token` takes a token of an app of your own.
 - `crag check setup` gets a repository ready for that. It writes the two workflows
   and `.crag/check.toml` with everybody who writes in the core, changes no file that
-  is there, and says what is left to do with the addresses of the repository. It
-  guesses names on GitHub from the commits and marks each with `guess = true`. A
-  guess counts for nothing until somebody takes that line out. What it writes shows
-  the decisions and holds nothing back until somebody takes `warn: true` out.
-- `crag check --page` writes every decision about the files of a repository as one
-  page to open in a browser: who decided, when, whether it is signed, what is still
-  open and what stood before. It has no script and loads nothing, and only this
-  account can read the file.
+  is there, and says what is left to do with the commands and the addresses for this
+  repository. It guesses names on GitHub from the commits and marks each with
+  `guess = true`. A guess counts for nothing until somebody takes that line out.
+- `crag check --page` writes every note about the files of a repository as one page to
+  open in a browser: who said it, when, whether it is signed, who wants to be asked
+  first, what is still open and what stood before. It has no script and loads nothing,
+  and only this account can read the file.
 - `crag check key <owner/name>` makes a key that reads a shared core and can do
   nothing else, for the secret of a repository. `crag core log` shows it, and
   `crag core remove-member` takes it back.
 
 ### Changed
 
+- The signed record has a new kind of entry, 7, for "ask me first". An older crag
+  keeps it, passes it on and says that it does not understand it. Everything else in
+  the core reads and verifies as before.
 - A file in another repository than the one a note is saved in, also one in a
   submodule, is not signed with the note. What was signed was its path without the
   repository, and everybody else took it for a file of this one. Your own machine
