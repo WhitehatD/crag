@@ -939,10 +939,21 @@ mod tests {
                 "files_since": ["jobs/export.py changed since, in 3 commits, the latest 4094aaa (2026-12-20, \"fix(export): wait for both halves\")."],
             })
         };
+        // Paths as deep as an agent's worktree is: every one of them is said whole.
+        let tree = "D:/work/warehouse-worktrees/nightly-export/packages/warehouse";
         let seen = |k: i64| {
+            let (tool, call, files) = match k % 2 {
+                0 => ("Read", format!("{tree}/jobs/export.py"), vec!["jobs/export.py"]),
+                _ => (
+                    "Bash",
+                    format!("cd {tree} && grep -rn export jobs/ | sort | uniq -c | sort -rn | head -40 && cat jobs/export.py docs/export.md"),
+                    vec!["jobs/export.py", "docs/export.md"],
+                ),
+            };
+            let files: Vec<String> = files.iter().map(|f| format!("{tree}/{f}")).collect();
             json!({
-                "id": k, "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/work/warehouse", "seen": "tool",
-                "tool": "Bash", "subject": "grep -rn export jobs/ | sort | uniq -c | sort -rn | head -40 && cat jobs/export.py",
+                "id": k, "seen_at": "2026-11-25T20:58:00+00:00", "folder": tree, "seen": "tool",
+                "tool": tool, "subject": call, "files": files,
                 "snippet": "the export job was moved to 03:40 after the index build overran twice last week, and the reports run after it, so nobody starts them by hand before the export has written its last file...",
                 "also": if k == 1 { vec!["2026-11-26T20:58:00+00:00"] } else { vec![] },
             })

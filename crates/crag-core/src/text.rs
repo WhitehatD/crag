@@ -26,8 +26,10 @@ const BEFORE_CHARS: usize = 120;
 /// says all of them.
 const FILES: usize = 2;
 
-/// The most characters of a tool's own line, and of what was seen there.
+/// The most characters of a tool's own line, and of what was seen there. The
+/// files a call was about are said whole before it, and it gives way to them.
 const CALL_CHARS: usize = 60;
+const CALL_CHARS_WITH_FILES: usize = 40;
 const SEEN_CHARS: usize = 200;
 
 /// The most subjects a save is answered with.
@@ -129,8 +131,9 @@ pub fn part(text: &str, query: &str, n: usize) -> String {
 ///   ...the terms say seven days from the date of the invoice, so before 3 December...
 ///   was #5701 (2026-11-20): The 0.08 has to be paid before 7 December
 ///   git since saved: terms.md changed since, in 2 commits, the latest ab12cd3 (2026-11-26, "new terms").
-/// Seen in sessions:
-/// [2026-11-25 21:58] leyoda, Bash cat terms.txt: pay [before] 7 Dec
+/// Seen in sessions; open a file before relying on its excerpt:
+/// [2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay [before] 7 Dec
+/// [2026-11-25 21:50] leyoda, Bash npm test: 14 passed
 /// ```
 pub fn recall_hits(v: &Value) -> String {
     let query = s(v, "query");
@@ -143,9 +146,15 @@ pub fn recall_hits(v: &Value) -> String {
         }
         out.extend(found_note(hit, query));
     }
+    // Said once: an excerpt is a part of a file as it was.
+    let of_a_file = list(v, "seen").any(|o| list(o, "files").next().is_some());
+    let above = match of_a_file {
+        true => "Seen in sessions; open a file before relying on its excerpt:",
+        false => "Seen in sessions:",
+    };
     for (k, seen) in list(v, "seen").enumerate() {
         if k == 0 {
-            out.push("Seen in sessions:".into());
+            out.push(above.into());
         }
         out.extend(seen_moment(seen));
     }
@@ -186,20 +195,33 @@ fn found_note(hit: &Value, query: &str) -> Vec<String> {
     out
 }
 
-/// `[2026-11-25 21:58] leyoda, Bash cat terms.txt: pay [before] 7 Dec`: one thing
-/// seen, by the minute (and by each other minute the very same was seen), the
-/// folder's name and the call, or who said it. Under it, what became of the file
-/// it was read from.
+/// `[2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay
+/// [before] 7 Dec`: one thing seen, by the minute (and by each other minute the
+/// very same was seen). First the files the call was about, whole however long
+/// they are, since they are what an agent opens next, and how it was made; or,
+/// where it was about none, the folder's name and the call, or who said it. Under
+/// it, what became of the file it was read from.
 fn seen_moment(o: &Value) -> Vec<String> {
-    let folder = s(o, "folder").trim_end_matches(['/', '\\']);
-    let folder = folder.rsplit(['/', '\\']).next().unwrap_or_default();
+    let folder = file_name(s(o, "folder").trim_end_matches(['/', '\\']));
+    let files: Vec<&str> = list(o, "files").filter_map(Value::as_str).collect();
     let what = match (said(o, "tool"), s(o, "seen")) {
-        (Some(tool), _) => match said(o, "subject") {
-            Some(call) => format!("{tool} {}", cut(&call, CALL_CHARS)),
-            None => tool,
-        },
-        (None, "reply") => "the agent".into(),
-        (None, _) => "the operator".into(),
+        (Some(tool), _) => {
+            let call = said(o, "subject").and_then(|call| besides(&call, &files));
+            let most = match files.is_empty() {
+                true => CALL_CHARS,
+                false => CALL_CHARS_WITH_FILES,
+            };
+            let made = match call {
+                Some(call) => format!("{tool} {}", cut(&call, most)),
+                None => tool,
+            };
+            match files.is_empty() {
+                true => format!("{folder}, {made}"),
+                false => format!("{} ({made})", files.join(", ")),
+            }
+        }
+        (None, "reply") => format!("{folder}, the agent"),
+        (None, _) => format!("{folder}, the operator"),
     };
     let again = list(o, "also").filter_map(Value::as_str);
     let when: Vec<String> = std::iter::once(s(o, "seen_at"))
@@ -207,12 +229,53 @@ fn seen_moment(o: &Value) -> Vec<String> {
         .map(crate::clock::local_minute)
         .collect();
     let mut out = vec![format!(
-        "[{}] {folder}, {what}: {}",
+        "[{}] {what}: {}",
         when.join(", "),
         cut(s(o, "snippet"), SEEN_CHARS)
     )];
     out.extend(said(o, "since").map(|since| format!("  {since}")));
     out
+}
+
+/// The last name of a path.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// What `call` says besides the `files` that are said before it: each by its name
+/// alone, and not the `cd` it began with, which their paths hold. `None` when it
+/// says nothing else.
+fn besides(call: &str, files: &[&str]) -> Option<String> {
+    if files.is_empty() {
+        return Some(call.to_string());
+    }
+    let after_cd = call.strip_prefix("cd ").and_then(|to| {
+        let ends = [" && ", "; "].into_iter().filter_map(|e| to.split_once(e));
+        ends.min_by_key(|(folder, _)| folder.len())
+    });
+    let mut rest = after_cd.map_or(call, |(_, rest)| rest).to_string();
+    for file in files {
+        let name = file_name(file);
+        // As it is written, as Git Bash writes a drive, then from each of its
+        // folders on: a call says as much of a path as it needs to.
+        let bash = match file.as_bytes() {
+            [drive, b':', b'/', ..] => {
+                format!("/{}{}", drive.to_ascii_lowercase() as char, &file[2..])
+            }
+            _ => String::new(),
+        };
+        let tails = file.match_indices('/').map(|(at, _)| &file[at + 1..]);
+        let spelled = [*file, &bash].into_iter().chain(tails);
+        let written = spelled
+            .filter(|p| p.len() > name.len())
+            .flat_map(|p| [p.to_string(), p.replace('/', "\\")])
+            .find(|p| rest.contains(p.as_str()));
+        if let Some(written) = written {
+            rest = rest.replace(&written, name);
+        }
+    }
+    let names: Vec<&str> = files.iter().map(|f| file_name(f)).collect();
+    (rest != names.join(" ")).then_some(rest)
 }
 
 /// What is known around a note, a line each: the value that is current on its
@@ -596,6 +659,86 @@ mod tests {
                 at("2026-11-19T09:03:00+00:00"),
             )
         );
+    }
+
+    #[test]
+    fn a_file_is_named_whole_and_first_however_long_its_path() {
+        let deep = "D:/playground/warehouse-worktrees/feature-that-has-a-long-name/crates/warehouse-core/src/export/jobs/nightly.rs";
+        let seen = |tool: &str, call: &str, files: &[&str]| {
+            let o = json!({
+                "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/shop", "seen": "tool",
+                "tool": tool, "subject": call, "files": files, "snippet": "at 03:40",
+            });
+            let line = seen_moment(&o).remove(0);
+            line.split_once("] ").unwrap().1.to_string()
+        };
+        assert_eq!(
+            seen("Read", deep, &[deep]),
+            format!("{deep} (Read): at 03:40")
+        );
+        // The call says the file by its name, and what more there is room for.
+        let list =
+            "grep -n \"nightly\\|weekly\" /d/w/shop/a b.md | sort | uniq -c | sort -rn | head -40";
+        assert_eq!(
+            seen(
+                "Bash",
+                &format!("cd D:/w/shop && {list}"),
+                &["D:/w/shop/a b.md"]
+            ),
+            "D:/w/shop/a b.md (Bash grep -n \"nightly\\|weekly\" a b.md |...): at 03:40"
+        );
+        for (call, files, want) in [
+            (
+                "diff src/a.rs /w/b.rs",
+                &["/w/src/a.rs", "/w/b.rs"][..],
+                "/w/src/a.rs, /w/b.rs (T diff a.rs b.rs)",
+            ),
+            (
+                r"type D:\w\src\a.rs",
+                &["D:/w/src/a.rs"],
+                "D:/w/src/a.rs (T type a.rs)",
+            ),
+            (
+                r"type src\a.rs",
+                &["D:/w/src/a.rs"],
+                "D:/w/src/a.rs (T type a.rs)",
+            ),
+            (
+                "cd /w; cd src; cat a.rs",
+                &["/w/src/a.rs"],
+                "/w/src/a.rs (T cd src; cat a.rs)",
+            ),
+            // A patch of two files, as it is kept.
+            (
+                "src/a.rs src/b.rs",
+                &["/w/src/a.rs", "/w/src/b.rs"],
+                "/w/src/a.rs, /w/src/b.rs (T)",
+            ),
+            ("cd D:/w && npm test", &[], "shop, T cd D:/w && npm test"),
+        ] {
+            assert_eq!(
+                seen("T", call, files),
+                format!("{want}: at 03:40"),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_says_once_that_a_file_is_to_be_opened() {
+        let seen = |files: &[&str]| {
+            json!({ "seen_at": "2026-11-25T20:58:00+00:00", "folder": "/w", "seen": "tool",
+                    "tool": "Bash", "subject": "x", "files": files, "snippet": "y" })
+        };
+        let said =
+            |seen: Vec<Value>| recall_hits(&json!({ "query": "q", "hits": [], "seen": seen }));
+        let named = said(vec![seen(&[]), seen(&["/w/a.rs"]), seen(&["/w/b.rs"])]);
+        assert_eq!(
+            named.matches("open a file before relying on").count(),
+            1,
+            "{named}"
+        );
+        assert!(!said(vec![seen(&[])]).contains("open a file"));
     }
 
     #[test]
