@@ -246,9 +246,7 @@ pub(crate) fn folder_root(
     conn: &Connection,
     roots: &DeviceRoots,
 ) -> Result<Option<PathBuf>> {
-    let home = crate::home_dir();
-    let homes = [normalize_path_str(&home), resolved_path_str(&home)];
-    let too_broad = |d: &Path| d.parent().is_none() || homes.contains(&normalize_path_str(d));
+    let too_broad = too_broad(crate::known_home().as_deref());
     let real = respelled(cwd);
     for from in std::iter::once(cwd).chain(real.as_deref()) {
         for dir in from.ancestors().take_while(|d| !too_broad(d)) {
@@ -262,6 +260,14 @@ pub(crate) fn folder_root(
     }
     let broad = too_broad(cwd) || real.is_some_and(|r| too_broad(&r));
     Ok((!broad).then(|| cwd.to_path_buf()))
+}
+
+/// Whether a folder is `home` or a filesystem root. Where nobody has said which
+/// folder is home, none is taken for it.
+fn too_broad(home: Option<&Path>) -> impl Fn(&Path) -> bool {
+    let homes = home.map(|h| [normalize_path_str(h), resolved_path_str(h)]);
+    let is_home = move |d: &Path| homes.iter().flatten().any(|h| *h == normalize_path_str(d));
+    move |d| d.parent().is_none() || is_home(d)
 }
 
 /// `dir` with every link in it resolved, where that spells it another way.
@@ -430,4 +436,19 @@ pub(crate) fn touched_projects(
 pub(crate) fn roots_file(db: &Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_and_a_root_are_no_project_and_an_unknown_home_is_no_folder() {
+        let here = std::env::current_dir().unwrap();
+        let root = here.ancestors().last().unwrap();
+        let broad = too_broad(Some(&here));
+        assert!(broad(root) && broad(&here) && !broad(&here.join("x")));
+        let broad = too_broad(None);
+        assert!(broad(root) && !broad(&here), "the folder it runs in");
+    }
 }

@@ -337,21 +337,23 @@ pub(crate) fn flag(argv: &[String], name: &str) -> Option<String> {
 }
 
 pub(crate) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    known_home().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The home folder, where somebody has said which it is: in a container or a
+/// cloud function often nobody has.
+pub(crate) fn known_home() -> Option<PathBuf> {
+    let said = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    said("HOME")
+        .or_else(|| said("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// crag's own directory: the ledger, the installed binary, the one setting. In
 /// the home folder; where nobody has said which that is (a container, a cloud
 /// function), a folder of this account's own among the temporary ones.
 pub(crate) fn crag_home() -> PathBuf {
-    let said = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    match said("HOME") || said("USERPROFILE") {
-        true => home_dir().join(".crag"),
-        false => temporary_home(),
-    }
+    known_home().map_or_else(temporary_home, |home| home.join(".crag"))
 }
 
 /// A folder under the temporary one that only this account can look into. On a
