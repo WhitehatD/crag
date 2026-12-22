@@ -2,7 +2,7 @@
 //! ([`crag_core::forget`]). It shows what it found, and erases it only after a yes.
 
 use crate::harness::Harness;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::clock::local_minute;
 use crag_core::forget::{self, short, Done, Found, Note, Seen, What};
 use crag_core::keep::{self, Folder, Rules, Why};
@@ -143,8 +143,8 @@ fn notes(
 ) -> Result<i32> {
     let number = |word: &&str| {
         let digits = word.trim_start_matches('#').trim_end_matches(',');
-        let how = || format!("{word:?} is not the number of a note, like 12");
-        digits.parse::<i64>().with_context(how)
+        let how = || anyhow!("{word:?} is not the number of a note, like 12");
+        digits.parse::<i64>().map_err(|_| how())
     };
     let ids = words.iter().map(number).collect::<Result<Vec<i64>>>()?;
     let found = forget::notes_numbered(conn, &ids)?;
@@ -587,7 +587,7 @@ mod tests {
         fn why(&self, words: &[&str]) -> String {
             let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             let done = command(&args, &self.here(), None, &mut Vec::new());
-            done.unwrap_err().to_string()
+            format!("{:#}", done.unwrap_err())
         }
 
         fn count(&self) -> i64 {
@@ -748,9 +748,8 @@ mod tests {
         assert_eq!((code, has(second)), (0, false));
         let (_, said) = bed.run(&["folder", &one, "--notes"], None);
         assert_eq!(said, format!("Nothing about {one} is on record.\n"));
-        assert!(bed
-            .why(&["note", "x"])
-            .contains("is not the number of a note"));
+        let why = bed.why(&["note", "x"]);
+        assert_eq!(why, "\"x\" is not the number of a note, like 12");
         assert!(bed.why(&["note", "99"]).contains("there is no note #99"));
     }
 
