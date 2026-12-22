@@ -6,8 +6,14 @@
 //! is worked out from the date it was saved, here for showing it and in `enter`
 //! for signing it. Both use this, so a subject has the same heads before its
 //! notes are signed, while they are, and after.
+//!
+//! This machine can treat a note as replaced on the word of one in another core,
+//! which its own core never hears of. It is not shown then. It still stands for
+//! everybody else, so what is signed is placed among the notes that are live by
+//! the record of the core ([`Places::live_in_core`]), and never only among those
+//! that are shown.
 
-use super::{header_of, links, write};
+use super::{header_of, links, view, write};
 use anyhow::Result;
 use crag_record::Links;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -74,26 +80,42 @@ fn placed(r: &rusqlite::Row) -> rusqlite::Result<Placed> {
     })
 }
 
-/// The live notes of a subject in core `core`, in saved order. An absent project
-/// is the same as an empty one. A note without a `note_origin` row was saved by
-/// an older crag and is in the first core.
+/// The live notes of a subject in core `core`, in saved order, as this machine
+/// shows them. An absent project is the same as an empty one. A note without a
+/// `note_origin` row was saved by an older crag and is in the first core.
 pub(crate) fn live(
     conn: &Connection,
     core: i64,
     project: Option<&str>,
     subject: &str,
 ) -> Result<Vec<Placed>> {
+    live_and(conn, core, project, subject, NONE)
+}
+
+/// [`live`], and those of these notes that are on the subject, a list in JSON.
+fn live_and(
+    conn: &Connection,
+    core: i64,
+    project: Option<&str>,
+    subject: &str,
+    also: &str,
+) -> Result<Vec<Placed>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {PLACED} FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
           WHERE i.subject = ?2 AND COALESCE(i.project, '') = COALESCE(?3, '')
-            AND COALESCE(o.core, 1) = ?1 AND {LIVE}
+            AND COALESCE(o.core, 1) = ?1
+            AND ({LIVE} OR i.id IN (SELECT value FROM json_each(?4)))
           ORDER BY {SAVED_ORDER}"
     ))?;
-    let notes = stmt.query_map(params![core, subject, project], placed)?;
+    let notes = stmt.query_map(params![core, subject, project, also], placed)?;
     Ok(notes.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The live notes on the subject of a note. None for one without a subject.
+/// A list of no notes, in JSON.
+const NONE: &str = "[]";
+
+/// The notes on the subject of a note that are live by the record of its core.
+/// None for one without a subject.
 #[derive(Default)]
 pub(crate) struct Around {
     /// Those saved before it and after it, each in saved order.
@@ -101,17 +123,17 @@ pub(crate) struct Around {
     pub after: Vec<Placed>,
 }
 
-fn around(conn: &Connection, id: i64) -> Result<Around> {
+fn around(conn: &Connection, id: i64, also: &str) -> Result<Around> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {PLACED} FROM insights n LEFT JOIN note_origin no ON no.note_id = n.id
            JOIN insights i ON i.subject = n.subject
                           AND COALESCE(i.project, '') = COALESCE(n.project, '')
            LEFT JOIN note_origin o ON o.note_id = i.id
           WHERE n.id = ?1 AND COALESCE(o.core, 1) = COALESCE(no.core, 1)
-            AND ({LIVE} OR i.id = n.id)
+            AND ({LIVE} OR i.id = n.id OR i.id IN (SELECT value FROM json_each(?2)))
           ORDER BY {SAVED_ORDER}"
     ))?;
-    let notes = stmt.query_map([id], placed)?;
+    let notes = stmt.query_map(params![id, also], placed)?;
     let mut before = notes.collect::<rusqlite::Result<Vec<_>>>()?;
     let Some(at) = before.iter().position(|note| note.id == id) else {
         return Ok(Around::default());
@@ -140,9 +162,15 @@ pub(crate) struct Places<'c> {
     around: HashMap<i64, Rc<Around>>,
     over: HashMap<i64, Vec<i64>>,
     known: HashMap<i64, Links<At>>,
+    /// The links of entries that were read. A recall asks for those of one subject
+    /// again for each note it finds there.
+    entries: HashMap<i64, Links<At>>,
     /// The notes whose place by date is being worked out. Dates can lead back to
     /// one of them when a clock was set back twice, and it then has none.
     open: HashSet<i64>,
+    /// The notes of [`view::only_here`], a list in JSON, once they were asked for.
+    /// Signing a note makes no other one of them, so [`Places::forget`] keeps it.
+    only_here: Option<Rc<str>>,
 }
 
 impl<'c> Places<'c> {
@@ -152,21 +180,48 @@ impl<'c> Places<'c> {
             around: HashMap::new(),
             over: HashMap::new(),
             known: HashMap::new(),
+            entries: HashMap::new(),
             open: HashSet::new(),
+            only_here: None,
         }
+    }
+
+    fn only_here(&mut self) -> Result<Rc<str>> {
+        if let Some(found) = &self.only_here {
+            return Ok(Rc::clone(found));
+        }
+        let mut found = Vec::from_iter(view::only_here(self.conn)?);
+        found.sort_unstable();
+        let found: Rc<str> = serde_json::to_string(&found)?.into();
+        self.only_here = Some(Rc::clone(&found));
+        Ok(found)
+    }
+
+    /// The notes of a subject that are live by the record of core `core`, in saved
+    /// order: those that are shown, and those only this machine treats as replaced.
+    pub fn live_in_core(
+        &mut self,
+        core: i64,
+        project: Option<&str>,
+        subject: &str,
+    ) -> Result<Vec<Placed>> {
+        let also = self.only_here()?;
+        live_and(self.conn, core, project, subject, &also)
     }
 
     pub fn forget(&mut self) {
         self.around.clear();
         self.over.clear();
         self.known.clear();
+        self.entries.clear();
     }
 
     pub fn around(&mut self, id: i64) -> Result<Rc<Around>> {
         if let Some(around) = self.around.get(&id) {
             return Ok(Rc::clone(around));
         }
-        let around = Rc::new(around(self.conn, id)?);
+        let also = self.only_here()?;
+        let around = Rc::new(around(self.conn, id, &also)?);
         self.around.insert(id, Rc::clone(&around));
         Ok(around)
     }
@@ -214,49 +269,41 @@ impl<'c> Places<'c> {
         Ok(heads)
     }
 
-    /// The heads among live notes of one subject given in saved order, in the same
-    /// order, each with the other live notes that are earlier values of it.
-    ///
-    /// Those are the notes it stands over, and any that nothing links to yet: one
-    /// that is placed by date and will be signed behind a note the head stands
-    /// over, or one that cannot be signed.
-    pub fn heads_over(&mut self, live: &[Placed]) -> Result<Vec<(Placed, Vec<Placed>)>> {
-        let heads = self.heads(live)?;
-        if let [head] = heads[..] {
-            let others = live.iter().filter(|note| note.id != head.id);
-            return Ok(vec![(head, others.copied().collect())]);
-        }
-        let mut over = Vec::with_capacity(heads.len());
-        for head in heads {
-            over.push((head, self.under(head.at(), live)?));
-        }
-        for note in live {
-            if over
-                .iter()
-                .any(|(h, under)| h == note || under.contains(note))
-            {
-                continue;
-            }
+    /// Of the live notes of a subject with several `heads`, both in saved order,
+    /// those no head stands over because nothing links to them yet, each with the
+    /// heads it is an earlier value of all the same: one that is placed by date and
+    /// will be signed behind a note a head stands over, or one that cannot be
+    /// signed.
+    pub fn loose(&mut self, live: &[Placed], heads: &[Placed]) -> Result<HashMap<i64, Vec<i64>>> {
+        let [all, upper] = [live, heads].map(|notes| -> Vec<At> {
+            let notes = notes.iter().map(Placed::at);
+            notes.collect()
+        });
+        let under = crag_record::under_any(&upper, &all, |at| self.links(at))?;
+        let linked: HashSet<At> = upper.into_iter().chain(under).collect();
+        let mut loose = HashMap::new();
+        for note in live.iter().filter(|note| !linked.contains(&note.at())) {
             let above = match self.unaware(note.id)? {
-                Some(later) => over
-                    .iter()
-                    .filter(|(head, under)| *head == later || under.contains(&later))
-                    .map(|(head, _)| *head)
-                    .collect(),
+                // It can be one that is not shown, and in no list here.
+                Some(later) => {
+                    let mut above = Vec::new();
+                    for head in heads {
+                        if *head == later || self.stands_over(head.at(), later.at())? {
+                            above.push(head.id);
+                        }
+                    }
+                    above
+                }
                 // It cannot be signed. The next head took its place.
                 None => {
                     let mut later = live.iter().skip_while(|n| n.id != note.id);
-                    let next = later.find(|n| over.iter().any(|(head, _)| head == *n));
-                    Vec::from_iter(next.copied())
+                    let next = later.find(|n| heads.contains(n));
+                    next.map(|head| head.id).into_iter().collect()
                 }
             };
-            for (head, under) in &mut over {
-                if above.contains(head) {
-                    under.push(*note);
-                }
-            }
+            loose.insert(note.id, above);
         }
-        Ok(over)
+        Ok(loose)
     }
 
     /// The notes that note `id` stands over directly: those it was saved over,
@@ -298,7 +345,7 @@ impl<'c> Places<'c> {
         Ok(newest.map(|note| note.id).into_iter().collect())
     }
 
-    /// The live notes a note that is placed by date can stand over: those on its
+    /// The notes a note that is placed by date can stand over: the live ones on its
     /// subject that were saved before it. One that was saved over it all the
     /// same has the date of a clock that was set back.
     pub fn before(&mut self, id: i64) -> Result<Vec<Placed>> {
@@ -330,7 +377,7 @@ impl<'c> Places<'c> {
             .exists([upper, lower])?)
     }
 
-    /// The oldest live note on the subject of `id` that has a place of its own,
+    /// The oldest of the live notes around `id` that has a place of its own,
     /// was saved after it, and does not stand over it. None for a note whose
     /// place is known.
     pub fn unaware(&mut self, id: i64) -> Result<Option<Placed>> {
@@ -393,7 +440,7 @@ impl<'c> Places<'c> {
         Ok(order)
     }
 
-    fn stands_over(&mut self, upper: At, lower: At) -> Result<bool> {
+    pub fn stands_over(&mut self, upper: At, lower: At) -> Result<bool> {
         crag_record::stands_over(upper, lower, |at| self.links(at))
     }
 
@@ -425,16 +472,21 @@ impl<'c> Places<'c> {
     fn links(&mut self, at: At) -> Result<Links<At>> {
         match at {
             At::Entry(entry) => {
+                if let Some(links) = self.entries.get(&entry) {
+                    return Ok(links.clone());
+                }
                 let Links {
                     height,
                     over,
                     behind,
                 } = links(self.conn, entry)?;
-                Ok(Links {
+                let links = Links {
                     height,
                     over: over.into_iter().map(At::Entry).collect(),
                     behind: behind.map(At::Entry),
-                })
+                };
+                self.entries.insert(entry, links.clone());
+                Ok(links)
             }
             At::Note(id) => self.unsigned_links(id),
         }

@@ -42,7 +42,7 @@ pub mod seal;
 
 pub use entry::{sign, Body, Draft, Entry};
 pub use header::{id_of, Header, Kind};
-pub use heads::{heads, replaced, stands_over, under, Links};
+pub use heads::{heads, replaced, stands_over, under, under_any, Links};
 pub use payload::{
     FileSeen, Genesis, Late, LetIn, Link, Note, Payload, Rel, Removed, Role, Vouched,
 };

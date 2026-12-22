@@ -686,7 +686,7 @@ fn the_sample_core_is_read_as_the_program_reads_it() {
 fn the_cores_of_read_json_are_read_as_it_says() {
     let read: serde_json::Value = serde_json::from_str(include_str!("vectors/read.json")).unwrap();
     let cases = read["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 4);
+    assert_eq!(cases.len(), 6);
     for case in cases {
         let lines = case["says"].as_array().unwrap().iter();
         let says: String = lines

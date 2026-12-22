@@ -7,6 +7,7 @@
 use crate::store::stamp::parse_iso_micros;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::io::{BufRead, Read};
 
 /// Record the session that saved note `id`, said by that session's hook after
 /// the save. The first session said is kept, and a signed note is left as it
@@ -75,18 +76,47 @@ fn saved_number(reply: &str) -> Option<i64> {
         .flatten()
 }
 
+/// The longest line of a transcript that is looked at. A save and its reply are
+/// far below it. What is longer is an image or a whole file somebody read.
+const LINE_MAX: usize = 4 << 20;
+
+/// Gives `f` each line of a transcript. It holds one of them at a time, however
+/// long the transcript is: months of work are more than a small machine has
+/// memory. A line that is too long or no text is passed over, and what cannot be
+/// read ends it.
+fn each_line(mut transcript: impl BufRead, mut f: impl FnMut(&str)) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let most = LINE_MAX as u64;
+        match transcript.by_ref().take(most).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(LINE_MAX) if !line.ends_with(b"\n") => {
+                if transcript.skip_until(b'\n').is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {
+                if let Ok(line) = std::str::from_utf8(&line) {
+                    f(line);
+                }
+            }
+        }
+    }
+}
+
 /// Every crag save in a Claude Code transcript: a `tool_use` of a tool named
 /// `...crag__save`, matched by its id to the `tool_result` that answered it.
 /// A `Saved #N` anywhere else (quoted, read from a file) is not a save.
-pub fn saves_in_claude_code(transcript: &str) -> Vec<SavedIn> {
+pub fn saves_in_claude_code(transcript: impl BufRead) -> Vec<SavedIn> {
     let mut calls = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for line in transcript.lines() {
+    each_line(transcript, |line| {
         if !line.contains("crag__save") && !line.contains("Saved #") {
-            continue;
+            return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+            return;
         };
         for item in v["message"]["content"].as_array().into_iter().flatten() {
             match item["type"].as_str() {
@@ -130,24 +160,24 @@ pub fn saves_in_claude_code(transcript: &str) -> Vec<SavedIn> {
                 _ => {}
             }
         }
-    }
+    });
     out
 }
 
 /// Every crag save in a Codex rollout: an `McpToolCall` to server `crag`,
 /// tool `save`, with the reply it got.
-pub fn saves_in_codex(rollout: &str) -> Vec<SavedIn> {
+pub fn saves_in_codex(rollout: impl BufRead) -> Vec<SavedIn> {
     let mut out = Vec::new();
-    for line in rollout.lines() {
+    each_line(rollout, |line| {
         if !line.contains("McpToolCall") || !line.contains("Saved #") {
-            continue;
+            return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+            return;
         };
         let item = &v["payload"]["item"];
         if item["type"] != "McpToolCall" || item["server"] != "crag" || item["tool"] != "save" {
-            continue;
+            return;
         }
         let text: String = item["result"]["content"]
             .as_array()
@@ -168,7 +198,7 @@ pub fn saves_in_codex(rollout: &str) -> Vec<SavedIn> {
                 at: at.to_string(),
             });
         }
-    }
+    });
     out
 }
 
@@ -251,7 +281,7 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(
-            saves_in_claude_code(&cc),
+            saves_in_claude_code(cc.as_bytes()),
             vec![SavedIn {
                 note: 42,
                 session: "S1".into(),
@@ -260,10 +290,59 @@ mod tests {
             }]
         );
         let codex = r#"{"timestamp":"2026-12-17T23:21:56.348Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"T1","item":{"type":"McpToolCall","server":"crag","tool":"save","result":{"content":[{"type":"text","text":"Saved #6466 in hesperus."}]}}}}"#;
-        assert_eq!(saves_in_codex(codex)[0].note, 6466);
-        assert_eq!(saves_in_codex(codex)[0].session, "T1");
+        assert_eq!(saves_in_codex(codex.as_bytes())[0].note, 6466);
+        assert_eq!(saves_in_codex(codex.as_bytes())[0].session, "T1");
         assert_eq!(saved_number("Saved #12 in x"), Some(12));
         assert_eq!(saved_number("Saved #12."), None);
+    }
+
+    /// However long a transcript is, one line of it is held at a time, and never
+    /// one that is longer than a save can be.
+    #[test]
+    fn a_transcript_is_read_a_line_at_a_time_and_a_huge_line_not_at_all() {
+        let call = r#"{"sessionId":"S1","timestamp":"2026-12-21T10:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__crag__save","input":{}}]}}"#;
+        let reply = |n: u32| {
+            format!(
+                r#"{{"sessionId":"S1","timestamp":"2026-12-21T10:00:01Z","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":"Saved #{n} in crag."}}]}}}}"#
+            )
+        };
+        // Longer than the most, just as long, and one byte below it, each with
+        // something in it that looks like a save.
+        let filled = |size: usize| {
+            let line = reply(7);
+            line.replacen(
+                "Saved",
+                &format!("{}Saved", "x".repeat(size - line.len())),
+                1,
+            )
+        };
+        let mut transcript = Vec::new();
+        for line in [
+            call.to_string(),
+            reply(1),
+            filled(3 * LINE_MAX),
+            reply(2),
+            filled(LINE_MAX),
+            reply(3),
+            filled(LINE_MAX - 1),
+        ] {
+            transcript.extend(line.as_bytes());
+            transcript.push(b'\n');
+        }
+        transcript.extend(b"\xff\xfe Saved #8 in crag\n");
+        // The last line need not end.
+        transcript.extend(reply(4).as_bytes());
+        let saves = saves_in_claude_code(&transcript[..]);
+        let found: Vec<i64> = saves.iter().map(|saved| saved.note).collect();
+        assert_eq!(found, [1, 2, 3, 7, 4]);
+
+        let mut longest = 0;
+        let mut lines = 0;
+        each_line(&transcript[..], |line| {
+            longest = longest.max(line.len());
+            lines += 1;
+        });
+        assert_eq!((longest, lines), (LINE_MAX, 6));
     }
 
     /// The tool and the session recorded for note `id`.

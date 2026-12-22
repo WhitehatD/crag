@@ -23,6 +23,9 @@ pub const ENTRIES_TYPE: &str = "application/octet-stream";
 pub const JSON_MAX: usize = 1 << 20;
 /// The most ids in one request or reply.
 pub const IDS_MAX: usize = 1000;
+/// The most wrapped keys in one request: more than a body of JSON has room for,
+/// when each is one.
+const KEYS_MAX: usize = JSON_MAX / 128;
 
 /// What stands for a token everywhere but with the one who made it.
 pub fn token_hash(token: &str) -> [u8; 32] {
@@ -60,6 +63,39 @@ pub mod as_hex {
     }
 }
 
+/// A list that is given up at the first item after `MOST`. A body full of empty
+/// items would otherwise take many times its own size, and what a request takes
+/// is counted by the size of its body.
+fn at_most<'de, D, T, const MOST: usize>(from: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Items<T, const MOST: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MOST: usize> serde::de::Visitor<'de> for Items<T, MOST> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of at most {MOST}")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut from: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = from.next_element()? {
+                if items.len() == MOST {
+                    let why = format!("a list has at most {MOST} items");
+                    return Err(serde::de::Error::custom(why));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    from.deserialize_seq(Items::<T, MOST>(std::marker::PhantomData))
+}
+
 /// `POST /v2/cores`: puts a core on the server.
 #[derive(Serialize, Deserialize)]
 pub struct Share {
@@ -93,6 +129,7 @@ pub struct Invite {
     #[serde(with = "as_hex")]
     pub token_hash: [u8; 32],
     /// Every key of the core so far.
+    #[serde(deserialize_with = "at_most::<_, _, KEYS_MAX>")]
     pub envelopes: Vec<Wrapped>,
 }
 
@@ -139,6 +176,7 @@ pub struct Rotate {
     #[serde(with = "as_hex")]
     pub core: [u8; 32],
     pub epoch: u32,
+    #[serde(deserialize_with = "at_most::<_, _, KEYS_MAX>")]
     pub envelopes: Vec<ForMember>,
 }
 
@@ -170,12 +208,18 @@ pub struct Pushed {
     pub forgotten: Vec<String>,
 }
 
+/// The id of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntryId(#[serde(with = "as_hex")] pub [u8; 32]);
+
 /// `POST /v2/forget`: drops the words of these entries.
 #[derive(Serialize, Deserialize)]
 pub struct Forget {
     #[serde(with = "as_hex")]
     pub core: [u8; 32],
-    pub ids: Vec<String>,
+    #[serde(deserialize_with = "at_most::<_, _, IDS_MAX>")]
+    pub ids: Vec<EntryId>,
 }
 
 /// How many of them had any.
@@ -364,6 +408,45 @@ mod tests {
         assert_eq!(read(ENTRIES_MAX).unwrap(), ENTRIES_MAX);
         assert!(read(ENTRIES_MAX + 1).is_err());
         assert!(read_envelopes(&one[1..]).is_err());
+    }
+
+    /// Whatever is in it, what a body is read into takes no more than the body and
+    /// what the lists in it are allowed.
+    #[test]
+    fn a_list_is_given_up_when_it_is_too_long() {
+        let core = "ab".repeat(32);
+        let forget = |id: &str, n: usize| {
+            let ids = vec![format!("\"{id}\""); n].join(",");
+            let body = format!("{{\"core\":\"{core}\",\"ids\":[{ids}]}}");
+            serde_json::from_str::<Forget>(&body).map(|forget| forget.ids.len())
+        };
+        assert_eq!(forget(&core, 0).unwrap(), 0);
+        assert_eq!(forget(&core, IDS_MAX).unwrap(), IDS_MAX);
+        let why = |done: serde_json::Result<usize>| done.unwrap_err().to_string();
+        let long = why(forget(&core, IDS_MAX + 1));
+        assert!(long.contains("at most 1000 items"), "{long}");
+        // An id that is none ends it at the first.
+        let empty = why(forget("", 300_000));
+        assert!(empty.contains("0 bytes are not what it holds"), "{empty}");
+        assert!(
+            empty.ends_with(&format!("column {}", core.len() + 21)),
+            "{empty}"
+        );
+
+        // Every key there is room for passes, and no more of them than that.
+        let rotate = |label: &str, key: &str, n: usize| {
+            let one = format!("{{\"label\":\"{label}\",\"key\":\"{key}\"}}");
+            let all = vec![one; n].join(",");
+            let body = format!("{{\"core\":\"{core}\",\"epoch\":1,\"envelopes\":[{all}]}}");
+            let read = serde_json::from_str::<Rotate>(&body);
+            (body.len(), read.map(|rotate| rotate.envelopes.len()))
+        };
+        let key = "cd".repeat(60);
+        let (size, read) = rotate("", &key, KEYS_MAX);
+        assert!(size > JSON_MAX);
+        assert_eq!(read.unwrap(), KEYS_MAX);
+        let (size, read) = rotate("", "", KEYS_MAX + 1);
+        assert!(size < JSON_MAX && read.is_err());
     }
 
     #[test]

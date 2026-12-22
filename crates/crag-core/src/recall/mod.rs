@@ -69,6 +69,12 @@ pub fn save_note(conn: &Connection, new: &NewNote) -> Result<i64> {
     Ok(id)
 }
 
+/// Whether note `?1` still has its words, for a statement that stores what was
+/// made of them. They can be erased by anybody between the two. The words of a
+/// note that has some are the ones it was saved with: no signed note is edited,
+/// and one that gets them back gets the same.
+pub(crate) const HAS_WORDS: &str = "id = ?1 AND status IS NOT 'deleted' AND content <> ''";
+
 /// One note as recall renders it.
 pub struct Hit {
     pub id: i64,

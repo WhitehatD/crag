@@ -47,9 +47,13 @@ pub fn read_alone(file: &[u8]) -> Result<Vec<(Place, Entry)>, (usize, String)> {
 /// Reads a whole export: the core, and each entry with its place. `Err` has
 /// the number of the line that is refused and why.
 pub fn read(file: &[u8]) -> Result<Vec<(Place, Entry)>, (usize, String)> {
-    let mut lines = file.strip_suffix(b"\n").unwrap().split(|b| *b == b'\n');
-    let head = std::str::from_utf8(lines.next().unwrap()).unwrap();
-    let core = line::read_head(head).unwrap();
+    let first = || (1, "not a crag core, format 2".to_string());
+    let mut lines = file.split(|b| *b == b'\n');
+    let head = lines.next().and_then(|head| std::str::from_utf8(head).ok());
+    // What follows the end of the last line.
+    let rest = lines.next_back().ok_or_else(first)?;
+    let core = head.and_then(|head| line::read_head(head).ok());
+    let core = core.ok_or_else(first)?;
     let mut entries: Vec<(Place, Entry)> = Vec::new();
     for (number, line) in (2..).zip(lines) {
         let checked = line::read(line).and_then(|e| Ok((e.check(&core)?, e)));
@@ -60,6 +64,10 @@ pub fn read(file: &[u8]) -> Result<Vec<(Place, Entry)>, (usize, String)> {
             return Err((number, "the lines are not in order".into()));
         }
         entries.push((place, entry));
+    }
+    if !rest.is_empty() {
+        let why = "the file ends in the middle of it";
+        return Err((entries.len() + 2, why.into()));
     }
     Ok(entries)
 }

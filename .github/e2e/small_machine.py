@@ -5,6 +5,10 @@ no network, no HOME, and one folder it can write to. Nothing but crag runs in
 it. Notes are saved the way an agent saves them, through `crag mcp` and the
 daemon. Every step after that is a process of its own, with no daemon.
 
+Then a ledger from before the record, on a machine that has a home folder with
+more transcripts in it than it has memory. The first command that signs reads
+them for the sessions of the old notes.
+
     python small_machine.py <crag, built for Linux> [<image>]
 
 The image only lends its C library: it has to be at least as new as the system
@@ -15,6 +19,7 @@ installed, verify_core.py checks the export as well.
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,6 +34,11 @@ VERIFIER = Path(__file__).parents[2] / "crates/crag-record/tests/verify_core.py"
 NAME = f"crag-small-{os.getpid()}"
 # `env` takes away the HOME Docker gives every process.
 CRAG = ["env", "-u", "HOME", "/crag"]
+HOME = "/data/home"
+# A ledger from before the record: its notes, and the megabytes of the transcript
+# that shows who saved them.
+OLD_NOTES = 200
+TRANSCRIPT = 150
 
 
 def fail(why):
@@ -60,16 +70,26 @@ class Machine:
         docker("run", "--rm", "--volume", f"{NAME}:/data:nocopy", image,
                "chown", "1000:1000", "/data")
 
-    def crag(self, *args):
+    def crag(self, *args, crag=CRAG):
         """Runs one command in a process of its own, and gives what it printed."""
         started = time.time()
-        done = run(["docker", "run", "--rm", *self.limits, *CRAG, *args])
+        done = run(["docker", "run", "--rm", *self.limits, *crag, *args])
         said = done.stderr.decode(errors="replace").strip()
         if done.returncode != 0:
             why = "it ran out of memory" if done.returncode == 137 else f"exit {done.returncode}"
             fail(f"crag {' '.join(args)}: {why}\n{done.stdout.decode(errors='replace')}{said}")
         print(f"crag {' '.join(args)}: {time.time() - started:.1f} s", flush=True)
         return done.stdout
+
+    def read(self, file):
+        return docker("run", "--rm", *self.limits, "cat", file)
+
+    def write(self, file, content):
+        """Puts a file there, as it was before the machine was so small: what waits
+        for a slow disk counts as memory too."""
+        docker("run", "--rm", "--interactive", "--network", "none", "--user", "1000:1000",
+               "--volume", f"{NAME}:/data:nocopy", self.limits[-1], "sh", "-c",
+               f'mkdir -p "$(dirname {file})" && cat > {file}', input=content)
 
     def save(self, notes):
         """Saves notes through the bridge an agent starts, beside the daemon."""
@@ -117,7 +137,7 @@ def check(machine):
     } for i in range(NOTES)])
 
     machine.crag("core", "export", "personal", "/data/core.jsonl", "--db", "/data/engine.db")
-    export = docker("run", "--rm", *machine.limits, "cat", "/data/core.jsonl")
+    export = machine.read("/data/core.jsonl")
     core = json.loads(export.split(b"\n", 1)[0])["core"]
     kinds = [line for line in export.splitlines()[1:] if b'"story":' in line]
     if len(kinds) != NOTES:
@@ -151,12 +171,64 @@ def check(machine):
     print(f"verify_core.py finds the same {entries} entries and {SUBJECTS} subjects")
 
 
+def check_old(machine):
+    """Signs a ledger whose notes were saved before crag kept their session."""
+    db = ["--db", "/data/old.db"]
+    machine.crag("core", "list", *db)
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "old.db"
+        file.write_bytes(machine.read("/data/old.db"))
+        ledger = sqlite3.connect(file)
+        with ledger:
+            for i in range(1, OLD_NOTES + 1):
+                ledger.execute(
+                    "INSERT INTO insights (id, project, type, content, status, created_at, origin, subject)"
+                    " VALUES (?, 'old', 'decision', ?, 'active', ?, 'ledger', ?)",
+                    (i, f"Old value {i}.", saved_at(i), f"old.{i}"))
+                ledger.execute("INSERT INTO note_origin (note_id) VALUES (?)", (i,))
+            ledger.execute("DELETE FROM jobs_done WHERE name = 'sessions_from_transcripts'")
+        ledger.close()
+        machine.write("/data/old.db", file.read_bytes())
+    machine.write(f"{HOME}/.claude/projects/old/s.jsonl", transcript())
+
+    machine.crag("core", "export", "personal", "/data/old.jsonl", *db, crag=["env", f"HOME={HOME}", "/crag"])
+    export = machine.read("/data/old.jsonl")
+    said = export.count(b'"chain":[["agent","claude-code"],["session","the-old-session"]]')
+    if said != OLD_NOTES:
+        fail(f"{said} of {OLD_NOTES} old notes were signed with the session that saved them")
+    print(f"{said} old notes signed with their session, from a transcript of {TRANSCRIPT} MB")
+
+
+def saved_at(note):
+    return f"2026-06-01T10:{note // 60:02}:{note % 60:02}.000000+00:00"
+
+
+def transcript():
+    """What Claude Code keeps of a session: the saves, and between them everything
+    the agent read, in lines of a megabyte and in one that is as long as half of
+    the machine's memory."""
+    def line(note, content):
+        return json.dumps({"sessionId": "the-old-session", "timestamp": saved_at(note),
+                           "message": {"content": [content]}}).encode() + b"\n"
+
+    lines = []
+    for i in range(1, OLD_NOTES + 1):
+        lines.append(line(i, {"type": "tool_use", "id": f"t{i}", "name": "mcp__crag__save", "input": {}}))
+        lines.append(line(i, {"type": "tool_result", "tool_use_id": f"t{i}", "content": f"Saved #{i} in old."}))
+    large = [1 << 20] * (TRANSCRIPT - 32) + [32 << 20]
+    for n, size in enumerate(large):
+        read = {"type": "tool_result", "tool_use_id": "a file", "content": "Saved #1 in old. " + "x" * size}
+        lines.insert(n * 3, line(1, read))
+    return b"".join(lines)
+
+
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     small = Machine(Path(sys.argv[1]).resolve(), (sys.argv[2:] or ["debian:bookworm-slim"])[0])
     try:
         check(small)
+        check_old(small)
     finally:
         small.remove()
     print("\nOK")

@@ -148,7 +148,7 @@ fn a_bad_export_is_refused_at_its_line_for_its_reason() {
         let got = read_alone(&case.file).map(|entries| entries.len());
         assert_eq!(got.as_ref(), Err(&case.why), "{}", case.case);
     }
-    assert_eq!(cases.len(), 44);
+    assert_eq!(cases.len(), 54);
 }
 
 /// Every byte of an entry is changed to every other value.

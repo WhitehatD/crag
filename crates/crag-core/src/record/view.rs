@@ -187,6 +187,11 @@ pub(super) fn deletion_entry(conn: &Connection, n: i64) -> Result<()> {
     };
     if state_of(state)? == State::Counts {
         erase(conn, target)?;
+        // Whoever deleted the note cannot know that this ledger has its words a
+        // second time.
+        if let Some(id) = note_of(conn, target)? {
+            erase_left(conn, id)?;
+        }
     }
     note_entry(conn, target)
 }
@@ -269,17 +274,24 @@ pub(super) fn declared(
 /// Makes the relations agree with what the ledger treats as replaced, by note
 /// `by` or by any. Released crags let a later relation between two notes take
 /// the place of the one that said so, and wrote some replacements without one.
-/// What people see is the replacement, so that is what is true.
+/// What people see is the replacement, so that is what is true. An entry that
+/// says something else is one a note was signed with before this was asked. The
+/// relation is then one that no entry states, and signing it corrects that.
+///
+/// It comes before the signature of each note: what is signed stays.
 pub(super) fn agree(conn: &Connection, by: Option<i64>) -> Result<()> {
-    conn.prepare_cached(
+    let of = match by {
+        Some(_) => "t.superseded_by = ?1",
+        None => "?1 IS NULL AND t.superseded_by IS NOT NULL",
+    };
+    conn.prepare_cached(&format!(
         "INSERT INTO note_refs (note_id, ref_id, relation, declared_at)
          SELECT n.id, t.id, 'supersedes', COALESCE(t.superseded_at, n.created_at, ?2)
            FROM insights t JOIN insights n ON n.id = t.superseded_by
-          WHERE t.origin = 'ledger' AND n.origin = 'ledger' AND n.id != t.id
-            AND (?1 IS NULL OR n.id = ?1)
-         ON CONFLICT (note_id, ref_id) DO UPDATE SET relation = excluded.relation
-          WHERE entry IS NULL AND relation != excluded.relation",
-    )?
+          WHERE {of} AND t.origin = 'ledger' AND n.origin = 'ledger' AND n.id != t.id
+         ON CONFLICT (note_id, ref_id) DO UPDATE SET relation = excluded.relation, entry = NULL
+          WHERE relation != excluded.relation"
+    ))?
     .execute(params![by, stamp::utcnow_iso()])?;
     Ok(())
 }
@@ -457,20 +469,77 @@ pub(super) fn is_deleted(conn: &Connection, n: i64) -> Result<bool> {
 /// newest of the others. The word of a signed note has effect only while it
 /// counts and is not deleted.
 fn replacing(conn: &Connection, id: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare_cached(
+    replacing_and(conn, id, "1")
+}
+
+/// Of those, the notes its own core knows of, or will once they are signed. An
+/// entry says it only of two notes of one core.
+fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let known = "COALESCE(o.core, 1) =
+                 COALESCE((SELECT core FROM note_origin WHERE note_id = ?1), 1)
+             AND (o.entry IS NOT NULL OR o.unsigned_why IS NULL)";
+    replacing_and(conn, id, known)
+}
+
+fn replacing_and(conn: &Connection, id: i64, known: &str) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT r.note_id FROM note_refs r
            LEFT JOIN insights i ON i.id = r.note_id
            LEFT JOIN note_origin o ON o.note_id = r.note_id
            LEFT JOIN record_entries e ON e.n = o.entry
-          WHERE r.ref_id = ?1 AND r.note_id != ?1 AND r.relation = 'supersedes'
+          WHERE r.ref_id = ?1 AND r.note_id != ?1 AND r.relation = 'supersedes' AND {known}
             AND (e.n IS NULL OR
                  (e.state = 0 AND o.deletion_owed IS NULL AND NOT EXISTS
                     (SELECT 1 FROM record_entries d
                       WHERE d.about = e.n AND d.kind = 5 AND d.state = 0)))
-          ORDER BY r.entry IS NULL, e.height DESC, e.id DESC, i.created_at DESC, r.note_id DESC",
-    )?;
+          ORDER BY r.entry IS NULL, e.height DESC, e.id DESC, i.created_at DESC, r.note_id DESC"
+    ))?;
     let by = stmt.query_map([id], |r| r.get(0))?;
     Ok(by.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The notes only this machine treats as replaced: on the word of a note that is
+/// in another core, or that cannot be signed. No entry of their own core says it.
+/// They are live for everybody else who has that, so what is written there has to
+/// be written over them ([`super::place`]).
+///
+/// There are hardly ever any. Only the relations no entry states are read to find
+/// that out.
+pub(super) fn only_here(conn: &Connection) -> Result<HashSet<i64>> {
+    let mut next: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT r.ref_id FROM note_refs r
+               LEFT JOIN note_origin t ON t.note_id = r.ref_id
+               LEFT JOIN note_origin n ON n.note_id = r.note_id
+              WHERE r.entry IS NULL AND r.relation = 'supersedes' AND r.note_id != r.ref_id
+                AND (COALESCE(n.core, 1) != COALESCE(t.core, 1)
+                     OR n.entry IS NULL AND n.unsigned_why IS NOT NULL)",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut found = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut lower = conn.prepare_cached(
+        "SELECT ref_id FROM note_refs WHERE note_id = ?1 AND relation = 'supersedes'",
+    )?;
+    let mut shown = conn.prepare_cached(
+        "SELECT 1 FROM insights WHERE id = ?1 AND origin = 'ledger'
+            AND status IN ('active', 'superseded') AND superseded_by IS NOT NULL",
+    )?;
+    while let Some(id) = next.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if shown.exists([id])? && !crag_record::replaced(id, |id| replacing_in_its_core(conn, id))?
+        {
+            found.insert(id);
+        }
+        // What replaces one note of a circle from outside replaces all of it.
+        for id in lower.query_map([id], |r| r.get(0))? {
+            next.push(id?);
+        }
+    }
+    Ok(found)
 }
 
 /// Sets whether a note is live, replaced, deleted, waiting or refused. Says
@@ -654,6 +723,30 @@ pub(super) fn erase(conn: &Connection, n: i64) -> Result<()> {
     said_of(conn, n)
 }
 
+/// Erases the words of note `id` in the entries it left behind when it was moved,
+/// each of which then owes a deletion: without one the words would come back with
+/// the next copy of that core. Returns the cores they are in.
+pub(super) fn erase_left(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let left: Vec<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT l.entry, e.core FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+              WHERE l.note_id = ?1 AND (l.deletion_owed IS NOT NULL OR e.payload IS NOT NULL)
+              ORDER BY l.entry",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cores = Vec::new();
+    for (entry, core) in left {
+        let sql = "UPDATE note_left SET deletion_owed = 1 WHERE entry = ?1";
+        conn.execute(sql, [entry])?;
+        erase(conn, entry)?;
+        if !cores.contains(&core) {
+            cores.push(core);
+        }
+    }
+    Ok(cores)
+}
+
 /// Sets what other entries say about the note of entry `n`, whose row came after
 /// them: until then there was nothing to show it in. Every one of them links to
 /// it. No index finds those, and hardly any note needs this.
@@ -701,6 +794,31 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
     }
     conn.execute("DELETE FROM jobs_done WHERE name = ?1", [MERGED])?;
     is_in_log(conn)
+}
+
+/// Drops what was embedded of notes whose words are gone, and says of how many
+/// that was. A crag that did not look when it stored a vector can have left some.
+/// It writes nothing when there are none.
+pub fn forget_vectors(conn: &Connection) -> Result<usize> {
+    let left = "SELECT i.id FROM insights i
+                 WHERE i.origin = 'ledger' AND i.status = 'deleted'
+                   AND (EXISTS (SELECT 1 FROM source_embeddings WHERE source_id = i.id)
+                        OR EXISTS (SELECT 1 FROM note_sentences WHERE note_id = i.id))";
+    if !conn.prepare(left)?.exists([])? {
+        return Ok(0);
+    }
+    super::within(conn, |conn| {
+        let notes: Vec<i64> = conn
+            .prepare(left)?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &notes {
+            conn.execute("DELETE FROM source_embeddings WHERE source_id = ?1", [id])?;
+            conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id])?;
+        }
+        is_in_log(conn)?;
+        Ok(notes.len())
+    })
 }
 
 /// What `jobs_done` says while the full-text index has no trace of an erased

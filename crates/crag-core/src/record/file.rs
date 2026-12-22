@@ -6,7 +6,7 @@ use super::accept::{take, Taken};
 use super::{core_id, core_name, entry_of, one_moment, within};
 use crate::cores::{self, Named};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use crag_record::{line, Entry, Genesis, Header, Id, Kind, Payload, Place, PAYLOAD_MAX};
+use crag_record::{line, Entry, Header, Id, Kind, Payload, Place, PAYLOAD_MAX};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::io::{BufRead, Read, Seek, Write};
 
@@ -46,7 +46,8 @@ pub struct Imported {
     /// The core's number here.
     pub n: i64,
     pub id: Id,
-    /// What this machine calls it, and what it was called when it was made.
+    /// What this machine calls it, and what it was called when it was made, when
+    /// the file says so and that is understood.
     pub core: String,
     pub named: Option<String>,
     /// Whether something other than the file says that this is the core meant.
@@ -80,12 +81,19 @@ pub(super) fn take_in(
     let id = lines.head()?;
 
     let mut next = lines.entry(&id)?;
-    let named = next.as_ref().and_then(name_of).map(|first| first.name);
+    // Its header alone says that an entry is the first of its core. The words can
+    // be ones of a later version, and all that follows counts the same.
+    let is_first = |entry: &&Checked| entry.header.known() == Some(Kind::Genesis);
+    let first = next.as_ref().filter(is_first);
+    let named = first.and_then(name_of);
     let is_vouched = compare(ours, &id, named.as_deref(), meant)?;
-    let n = match (cores::with_id(conn, &id)?, &named) {
-        (Some(n), _) => n,
-        (None, Some(name)) => cores::arrive(conn, &id, name)?,
-        (None, None) => bail!(
+    let n = match cores::with_id(conn, &id)? {
+        Some(n) => n,
+        None if first.is_some() => {
+            // One whose name cannot be read is called by its id.
+            cores::arrive(conn, &id, named.as_deref().unwrap_or_default())?
+        }
+        None => bail!(
             "this machine does not have core {id}, and the file does not start with its first \
              entry: nothing in it could count"
         ),
@@ -216,14 +224,12 @@ fn compare(ours: Option<&Connection>, id: &Id, name: Option<&str>, meant: Meant)
     }
 }
 
-/// What the first entry of a core says, when that is what this is.
-fn name_of(first: &Checked) -> Option<Genesis> {
-    if first.header.known() != Some(Kind::Genesis) {
-        return None;
-    }
+/// What the first entry of a core calls it. `None` when its words are not
+/// understood.
+fn name_of(first: &Checked) -> Option<String> {
     let words = crag_record::json::decode(&first.entry.body.as_ref()?.payload).ok()?;
     match Payload::read(Kind::Genesis, &words, 0) {
-        Ok(Payload::Genesis(genesis)) => Some(genesis),
+        Ok(Payload::Genesis(genesis)) => Some(genesis.name),
         _ => None,
     }
 }

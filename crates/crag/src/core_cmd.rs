@@ -1136,11 +1136,14 @@ pub(crate) fn twice_text(twice: &Twice) -> String {
         None => String::new(),
     };
     if twice.is_invite {
-        return format!("this invite was used twice. Both count.{since}");
+        return format!(
+            "this invite was used twice. That alone keeps neither from counting.{since}"
+        );
     }
     format!(
         "signed two different entries numbered {seq} with {key}: the machine was restored from a \
-         backup, its ledger was copied, or its key was taken. Both are kept and count.{since}"
+         backup, its ledger was copied, or its key was taken. Both are kept, and that alone keeps \
+         neither from counting.{since}"
     )
 }
 
@@ -1317,12 +1320,23 @@ fn moved_text(moved: &[(i64, record::Moved)]) -> String {
             }
             // Nobody else has that one.
             (cores::PERSONAL, None) => {}
-            (from, None) => out.push_str(&format!(
-                "{} {} gone from {from}, for everyone who has it once it syncs.
+            (from, None) => {
+                out.push_str(&format!(
+                    "{} {} gone from {from}, for everyone who has it once it syncs.
 ",
-                numbers(&ids),
-                are(&ids)
-            )),
+                    numbers(&ids),
+                    are(&ids)
+                ));
+                let there = moved.iter().filter(|(_, one)| one.from == from);
+                for (id, one) in there {
+                    for again in &one.stands_again {
+                        out.push_str(&format!(
+                            "#{again} stands again in {from}, for everyone but this machine: \
+                             #{id} had replaced it.\n"
+                        ));
+                    }
+                }
+            }
         }
     }
     out
@@ -2113,10 +2127,16 @@ mod tests {
             from: from.into(),
             to: "acme/backend".into(),
             left: left.map(String::from),
+            stands_again: Vec::new(),
+        };
+        let replaced = |by: record::Moved, again: &[i64]| record::Moved {
+            stands_again: again.to_vec(),
+            ..by
         };
         let all = [
-            (1, moved("personal", None)),
-            (2, moved("acme/old", None)),
+            // Nobody but this machine has that one, and here nothing changes.
+            (1, replaced(moved("personal", None), &[5])),
+            (2, replaced(moved("acme/old", None), &[8, 9])),
             (3, moved("acme/theirs", Some("its key is not in it"))),
             (4, moved("acme/old", None)),
         ];
@@ -2124,6 +2144,8 @@ mod tests {
             moved_text(&all),
             "#1 #2 #3 #4 are now in acme/backend.\n\
              #2 #4 are gone from acme/old, for everyone who has it once it syncs.\n\
+             #8 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
+             #9 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
              #3 stays in acme/theirs for everybody else: its key is not in it.\n"
         );
 
@@ -2137,8 +2159,8 @@ mod tests {
         assert_eq!(
             twice_text(&twice(false, false, 41)),
             "signed two different entries numbered 41 with 9f3e0c11: the machine was restored from \
-             a backup, its ledger was copied, or its key was taken. Both are kept and count. It \
-             has signed with c02d77ab since."
+             a backup, its ledger was copied, or its key was taken. Both are kept, and that alone \
+             keeps neither from counting. It has signed with c02d77ab since."
         );
         assert_eq!(
             twice_text(&twice(true, false, 41)),

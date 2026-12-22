@@ -107,6 +107,55 @@ fn recalled(m: &Machine) -> Vec<String> {
     hits.collect()
 }
 
+/// Whoever writes to a core can put any number of answers on a subject. A recall
+/// that finds one of them reads each once, and says no more of it than of a few.
+#[test]
+fn a_subject_with_hundreds_of_answers_is_read_once_and_named_in_short() {
+    use crate::subject::{slot, Slots, NAMED};
+    let read = [100, 400].map(|count| {
+        let m = Machine::new("laptop", 1);
+        let root = m.number(m.save("s", "before all of them", &[]));
+        let answers: Vec<i64> = (0..count).map(|_| answer(&m, root)).collect();
+        let mut said = Vec::new();
+        let read = pages(&m, || {
+            let mut slots = Slots::new(&m.conn).unwrap();
+            for id in [answers[0], answers[count - 1], root] {
+                said.push(slot(id, 3, &mut slots).unwrap().unwrap());
+            }
+        });
+        let [first, last, earlier] = &said[..] else {
+            unreachable!()
+        };
+        let open = first.open.as_ref().unwrap();
+        assert_eq!((open.count, open.notes.len()), (count, NAMED));
+        assert_eq!(open.notes[0].id, answers[count - 1], "the newest first");
+        for head in [first, last] {
+            assert!(head.current.is_none());
+            assert_eq!(head.earlier.len(), 1);
+            assert_eq!(head.earlier[0].id, root);
+        }
+        assert_eq!(earlier.current.as_ref().unwrap().id, answers[count - 1]);
+        let line = crate::text::open_line(&serde_json::json!(open)).unwrap();
+        assert!(
+            line.ends_with(&format!(" and {} more)", count - NAMED)),
+            "{line}"
+        );
+        assert!(line.len() < 150, "{line}");
+        read
+    });
+    assert!(read[1] < 5 * read[0], "{read:?} pages");
+}
+
+/// Signs a note over `root` as a machine would that has none of the others saved
+/// over it.
+pub(super) fn answer(m: &Machine, root: i64) -> i64 {
+    let id = m.save_unsigned("s", "one of many", &[]);
+    let alone = "UPDATE note_origin SET held = json_array(?2) WHERE note_id = ?1";
+    m.conn.execute(alone, [id, root]).unwrap();
+    m.sign(id);
+    id
+}
+
 /// Changes every entry but these behind crag's back.
 fn damage(m: &Machine, set: &str, but: &[Id]) {
     let but: Vec<String> = but.iter().map(|id| format!("x'{id}'")).collect();

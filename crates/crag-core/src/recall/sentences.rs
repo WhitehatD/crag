@@ -7,6 +7,7 @@
 //! embedded, so a sentence is read in the light of what the note is about.
 
 use super::embed::{decode, encode, Semantic};
+use super::HAS_WORDS;
 use crate::words::one_line;
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -71,7 +72,9 @@ pub fn texts(flat: &str, headline: Option<&str>, spans: &[(usize, usize)]) -> Ve
         .collect()
 }
 
-/// Record `spans` of note `id` with their `vectors`, replacing any recorded.
+/// Record `spans` of note `id` with their `vectors`, replacing any recorded. Of a
+/// note that was deleted while they were embedded nothing is recorded
+/// ([`HAS_WORDS`]).
 pub fn store(
     conn: &Connection,
     id: i64,
@@ -83,14 +86,18 @@ pub fn store(
         // A note with no sentence is marked done, so it is never pending
         // again; an empty vector never matches a query.
         conn.execute(
-            "INSERT INTO note_sentences (note_id, idx, start, end, vector) VALUES (?1, 0, 0, 0, x'')",
+            &format!(
+                "INSERT INTO note_sentences (note_id, idx, start, end, vector)
+                 SELECT ?1, 0, 0, 0, x'' FROM insights WHERE {HAS_WORDS}"
+            ),
             [id],
         )?;
         return Ok(());
     }
-    let mut put = conn.prepare(
-        "INSERT INTO note_sentences (note_id, idx, start, end, vector) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
+    let mut put = conn.prepare(&format!(
+        "INSERT INTO note_sentences (note_id, idx, start, end, vector)
+         SELECT ?1, ?2, ?3, ?4, ?5 FROM insights WHERE {HAS_WORDS}"
+    ))?;
     for (i, ((s, e), v)) in spans.iter().zip(vectors).enumerate() {
         put.execute(params![id, i as i64, *s as i64, *e as i64, encode(v)])?;
     }

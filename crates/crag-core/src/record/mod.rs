@@ -47,6 +47,7 @@ pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, import, Imported, Meant};
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Verified};
+pub use view::forget_vectors;
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{About, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
 pub use write::{declare, delete, label, may_write, save, started_again, writer};
@@ -331,6 +332,30 @@ pub(crate) fn heads(
     let live = live(conn, core, project, subject)?;
     let heads = Places::new(conn).heads(&live)?;
     Ok(heads.iter().rev().map(|note| note.id).collect())
+}
+
+/// What a note saved on a subject now is saved over: the heads by the record of
+/// its core, the newest first. Then the heads this machine shows. They differ
+/// only where it treats a note as replaced and the core does not say so.
+fn heads_to_save_over(
+    conn: &Connection,
+    core: i64,
+    project: Option<&str>,
+    subject: &str,
+) -> Result<[Vec<i64>; 2]> {
+    let mut places = Places::new(conn);
+    let in_core = places.live_in_core(core, project, subject)?;
+    let shown = live(conn, core, project, subject)?;
+    let mut newest_first = |live: &[Placed]| -> Result<Vec<i64>> {
+        let heads = places.heads(live)?;
+        Ok(heads.iter().rev().map(|note| note.id).collect())
+    };
+    let over = newest_first(&in_core)?;
+    let shown = match shown == in_core {
+        true => over.clone(),
+        false => newest_first(&shown)?,
+    };
+    Ok([over, shown])
 }
 
 /// The id of entry `n`.

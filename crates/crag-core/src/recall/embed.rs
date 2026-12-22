@@ -15,7 +15,7 @@
 //! cosine of two of them is their dot product.
 
 use super::engine::{EmbedEngine, Priority};
-use crate::recall::{self, Hit, Scope};
+use crate::recall::{self, Hit, Scope, HAS_WORDS};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -283,14 +283,18 @@ impl Semantic {
     }
 }
 
-/// Write one source's vector, replacing any it had.
-pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> Result<()> {
-    conn.execute(
-        "INSERT INTO source_embeddings (source_id, model, dims, vector, at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(source_id) DO UPDATE
-            SET model = excluded.model, dims = excluded.dims,
-                vector = excluded.vector, at = excluded.at",
+/// Write one source's vector, replacing any it had. Says whether it was written:
+/// a note can be deleted, here or by another process, while its words are being
+/// embedded, and nothing that was made of them may come back ([`HAS_WORDS`]).
+pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> Result<bool> {
+    let written = conn.execute(
+        &format!(
+            "INSERT INTO source_embeddings (source_id, model, dims, vector, at)
+             SELECT ?1, ?2, ?3, ?4, ?5 FROM insights WHERE {HAS_WORDS}
+             ON CONFLICT(source_id) DO UPDATE
+                SET model = excluded.model, dims = excluded.dims,
+                    vector = excluded.vector, at = excluded.at"
+        ),
         params![
             source_id,
             model,
@@ -299,7 +303,7 @@ pub fn store(conn: &Connection, source_id: i64, model: &str, vector: &[f32]) -> 
             crate::store::stamp::utcnow_iso()
         ],
     )?;
-    Ok(())
+    Ok(written > 0)
 }
 
 /// One source waiting for a vector.
@@ -350,13 +354,22 @@ pub fn embed_batch(sem: &Semantic, batch: &[Pending]) -> Result<Vec<(i64, Vec<f3
     Ok(order.iter().map(|p| p.id).zip(vectors).collect())
 }
 
-/// Write a batch of vectors in one transaction, then hold them in memory.
-pub fn store_batch(conn: &Connection, sem: &Semantic, rows: Vec<(i64, Vec<f32>)>) -> Result<()> {
+/// Write a batch of vectors in one transaction, then hold in memory those that
+/// were written.
+pub fn store_batch(
+    conn: &Connection,
+    sem: &Semantic,
+    mut rows: Vec<(i64, Vec<f32>)>,
+) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let mut written = std::collections::HashSet::new();
     for (id, v) in &rows {
-        store(&tx, *id, sem.model(), v)?;
+        if store(&tx, *id, sem.model(), v)? {
+            written.insert(*id);
+        }
     }
     tx.commit()?;
+    rows.retain(|(id, _)| written.contains(id));
     for (id, v) in rows {
         sem.put(id, v);
     }
@@ -927,6 +940,54 @@ mod tests {
             fresh.similarity(&fresh.embed_query("loopback").unwrap(), b),
             Some(0.0)
         );
+    }
+
+    /// A note is embedded with no lock held, and anybody can delete it then.
+    #[test]
+    fn a_note_deleted_while_it_is_embedded_leaves_nothing_of_it() {
+        use crate::recall::sentences;
+        let conn = ledger();
+        let long = "The password of the build box is Xylophon and nobody may know. ".repeat(3);
+        let gone = note(&conn, &long, None);
+        let stays = note(&conn, &long, None);
+        let sem = Semantic::new(Box::new(Hashed));
+        let batch = pending(&conn, sem.model(), 10).unwrap();
+        let old = sentences::pending(&conn, 10).unwrap();
+        assert_eq!((batch.len(), old.len()), (2, 2));
+        let rows = embed_batch(&sem, &batch).unwrap();
+        let spans = sentences::split(&sentences::flat_body(&long));
+        let vectors = vec![vec![1.0; DIMS]; spans.len()];
+
+        crate::record::delete(&conn, &Default::default(), gone).unwrap();
+        store_batch(&conn, &sem, rows).unwrap();
+        for spans in [&spans[..], &[]] {
+            sentences::store(&conn, gone, spans, &vectors[..spans.len()]).unwrap();
+            sentences::store(&conn, stays, spans, &vectors[..spans.len()]).unwrap();
+        }
+        let of = |id: i64| -> (i64, i64) {
+            let sql = "SELECT (SELECT COUNT(*) FROM source_embeddings WHERE source_id = ?1),
+                              (SELECT COUNT(*) FROM note_sentences WHERE note_id = ?1)";
+            let count = conn.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)));
+            count.unwrap()
+        };
+        assert_eq!((of(gone), of(stays)), ((0, 0), (1, 1)));
+        assert_eq!(sem.len(), 1, "nor in memory");
+        assert!(!store(&conn, gone, sem.model(), &[1.0; DIMS]).unwrap());
+
+        // What a crag left that did not look goes when the next one starts.
+        let writes = || conn.total_changes();
+        let before = writes();
+        assert_eq!(crate::record::forget_vectors(&conn).unwrap(), 0);
+        assert_eq!(writes(), before);
+        conn.execute_batch(&format!(
+            "INSERT INTO source_embeddings (source_id, model, dims, vector, at)
+                 SELECT {gone}, model, dims, vector, at FROM source_embeddings;
+             INSERT INTO note_sentences (note_id, idx, start, end, vector)
+                 VALUES ({gone}, 0, 0, 9, x'00000000');"
+        ))
+        .unwrap();
+        assert_eq!(crate::record::forget_vectors(&conn).unwrap(), 1);
+        assert_eq!((of(gone), of(stays)), ((0, 0), (1, 1)));
     }
 
     #[test]

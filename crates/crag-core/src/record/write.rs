@@ -4,9 +4,10 @@
 //! that passes the core on is shown and given.
 
 use super::accept::{hands_over, put, words, Came};
-use super::enter::{enter, Entered, Scope};
+use super::enter::{enter, Entered, Scope, PARENTS};
 use super::key::{Install, Key};
-use super::{core_id, core_name, header_of, note_of, number, place, rest_of, view, within};
+use super::{core_id, core_name, header_of, heads_to_save_over, note_of, number, place, rest_of};
+use super::{view, within};
 use crate::cores::{self, Named, Shut};
 use crate::files::Declared;
 use crate::refs::{Ref, Relation};
@@ -53,10 +54,11 @@ pub struct Saved {
     /// The core its repository names, and why it is not in that one: what
     /// follows the name in a sentence.
     pub wanted: Option<(String, String)>,
-    /// The heads of its subject, the newest first, when there were two or more.
-    /// It was saved over all of them, so nothing but this note stands for the
-    /// subject now.
-    pub closed: Vec<i64>,
+    /// The heads its subject had, the newest first, when there were two or more.
+    pub was_open: Vec<i64>,
+    /// Whether it was saved over all of them, so that nothing but this note stands
+    /// for the subject now. One note has room for so many links.
+    pub closes: bool,
     /// Why it could not be signed yet, unless it only waits for its session.
     pub unsigned: Option<String>,
 }
@@ -76,14 +78,18 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
             Some(Err(shut)) => (1, Some(shut)),
         };
         // The heads are taken before anything is written.
-        let over = match new.subject {
-            Some(subject) => crate::subject::heads(conn, core, new.project, subject),
-            None => Ok(Vec::new()),
+        let heads = match new.subject {
+            Some(subject) => heads_to_save_over(conn, core, new.project, subject),
+            None => Ok(Default::default()),
         };
 
         let id = crate::recall::save_note(conn, new)?;
         crate::files::record(conn, id, new.files)?;
-        let held = over.as_ref().ok().map(serde_json::to_string).transpose()?;
+        let held = heads
+            .as_ref()
+            .ok()
+            .map(|[over, _]| serde_json::to_string(over));
+        let held = held.transpose()?;
         conn.prepare_cached("UPDATE note_origin SET core = ?2, held = ?3 WHERE note_id = ?1")?
             .execute(params![id, core, held])?;
         let mut wanted = None;
@@ -100,17 +106,25 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
         }
 
         let waits = new.session.is_none() && new.session_follows;
-        let unsigned = match &over {
+        let unsigned = match &heads {
             Err(why) => Some(format!("{why:#}")),
             Ok(_) if waits => None,
             Ok(_) => sign_saved(conn, install, id)?,
         };
-        let closed = over.unwrap_or_default();
+        let [over, was_open] = heads.unwrap_or_default();
+        // What it relates to is linked to first.
+        let links = over.iter().chain(new.refs.iter().map(|Ref { id, .. }| id));
+        let links: BTreeSet<&i64> = links.collect();
         Ok(Saved {
             id,
             core: core_name(conn, core)?,
             wanted,
-            closed: if closed.len() > 1 { closed } else { Vec::new() },
+            closes: links.len() <= PARENTS,
+            was_open: if was_open.len() > 1 {
+                was_open
+            } else {
+                Vec::new()
+            },
             unsigned,
         })
     })
@@ -1179,8 +1193,9 @@ pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> 
             .query_row(
                 "SELECT o.entry, COALESCE(o.core, 1), i.status IS 'deleted',
                         o.deletion_owed IS NOT NULL OR EXISTS
-                            (SELECT 1 FROM note_left l
-                              WHERE l.note_id = i.id AND l.deletion_owed IS NOT NULL)
+                            (SELECT 1 FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
+                              WHERE l.note_id = i.id
+                                AND (l.deletion_owed IS NOT NULL OR e.payload IS NOT NULL))
                    FROM insights i LEFT JOIN note_origin o ON o.note_id = i.id
                   WHERE i.id = ?1 AND i.origin = 'ledger'",
                 [id],
@@ -1200,13 +1215,16 @@ pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> 
                 view::erase_unsigned(conn, id)?;
             }
             Some(n) => {
-                let sql = "UPDATE note_origin SET deletion_owed = 1 WHERE note_id = ?1";
-                conn.execute(sql, [id])?;
+                // One deletion is enough, whoever signed it.
+                if !view::is_deleted(conn, n)? {
+                    let sql = "UPDATE note_origin SET deletion_owed = 1 WHERE note_id = ?1";
+                    conn.execute(sql, [id])?;
+                }
                 view::erase(conn, n)?;
                 view::note_entry(conn, n)?;
             }
         }
-        let left = erase_left(conn, id)?;
+        let left = view::erase_left(conn, id)?;
         let mut stands_again = Vec::new();
         for id in replaced {
             if view::is_live(conn, id)? {
@@ -1236,29 +1254,6 @@ pub fn delete(conn: &Connection, install: &Install, id: i64) -> Result<Deleted> 
             left: left_in(conn, id)?,
         })
     })
-}
-
-/// Erases the words of note `id` in the entries it left behind, each of which
-/// then owes a deletion. Returns the cores they are in.
-fn erase_left(conn: &Connection, id: i64) -> Result<Vec<i64>> {
-    let left: Vec<(i64, i64)> = conn
-        .prepare(
-            "SELECT l.entry, e.core FROM note_left l CROSS JOIN record_entries e ON e.n = l.entry
-              WHERE l.note_id = ?1 AND (l.deletion_owed IS NOT NULL OR e.payload IS NOT NULL)
-              ORDER BY l.entry",
-        )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut cores = Vec::new();
-    for (entry, core) in left {
-        let sql = "UPDATE note_left SET deletion_owed = 1 WHERE entry = ?1";
-        conn.execute(sql, [entry])?;
-        view::erase(conn, entry)?;
-        if !cores.contains(&core) {
-            cores.push(core);
-        }
-    }
-    Ok(cores)
 }
 
 /// The names of the cores in which note `id` left an entry that owes a deletion.

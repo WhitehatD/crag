@@ -33,7 +33,7 @@ pub const SESSION_WAIT: Duration = Duration::from_secs(10);
 const LATE: u64 = 3_600_000_000;
 
 /// The most entries a header names.
-const PARENTS: usize = 255;
+pub(super) const PARENTS: usize = 255;
 
 /// Which notes to sign.
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +78,10 @@ pub fn enter(conn: &Connection, install: &Install, scope: Scope, limit: usize) -
         if matches!(scope, Scope::All | Scope::Core(_)) {
             give_origin(conn)?;
         }
-        if matches!(scope, Scope::All) {
+        if matches!(scope, Scope::All | Scope::Core(_) | Scope::Ready(_)) {
             view::agree(conn, None)?;
+        }
+        if matches!(scope, Scope::All) {
             // A later version may be able to sign what this one could not.
             let tried = format!(
                 "notes that could not be signed tried again by {}",
@@ -394,6 +396,7 @@ impl<'c> Signing<'c> {
         if !self.relating.insert(id) {
             return Ok(());
         }
+        view::agree(self.conn, Some(id))?;
         for to in self.relates_to(id)? {
             let below = self.places.below(to)?;
             let is_later = |note: &i64| *note == id || self.yielding.contains(note);
@@ -465,6 +468,7 @@ impl<'c> Signing<'c> {
         if self.writer(core)?.is_err() {
             return Ok(());
         }
+        view::agree(conn, Some(id))?;
         let done = self.sign(core, id, above, |conn| Said::of(conn, id));
         match done {
             Ok(()) => self.signed += 1,
@@ -474,6 +478,8 @@ impl<'c> Signing<'c> {
                     "UPDATE note_origin SET unsigned_why = ?2 WHERE note_id = ?1",
                     params![id, format!("{e:#}")],
                 )?;
+                // Nobody else will hear what it was said to replace.
+                self.places = Places::new(conn);
             }
         }
         Ok(())
@@ -802,6 +808,9 @@ pub struct Moved {
     pub to: String,
     /// Why it is still in the first one for everybody else who has that.
     pub left: Option<String>,
+    /// The notes it had replaced in the first one, and that stand again there for
+    /// everybody who has that. This machine goes on treating them as replaced.
+    pub stands_again: Vec<i64>,
 }
 
 /// Puts note `id` in core `core`, and takes it out of the one it is in. Its
@@ -908,6 +917,7 @@ fn move_to(
         }
         let (entry, _) = find()?;
 
+        let only_here = view::only_here(conn)?;
         let mut said = Said::of(conn, id)?;
         said.entered = Some(Late::Moved);
         said.saved_at = saved_at(conn, id)?;
@@ -942,7 +952,7 @@ fn move_to(
             let sql = "UPDATE insights SET project = ?2 WHERE id = ?1 AND project IS NOT ?2";
             conn.execute(sql, params![id, project])?;
         }
-        signing.places.forget();
+        signing.places = Places::new(conn);
 
         let mut below = signing.places.below(id)?;
         below.pop();
@@ -954,6 +964,7 @@ fn move_to(
         signing.sign(core, id, above, |_| Ok(said))?;
 
         let mut left = None;
+        let mut stands_again = Vec::new();
         if let Some((n, old)) = old {
             let deleted = match signing.writer(from)? {
                 Err(why) => Err(anyhow!(why)),
@@ -972,13 +983,24 @@ fn move_to(
                     let sql = "INSERT INTO note_left (entry, note_id) VALUES (?1, ?2)";
                     conn.execute(sql, [n, id])?;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    let new = view::only_here(conn)?.into_iter();
+                    for note in new.filter(|note| !only_here.contains(note)) {
+                        let is_there = "SELECT 1 FROM note_origin
+                                         WHERE note_id = ?1 AND core = ?2 AND entry IS NOT NULL";
+                        if conn.prepare_cached(is_there)?.exists([note, from])? {
+                            stands_again.push(note);
+                        }
+                    }
+                    stands_again.sort_unstable();
+                }
             }
         }
         Ok(Moved {
             from: core_name(conn, from)?,
             to: core_name(conn, core)?,
             left,
+            stands_again,
         })
     })
 }

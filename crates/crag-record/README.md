@@ -292,7 +292,9 @@ there is exactly one file for a set of entries.
 
 The genesis entry is always the second line, because no other entry stands at
 height 0 (3.1). A file without it can be taken in by a copy that has it. By
-itself such a file is refused: nothing in it could count.
+itself such a file is refused: nothing in it could count. Whether it is there is
+seen from the kind in its header. One whose words are not understood is there
+like any other: it makes the creator's seat, and what follows it can count.
 
 ## 3. The rules
 
@@ -431,10 +433,13 @@ What this proves, and what it cannot:
 
 ### 3.4 Forks, and a key used elsewhere
 
-Two entries by one writer with the same seq in one core are a **fork**. Both
-are kept, both count, and the writer is marked as forked from that seq. Notes
-on the two branches are concurrent, so if they disagree on a subject the
-subject is open, like any other two.
+Two entries by one writer with the same seq in one core are a **fork**,
+whatever state either of them is in. Both are kept, and the writer is marked as
+forked from that seq. That alone keeps neither from counting: each is judged by
+the rules like any other entry, so both can count, or one, or none. Whoever
+looks for forks has to compare all entries a copy holds, and not only those that
+count. Notes on the two branches are concurrent, so if they count and disagree
+on a subject the subject is open, like any other two.
 
 A machine can also receive an entry signed with its own key that it never
 wrote. That makes no fork, and only that machine can notice. The key is then
@@ -526,7 +531,9 @@ nor replaced (3.5).
 - A note **stands over** each of its parents, and over whatever they stand
   over.
 - A note with `behind` is the exception. The note it is behind stands over it,
-  and it stands over its other parent.
+  and it stands over its other parent. This holds only for a note that rule 3
+  let in, which is one in any state but waits and unadmitted. The `behind` of any
+  other note gives no step at all.
 
 A note signed late is an older value, and `behind` puts it in its place
 between two notes that were already there: under the oldest note saved after
@@ -545,7 +552,16 @@ No note can stand over itself. A step to a parent goes to a lower height.
 Putting a note behind another adds a way between two notes only where there
 already was one, because rule 3 lets it in only when the upper one already
 stands over the lower. So `behind` never makes a circle, and never settles
-between two notes that were concurrent before.
+between two notes that were concurrent before. This is why the state matters:
+anybody who may write can sign a note that says it is behind one of two
+concurrent notes and over the other. It is unadmitted, and if it gave a step all
+the same, an open subject would look settled.
+
+For the same reason a walk down never has to enter a note from the one it is
+behind. To find whether one note stands over another, go down from the upper one
+through every parent but the one named by `behind`. The lower one is found when
+that comes to it. It is also found when that starts at or comes to the note it is
+behind, or the one that note is behind, and so on up.
 
 - No live note: the subject has no value.
 - One head: it is current. The others are its earlier values.
@@ -924,8 +940,8 @@ written. The crate has to make the same bytes, and read them back.
 |---|---|
 | `record.json` | 17 entries of one core, of every kind, with the seeds of the keys, the blinders, and every header, commitment, id and signature. Then three envelopes, one of them with algorithm 02, a wrapped epoch key, the proofs a server asks for and the leaf of a log. |
 | `sample.jsonl` | the export of those 17 entries, with entry 10 without its words. Its SHA-256 is `56eb54cf8ad899bca93836cb31584906efaf151a6cd5fc04d36dc26a64edd141`. |
-| `refused.json` | 44 exports with one thing wrong in each, the line at fault and the reason verify_core.py gives. An `@` in a file stands for the byte in `at`, repeated as often as it says. |
-| `read.json` | 4 exports that are read, each on a point where this page can be misread, with what verify_core.py prints of them. |
+| `refused.json` | 54 exports with one thing wrong in each, the line at fault and the reason verify_core.py gives. An `@` in a file stands for the byte in `at`, repeated as often as it says. |
+| `read.json` | 6 exports that are read, each on a point where this page can be misread, with what verify_core.py prints of them. |
 
 `tests/rules.rs` builds a core for every way an entry can fail each rule, and
 for each attack on them that is known, and 100 random ones. It gives all of them

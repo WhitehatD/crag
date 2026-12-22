@@ -276,6 +276,70 @@
    "line": 2,
    "why": "the first entry of the core is missing",
    "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n"
+  },
+  {
+   "case": "an empty file",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": ""
+  },
+  {
+   "case": "a first line that is not JSON",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "hello\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a list for a first line",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "[]\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a first line without the id of the core",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "{\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a core id of 31 bytes",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "{\"core\":\"40a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a first line of format 3",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":3}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a space in the first line",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\", \"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a first line that is not UTF-8",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "at": [
+    "ff",
+    1
+   ],
+   "file": "@\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n"
+  },
+  {
+   "case": "a first line without its end",
+   "line": 1,
+   "why": "not a crag core, format 2",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}"
+  },
+  {
+   "case": "a last line without its end",
+   "line": 2,
+   "why": "the file ends in the middle of it",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}"
   }
  ]
 }

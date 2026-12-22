@@ -183,7 +183,7 @@ fn every_file_of_refused_json_is_refused() {
     let refused = include_str!("../../../../crag-record/tests/vectors/refused.json");
     let refused: serde_json::Value = serde_json::from_str(refused).unwrap();
     let cases = refused["cases"].as_array().unwrap();
-    assert!(cases.len() >= 44);
+    assert!(cases.len() >= 54);
     let folder = Folder::new();
     let path = folder.0.join("core.jsonl");
     for case in cases {
@@ -198,6 +198,7 @@ fn every_file_of_refused_json_is_refused() {
             "the first entry of the core is missing" => {
                 "does not start with its first entry".into()
             }
+            _ if file.is_empty() => "the file is empty".into(),
             _ => format!("line {}: ", case["line"]),
         };
         std::fs::write(&path, &file).unwrap();
@@ -208,6 +209,98 @@ fn every_file_of_refused_json_is_refused() {
             assert!(why.contains(&expected), "{}: {why}", case["case"]);
         }
     }
+}
+
+/// Whatever byte of a file is changed, and however, nothing of it is taken in.
+#[test]
+fn a_file_with_any_byte_changed_is_refused() {
+    let ana = Machine::new("laptop", 1);
+    let first = ana.save("s", "the first", &[]);
+    ana.save("s", "the second", &[(Relation::Supersedes, first)]);
+    let export = ana.export().into_bytes();
+    let (reader, _) = imported("", Meant::default());
+    let before = everything(&reader);
+    for at in 0..export.len() {
+        let mut changed = export.clone();
+        // Another bit from one byte to the next, so that every one has its turn.
+        changed[at] ^= 1 << (at % 8);
+        let done = import(&reader.conn, Cursor::new(&changed), Meant::default());
+        assert!(done.is_err(), "byte {at} of {}", export.len());
+    }
+    assert_eq!(everything(&reader), before);
+    import(&reader.conn, Cursor::new(&export), Meant::default()).unwrap();
+}
+
+/// The files another program reads are read here alike, by an import into a
+/// ledger that never had the core and by a check. In one of them the words of the
+/// first entry are of a later version, which only that entry does not count for.
+#[test]
+fn every_file_of_read_json_is_read_as_it_says() {
+    let read = include_str!("../../../../crag-record/tests/vectors/read.json");
+    let read: serde_json::Value = serde_json::from_str(read).unwrap();
+    let cases = read["cases"].as_array().unwrap();
+    assert!(cases.len() >= 6);
+    let folder = Folder::new();
+    let path = folder.0.join("core.jsonl");
+    let mut unnamed = 0;
+    for case in cases {
+        let file = case["file"].as_str().unwrap();
+        let says: Vec<&str> = case["says"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        let (reader, done) = imported(file, Meant::default());
+        let done = done.unwrap();
+        assert_eq!(reader.export(), file, "{}", case["case"]);
+        assert_eq!((done.known, done.waiting), (0, 0));
+        match &done.named {
+            Some(name) => assert_eq!((&done.core, &name[..]), (name, "acme/backend")),
+            None => {
+                unnamed += 1;
+                assert_eq!(done.core, format!("core~{}", &done.id.to_string()[..4]));
+            }
+        }
+
+        let states = reader.snapshot().states;
+        let not_counted = states
+            .iter()
+            .filter(|(_, (state, _))| *state != State::Counts);
+        let not_counted: Vec<String> = not_counted.map(|(id, _)| id.short()).collect();
+        let said = says
+            .iter()
+            .filter_map(|line| line.split_once(") does not count: "));
+        let said: Vec<&str> = said.map(|(entry, _)| &entry.trim()[..8]).collect();
+        assert_eq!(not_counted, said, "{}", case["case"]);
+        for line in &says {
+            let Some((subject, heads)) = line
+                .trim()
+                .split_once(": stands at ")
+                .or_else(|| line.trim().split_once(": open between "))
+            else {
+                continue;
+            };
+            let ours = crate::subject::heads(&reader.conn, reader.core, None, subject).unwrap();
+            let ours: BTreeSet<String> = ours
+                .iter()
+                .map(|note| reader.entry(*note).short())
+                .collect();
+            let heads: BTreeSet<String> = heads.split(", ").map(String::from).collect();
+            assert_eq!(ours, heads, "{}", case["case"]);
+        }
+
+        std::fs::write(&path, file).unwrap();
+        let (_, checked) = verify_file(&path, None, Meant::default()).unwrap();
+        assert_eq!(checked.damage, [] as [String; 0]);
+        let not_counted = checked.unadmitted
+            + checked.after_removal
+            + checked.not_permitted
+            + checked.not_understood;
+        assert_eq!((checked.entries, not_counted), (states.len(), said.len()));
+        assert_verifies(&reader);
+    }
+    assert_eq!(unnamed, 1);
 }
 
 /// A name proves nothing: anyone can make a core called like another.

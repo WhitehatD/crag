@@ -70,7 +70,8 @@ fn a_note_is_saved_with_all_there_is_to_know_and_signed_at_once() {
         id,
         core: "acme/backend".into(),
         wanted: None,
-        closed: vec![],
+        was_open: vec![],
+        closes: true,
         unsigned: None,
     };
     assert_eq!(saved, expected);
@@ -154,11 +155,216 @@ fn a_note_saved_over_an_open_subject_closes_it_and_names_the_answers() {
         ..note_on("deploy.key", "1Password holds it")
     };
     let saved = save_as(&ana, asks);
-    assert_eq!(saved.closed, [theirs, ours], "also while it is not signed");
+    assert_eq!(
+        saved.was_open,
+        [theirs, ours],
+        "also while it is not signed"
+    );
+    assert!(saved.closes);
     assert_eq!(heads(&ana, "deploy.key"), [saved.id]);
     let next = save_as(&ana, note_on("deploy.key", "it still does"));
-    assert_eq!(next.closed, [] as [i64; 0]);
+    assert_eq!(next.was_open, [] as [i64; 0]);
     assert_eq!(place_of(&ana, saved.id), (vec![ours, theirs], None));
+}
+
+/// A header holds 255 links. Whoever saves is told when that was not enough.
+#[test]
+fn a_note_saved_over_more_answers_than_it_can_link_to_closes_nothing() {
+    let m = Machine::new("laptop", 1);
+    let root = save_as(&m, note_on("s", "before all of them")).id;
+    for _ in 0..260 {
+        super::cost::answer(&m, root);
+    }
+    let first = save_as(&m, note_on("s", "this one"));
+    assert_eq!((first.was_open.len(), first.closes), (260, false));
+    assert_eq!(heads(&m, "s").len(), 6);
+    let second = save_as(&m, note_on("s", "really this one"));
+    assert_eq!((second.was_open.len(), second.closes), (6, true));
+    assert_eq!(heads(&m, "s"), [second.id]);
+}
+
+/// What a note of another core is said to replace is not shown here any more. The
+/// core never hears of that, so whatever is written there next has to be written
+/// over it, or everybody else would see an open subject.
+#[test]
+fn a_note_replaced_only_here_is_among_those_the_next_one_is_saved_over() {
+    use Relation::Supersedes;
+    let ana = Machine::new("laptop", 1);
+    ana.let_in(public(2), "ben", Role::Writer);
+    let ben = Machine::new("desktop", 2);
+    let agree = |id: i64| {
+        assert_eq!(heads(&ana, "deploy.key"), [id]);
+        assert_the_program_agrees(&ana);
+        ben.pull(&ana);
+        assert_eq!(ben.heads("deploy.key"), [ana.entry(id)].into());
+        assert_verifies(&ana);
+    };
+    let first = save_as(&ana, note_on("deploy.key", "in the vault")).id;
+    agree(first);
+    let replaces = |id| Ref {
+        relation: Supersedes,
+        id,
+    };
+    // Said by a note that is in the first core, about a note of the other.
+    let own = NewNote {
+        refs: &[replaces(first)],
+        ..note_on("deploy.key", "on my own stick")
+    };
+    let own = save(&ana.conn, &ana.install, &own).unwrap();
+    assert_eq!((&own.core[..], &own.was_open[..]), ("personal", &[][..]));
+    assert_eq!(heads(&ana, "deploy.key"), [] as [i64; 0]);
+    let second = save_as(&ana, note_on("deploy.key", "in the CI variables"));
+    assert_eq!(second.was_open, [] as [i64; 0], "it was not open");
+    assert_eq!(place_of(&ana, second.id), (vec![first], None));
+    agree(second.id);
+
+    // Said by a note that was in it, and is taken out.
+    let third = NewNote {
+        refs: &[replaces(second.id)],
+        ..note_on("deploy.key", "in 1Password")
+    };
+    let third = save_as(&ana, third).id;
+    agree(third);
+    let moved = put(&ana.conn, &ana.install, third, 1).unwrap();
+    assert_eq!((moved.left, moved.stands_again), (None, vec![second.id]));
+    let fourth = save_as(&ana, note_on("deploy.key", "nobody knows")).id;
+    assert_eq!(place_of(&ana, fourth), (vec![second.id], None));
+    agree(fourth);
+
+    // One of two that replace each other, and with it both.
+    let one = save_as(&ana, note_on("region", "eu-west")).id;
+    let two = save_as(&ana, note_on("region", "eu-central")).id;
+    for (id, to) in [(one, two), (two, one)] {
+        declare(&ana.conn, &ana.install, id, &[replaces(to)]).unwrap();
+    }
+    assert_eq!(heads(&ana, "region").len(), 1);
+    declare(&ana.conn, &ana.install, own.id, &[replaces(one)]).unwrap();
+    assert_eq!(heads(&ana, "region"), [] as [i64; 0]);
+    let last = save_as(&ana, note_on("region", "both")).id;
+    assert_eq!(place_of(&ana, last), (vec![two], None));
+    assert_the_program_agrees(&ana);
+
+    // And one that is put there later, by its date.
+    let late = NewNote {
+        refs: &[replaces(last)],
+        ..note_on("t", "says so of a note of the other core")
+    };
+    save(&ana.conn, &ana.install, &late).unwrap();
+    let later = save(&ana.conn, &ana.install, &note_on("region", "us-east")).unwrap();
+    put(&ana.conn, &ana.install, later.id, ana.core).unwrap();
+    assert_eq!(place_of(&ana, later.id), (vec![last], None));
+    assert_the_program_agrees(&ana);
+}
+
+/// The same for one that is said to be replaced by a note nobody else ever gets,
+/// because it cannot be signed.
+#[test]
+fn a_note_replaced_by_one_that_cannot_be_signed_is_saved_over_too() {
+    let m = Machine::new("laptop", 1);
+    let first = save_as(&m, note_on("s", "the first")).id;
+    let story = "x".repeat(2 << 20);
+    let refs = [Ref {
+        relation: Relation::Supersedes,
+        id: first,
+    }];
+    let long = NewNote {
+        refs: &refs,
+        ..note_on("t", &story)
+    };
+    assert!(save_as(&m, long).unsigned.is_some());
+    assert_eq!(heads(&m, "s"), [] as [i64; 0]);
+    let next = save_as(&m, note_on("s", "the next")).id;
+    assert_eq!(place_of(&m, next), (vec![first], None));
+    if let Some((_, _, heads)) = program(&m.export()) {
+        let next = m.entry(next).short();
+        assert_eq!(heads, [("s".to_string(), [next].into())].into());
+    }
+}
+
+/// Whatever was said and moved before: a note that is saved on a subject is the
+/// one answer it has, for everybody who has the core.
+#[test]
+fn the_last_note_saved_on_a_subject_settles_it_for_everybody() {
+    for seed in 0..30 {
+        let mut dice = Dice(seed);
+        let m = Machine::new("laptop", 1);
+        let shared = m.core;
+        let save_in = |core: i64, subject: &str, refs: &[Ref], waits: bool| {
+            let named = m.named();
+            let new = NewNote {
+                refs,
+                named: (core == shared).then_some(&named),
+                harness: Some("codex"),
+                session_follows: waits,
+                ..note_on(subject, "a note")
+            };
+            let saved = save(&m.conn, &m.install, &new).unwrap();
+            assert_eq!(saved.wanted, None);
+            saved.id
+        };
+        let subjects = ["a", "b", "c"];
+        for step in 0..40 {
+            let any = "SELECT id FROM insights WHERE status IS NOT 'deleted' ORDER BY id";
+            let any = numbers(&m, any);
+            let pick = |dice: &mut Dice| any[dice.roll(any.len().max(1))];
+            let core = [1, shared][dice.roll(2)];
+            let subject = subjects[dice.roll(3)];
+            let relation = Relation::ALL[dice.roll(4)];
+            let kind = if any.is_empty() { 0 } else { dice.roll(12) };
+            match kind {
+                0..=3 => {
+                    let mut refs = Vec::new();
+                    if !any.is_empty() && dice.roll(2) == 0 {
+                        let id = pick(&mut dice);
+                        refs.push(Ref { relation, id });
+                    }
+                    save_in(core, subject, &refs, dice.roll(3) == 0);
+                }
+                4..=6 => {
+                    let (id, to) = (pick(&mut dice), pick(&mut dice));
+                    let refs = [Ref {
+                        relation: [relation, Relation::Supersedes][dice.roll(2)],
+                        id: to,
+                    }];
+                    let declared = declare(&m.conn, &m.install, id, &refs);
+                    assert_eq!(declared.is_ok(), id != to, "seed {seed}, step {step}");
+                }
+                7..=9 => {
+                    let id = pick(&mut dice);
+                    if crate::cores::of(&m.conn, id).unwrap()
+                        != Some(core_name(&m.conn, core).unwrap())
+                    {
+                        put(&m.conn, &m.install, id, core).unwrap();
+                    }
+                }
+                10 => drop(delete(&m.conn, &m.install, pick(&mut dice)).unwrap()),
+                _ => drop(enter(&m.conn, &m.install, Scope::Core(core), 2).unwrap()),
+            }
+        }
+        let folder = Folder::new();
+        for core in [1, shared] {
+            let last = subjects.map(|subject| save_in(core, subject, &[], false));
+            let m = Machine {
+                core,
+                conn: m.copy(&folder).conn,
+                install: install("laptop", Some(super::seed(1)), None),
+            };
+            m.enter();
+            let expected: BTreeMap<String, BTreeSet<String>> = subjects
+                .iter()
+                .zip(last)
+                .map(|(subject, id)| (subject.to_string(), [m.entry(id).short()].into()))
+                .collect();
+            let export = m.export();
+            if let Some((_, _, heads)) = program(&export) {
+                assert_eq!(heads, expected, "seed {seed}, core {core} in\n{export}");
+            }
+            for (subject, id) in subjects.iter().zip(last) {
+                assert_eq!(super::heads_by_number(&m, subject), [id], "seed {seed}");
+            }
+            assert_verifies(&m);
+        }
+    }
 }
 
 fn heads(m: &Machine, subject: &str) -> Vec<i64> {

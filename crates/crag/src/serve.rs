@@ -31,7 +31,9 @@
 //!
 //! The process runs in 64 MB. So it is known who is asking, and that they may,
 //! before a body is read; and what bodies and pages take in memory is shared out,
-//! so that no member and no account can take all of it ([`Memory`]).
+//! so that no member and no account can take all of it ([`Memory`]). Before that
+//! somebody only has a connection, and there are so many of those, each with so
+//! much room and so much time to say what it wants ([`answer_on`]).
 
 use crate::auth::new_token;
 use crate::wire::{self, Event, ForMember, Page, Pushed, Wrapped};
@@ -52,6 +54,10 @@ use crag_crypto::Message;
 use crag_record::seal::{check_key, check_share, Envelope, Form};
 use crag_record::Id;
 use futures_util::StreamExt;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
@@ -62,6 +68,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Requests a token may make in a minute, and all callers together that name
@@ -88,6 +95,12 @@ const MEMORY: usize = 40 << 20;
 const SLOWEST: usize = 32 << 10;
 /// How much of a page is handed to the connection at a time.
 const PART: usize = 64 << 10;
+/// The most connections that are open at once. Whoever comes then is turned away.
+const CONNECTIONS: usize = 200;
+/// How many more there can be from this machine itself.
+const OWN_CONNECTIONS: usize = 8;
+/// The most bytes in the head of a request, and what is read of a body at a time.
+const HEAD_MAX: usize = 16 << 10;
 /// How long a program that reads the database is waited for when something was
 /// dropped.
 const LOG_WAIT: Duration = Duration::from_secs(1);
@@ -95,6 +108,8 @@ const LOG_WAIT: Duration = Duration::from_secs(1);
 /// How long this server waits for others.
 #[derive(Clone, Copy)]
 struct Patience {
+    /// Somebody who opened a connection, to send the head of a request.
+    head: Duration,
     /// A request for its turn to take memory.
     turn: Duration,
     /// What a body may take besides what it needs at [`SLOWEST`].
@@ -104,6 +119,7 @@ struct Patience {
 }
 
 const PATIENCE: Patience = Patience {
+    head: Duration::from_secs(10),
     turn: Duration::from_secs(5),
     body: Duration::from_secs(10),
     page: Duration::from_secs(120),
@@ -284,20 +300,99 @@ pub fn run(data: PathBuf, port: u16, bind: &str, open: bool) -> Result<()> {
     let server = Server::new(conn, admin, grant_key, url);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = TcpListener::bind(addr).await?;
         log(json!({
             "event": "listening", "addr": addr.to_string(),
             "data": data.display().to_string(), "open": open,
             "grants": server.grant_key.is_some(), "url": server.url,
         }));
-        axum::serve(listener, router(server))
-            .with_graceful_shutdown(async {
-                shutdown_signal().await;
-                log(json!({ "event": "stopping" }));
-            })
-            .await?;
+        answer_on(listener, server, CONNECTIONS, async {
+            shutdown_signal().await;
+            log(json!({ "event": "stopping" }));
+        })
+        .await;
         Ok(())
     })
+}
+
+/// Answers what comes to `listener` until `stop`, and then finishes what it began.
+///
+/// Until the head of a request was read nobody is known, so what somebody can
+/// take up by then has an end of its own: `most` connections at once, and for each
+/// [`HEAD_MAX`] bytes and [`Patience::head`]. A connection is closed after one
+/// answer. One that is kept open for a next request would keep others out, and
+/// closing it later could cut off that request.
+///
+/// Whatever would restart this server asks from the same machine whether it runs,
+/// and is answered when everybody else is turned away: somebody who takes all the
+/// connections must not cause that as well.
+async fn answer_on(
+    listener: TcpListener,
+    server: Server,
+    most: usize,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let [places, own] = [most, OWN_CONNECTIONS].map(|n| Arc::new(Semaphore::new(n)));
+    let mut said_full: Option<Instant> = None;
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(server.patience.head)
+        .max_buf_size(HEAD_MAX)
+        .keep_alive(false);
+    let service = TowerToHyperService::new(router(server));
+    let open = GracefulShutdown::new();
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = &mut stop => break,
+        };
+        let (client, from) = match accepted {
+            Ok(accepted) => accepted,
+            // Whoever it was is gone.
+            Err(why) if is_the_clients(&why) => continue,
+            // This process has too many files open, or the machine has no memory.
+            // Some connection is closed soon.
+            Err(why) => {
+                log(json!({ "event": "failed", "why": format!("accepting: {why}") }));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let mut place = places.clone().try_acquire_owned();
+        if place.is_err() && from.ip().to_canonical().is_loopback() {
+            place = own.clone().try_acquire_owned();
+        }
+        let Ok(place) = place else {
+            let minute = Duration::from_secs(60);
+            if said_full.is_none_or(|at| at.elapsed() > minute) {
+                log(json!({
+                    "event": "full",
+                    "why": format!("{most} connections are open, and others are turned away"),
+                }));
+                said_full = Some(Instant::now());
+            }
+            continue;
+        };
+        let answered = http.serve_connection(TokioIo::new(client), service.clone());
+        let answered = open.watch(answered);
+        tokio::spawn(async move {
+            // What goes wrong here is that the client left or was too slow.
+            let _ = answered.await;
+            drop(place);
+        });
+    }
+    drop(listener);
+    open.shutdown().await;
+}
+
+/// Whether a connection could not be taken because of the one who made it.
+fn is_the_clients(why: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        why.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
 }
 
 /// SIGTERM (what Docker sends) or Ctrl-C: stop taking requests and let the
@@ -1740,11 +1835,8 @@ async fn forget(
     let member = caller.someone()?.clone();
     let (b, _held) = s.said::<wire::Forget>(&member.who, req).await?;
     member.of(&b.core)?;
-    if b.ids.len() > wire::IDS_MAX {
-        return Err(bad(format!("at most {} ids a call", wire::IDS_MAX)));
-    }
-    let ids = b.ids.iter().map(|id| id_of(id).map(Id));
-    let ids = ids.collect::<Answer<Vec<Id>>>()?;
+    let ids = b.ids.into_iter().map(|id| Id(id.0));
+    let ids: Vec<Id> = ids.collect();
     let in_log = s.in_log.clone();
     s.on_db(move |db| {
         let tx = begin(db)?;
@@ -1935,6 +2027,12 @@ pub(crate) const ADMIN: &str = "the admin token of a server for tests";
 
 #[cfg(test)]
 fn start(server: Server) -> String {
+    start_with(server, CONNECTIONS)
+}
+
+/// The same with room for `most` connections.
+#[cfg(test)]
+fn start_with(server: Server, most: usize) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1944,8 +2042,8 @@ fn start(server: Server) -> String {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(listener).unwrap();
-            axum::serve(l, router(server)).await.unwrap();
+            let l = TcpListener::from_std(listener).unwrap();
+            answer_on(l, server, most, std::future::pending()).await;
         });
     });
     format!("http://{addr}")
@@ -2517,6 +2615,97 @@ mod tests {
         }
     }
 
+    /// Nobody is known before the head of a request was read. Whoever does not send
+    /// one takes a place for a while, and no more than there is for it.
+    #[test]
+    fn a_head_that_does_not_end_is_given_up_and_takes_no_more_than_its_place() {
+        let dir = std::env::temp_dir().join(format!("crag-serve-heads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let patience = Patience {
+            head: Duration::from_secs(3),
+            ..PATIENCE
+        };
+        let server = Server {
+            patience,
+            ..test_server(&dir.join("cores.db"))
+        };
+        let url = start_with(server, 3);
+        let addr = url.strip_prefix("http://").unwrap();
+        let open = |sends: &str| {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let wait = Some(Duration::from_secs(20));
+            stream.set_read_timeout(wait).unwrap();
+            stream.write_all(sends.as_bytes()).unwrap();
+            stream
+        };
+        let health = "GET /health HTTP/1.1\r\nhost: x\r\n\r\n";
+        let begun = "GET /health HTTP/1.1\r\nhost: x\r\nx-long: ";
+        // What a connection gives until it is closed, with a word about why or
+        // without one.
+        let rest = |mut stream: std::net::TcpStream| {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            String::from_utf8(rest).unwrap()
+        };
+
+        // Three places, all of them taken by somebody who stops in the middle.
+        let start = Instant::now();
+        let mut slow: Vec<_> = (0..3).map(|_| open(begun)).collect();
+        // This machine is answered all the same, as long as it does not do that.
+        assert_eq!(answer(&url, health), "HTTP/1.1 200 OK");
+        slow.extend((0..OWN_CONNECTIONS).map(|_| open(begun)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(start.elapsed() < patience.head, "{:?}", start.elapsed());
+        let mut late = std::net::TcpStream::connect(addr).unwrap();
+        // It can be closed before anything was sent.
+        let _ = late.write_all(health.as_bytes());
+        assert_eq!(rest(late), "", "it is turned away");
+        // Each is given up after its time, and then there is room again.
+        for stream in slow {
+            assert!(!rest(stream).starts_with("HTTP/1.1 200"));
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert_eq!(answer(&url, health), "HTTP/1.1 200 OK");
+        // One that goes on for ever is stopped at its size, long before its time.
+        let start = Instant::now();
+        let endless = begun.to_string() + &"x".repeat(2 * HEAD_MAX);
+        let said = answer(&url, &endless);
+        assert_eq!(said, "HTTP/1.1 431 Request Header Fields Too Large");
+        assert!(start.elapsed() < patience.head);
+        // A connection is good for one answer, so that nobody holds a place by
+        // doing nothing.
+        let said = rest(open(health));
+        assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
+        assert!(said.contains("connection: close\r\n"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was asked before the server is told to stop is answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_stops_finishes_what_it_began() {
+        let db = open_db(Path::new(":memory:")).unwrap();
+        let server = Server::new(db, None, None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(answer_on(listener, server, 9, async {
+            let _ = stopped.await;
+        }));
+        let wait = Duration::from_millis(200);
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        tokio::time::sleep(wait).await;
+        stop.send(()).unwrap();
+        tokio::time::sleep(wait).await;
+        assert!(!serving.is_finished());
+        client.write_all(b"host: x\r\n\r\n").unwrap();
+        let mut said = String::new();
+        client.read_to_string(&mut said).unwrap();
+        assert!(said.starts_with("HTTP/1.1 200 OK\r\n"), "{said}");
+        serving.await.unwrap();
+    }
+
     #[test]
     fn made_up_tokens_use_up_nothing_that_belongs_to_a_member() {
         let db = open_db(Path::new(":memory:")).unwrap();
@@ -2562,7 +2751,7 @@ mod tests {
             Patience {
                 turn: Duration::from_millis(300),
                 body: Duration::from_secs(3),
-                page: Duration::from_secs(120),
+                ..PATIENCE
             },
         );
         let (ana, ben) = (bed.ana.sealer(), bed.member("ben", 2));
@@ -2970,7 +3159,7 @@ mod tests {
         let forget = |token: &str, ids: &[Id]| {
             let body = wire::Forget {
                 core: bed.ana.id.0,
-                ids: ids.iter().map(Id::to_string).collect(),
+                ids: ids.iter().map(|id| wire::EntryId(id.0)).collect(),
             };
             bed.post("/v2/forget", token, &body)
         };

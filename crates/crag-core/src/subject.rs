@@ -108,9 +108,16 @@ pub struct Quoted {
 pub struct Open {
     /// Whether each of them is said to be replaced by another.
     pub circle: bool,
-    /// All of them, newest first.
+    /// How many there are.
+    pub count: usize,
+    /// The newest of them, newest first, at most [`NAMED`].
     pub notes: Vec<Quoted>,
 }
+
+/// The most answers of an open subject that are named one by one. Whoever writes
+/// to a core can put any number of them on a subject, and every prompt that finds
+/// one of them says that it is open.
+pub const NAMED: usize = 8;
 
 /// How much of a note is quoted under another one of its subject.
 const SAID_CHARS: usize = 240;
@@ -119,8 +126,11 @@ const SAID_CHARS: usize = 240;
 struct Standing {
     /// Newest first.
     live: Vec<Placed>,
-    /// Newest first, each with the notes it stands over.
-    heads: Vec<(Placed, Vec<Placed>)>,
+    /// Newest first.
+    heads: Vec<Placed>,
+    /// The notes nothing links to yet, with the heads they are shown under
+    /// ([`Places::loose`]). Asked only when there are several heads.
+    loose: HashMap<i64, Vec<i64>>,
     open: Option<Open>,
 }
 
@@ -176,24 +186,63 @@ impl<'c> Slots<'c> {
             return Ok(Rc::clone(standing));
         }
         let mut live = record::live(self.conn, key.core, Some(&key.project), &key.subject)?;
-        let mut heads = self.places.heads_over(&live)?;
+        let mut heads = self.places.heads(&live)?;
+        let loose = match heads.len() {
+            0 | 1 => HashMap::new(),
+            _ => self.places.loose(&live, &heads)?,
+        };
         live.reverse();
         heads.reverse();
         let open = if heads.len() > 1 {
-            let ids: Vec<i64> = heads.iter().map(|(head, _)| head.id).collect();
+            let ids: Vec<i64> = heads.iter().map(|head| head.id).collect();
+            let named = ids.iter().take(NAMED).map(|id| self.quoted(*id));
             Some(Open {
                 circle: record::is_circle(self.conn, &ids)?,
-                notes: ids
-                    .iter()
-                    .map(|id| self.quoted(*id))
-                    .collect::<Result<_>>()?,
+                count: ids.len(),
+                notes: named.collect::<Result<_>>()?,
             })
         } else {
             None
         };
-        let standing = Rc::new(Standing { live, heads, open });
+        let standing = Rc::new(Standing {
+            live,
+            heads,
+            loose,
+            open,
+        });
         self.subjects.insert(key.clone(), Rc::clone(&standing));
         Ok(standing)
+    }
+
+    /// The live notes that are earlier values of a head. Each head is asked about
+    /// only when a note is: a subject can have thousands.
+    fn values_of(&mut self, head: &Placed, on: &Standing) -> Result<Vec<Placed>> {
+        if on.heads.len() == 1 {
+            let others = on.live.iter().filter(|note| *note != head);
+            return Ok(others.copied().collect());
+        }
+        let mut under = self.places.under(head.at(), &on.live)?;
+        let is_its_own = |note: &&Placed| {
+            let above = on.loose.get(&note.id);
+            above.is_some_and(|above| above.contains(&head.id))
+        };
+        under.extend(on.live.iter().filter(is_its_own));
+        Ok(under)
+    }
+
+    /// The newest head a live note is an earlier value of.
+    fn head_over(&mut self, note: &Placed, on: &Standing) -> Result<Option<i64>> {
+        for head in &on.heads {
+            let is_over = match on.loose.get(&note.id) {
+                _ if on.heads.len() == 1 => true,
+                Some(above) => above.contains(&head.id),
+                None => self.places.stands_over(head.at(), note.at())?,
+            };
+            if is_over {
+                return Ok(Some(head.id));
+            }
+        }
+        Ok(None)
     }
 
     fn quoted(&self, id: i64) -> Result<Quoted> {
@@ -234,14 +283,13 @@ pub fn slot(id: i64, n: usize, slots: &mut Slots) -> Result<Option<Slot>> {
     let standing = slots.standing(&key)?;
     let mut current = None;
     let mut under = Vec::new();
-    if let Some((_, below)) = standing.heads.iter().find(|(head, _)| head.id == id) {
-        under.clone_from(below);
+    if let Some(head) = standing.heads.iter().find(|head| head.id == id) {
+        if n > 0 {
+            under = slots.values_of(head, &standing)?;
+        }
     } else if let Some(note) = standing.live.iter().find(|note| note.id == id) {
-        let above = standing
-            .heads
-            .iter()
-            .find(|(_, under)| under.contains(note));
-        current = above.map(|(head, _)| slots.same(head.id)).transpose()?;
+        let above = slots.head_over(note, &standing)?;
+        current = above.map(|head| slots.same(head)).transpose()?;
         if n > 0 {
             under = slots.places.under(note.at(), &standing.live)?;
         }

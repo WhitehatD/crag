@@ -358,6 +358,99 @@ fn the_notes_of_a_released_ledger_are_signed_and_nothing_a_user_sees_changes() {
     }
 }
 
+/// A command can be the first thing that signs after an update, and what is signed
+/// stays. So whoever signs says what the ledger shows as replaced, also where a
+/// released crag wrote no relation for it, or another one over it.
+#[test]
+fn whoever_signs_first_signs_the_replacements_a_released_ledger_has() {
+    let whole = |scope: Scope<'static>| {
+        move |m: &Machine| {
+            let entered = enter(&m.conn, &m.install, scope, usize::MAX).unwrap();
+            assert_eq!((entered.signed, entered.left), (25, 0));
+        }
+    };
+    let each = |ids: [i64; 4]| {
+        move |m: &Machine| {
+            for id in ids {
+                enter(&m.conn, &m.install, Scope::Note(id), 1).unwrap();
+            }
+        }
+    };
+    let on = |subject: &'static str| {
+        move |m: &Machine| {
+            let scope = Scope::Subject(1, Some("p"), subject);
+            enter(&m.conn, &m.install, scope, 9).unwrap();
+        }
+    };
+    type Signs = Box<dyn Fn(&Machine)>;
+    let ways: [Signs; 6] = [
+        Box::new(whole(Scope::Core(1))),
+        Box::new(whole(Scope::Ready(1))),
+        Box::new(whole(Scope::All)),
+        Box::new(each([13, 12, 11, 10])),
+        Box::new(each([10, 11, 12, 13])),
+        Box::new(move |m| {
+            ["region", "limits"]
+                .iter()
+                .for_each(|subject| on(subject)(m))
+        }),
+    ];
+    for (i, signs) in ways.iter().enumerate() {
+        let m = released(RELEASED);
+        let current = current(&m);
+        signs(&m);
+        for (id, to) in [(13, 12), (11, 10)] {
+            let said = stated(&m, id, to);
+            assert_eq!(said, ("supersedes".into(), Some(m.entry(id))), "{i}: #{id}");
+        }
+        // Whoever reads the file sees what is shown here, before the daemon ever
+        // ran.
+        let export = m.export();
+        let Some((_, _, heads)) = program(&export) else {
+            continue;
+        };
+        for (subject, id) in [("region", 13), ("limits", 11)] {
+            assert_eq!(current[&("p".to_string(), subject.to_string())], [id]);
+            assert_eq!(
+                heads[subject],
+                [m.entry(id).short()].into(),
+                "{i} in\n{export}"
+            );
+        }
+        m.enter();
+        assert_verifies(&m);
+        assert_the_program_agrees_in(&m, "p");
+    }
+}
+
+/// A ledger in which an entry says less of two notes than the replacement that is
+/// shown. Only another entry can correct it.
+#[test]
+fn an_entry_that_says_less_than_a_replacement_is_corrected() {
+    let m = released(RELEASED);
+    m.enter();
+    assert_eq!(stated(&m, 22, 23), ("see".into(), Some(m.entry(22))));
+    let shown = "UPDATE insights SET status = 'superseded', superseded_by = 22 WHERE id = 23";
+    m.conn.execute(shown, []).unwrap();
+    let before = notes_but(&m, "0");
+    let entries = m.entries().len();
+    let entered = enter(&m.conn, &m.install, Scope::Core(1), 9).unwrap();
+    assert_eq!((entered.signed, entered.left), (0, 0));
+    assert_eq!(m.entries().len(), entries + 1);
+    let (said, by) = stated(&m, 22, 23);
+    assert_eq!(said, "supersedes");
+    assert!(by.is_some() && by != Some(m.entry(22)));
+    assert_eq!(notes_but(&m, "0"), before);
+    if let Some((_, _, heads)) = program(&m.export()) {
+        assert_eq!(heads.get("mutual"), None);
+    }
+    // Once is enough.
+    let writes = written(&m);
+    assert_eq!(m.enter(), 0);
+    assert_eq!(written(&m), writes);
+    assert_verifies(&m);
+}
+
 // --- What an older crag adds
 
 /// Adds a note as crag 1.0.8 does, which knows nothing of the record.
@@ -566,7 +659,8 @@ fn late_notes_under_one_head_leave_one_when_it_goes() {
             Moved {
                 from,
                 to,
-                left: None
+                left: None,
+                stands_again: vec![]
             }
         );
     }
@@ -1045,14 +1139,16 @@ fn a_note_goes_back_and_says_again_what_it_said() {
         .unwrap_err()
         .to_string();
     assert_eq!(why, format!("#{id} is in acme/backend already"));
-    put(&m.conn, &m.install, id, 1).unwrap();
+    let moved = put(&m.conn, &m.install, id, 1).unwrap();
+    assert_eq!(moved.stands_again, [old], "for everybody else");
     assert_eq!(stated(&m, id, old), ("supersedes".into(), None));
     assert_eq!(
         heads_by_number(&m, "s"),
         [] as [i64; 0],
         "still replaced here"
     );
-    put(&m.conn, &m.install, id, m.core).unwrap();
+    let back = put(&m.conn, &m.install, id, m.core).unwrap();
+    assert_eq!(back.stands_again, [] as [i64; 0]);
     assert_eq!(stated(&m, id, old).1, Some(m.entry(id)));
     assert_eq!(heads_by_number(&m, "s"), [id]);
     assert_verifies(&m);
@@ -1159,6 +1255,70 @@ fn deleting_a_moved_note_erases_what_it_left_behind() {
     assert!(done.contains("has no words here any more"), "{done}");
     assert_verifies(&ben);
     assert_the_program_agrees(&ana);
+}
+
+/// Somebody else deletes the note in the core it is in now, and knows nothing of
+/// the one it was moved out of.
+#[test]
+fn a_deletion_that_arrives_erases_what_a_moved_note_left_behind() {
+    let ana = Machine::new("laptop", 1);
+    let seat = ana.let_in(public(2), "ben", Role::Writer);
+    let hers = ana.save("t", "the password is Xylophon", &[]);
+    let ben = Machine::new("desktop", 2);
+    ben.pull(&ana);
+    ana.remove(seat, None);
+    ben.pull(&ana);
+    // Ben takes it along to a core he shares with Cleo.
+    let theirs = crate::cores::add(&ben.conn, "acme/theirs").unwrap();
+    let first = ben.core;
+    let ben = Machine {
+        core: theirs,
+        ..ben
+    };
+    let id = ben.number(hers);
+    assert!(put(&ben.conn, &ben.install, id, theirs)
+        .unwrap()
+        .left
+        .is_some());
+    ben.let_in(public(3), "cleo", Role::Writer);
+    let cleo = Machine::new("tower", 3);
+    cleo.pull(&ben);
+    let kept = "SELECT COUNT(*) FROM record_entries WHERE instr(payload, ?1) > 0";
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 1);
+    cleo.delete(ben.entry(id));
+    ben.pull(&cleo);
+    assert_eq!(ben.status(ben.entry(id)), "deleted");
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 0);
+    let mut out = Vec::new();
+    export(&ben.conn, first, &mut out).unwrap();
+    assert!(!String::from_utf8(out).unwrap().contains("Xylophon"));
+    let ben = Machine { core: first, ..ben };
+    assert_eq!(assert_verifies(&ben).wordless, 0, "a deletion is owed");
+    // Nor do they come back with the next copy that has them.
+    ben.pull(&ana);
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 0);
+
+    // A ledger that took the deletion in and kept the words can still be told to
+    // erase them.
+    let entry = find(&ana, hers);
+    let whole = entry.body.unwrap();
+    let sql = "UPDATE record_entries SET payload = ?2, blinder = ?3 WHERE id = ?1";
+    ben.conn
+        .execute(sql, params![hers.0, whole.payload, whole.blinder])
+        .unwrap();
+    ben.conn
+        .execute("UPDATE note_left SET deletion_owed = NULL", [])
+        .unwrap();
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 1);
+    let deletions = "SELECT COUNT(*) FROM record_entries WHERE kind = ?1";
+    let signed: i64 = ben.one(deletions, Kind::Deletion as u8);
+    let deleted = delete(&ben.conn, &ben.install, id).unwrap();
+    assert_eq!(
+        (deleted.left, deleted.owed),
+        (vec!["acme/backend".into()], None)
+    );
+    assert_eq!(ben.one::<i64>(kept, "Xylophon"), 0);
+    assert_eq!(ben.one::<i64>(deletions, Kind::Deletion as u8), signed);
 }
 
 /// The first core starts again while a note is on its way out of it.

@@ -4300,7 +4300,9 @@ pub(crate) fn settle_sessions<C>(conn: impl Fn() -> C, home: &Path) -> anyhow::R
 where
     C: std::ops::Deref<Target = rusqlite::Connection>,
 {
-    use crag_core::origin;
+    use crag_core::origin::{self, SavedIn};
+    use std::fs::File;
+    use std::io::BufReader;
     if !origin::awaits_sessions(&conn())? {
         return origin::settle_sessions(&conn(), &[]);
     }
@@ -4308,22 +4310,23 @@ where
     for (dir, read) in [
         (
             home.join(".claude").join("projects"),
-            origin::saves_in_claude_code as fn(&str) -> Vec<_>,
+            origin::saves_in_claude_code as fn(BufReader<File>) -> Vec<SavedIn>,
         ),
         (home.join(".codex").join("sessions"), origin::saves_in_codex),
     ] {
         let mut files = Vec::new();
         jsonl_below(&dir, &mut files);
         for file in files {
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                if text.contains("Saved #") {
-                    found.extend(read(&text));
-                }
+            if let Ok(file) = File::open(&file) {
+                found.extend(read(BufReader::with_capacity(TRANSCRIPT_PART, file)));
             }
         }
     }
     origin::settle_sessions(&conn(), &found)
 }
+
+/// How much of a transcript is read at a time. They are gigabytes together.
+const TRANSCRIPT_PART: usize = 256 << 10;
 
 /// Every `*.jsonl` file at or below `dir`.
 pub(crate) fn jsonl_below(dir: &Path, out: &mut Vec<PathBuf>) {

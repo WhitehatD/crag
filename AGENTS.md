@@ -26,7 +26,7 @@ are the daemon's only calls.
 - `crates/crag-core/src/cores.rs`: the cores on this machine by name and id, and `.crag/core`: which core a repository saves to, and what that core calls it.
 - `crates/crag/src/core_cmd.rs`: `crag core`, and every text it prints.
 - `crates/crag/src/sync.rs`: shared cores from this machine's side: sharing, inviting, joining, one sync, removing a member. The network is used only outside a transaction, and every token is stored before its hash is sent, so a command whose reply was lost goes on when it is run again.
-- `crates/crag/src/serve.rs`: `crag serve`, the server shared cores sync through. It keeps sealed entries it cannot read, looks at the token before anything else of a request, and has a database of its own.
+- `crates/crag/src/serve.rs`: `crag serve`, the server shared cores sync through. It keeps sealed entries it cannot read, looks at the token before anything else of a request, limits what a connection can take before that, and has a database of its own.
 - `crates/crag/src/wire.rs`: what the two say to each other, in one place for both ends.
 - `crates/crag-core/src/subject.rs`: a note's subject, the key its agent names, and its place on it in a core and a project: the note that is current, the earlier values under it, and every answer when nobody has said which holds. One `Slots` keeps what a recall works out.
 - `crates/crag-core/src/recall/sentences.rs`: each note's sentences, embedded with its headline; a hit is delivered by the sentence nearest the query.
@@ -51,7 +51,7 @@ are the daemon's only calls.
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and sign a ledger from before the record beside more transcripts than that.
 
 ## Rules
 

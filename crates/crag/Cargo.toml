@@ -42,6 +42,11 @@ serde_json.workspace = true
 ureq.workspace = true
 rusqlite.workspace = true
 axum.workspace = true
+# Already built for axum, and named here for `crag serve`: axum's own server puts
+# no end to how long a request's head may take, how large it may be, or how many
+# connections are open.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 # Already built for axum; named here for `FutureExt::catch_unwind`, which the
 # daemon's panic-catching layer awaits a request through.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

@@ -34,6 +34,24 @@
     "  8a88e3dd signed two entries numbered 1",
     "  k: open between 33de515e, a3533d3d"
    ]
+  },
+  {
+   "case": "a first entry with a key of a later version",
+   "file": "{\"core\":\"e4714ec4778c817c67737f62dc2312b209343d2fb4436a39ae9e607aa45bfd13\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAzT9TaklSzpYMaRBVwFJL1kBQ1_tAePc6JAs1xkTa7n0AAA\",\"p\":{\"label\":\"laptop\",\"later\":1,\"name\":\"acme/backend\"},\"s\":\"j4JEnwFvlegVy8EKH5PYC6FjCrUxjTW2JSHhv2K_gTTDuZX1jryx7pSyQeLQi6tYlLNBWcXLXb1AUrdYhR_NAg\"}\n{\"b\":\"oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE\",\"h\":\"AgPkcU7Ed4yBfGdzf2LcIxKyCTQ9L7RDajmunmB6pFv9E4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAQAAAAEABkaIDJdCQORxTsR3jIF8Z3N_YtwjErIJND0vtENqOa6eYHqkW_0TO1bInS52ijnDaRcoBI-fH9SAZoeWBJ8qvQYF7hFDKysAAA\",\"p\":{\"story\":\"s\",\"subject\":\"k\",\"type\":\"t\"},\"s\":\"qfq4zEQ_S1zUnR5knGBR1LwyqNxTUGev0TPWPMv0UNds9_SY_psGm1ekRRZrCNDJyBYZSV6AhniBO0ZtFmGiAw\"}\n",
+   "says": [
+    "2 entries verify. Not counted: 1. Deleted: 0.",
+    "  e4714ec4 (genesis) does not count: its words are not in the known form",
+    "  k: stands at 30faf529"
+   ]
+  },
+  {
+   "case": "a note put behind one that does not stand over what it is over",
+   "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n{\"b\":\"oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE\",\"h\":\"AgFwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAQAAAAEABkaIDJdCQHBApIvu_-fgzzgRi2hxxcNk13iIuxTk6Ml12ognl8vDgTexs02XcDR1UTjlnR5GM3a47m2gq51rlH9SwOTMxDMAAA\",\"p\":{\"how\":\"added\",\"key\":\"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\",\"label\":\"ben\",\"role\":\"writer\"},\"s\":\"_p8M4QcL0cKGfRyvau21l31zNXaNsIwPvloFop9-JkimpwordnBX3jzbZgILV5oa6xyCQM8Bw8bQuXrrP6HhAA\"}\n{\"b\":\"o6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6M\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4E5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUAAAAAAAAAAIABkaIDLXGwAj0cRnFxvNNy1Sm406t4r6xbMXDWz8iPbfobSUT8oRCatRDwgXfYsb5OM2Rnj6PbXJiIaKFJY1oLkUuEnuAw_4AAA\",\"p\":{\"story\":\"s\",\"subject\":\"k\",\"type\":\"t\"},\"s\":\"zu_EcKb5SJJTyve8eFSiKSfe_d6bDf6-2tAng-3EZ8lKOhGwfDLZNRLMBsv3QX6zcMdsujEzmUlU78B13yMODw\"}\n{\"b\":\"oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAgAAAAIABkaIDKaEgAj0cRnFxvNNy1Sm406t4r6xbMXDWz8iPbfobSUT8oRCGM_i3vHwWibYMfMkLGCF7L-e2HD36Nw-LiHfSv4vfZ8AAA\",\"p\":{\"story\":\"s\",\"subject\":\"k\",\"type\":\"t\"},\"s\":\"2nViwym_sQlSc3ZQtkTsYOjRXgoifoqMr6HjL3AFpwUz8oZGhiuzGe8bZoAYTu8gucLlEd6pC-P7PCvwrMIlDw\"}\n{\"b\":\"pKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKQ\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAwAAAAMABkaIDMUJAJZ_E_c1X00rKAd34sTJiMqCCnGCaK-Qq3bwmpL7WdIIIYmQt6f8EwA63YVweiI1P0vGqfkefZNWxo8MKhyLN1sCAlbp38VyLMDvRxi1gclP1ify5CVj2TPLmsZAeu3CR-xtln8T9zVfTSsoB3fixMmIyoIKcYJor5CrdvCakvtZ0gg\",\"p\":{\"story\":\"s\",\"subject\":\"k\",\"type\":\"t\"},\"s\":\"xbJBe6lAtM2tOLv59NVIl68w57tIi_6enuxnaUGJfxzLwjE61q5KPA5Oyz8-F2wOCDnZ4O6m1yuCSY-TEZ7rBw\"}\n",
+   "says": [
+    "5 entries verify. Not counted: 1. Deleted: 0.",
+    "  4f073515 (note) does not count: not a place behind another note",
+    "  k: open between 56e9dfc5, 967f13f7"
+   ]
   }
  ]
 }

@@ -152,9 +152,12 @@ def judge(e, seen):
 # --- A whole file
 
 def verify(path):
-    head, *lines, end = open(path, "rb").read().split(b"\n")
-    core = bytes.fromhex(json.loads(head)["core"])
-    if end or head != canonical({"core": core.hex(), "crag_core": 2}).encode() or len(core) != 32: sys.exit("not a crag core, format 2")
+    head, *lines = open(path, "rb").read().split(b"\n")
+    try:
+        core = bytes.fromhex(json.loads(head)["core"])
+        need(lines and len(core) == 32 and head == canonical({"core": core.hex(), "crag_core": 2}).encode(), "another first line")
+    except Exception: sys.exit("line 1: not a crag core, format 2. Nothing was read.")
+    rest = lines.pop()  # what follows the end of the last line: nothing, unless the file was cut
     seen, above, last = {}, {}, (-1, b"")
     for number, line in enumerate(lines, 2):
         try:
@@ -165,6 +168,7 @@ def verify(path):
         last = e["place"]; seen[e["id"]] = e
         for i in {e["prev"], *e["parents"]} if e["kind"] != "genesis" else (): above.setdefault(i, []).append(e)
 
+    if rest: sys.exit(f"line {len(lines) + 2}: the file ends in the middle of it. Nothing was read.")
     if not seen: sys.exit("line 2: the first entry of the core is missing. Nothing was read.")
 
     # Judge each entry once everything it links to is judged. What is never reached waits.

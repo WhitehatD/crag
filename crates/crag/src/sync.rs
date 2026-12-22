@@ -746,7 +746,7 @@ impl Sending<'_> {
         for some in all.chunks(wire::IDS_MAX) {
             let body = wire::Forget {
                 core: self.r.id.0,
-                ids: some.iter().map(|(_, id)| id.to_string()).collect(),
+                ids: some.iter().map(|(_, id)| wire::EntryId(id.0)).collect(),
             };
             let reply: wire::Dropped = self.r.post("/v2/forget", &body)?;
             let change = record::begin(self.conn)?;
@@ -2175,9 +2175,10 @@ mod tests {
         laptop.remove("den").unwrap();
         tower.synced();
 
-        let all = "SELECT lower(hex(id)) FROM record_entries WHERE core = ?1";
+        let all = "SELECT id FROM record_entries WHERE core = ?1";
         let mut stmt = tower.conn.prepare(all).unwrap();
-        let ids = stmt.query_map([tower.core()], |r| r.get(0)).unwrap();
+        let ids = stmt.query_map([tower.core()], |r| Ok(wire::EntryId(r.get(0)?)));
+        let ids = ids.unwrap();
         let body = wire::Forget {
             core: tower.remote().id.0,
             ids: ids.collect::<rusqlite::Result<_>>().unwrap(),

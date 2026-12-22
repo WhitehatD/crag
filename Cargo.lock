@@ -368,6 +368,8 @@ dependencies = [
  "crag-record",
  "futures-util",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "regex",
  "rusqlite",

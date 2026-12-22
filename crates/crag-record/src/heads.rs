@@ -43,9 +43,21 @@ pub fn under<N: Copy + Eq + Hash, E>(
     live: &[N],
     links: impl FnMut(N) -> Result<Links<N>, E>,
 ) -> Result<Vec<N>, E> {
-    let mut others: Vec<N> = live.iter().copied().filter(|n| *n != from).collect();
+    under_any(&[from], live, links)
+}
+
+/// The notes of `live` that any of `from` stands over, in the order of `live`, and
+/// none of `from` itself. However many those are, it costs one walk.
+pub fn under_any<N: Copy + Eq + Hash, E>(
+    from: &[N],
+    live: &[N],
+    links: impl FnMut(N) -> Result<Links<N>, E>,
+) -> Result<Vec<N>, E> {
+    let upper: HashSet<N> = from.iter().copied().collect();
+    let others = live.iter().copied().filter(|n| !upper.contains(n));
+    let mut others: Vec<N> = others.collect();
     if !others.is_empty() {
-        let left = walk(&[from], &others, 0, links)?;
+        let left = walk(from, &others, 0, links)?;
         others.retain(|n| !left.contains(n));
     }
     Ok(others)
@@ -467,6 +479,16 @@ mod tests {
             let covered = |n: &usize| live.iter().any(|from| below[*from].contains(n));
             let expected: Vec<usize> = live.iter().copied().filter(|n| !covered(n)).collect();
             assert_eq!(notes.heads(&live), expected, "seed {seed}");
+            let several: Vec<usize> = (0..30).filter(|_| roll(8) == 0).collect();
+            let found = under_any(&several, &live, notes.once()).unwrap();
+            let is_under = |n: &usize| {
+                !several.contains(n) && several.iter().any(|from| below[*from].contains(n))
+            };
+            let expected = live.iter().copied().filter(is_under);
+            assert!(
+                found.into_iter().eq(expected),
+                "seed {seed}, under {several:?}"
+            );
             for (from, below) in below.iter().enumerate() {
                 assert!(!below.contains(&from), "seed {seed}");
                 let found = under(from, &live, notes.once()).unwrap();

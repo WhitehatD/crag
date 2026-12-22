@@ -360,6 +360,8 @@ CREATE TABLE core_members (
 -- The entry that states a relation, NULL while no entry does.
 ALTER TABLE note_refs ADD COLUMN entry INTEGER;
 CREATE INDEX idx_note_refs_unstated ON note_refs (ref_id) WHERE entry IS NULL;
+-- What a note replaced, asked of each one before it is signed.
+CREATE INDEX idx_insights_replaced ON insights (superseded_by) WHERE superseded_by IS NOT NULL;
 
 -- The full-text index reads these six columns. A change of status leaves it
 -- alone: taking a note out of the index and putting it back costs far more than
