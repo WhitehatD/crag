@@ -7,6 +7,7 @@ mod store;
 
 use crag_audit::{page, Action, Actor, Cursor, Entry, Event, Hold, Policy, Reader, Scope, Verdict};
 use crag_crypto::ed25519::SigningKey;
+use crag_crypto::PublicKey;
 use crag_keys::{EntryKeys, Error, LocalKek, Place};
 use rusqlite::{params, Connection, TransactionBehavior::Immediate};
 use serde_json::Value;
@@ -19,8 +20,6 @@ const NOW: u64 = 1_850_000_000_000;
 const DAY: u64 = 86_400_000;
 /// The core's id, which no other core gets later.
 const CORE: &str = "77c1e0";
-const EMILY: [u8; 32] = [0x4f; 32];
-const JOSH: [u8; 32] = [0x1c; 32];
 
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS facts (         -- of an entry, whoever sealed it
@@ -39,11 +38,19 @@ const TABLES: &str = "
 const KEPT: &str = "NOT IN (SELECT entry FROM destroyed WHERE core = ?1)";
 const UNFINISHED: &str = "IN (SELECT entry FROM destroyed WHERE core = ?1 AND NOT finished)";
 
+fn emily() -> PublicKey {
+    PublicKey::from_bytes(&[0x4f; 32]).unwrap()
+}
+
+fn josh() -> PublicKey {
+    PublicKey::from_bytes(&[0x1c; 32]).unwrap()
+}
+
 struct Facts {
     entry: String,
     received_at: Option<u64>,
     subject: Option<String>,
-    writer_key: Option<[u8; 32]>,
+    writer_key: Option<PublicKey>,
     writer_label: Option<String>,
     person: Option<String>,
 }
@@ -68,11 +75,12 @@ fn facts(db: &Connection, which: &str) -> Vec<Facts> {
     let mut rows = db.prepare(&query).unwrap();
     let rows = rows.query_map([CORE], |row| {
         let received_at: Option<i64> = row.get(1)?;
+        let writer_key: Option<Vec<u8>> = row.get(3)?;
         Ok(Facts {
             entry: row.get(0)?,
             received_at: received_at.and_then(|at| at.try_into().ok()),
             subject: row.get(2)?,
-            writer_key: row.get(3)?,
+            writer_key: writer_key.map(|key| PublicKey::from_bytes(&key).unwrap()),
             writer_label: row.get(4)?,
             person: row.get(5)?,
         })
@@ -99,6 +107,7 @@ fn write(db: &Connection, by: Actor, what: Action) {
         by,
         from: None,
         what,
+        policies: vec![],
         refused: None,
     };
     db.execute(
@@ -148,7 +157,7 @@ impl Server {
                     name,
                     known.received_at,
                     known.subject,
-                    known.writer_key,
+                    known.writer_key.as_ref().map(PublicKey::as_bytes),
                     known.writer_label,
                     known.person
                 ],
@@ -264,7 +273,7 @@ fn old() -> Entry<'static> {
     Entry {
         received_at: Some(NOW - 366 * DAY),
         subject: Some("deploy.database"),
-        writer_key: Some(JOSH),
+        writer_key: Some(josh()),
         writer_label: Some("josh-laptop"),
         person: Some("Josh Miller"),
     }
@@ -285,7 +294,7 @@ fn a_sweep_destroys_what_is_old_and_not_held_and_says_so() {
         (
             "held-by-key",
             Entry {
-                writer_key: Some(EMILY),
+                writer_key: Some(emily()),
                 ..old()
             },
         ),
@@ -323,7 +332,7 @@ fn a_sweep_destroys_what_is_old_and_not_held_and_says_so() {
     let keys = entries.map(|(name, known)| server.push(name, "josh", known).unwrap());
     for on in [
         Scope::Subject("payroll".into()),
-        Scope::WriterKey(EMILY),
+        Scope::WriterKey(emily()),
         Scope::Person("Sarah Lopez".into()),
     ] {
         server.place(on).unwrap();
@@ -366,7 +375,7 @@ fn a_server_that_stopped_in_the_middle_goes_on_when_it_starts() {
     // something else does not.
     let josh = || Scope::Person("Josh Miller".into());
     assert!(server.place(josh()).is_err());
-    assert!(server.place(Scope::WriterKey(EMILY)).is_ok());
+    assert!(server.place(Scope::WriterKey(emily())).is_ok());
     assert!(server.push("two", "sarah", old()).is_none());
 
     assert_eq!(server.carry_out(), ["one", "two"]);

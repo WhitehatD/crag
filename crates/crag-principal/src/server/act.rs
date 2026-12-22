@@ -141,7 +141,7 @@ mod tests {
         let mut agent = ChainLink::self_asserted(Kind::Agent, "claude");
         agent.attributes.insert("model".into(), "opus".into());
         PrincipalChain::new(vec![
-            vouched(Kind::Human, "alice", "https://login.example"),
+            vouched(Kind::Person, "alice", "https://login.example"),
             vouched(Kind::Device, "laptop", "https://crag.example"),
             agent,
             ChainLink::self_asserted(Kind::SubAgent, "reviewer"),

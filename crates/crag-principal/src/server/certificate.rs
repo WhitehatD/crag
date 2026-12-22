@@ -3,8 +3,9 @@
 
 use super::x509::{self, Profile, CRL_SIGN, DIGITAL_SIGNATURE, KEY_CERT_SIGN};
 use super::{at, since_1970, Algorithm, Error, Organisation, Verified, Verifier};
-use crate::{evidence_digest, CertificateLogin, Method, PublicKey};
+use crate::{evidence_digest, CertificateLogin, Method};
 use crag_crypto::encoding::unbase64;
+use crag_crypto::Message;
 use rustls_pki_types::CertificateDer;
 use serde_json::Map;
 use std::time::SystemTime;
@@ -65,18 +66,12 @@ impl Verifier {
 
         let answered = self.challenges.check(&login.challenge, now)?;
         let key = profile.key.ok_or(Error::Algorithm)?;
-        let algorithm = match key {
-            PublicKey::Ed25519(_) => Algorithm::EdDsa,
-            PublicKey::P256(_) => Algorithm::Es256,
-            PublicKey::P384(_) => Algorithm::Es384,
-        };
-        if !trusted.algorithms.contains(&algorithm) {
+        if !trusted.algorithms.contains(&Algorithm::of(&key)) {
             return Err(Error::Algorithm);
         }
         let signed = CertificateLogin::signed(&self.audience, &login.challenge, own);
-        if !key.verifies(&signed, &login.signature) {
-            return Err(Error::Signature);
-        }
+        key.verify(Message::external(&signed), &login.signature)
+            .map_err(|_| Error::Signature)?;
 
         // Up to here anyone could have made the certificate for themselves.
         let issued = |authorities: &[x509::Authority]| {

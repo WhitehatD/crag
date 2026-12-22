@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::{EntryKeys, Error, Place};
 use crag_crypto::ed25519::{SigningKey, VerifyingKey};
-use crag_crypto::encoding::{base64, hex, unbase64};
+use crag_crypto::encoding::{bytes, hex};
 use crag_crypto::{sha256, Domain, Message};
 use serde::{Deserialize, Serialize};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -43,8 +43,10 @@ pub struct Sanitised {
     pub at: u64,
     /// Who asked for it, in the server's words.
     pub by: String,
-    /// The server's Ed25519 signature over all of the above, in base64.
-    pub signature: String,
+    /// The server's Ed25519 signature over all of the above. URL-safe base64 in
+    /// JSON.
+    #[serde(with = "bytes")]
+    pub signature: Vec<u8>,
 }
 
 impl Sanitised {
@@ -65,8 +67,7 @@ impl Sanitised {
 
     /// Whether the server with this key signed the record as it is.
     pub fn verify(&self, server: &VerifyingKey) -> Result<(), Error> {
-        let signature = unbase64(&self.signature)?;
-        Ok(self.signed(|message| server.verify(message, &signature))?)
+        Ok(self.signed(|message| server.verify(message, &self.signature))?)
     }
 }
 
@@ -153,9 +154,9 @@ impl EntryKeys {
             wrapped_key_sha256: hex(&sha256(Message::external(&wrapped))),
             at: now.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs()),
             by: by.into(),
-            signature: String::new(),
+            signature: Vec::new(),
         };
-        record.signature = base64(&record.signed(|message| server.sign(message)));
+        record.signature = record.signed(|message| server.sign(message)).to_vec();
         // SP 800-88 Rev. 2, section 3.2.3: "the elimination of all unwrapped
         // versions of the key must also be assured". It comes first, so that the
         // record is true from when it is written.
@@ -366,8 +367,11 @@ mod tests {
                 Some(number) => (number + 1).into(),
                 None => format!("{}x", value.as_str().unwrap()).into(),
             };
-            let changed: Sanitised = serde_json::from_value(changed).unwrap();
-            assert!(changed.verify(&public).is_err(), "{field}");
+            let changed = serde_json::from_value::<Sanitised>(changed);
+            // A signature that is no base64 is not even read.
+            assert_eq!(changed.is_ok(), field != "signature");
+            let passes = changed.is_ok_and(|record| record.verify(&public).is_ok());
+            assert!(!passes, "{field}");
         }
         let other = SigningKey::generate().unwrap().verifying_key();
         assert!(record.verify(&other).is_err());

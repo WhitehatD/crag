@@ -3,14 +3,13 @@
 mod common;
 
 use common::store::Store;
-use common::{at, Memory, Web, NOW, SERVER};
-use crag_crypto::p256;
+use common::{at, new_key, Web, NOW, SERVER};
+use crag_crypto::{p256, KeyError, KeyStore, Message, PublicKey};
 use crag_principal::server::{
     join_token, Core, Device, Error, JoinGrant, Policies, Scope, Verified, Verifier,
 };
 use crag_principal::{
-    evidence_digest, Action, ChainLink, DeviceLogin, Enrollment, FileKey, KeyError, KeyStore, Kind,
-    Method, PublicKey, Vouch,
+    evidence_digest, Action, ChainLink, DeviceLogin, Enrollment, Kind, Method, Vouch,
 };
 use serde_json::{json, Value};
 
@@ -76,22 +75,20 @@ impl KeyStore for Chip {
         PublicKey::P256(self.0.verifying_key())
     }
 
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeyError> {
-        let signature = self.0.sign(crag_crypto::Message::external(message));
+    fn sign(&self, message: Message<'_>) -> Result<Vec<u8>, KeyError> {
+        // It knows of no message, only of bytes.
+        let bytes = message.to_bytes();
+        let signature = self.0.sign(Message::external(&bytes));
         Ok(signature.unwrap().to_vec())
     }
 }
 
 #[test]
 fn a_device_enrolls_once_and_signs_in_from_then_on() {
-    let folder =
-        std::env::temp_dir().join(format!("crag-principal-devices-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let file = FileKey::open_or_create(&folder.join("device.key")).unwrap();
-    std::fs::remove_dir_all(&folder).unwrap();
+    let ledgers = new_key();
     let chip = Chip(p256::SigningKey::generate().unwrap());
 
-    for key in [&file as &dyn KeyStore, &chip] {
+    for key in [&ledgers as &dyn KeyStore, &chip] {
         let s = setup();
         let request = Enrollment::new(SERVER, &s.token(false), "alice-laptop", key).unwrap();
         // As it goes over the wire.
@@ -116,6 +113,7 @@ fn a_device_enrolls_once_and_signs_in_from_then_on() {
             assert_eq!(organisation.subject, "acme");
             assert_eq!(device.kind, Kind::Device);
             assert_eq!(device.subject, key.public_key().to_string());
+            assert_eq!(verified.chain.enrolled_key(), Some(key.public_key()));
             let attributes: Vec<_> = device.attributes.iter().collect();
             let expected = [("core", "backend"), ("role", "writer")];
             assert!(attributes
@@ -137,10 +135,10 @@ fn a_join_token_works_once() {
     let s = setup();
     let token = s.token(false);
     let request = |key: &dyn KeyStore| Enrollment::new(SERVER, &token, "a", key).unwrap();
-    let first = Memory::new();
+    let first = new_key();
     s.enroll(&request(&first)).unwrap();
     assert_eq!(s.enroll(&request(&first)), Err(Error::JoinToken));
-    assert_eq!(s.enroll(&request(&Memory::new())), Err(Error::JoinToken));
+    assert_eq!(s.enroll(&request(&new_key())), Err(Error::JoinToken));
     assert_eq!(s.store.count(), (0, 1));
     // The device that lost the answer finds that it is enrolled.
     assert!(s.sign_in(&first).is_ok());
@@ -153,7 +151,7 @@ fn of_devices_that_race_for_a_join_token_one_gets_in() {
     let start = std::sync::Barrier::new(8);
     let enrolled: Vec<bool> = std::thread::scope(|scope| {
         let race = || {
-            let request = Enrollment::new(SERVER, &token, "a", &Memory::new()).unwrap();
+            let request = Enrollment::new(SERVER, &token, "a", &new_key()).unwrap();
             start.wait();
             s.enroll(&request).is_ok()
         };
@@ -168,7 +166,7 @@ fn of_devices_that_race_for_a_join_token_one_gets_in() {
 fn a_token_that_is_not_one_enrolls_nobody() {
     let s = setup();
     let token = s.token(false);
-    let key = Memory::new();
+    let key = new_key();
     let with = |token: &str, now: i64| {
         let request = Enrollment::new(SERVER, token, "a", &key).unwrap();
         s.server.enroll(&s.store, &request, at(now))
@@ -204,7 +202,7 @@ fn a_join_token_is_32_random_bytes_and_is_not_stored() {
 fn a_device_shows_that_it_has_the_key_it_enrolls() {
     let s = setup();
     let token = s.token(false);
-    let (own, victims) = (Memory::new(), Memory::new());
+    let (own, victims) = (new_key(), new_key());
     let good = Enrollment::new(SERVER, &token, "a", &own).unwrap();
     let good = serde_json::to_value(good).unwrap();
     let with = |name: &str, value: Value| {
@@ -235,7 +233,7 @@ fn a_name_that_no_chain_can_hold_is_refused() {
     let token = s.token(false);
     let long = "x".repeat(17 << 10);
     for name in ["", "a\nb", "a\u{202e}b", &long] {
-        let request = Enrollment::new(SERVER, &token, name, &Memory::new()).unwrap();
+        let request = Enrollment::new(SERVER, &token, name, &new_key()).unwrap();
         assert!(matches!(s.enroll(&request), Err(Error::Chain(_))));
     }
     assert_eq!(s.store.count(), (1, 0));
@@ -245,7 +243,7 @@ fn a_name_that_no_chain_can_hold_is_refused() {
 #[test]
 fn the_name_a_device_gives_itself_opens_nothing() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     let request = Enrollment::new(SERVER, &s.token(false), "release-box", &key).unwrap();
     let mut device = s.enroll(&request).unwrap();
     device.scope.role = "reader".into();
@@ -253,7 +251,8 @@ fn the_name_a_device_gives_itself_opens_nothing() {
     let chain = s.sign_in(&key).unwrap().chain;
 
     let core = Core {
-        name: "backend".into(),
+        id: "backend".into(),
+        name: "acme/backend".into(),
         organisation: "acme".into(),
         personal: false,
     };
@@ -292,23 +291,24 @@ fn the_name_a_device_gives_itself_opens_nothing() {
 fn a_device_gets_nothing_in_a_core_it_was_not_enrolled_for() {
     use Action::{Admin, Append, Check, Export, Read};
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     let mut device = s.enrolled(&key);
-    device.scope.role = "admin".into();
+    device.scope.role = "owner".into();
     s.store.put_device(&device);
     let chain = s.sign_in(&key).unwrap().chain;
 
     let all = r#"@id("all") permit (principal, action, resource);"#;
     for own in ["", all] {
         let policies = Policies::from_cedar(own).unwrap();
-        for (name, organisation, is_its_own) in [
+        for (id, organisation, is_its_own) in [
             ("backend", "acme", true),
             ("notes", "acme", false),
             ("backend", "other", false),
         ] {
             for personal in [false, true] {
                 let core = Core {
-                    name: name.into(),
+                    id: id.into(),
+                    name: "acme/backend".into(),
                     organisation: organisation.into(),
                     personal,
                 };
@@ -326,7 +326,7 @@ fn a_device_gets_nothing_in_a_core_it_was_not_enrolled_for() {
 #[test]
 fn a_device_waits_for_approval_where_the_token_says_so() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     let request = Enrollment::new(SERVER, &s.token(true), "a", &key).unwrap();
     let mut device = s.enroll(&request).unwrap();
     assert!(!device.approved);
@@ -340,7 +340,7 @@ fn a_device_waits_for_approval_where_the_token_says_so() {
 #[test]
 fn a_key_is_enrolled_once() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     s.enrolled(&key);
     let again = Enrollment::new(SERVER, &s.token(false), "b", &key).unwrap();
     assert_eq!(s.enroll(&again), Err(Error::JoinToken));
@@ -350,9 +350,9 @@ fn a_key_is_enrolled_once() {
 #[test]
 fn a_login_is_new_for_this_server_and_by_an_enrolled_key() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     s.enrolled(&key);
-    assert_eq!(s.sign_in(&Memory::new()), Err(Error::NotEnrolled));
+    assert_eq!(s.sign_in(&new_key()), Err(Error::NotEnrolled));
 
     let challenge = s.server.challenge(at(NOW)).unwrap();
     let login = DeviceLogin::new(SERVER, &challenge, &key).unwrap();
@@ -368,7 +368,7 @@ fn a_login_is_new_for_this_server_and_by_an_enrolled_key() {
     let another = s.server.challenge(at(NOW)).unwrap();
     assert_eq!(with("challenge", another.into()), Err(Error::Signature));
     // Without the key nobody learns whether it is enrolled.
-    let stranger = json!(Memory::new().public_key());
+    let stranger = json!(new_key().public_key());
     assert_eq!(with("key", stranger), Err(Error::Signature));
     let foreign = setup().server.challenge(at(NOW)).unwrap();
     let foreign = DeviceLogin::new(SERVER, &foreign, &key).unwrap();
@@ -387,7 +387,7 @@ fn a_login_is_new_for_this_server_and_by_an_enrolled_key() {
 #[test]
 fn a_signature_for_one_purpose_is_none_for_the_other() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     let enrollment = Enrollment::new(SERVER, &s.token(false), "a", &key).unwrap();
     s.enroll(&enrollment).unwrap();
     let challenge = s.server.challenge(at(NOW)).unwrap();
@@ -403,7 +403,7 @@ fn a_signature_for_one_purpose_is_none_for_the_other() {
 #[test]
 fn the_message_a_login_signs_stays_as_it_is() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     s.enrolled(&key);
     let challenge = s.server.challenge(at(NOW)).unwrap();
     let mut message = b"crag\0\x1ecrag-principal/device-login/v1".to_vec();
@@ -411,7 +411,7 @@ fn the_message_a_login_signs_stays_as_it_is() {
         message.extend((part.len() as u64).to_be_bytes());
         message.extend(part.as_bytes());
     }
-    let signature = crag_crypto::encoding::base64url(&key.sign(&message).unwrap());
+    let signature = crag_crypto::encoding::base64url(&key.sign(Message::external(&message)));
     let login = json!({ "challenge": challenge, "key": key.public_key(), "signature": signature });
     let verified = s.verify(&serde_json::from_value(login).unwrap()).unwrap();
     let Vouch::Issuer {
@@ -427,7 +427,7 @@ fn the_message_a_login_signs_stays_as_it_is() {
 #[test]
 fn a_device_that_was_deleted_is_out_and_a_new_role_counts_from_the_next_login() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     let mut device = s.enrolled(&key);
     device.scope.role = "reader".into();
     s.store.put_device(&device);
@@ -441,9 +441,9 @@ fn a_device_that_was_deleted_is_out_and_a_new_role_counts_from_the_next_login() 
 #[test]
 fn a_store_that_fails_lets_nobody_in() {
     let s = setup();
-    let key = Memory::new();
+    let key = new_key();
     s.enrolled(&key);
-    let request = Enrollment::new(SERVER, &s.token(false), "b", &Memory::new()).unwrap();
+    let request = Enrollment::new(SERVER, &s.token(false), "b", &new_key()).unwrap();
     let failed = Error::Store("the disk is full".into());
     s.store.0.lock().unwrap().broken = true;
     assert_eq!(s.sign_in(&key), Err(failed.clone()));

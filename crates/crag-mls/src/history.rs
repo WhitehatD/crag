@@ -67,7 +67,13 @@ fn place<'a>(core: &'a str, epoch: &'a [u8; 8], op: &'a Op) -> [&'a [u8]; 5] {
         Op::Remove(_) => b"remove",
     };
     let Member { name, key } = op.member();
-    [core.as_bytes(), epoch, does, name.as_bytes(), key]
+    [
+        core.as_bytes(),
+        epoch,
+        does,
+        name.as_bytes(),
+        key.as_bytes(),
+    ]
 }
 
 #[cfg(test)]
@@ -77,7 +83,7 @@ mod tests {
     fn dan(key: u8) -> Member {
         Member {
             name: "dan".into(),
-            key: vec![key; 32],
+            key: crag_crypto::PublicKey::from_bytes(&[key; 32]).unwrap(),
         }
     }
 

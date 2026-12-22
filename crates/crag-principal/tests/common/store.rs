@@ -1,7 +1,7 @@
 //! A store of devices.
 
-use crag_principal::server::{Device, DeviceStore, JoinGrant};
-use crag_principal::PublicKey;
+use crag_crypto::PublicKey;
+use crag_principal::server::{Device, DeviceStore, JoinGrant, StoreError};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -43,13 +43,13 @@ impl Store {
 }
 
 impl DeviceStore for Store {
-    fn grant(&self, token: &[u8; 32]) -> Result<Option<JoinGrant>, String> {
+    fn grant(&self, token: &[u8; 32]) -> Result<Option<JoinGrant>, StoreError> {
         let tables = self.tables()?;
         let grant = tables.grants.get(token);
         Ok(grant.map(|text| serde_json::from_str(text).unwrap()))
     }
 
-    fn enroll(&self, token: &[u8; 32], device: &Device) -> Result<bool, String> {
+    fn enroll(&self, token: &[u8; 32], device: &Device) -> Result<bool, StoreError> {
         let mut tables = self.tables()?;
         let there = tables.devices.contains_key(&device.key);
         if there || tables.grants.remove(token).is_none() {
@@ -60,7 +60,7 @@ impl DeviceStore for Store {
         Ok(true)
     }
 
-    fn device(&self, key: &PublicKey) -> Result<Option<Device>, String> {
+    fn device(&self, key: &PublicKey) -> Result<Option<Device>, StoreError> {
         let tables = self.tables()?;
         let device = tables.devices.get(key);
         Ok(device.map(|text| serde_json::from_str(text).unwrap()))

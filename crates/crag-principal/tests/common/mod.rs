@@ -8,7 +8,6 @@ pub mod sts;
 use crag_crypto::encoding::{base64url, unbase64url};
 use crag_crypto::{ed25519, p256, p384, Message};
 use crag_principal::server::Fetch;
-use crag_principal::{KeyError, KeyStore, PublicKey};
 use ring::rsa::{KeyPair, KeyPairComponents, PublicKeyComponents};
 use ring::{rand::SystemRandom, signature::RSA_PKCS1_SHA256};
 use serde_json::{json, Value};
@@ -153,23 +152,9 @@ impl Key {
     }
 }
 
-/// An Ed25519 key that is in no file.
-pub struct Memory(ed25519::SigningKey);
-
-impl Memory {
-    pub fn new() -> Memory {
-        Memory(ed25519::SigningKey::generate().unwrap())
-    }
-}
-
-impl KeyStore for Memory {
-    fn public_key(&self) -> PublicKey {
-        PublicKey::Ed25519(self.0.verifying_key())
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeyError> {
-        Ok(self.0.sign(Message::external(message)).to_vec())
-    }
+/// The key of a device.
+pub fn new_key() -> ed25519::SigningKey {
+    ed25519::SigningKey::generate().unwrap()
 }
 
 pub fn jwks(keys: &[&Key]) -> Value {

@@ -10,8 +10,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-# The base64 of a cursor.
-crag-crypto = { path = "../crag-crypto" }
+# The base64 of a cursor, and what a key is.
+crag-crypto = { path = "../crag-crypto", features = ["serde"] }
+# Who did it. Its device side alone, which is the chain.
+crag-principal = { path = "../crag-principal" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -19,5 +21,10 @@ thiserror.workspace = true
 [dev-dependencies]
 # What destroys the keys of the entries that may go.
 crag-keys = { path = "../crag-keys" }
+# The rest of a company's server, for `tests/together.rs`.
+crag-aws = { path = "../crag-aws" }
+crag-mls = { path = "../crag-mls", features = ["server"] }
+crag-principal = { path = "../crag-principal", features = ["server"] }
+crag-tlog = { path = "../crag-tlog", features = ["log"] }
 # An audit log as a server would have it.
 rusqlite.workspace = true

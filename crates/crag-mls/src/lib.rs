@@ -37,7 +37,7 @@
 //! ```
 //! use crag_crypto::ed25519::SigningKey;
 //! use crag_mls::{AuthenticationService, Client, DeliveryService, Error};
-//! use crag_mls::{GroupKeys, MemberKey, Op, OpenMls};
+//! use crag_mls::{GroupKeys, Op, OpenMls};
 //!
 //! fn add_ben(
 //!     server: &impl DeliveryService,
@@ -45,11 +45,11 @@
 //!     dir: &std::path::Path,
 //! ) -> Result<(), Error> {
 //!     // Emily made the core: on her device first, and then on the server.
-//!     let emily = OpenMls::open(&dir.join("emily"), "emily", MemberKey::Ed25519(SigningKey::generate()?))?;
+//!     let emily = OpenMls::open(&dir.join("emily"), "emily", SigningKey::generate()?)?;
 //!     emily.create("acme/notes")?;
 //!
 //!     // Ben's device is not in it yet. It leaves its key packages.
-//!     let ben = OpenMls::open(&dir.join("ben"), "ben", MemberKey::Ed25519(SigningKey::generate()?))?;
+//!     let ben = OpenMls::open(&dir.join("ben"), "ben", SigningKey::generate()?)?;
 //!     let bens = Client { keys: &ben, server, team };
 //!     bens.sync("acme/notes")?;
 //!
@@ -82,8 +82,7 @@ pub use client::{AuthenticationService, Client, DeliveryService, ServerError};
 pub use device::OpenMls;
 pub use messages::{Commit, KeyPackages, News, Op, Posted};
 
-use crag_crypto::{ed25519, p256, Secret};
-use openmls_traits::types::Ciphersuite;
+use crag_crypto::{PublicKey, Secret};
 use serde::{Deserialize, Serialize};
 
 /// Compiles and runs the examples in the README.
@@ -128,7 +127,7 @@ pub trait GroupKeys {
     ) -> Result<Option<KeyPackages>, Error>;
 
     /// Starts the keys of a new core, with this member alone in it, at epoch
-    /// 0. The cipher suite follows from the member's key (see [`MemberKey`])
+    /// 0. The cipher suite follows from the member's key (see [`OpenMls::open`])
     /// and holds for the core's life. What the device has of an earlier core
     /// with this name it must [set aside](GroupKeys::set_aside) first.
     fn create(&self, core: &str) -> Result<(), Error>;
@@ -251,38 +250,9 @@ pub struct Member {
     /// What the core's owner calls it. MLS signs the name and takes it as it
     /// is; that it belongs to the key is for the caller to know.
     pub name: String,
-    /// Its public signature key: 32 bytes for Ed25519, or a 65-byte
-    /// uncompressed point for P-256. No two members of a core have the same.
-    #[serde(with = "messages::bytes")]
-    pub key: Vec<u8>,
-}
-
-/// A member's secret signature key, which is also the choice of cipher suite.
-/// A core has one suite, and only members with that kind of key.
-pub enum MemberKey {
-    /// `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`, 0x0001: the default,
-    /// and the one every MLS implementation has.
-    Ed25519(ed25519::SigningKey),
-    /// `MLS_128_DHKEMP256_AES128GCM_SHA256_P256`, 0x0002: for organisations
-    /// that may use only algorithms NIST has approved.
-    P256(p256::SigningKey),
-}
-
-impl MemberKey {
-    /// The public half, as [`Member::key`] has it.
-    pub fn public(&self) -> Vec<u8> {
-        match self {
-            MemberKey::Ed25519(key) => key.verifying_key().as_bytes().to_vec(),
-            MemberKey::P256(key) => key.verifying_key().as_sec1().to_vec(),
-        }
-    }
-
-    fn suite(&self) -> Ciphersuite {
-        match self {
-            MemberKey::Ed25519(_) => Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
-            MemberKey::P256(_) => Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
-        }
-    }
+    /// Its public signature key, Ed25519 or P-256. No two members of a core
+    /// have the same.
+    pub key: PublicKey,
 }
 
 /// What a commit or a welcome does, checked by MLS to be by `by`.

@@ -31,6 +31,7 @@ pub struct Target<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub organisation: String,
+    /// The core's [id](Core::id).
     pub core: String,
     /// What was asked for, each once.
     pub rights: Vec<Action>,
@@ -67,7 +68,7 @@ impl Verifier {
         now: SystemTime,
     ) -> Result<Grant, Error> {
         let core = target.core;
-        if request.audience != core.name {
+        if request.audience != core.id {
             return Err(Error::Core);
         }
         let (rights, subject, actor) = request.read()?;
@@ -84,7 +85,7 @@ impl Verifier {
             chain = PrincipalChain::new([chain.links(), actor.chain.links()].concat())?;
             expires_at = expires_at.min(actor.expires_at);
         }
-        if chain.links().iter().any(|link| link.kind == Kind::CiJob) {
+        if chain.links().iter().any(|link| link.kind == Kind::Job) {
             expires_at = expires_at.min(now + CI);
         }
         // A token is taken for a minute after it ends. What it is given for
@@ -106,7 +107,7 @@ impl Verifier {
         }
         Ok(Grant {
             organisation: core.organisation.clone(),
-            core: core.name.clone(),
+            core: core.id.clone(),
             rights,
             expires_at,
             chain,

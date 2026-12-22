@@ -32,7 +32,7 @@ fips = ["crag-crypto/fips", "crag-aws?/fips"]
 
 [dependencies]
 crag-aws = { path = "../crag-aws", optional = true }
-crag-crypto = { path = "../crag-crypto" }
+crag-crypto = { path = "../crag-crypto", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

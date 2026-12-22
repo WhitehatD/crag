@@ -13,7 +13,7 @@ when {
 }
 unless {
   principal.vouched.device.hasTag("core") &&
-  principal.vouched.device.getTag("core") == resource.name &&
+  principal.vouched.device.getTag("core") == resource.id &&
   principal has vouched.organisation &&
   principal.vouched.organisation.subject == resource.organisation
 };
@@ -27,17 +27,17 @@ unless {
   principal has vouched.device.method &&
   principal.vouched.device.method == "enrolled_key" &&
   !(principal.vouched.device.hasTag("role") &&
-    ["writer", "admin"].contains(principal.vouched.device.getTag("role")))
+    ["writer", "owner"].contains(principal.vouched.device.getTag("role")))
 };
 
-// A device enrolled as an administrator is one, and what it starts is not.
-@id("crag-admin")
+// A device enrolled as an owner manages the core, and what it starts does not.
+@id("crag-owner")
 permit (principal, action == Crag::Action::"admin", resource)
 when {
   principal has vouched.device.method &&
   principal.vouched.device.method == "enrolled_key" &&
   principal.vouched.device.hasTag("role") &&
-  principal.vouched.device.getTag("role") == "admin"
+  principal.vouched.device.getTag("role") == "owner"
 }
 unless { principal has vouched.sub_agent };
 

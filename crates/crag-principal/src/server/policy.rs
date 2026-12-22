@@ -25,7 +25,11 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
 /// A core as the server knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Core {
-    /// Such as `acme/notes`.
+    /// What names it for good: in the record, the id of its first entry in hex.
+    /// A name is free again when its core is deleted. So what is given for one
+    /// core, a device's scope or a pass, is for this.
+    pub id: String,
+    /// Such as `acme/notes`. A rule names a core by it.
     pub name: String,
     /// Whose it is: an organisation, or the person.
     pub organisation: String,
@@ -69,7 +73,7 @@ impl Policies {
             }
         }
         let checked = Validator::new(SCHEMA.clone()).validate(&all, ValidationMode::Strict);
-        // To Cedar `principal has vouched.ci_jbo` is no error: it is never so. In
+        // To Cedar `principal has vouched.jbo` is no error: it is never so. In
         // a `forbid` that would go unseen, so its warnings count too.
         let errors = checked.validation_errors().map(ToString::to_string);
         let warnings = checked.validation_warnings().map(ToString::to_string);
@@ -96,6 +100,7 @@ impl Policies {
         let resource = uid("Core", &core.name)?;
         let mut entities = links(chain, &principal)?;
         let attributes = [
+            ("id", Value::new_string(core.id.clone())),
             ("name", Value::new_string(core.name.clone())),
             ("organisation", Value::new_string(core.organisation.clone())),
             ("personal", Value::new_bool(core.personal)),
@@ -202,12 +207,12 @@ fn name(of: &impl Serialize) -> String {
 /// The schema's type for the names of this kind.
 fn type_of(kind: Kind) -> &'static str {
     match kind {
-        Kind::Human => "Human",
+        Kind::Person => "Person",
         Kind::Agent => "Agent",
         Kind::Harness => "Harness",
         Kind::Session => "Session",
         Kind::Workload => "Workload",
-        Kind::CiJob => "CiJob",
+        Kind::Job => "Job",
         Kind::Repository => "Repository",
         Kind::Organisation => "Organisation",
         Kind::Device => "Device",

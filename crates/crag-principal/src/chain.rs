@@ -1,18 +1,19 @@
 //! The chain itself: what a device writes and every reader reads.
 
 use crate::Error;
-use crag_crypto::{sha256, Domain};
+use crag_crypto::{encoding::bytes, sha256, Domain, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const CHAIN: Domain = Domain::new("crag-principal/chain/v1");
 const EVIDENCE: Domain = Domain::new("crag-principal/evidence/v1");
 
-/// What a link of a chain is.
+/// What a link of a chain is. A person and a job are called what the record
+/// calls them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    Human,
+    Person,
     Agent,
     /// The program an agent runs in: Claude Code, Codex, a script.
     Harness,
@@ -20,7 +21,8 @@ pub enum Kind {
     /// A service that runs by itself: a pod, a virtual machine, whatever has
     /// an AWS role.
     Workload,
-    CiJob,
+    /// A job of a CI service.
+    Job,
     Repository,
     Organisation,
     Device,
@@ -65,7 +67,7 @@ pub enum Vouch {
         method: Method,
         /// The [`evidence_digest`] of what was checked. It finds the token or
         /// the login in an audit store without the chain carrying it.
-        #[serde(with = "base64url")]
+        #[serde(with = "bytes")]
         evidence_digest: [u8; 32],
     },
     /// Only the one who wrote it down.
@@ -168,6 +170,22 @@ impl PrincipalChain {
         rest.is_some_and(|rest| rest.iter().all(|link| link.vouch == Vouch::SelfAsserted))
     }
 
+    /// The key with which the device in this chain is enrolled at the server
+    /// that vouches for it. That key is the device: it signs what the device
+    /// writes and is its key in a team. `None` when no device signed in.
+    ///
+    /// The chain is one the server made: anyone can write a link.
+    pub fn enrolled_key(&self) -> Option<PublicKey> {
+        let enrolled = |link: &&ChainLink| {
+            let method = match link.vouch {
+                Vouch::Issuer { method, .. } => Some(method),
+                Vouch::SelfAsserted => None,
+            };
+            (link.kind, method) == (Kind::Device, Some(Method::EnrolledKey))
+        };
+        self.0.iter().find(enrolled)?.subject.parse().ok()
+    }
+
     /// What names this chain. A chain is the same for a whole session: a
     /// record keeps it once and each note carries these 32 bytes.
     pub fn digest(&self) -> [u8; 32] {
@@ -202,26 +220,6 @@ pub fn evidence_digest(evidence: &[u8]) -> [u8; 32] {
     sha256(EVIDENCE.over(&[evidence]))
 }
 
-/// Bytes as text: 32 bytes are 43 characters.
-pub(crate) mod base64url {
-    use crag_crypto::encoding;
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: impl AsRef<[u8]>, out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str(&encoding::base64url(bytes.as_ref()))
-    }
-
-    pub fn deserialize<'de, D, B>(from: D) -> Result<B, D::Error>
-    where
-        D: Deserializer<'de>,
-        B: TryFrom<Vec<u8>>,
-    {
-        let bytes = encoding::unbase64url(&String::deserialize(from)?).map_err(D::Error::custom)?;
-        let wrong = |_| D::Error::custom("the wrong number of bytes");
-        bytes.try_into().map_err(wrong)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +237,7 @@ mod tests {
     }
 
     fn chain() -> PrincipalChain {
-        let mut job = vouched(Kind::CiJob, "42");
+        let mut job = vouched(Kind::Job, "42");
         job.attributes
             .insert("ref".into(), "refs/heads/main".into());
         PrincipalChain::new(vec![
@@ -258,7 +256,7 @@ mod tests {
         let expected = [
             r#"[{"kind":"organisation","subject":"acme","#,
             vouch,
-            r#"},{"kind":"ci_job","subject":"42","attributes":{"ref":"refs/heads/main"},"#,
+            r#"},{"kind":"job","subject":"42","attributes":{"ref":"refs/heads/main"},"#,
             vouch,
             r#"},{"kind":"sub_agent","subject":"reviewer","vouch":"self_asserted"}]"#,
         ];
@@ -269,7 +267,7 @@ mod tests {
         );
         assert_eq!(
             hex(&chain().digest()),
-            "1653ffb27e12f1f5ea9639bbe76e4658245fbbcec2582ce8cf3f2dbc35a07913"
+            "e92fe15dda241b3e043afe10615afd2651db31627d9a51750ac908be99f8f3ff"
         );
     }
 
@@ -322,6 +320,32 @@ mod tests {
                 serde_json::from_str::<PrincipalChain>(bad).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_device_that_was_enrolled_has_a_key_in_the_chain() {
+        let key = format!("ed25519:{}", hex(&[0x4f; 32]));
+        let link = |kind, method, subject: &str| {
+            let mut link = vouched(kind, subject);
+            if let Vouch::Issuer { method: of, .. } = &mut link.vouch {
+                *of = method;
+            }
+            link
+        };
+        let of = |link| {
+            let chain = PrincipalChain::new(vec![vouched(Kind::Organisation, "acme"), link]);
+            chain.unwrap().enrolled_key().map(|key| key.to_string())
+        };
+        let enrolled = link(Kind::Device, Method::EnrolledKey, &key);
+        assert_eq!(of(enrolled), Some(key.clone()));
+        for other in [
+            ChainLink::self_asserted(Kind::Device, &key),
+            link(Kind::Device, Method::Oidc, &key),
+            link(Kind::Agent, Method::EnrolledKey, &key),
+            link(Kind::Device, Method::EnrolledKey, "laptop"),
+        ] {
+            assert_eq!(of(other), None);
         }
     }
 

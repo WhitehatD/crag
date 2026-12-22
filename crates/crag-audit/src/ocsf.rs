@@ -5,6 +5,7 @@
 //! kind of event against the definitions of 1.5.0 and of 1.10.0.
 
 use crate::{Action, Actor, Event, Reader, Refused};
+use crag_principal::{Kind, Method, PrincipalChain, Vouch};
 use serde_json::{json, Map, Value};
 
 /// The version crag.sh's own feed has, so one collector reads both the same.
@@ -68,6 +69,12 @@ impl Event {
             details.insert("withheld".into(), true.into());
         } else if let Some(unknown) = unknown {
             details.insert("unknown".into(), unknown);
+        }
+        if let Actor::Granted { chain, .. } = &self.by {
+            details.insert("chain".into(), json!(chain));
+        }
+        if !self.policies.is_empty() {
+            details.insert("policies".into(), json!(self.policies));
         }
         let core = self.core.as_deref().unwrap_or("unknown");
         if let Some(core) = &self.core {
@@ -208,10 +215,17 @@ impl Actor {
     /// 1.9.0.
     fn to_ocsf(&self) -> Value {
         match self {
-            Actor::Member { label, uid } => {
+            Actor::Member { label, key } => {
                 let mut user = json!({ "type_id": OTHER, "type": "Core member", "name": label });
-                if let Some(uid) = uid {
-                    user["uid"] = uid.as_str().into();
+                if let Some(key) = key {
+                    user["uid"] = json!(key);
+                }
+                user
+            }
+            Actor::Granted { label, chain } => {
+                let mut user = who_acted(chain);
+                if let Some(label) = label {
+                    user["name"] = label.as_str().into();
                 }
                 user
             }
@@ -233,4 +247,38 @@ impl Actor {
             }
         }
     }
+}
+
+/// Whoever acted, of all that a chain has: the last one that somebody vouches
+/// for by name. What comes after is the word of a program about itself or about
+/// an agent it started, and that one counts as whoever started it. The whole
+/// chain is in `unmapped`.
+fn who_acted(chain: &PrincipalChain) -> Value {
+    let links = chain.links();
+    let vouched = links.iter().rev().find_map(|link| match &link.vouch {
+        // An earlier actor did not act now. The name in a pass is the choice of
+        // the agent that narrowed it.
+        Vouch::Issuer {
+            method: Method::PriorActor | Method::Biscuit,
+            ..
+        } => None,
+        Vouch::Issuer { iss, method, .. } => Some((link, Some((iss, *method)))),
+        Vouch::SelfAsserted => None,
+    });
+    let (link, issuer) = vouched.unwrap_or((&links[links.len() - 1], None));
+    let mut user = match link.kind {
+        Kind::Person => json!({ "type_id": 1, "type": "User" }),
+        kind => json!({ "type_id": OTHER, "type": kind }),
+    };
+    user["name"] = link.subject.as_str().into();
+    // A subject is unique among those of its issuer. A key is so everywhere.
+    match issuer {
+        Some((_, Method::EnrolledKey)) => user["uid"] = link.subject.as_str().into(),
+        Some((iss, _)) => user["uid"] = format!("{iss}#{}", link.subject).into(),
+        None => {}
+    }
+    if let Some(email) = link.attributes.get("email") {
+        user["email_addr"] = email.as_str().into();
+    }
+    user
 }

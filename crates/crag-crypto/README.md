@@ -10,13 +10,14 @@ feature. No cipher, hash or curve is implemented here.
 | Authenticating with a shared key | `hmac_sha256`, `hmac_sha256_verify` |
 | Deriving keys | `hkdf_sha256` |
 | Signing crag's own data | `ed25519` |
+| A key of any kind: its public half, and what signs with it | `PublicKey`, `KeyStore` |
 | Hardware keys, KMS keys, ES256 tokens | `p256` |
 | ES384 tokens, SPIFFE certificates and their keys | `p384` |
 | RS256 tokens (verify only) | `rsa` |
 | Sealing | `aead` (AES-256-GCM) |
 | Randomness, comparing secrets | `random`, `ct_eq` |
 | MLS, for crag-mls alone | `mls`, with the feature of that name |
-| Hex, base64 | `encoding` |
+| Hex, base64 | `encoding`; with the feature `serde`, `encoding::bytes` for fields |
 
 ## Name the purpose
 
@@ -42,6 +43,19 @@ what it is for. Its bytes go in as they are, with `Message::external(bytes)`.
 A signer outside this crate, such as a hardware key, signs
 `message.to_bytes()`: `crag`, a zero byte, the name's length in one byte, the
 name, then each part after its length in 8 big-endian bytes.
+
+## One key for a device
+
+A device has one key: the Ed25519 key its ledger signs with. The same key signs
+it in to a server and makes it a member of a team, so an administrator, a rule,
+the team's keys and the audit log all mean one thing by it. What needs a key
+takes a `KeyStore`. A `SigningKey` of this crate is one, and a key in hardware
+takes one implementation.
+
+A `PublicKey` has one text, `ed25519:` and 64 hex characters, or `p256:` and
+`p384:` with the uncompressed point. The hex is what the record shows of the
+key. With the feature `serde` it is that text in JSON. In a database it can be
+its bytes: no two kinds have the same length.
 
 ## MLS
 

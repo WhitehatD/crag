@@ -26,7 +26,7 @@
 //! # fn main() -> Result<(), crag_keys::Error> {
 //! # let file = std::env::temp_dir().join(format!("crag-keys-doc-{}", std::process::id()));
 //! let keys = EntryKeys::new(LocalKek::open_or_create(&file)?, Duration::from_secs(60));
-//! let place = Place { core: "acme/notes", entry: "9f2c41d7", sealer: "4f1c", version: 1 };
+//! let place = Place { core: "77c1e0", entry: "9f2c41d7", sealer: "ed25519:4f1c", version: 1 };
 //!
 //! let sealed = keys.seal(&place, b"the entry", SystemTime::now())?;
 //! let text = keys.open(&place, &sealed, SystemTime::now())?;

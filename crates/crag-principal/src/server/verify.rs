@@ -30,10 +30,9 @@ const CLEAR: i64 = 60;
 /// which tokens and challenges were used, all in memory, so a server has one
 /// and shares it.
 ///
-/// [`verify`](Self::verify) blocks while it fetches keys, with [`Https`] for up
-/// to 20 seconds: an async server calls it where blocking is allowed.
-///
-/// [`Https`]: super::Https
+/// [`verify`](Self::verify) blocks while it fetches keys, with
+/// [`crag_aws::Http`] for up to 20 seconds: an async server calls it where
+/// blocking is allowed.
 pub struct Verifier {
     pub(super) audience: String,
     pub(super) fetch: Box<dyn Fetch>,
@@ -204,7 +203,7 @@ mod tests {
         let server = Verifier::new("https://crag.example", Web);
         let ask = |issuer: &str, now: i64| {
             let settings = format!(
-                "[[issuer]]\npreset = 'custom'\nkind = 'human'\nrequire = {{}}\n\
+                "[[issuer]]\npreset = 'custom'\nkind = 'person'\nrequire = {{}}\n\
                  issuer = '{issuer}'\njwks_url = '{issuer}'"
             );
             let organisation = Organisation::from_toml(&settings).unwrap();

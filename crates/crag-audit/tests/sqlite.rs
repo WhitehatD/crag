@@ -72,10 +72,11 @@ impl Server {
             core: Some(core.into()),
             by: Actor::Member {
                 label: by.into(),
-                uid: None,
+                key: None,
             },
             from: None,
             what,
+            policies: vec![],
             refused: None,
         };
         self.write(self.id(core).as_deref(), &event);

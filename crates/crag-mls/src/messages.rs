@@ -2,6 +2,7 @@
 //! bytes are base64.
 
 use crate::Member;
+use crag_crypto::encoding::bytes;
 use serde::{Deserialize, Serialize};
 
 /// A change of members, as whoever makes it asks for it.
@@ -114,73 +115,16 @@ pub enum Posted {
     Refused { why: String },
 }
 
-/// Bytes, as base64 in JSON, where a list of numbers takes three times the
-/// room, and as they are in a device's files.
-pub(crate) mod bytes {
-    use crag_crypto::encoding::{base64, unbase64};
-    use serde::de::Error;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
-        match out.is_human_readable() {
-            true => out.serialize_str(&base64(bytes)),
-            false => out.serialize_bytes(bytes),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
-        match from.is_human_readable() {
-            true => unbase64(&String::deserialize(from)?).map_err(D::Error::custom),
-            false => Vec::deserialize(from),
-        }
-    }
-
-    #[derive(Serialize)]
-    struct Ref<'a>(#[serde(with = "self")] &'a [u8]);
-
-    #[derive(Deserialize)]
-    struct Owned(#[serde(with = "self")] Vec<u8>);
-
-    pub mod option {
-        use super::*;
-
-        pub fn serialize<S: Serializer>(
-            value: &Option<Vec<u8>>,
-            out: S,
-        ) -> Result<S::Ok, S::Error> {
-            value.as_deref().map(Ref).serialize(out)
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            from: D,
-        ) -> Result<Option<Vec<u8>>, D::Error> {
-            Ok(Option::<Owned>::deserialize(from)?.map(|owned| owned.0))
-        }
-    }
-
-    pub mod list {
-        use super::*;
-
-        pub fn serialize<S: Serializer>(value: &[Vec<u8>], out: S) -> Result<S::Ok, S::Error> {
-            out.collect_seq(value.iter().map(|bytes| Ref(bytes)))
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Vec<u8>>, D::Error> {
-            let list = Vec::<Owned>::deserialize(from)?;
-            Ok(list.into_iter().map(|owned| owned.0).collect())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn bytes_are_base64_in_json_and_as_they_are_on_disk() {
+        let key = crag_crypto::PublicKey::from_bytes(&[2; 32]).unwrap();
         let member = Member {
             name: "emily".into(),
-            key: vec![1, 2, 3],
+            key,
         };
         let commit = Commit {
             epoch: 7,
@@ -191,14 +135,16 @@ mod tests {
             fingerprint: vec![4; 2],
         };
         let json = serde_json::to_string(&commit).unwrap();
-        let expected = r#"{"epoch":7,"op":{"add":{"name":"emily","key":"AQID"}},"commit":"////","welcome":"AA==","history":"","fingerprint":"BAQ="}"#;
-        assert_eq!(json, expected);
+        let expected = r#"{"epoch":7,"op":{"add":{"name":"emily","key":"KEY"}},"commit":"____","welcome":"AA","history":"","fingerprint":"BAQ"}"#;
+        assert_eq!(json, expected.replace("KEY", &key.to_string()));
         assert_eq!(serde_json::from_str::<Commit>(&json).unwrap(), commit);
         let packed = crate::storage::pack(&commit).unwrap();
-        assert_eq!(
-            packed[..],
-            *b"\x07\0\x05emily\x03\x01\x02\x03\x03\xff\xff\xff\x01\x01\0\0\x02\x04\x04"
-        );
+        let expected = [
+            &b"\x07\0\x05emily\x20"[..],
+            &[2; 32],
+            b"\x03\xff\xff\xff\x01\x01\0\0\x02\x04\x04",
+        ];
+        assert_eq!(packed[..], expected.concat());
         assert_eq!(crate::storage::unpack::<Commit>(&packed).unwrap(), commit);
 
         let packages = KeyPackages {
@@ -209,12 +155,12 @@ mod tests {
         let json = serde_json::to_string(&packages).unwrap();
         assert_eq!(
             json,
-            r#"{"one_time":["AQ==","Ag=="],"last_resort":"Aw==","set":""}"#
+            r#"{"one_time":["AQ","Ag"],"last_resort":"Aw","set":""}"#
         );
         assert_eq!(
             serde_json::from_str::<KeyPackages>(&json).unwrap(),
             packages
         );
-        assert!(serde_json::from_str::<KeyPackages>(&json.replace("Aw==", "Aw")).is_err());
+        assert!(serde_json::from_str::<KeyPackages>(&json.replace("Aw", "Aw==")).is_err());
     }
 }

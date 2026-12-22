@@ -72,7 +72,7 @@ impl Verifier {
                 let params = HashMap::from([
                     ("time".into(), Term::Date(time)),
                     ("action".into(), action.as_str().into()),
-                    ("core".into(), core.name.as_str().into()),
+                    ("core".into(), core.id.as_str().into()),
                     ("organisation".into(), core.organisation.as_str().into()),
                     ("chain".into(), pass.chain.digest()[..].into()),
                 ]);
@@ -324,9 +324,10 @@ mod tests {
         PrincipalChain::new(vec![ChainLink::self_asserted(Kind::Agent, "main")]).unwrap()
     }
 
-    fn core(organisation: &str, name: &str) -> Core {
+    fn core(organisation: &str, id: &str) -> Core {
         Core {
-            name: name.into(),
+            id: id.into(),
+            name: format!("the core {id}"),
             organisation: organisation.into(),
             personal: false,
         }

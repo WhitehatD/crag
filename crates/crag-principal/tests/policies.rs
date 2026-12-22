@@ -39,7 +39,7 @@ fn job(git_ref: &str) -> Vec<ChainLink> {
     vec![
         vouched(Kind::Organisation, "octo-org", &[("id", "123456")]),
         vouched(Kind::Repository, "octo-org/app", &[]),
-        vouched(Kind::CiJob, "42", &[("ref", git_ref)]),
+        vouched(Kind::Job, "42", &[("ref", git_ref)]),
     ]
 }
 
@@ -52,7 +52,7 @@ fn device(role: &str) -> Vec<ChainLink> {
         enrolled(
             Kind::Device,
             "ed25519:AAAA",
-            &[("core", "acme/notes"), ("role", role)],
+            &[("core", "9f2c41d7"), ("role", role)],
         ),
         claimed(Kind::Agent, "main"),
     ]
@@ -60,6 +60,7 @@ fn device(role: &str) -> Vec<ChainLink> {
 
 fn core(personal: bool) -> Core {
     Core {
+        id: "9f2c41d7".into(),
         name: "acme/notes".into(),
         organisation: "acme".into(),
         personal,
@@ -80,7 +81,7 @@ fn allowed(own: &str, links: &[ChainLink]) -> Vec<Action> {
 #[test]
 fn the_first_rules_say_who_may_do_what() {
     let policies = Policies::from_cedar("").unwrap();
-    let nobody_vouches = vec![claimed(Kind::Human, "alice"), claimed(Kind::Agent, "main")];
+    let nobody_vouches = vec![claimed(Kind::Person, "alice"), claimed(Kind::Agent, "main")];
     let sub_agent = vouched(Kind::SubAgent, "reviewer", &[]);
     let with = |links: Vec<ChainLink>, link: &ChainLink| [links, vec![link.clone()]].concat();
     let reads = [Read, Check, Export];
@@ -90,18 +91,18 @@ fn the_first_rules_say_who_may_do_what() {
         ("a job", job("refs/heads/main"), &writes, &writes),
         ("a reader", device("reader"), &reads, &writes),
         ("a writer", device("writer"), &writes, &writes),
-        ("an admin", device("admin"), &ALL, &ALL),
-        ("another role", device("Admin"), &reads, &writes),
+        ("an owner", device("owner"), &ALL, &ALL),
+        ("another role", device("Owner"), &reads, &writes),
         // Its issuer chose the role, and no administrator of this server.
         (
             "an issuer's device",
-            vec![vouched(Kind::Device, "laptop-7", &[("role", "admin")])],
+            vec![vouched(Kind::Device, "laptop-7", &[("role", "owner")])],
             &writes,
             &writes,
         ),
         (
             "an admin's sub-agent",
-            with(device("admin"), &sub_agent),
+            with(device("owner"), &sub_agent),
             &writes,
             &writes,
         ),
@@ -154,8 +155,8 @@ fn the_rules_in_the_readme_do_what_it_says() {
     assert!(appends(&job("refs/heads/main")));
     assert!(!appends(&job("refs/pull/7/merge")));
     let alice = |link: ChainLink| allowed(own, &[link]);
-    assert_eq!(alice(vouched(Kind::Human, "alice@acme.example", &[])), ALL);
-    assert_eq!(alice(claimed(Kind::Human, "alice@acme.example")), []);
+    assert_eq!(alice(vouched(Kind::Person, "alice@acme.example", &[])), ALL);
+    assert_eq!(alice(claimed(Kind::Person, "alice@acme.example")), []);
     let agent = chain(&[claimed(Kind::Agent, "main")]);
     let mut scratch = core(false);
     for (name, open) in [("acme/scratch", true), ("acme/notes", false)] {
@@ -171,11 +172,11 @@ fn a_rule_can_ask_for_a_repository_and_a_branch() {
     let own = r#"
         @id("jobs-append-from-main")
         forbid (principal, action == Crag::Action::"append", resource)
-        when { principal has vouched.ci_job }
+        when { principal has vouched.job }
         unless {
           principal in Crag::Repository::"octo-org/app" &&
-          principal.vouched.ci_job.hasTag("ref") &&
-          principal.vouched.ci_job.getTag("ref") == "refs/heads/main"
+          principal.vouched.job.hasTag("ref") &&
+          principal.vouched.job.getTag("ref") == "refs/heads/main"
         };
     "#;
     let appends = |links: &[ChainLink]| allowed(own, links).contains(&Append);
@@ -194,15 +195,15 @@ fn a_rule_can_ask_for_a_repository_and_a_branch() {
 #[test]
 fn a_name_that_is_only_claimed_opens_nothing() {
     let own = r#"
-        @id("alice") permit (principal in Crag::Human::"alice", action, resource);
+        @id("alice") permit (principal in Crag::Person::"alice", action, resource);
         @id("alice-too") permit (principal, action, resource)
-        when { principal has vouched.human && principal.vouched.human.subject == "alice" };
+        when { principal has vouched.person && principal.vouched.person.subject == "alice" };
     "#;
-    assert_eq!(allowed(own, &[claimed(Kind::Human, "alice")]), []);
-    assert_eq!(allowed(own, &[vouched(Kind::Human, "alice", &[])]), ALL);
+    assert_eq!(allowed(own, &[claimed(Kind::Person, "alice")]), []);
+    assert_eq!(allowed(own, &[vouched(Kind::Person, "alice", &[])]), ALL);
     let by_mallory = [
-        vouched(Kind::Human, "mallory", &[]),
-        claimed(Kind::Human, "alice"),
+        vouched(Kind::Person, "mallory", &[]),
+        claimed(Kind::Person, "alice"),
     ];
     assert!(!allowed(own, &by_mallory).contains(&Admin));
 
@@ -211,7 +212,7 @@ fn a_name_that_is_only_claimed_opens_nothing() {
         @id("no-experiments") forbid (principal, action, resource)
         when { principal has claimed.harness && principal.claimed.harness.subject == "beta" };
     "#;
-    let mut links = device("admin");
+    let mut links = device("owner");
     assert_eq!(allowed(own, &links), ALL);
     links.insert(2, claimed(Kind::Harness, "beta"));
     assert_eq!(allowed(own, &links), []);
@@ -232,7 +233,7 @@ fn a_rule_about_an_agent_holds_for_those_it_starts() {
         forbid (principal in Crag::SubAgent::"crawler", action, resource)
         unless { action in Crag::Action::"read_only" };
     "#;
-    let mut links = device("admin");
+    let mut links = device("owner");
     links.push(vouched(Kind::SubAgent, "crawler", &[]));
     let reads = [Read, Check, Export];
     assert_eq!(allowed(own, &links), reads);
@@ -277,11 +278,11 @@ fn a_rule_can_ask_who_vouches_how_and_when() {
     let check = |condition: &str| {
         let own = format!(
             r#"@id("a") permit (principal, action, resource)
-               when {{ principal has vouched.human && {condition} }};"#
+               when {{ principal has vouched.person && {condition} }};"#
         );
-        allowed(&own, &[vouched(Kind::Human, "alice", &[])]).contains(&Admin)
+        allowed(&own, &[vouched(Kind::Person, "alice", &[])]).contains(&Admin)
     };
-    let human = "principal.vouched.human";
+    let person = "principal.vouched.person";
     for (condition, expected) in [
         ("issuer == \"https://issuer.example\"", true),
         ("issuer == \"https://other.example\"", false),
@@ -289,7 +290,7 @@ fn a_rule_can_ask_who_vouches_how_and_when() {
         ("method == \"x509_svid\"", false),
     ] {
         let (field, _) = condition.split_once(' ').unwrap();
-        let condition = format!("{human} has {field} && {human}.{condition}");
+        let condition = format!("{person} has {field} && {person}.{condition}");
         assert_eq!(check(&condition), expected, "{condition}");
     }
     // NOW is 2027-01-15T08:00:00Z.
@@ -301,12 +302,12 @@ fn a_rule_can_ask_who_vouches_how_and_when() {
 #[test]
 fn every_kind_and_any_text_can_be_asked_about() {
     let kinds = [
-        (Kind::Human, "Human", "human"),
+        (Kind::Person, "Person", "person"),
         (Kind::Agent, "Agent", "agent"),
         (Kind::Harness, "Harness", "harness"),
         (Kind::Session, "Session", "session"),
         (Kind::Workload, "Workload", "workload"),
-        (Kind::CiJob, "CiJob", "ci_job"),
+        (Kind::Job, "Job", "job"),
         (Kind::Repository, "Repository", "repository"),
         (Kind::Organisation, "Organisation", "organisation"),
         (Kind::Device, "Device", "device"),
@@ -344,9 +345,9 @@ fn rules_that_would_not_do_what_they_seem_to_are_refused() {
     for condition in [
         // Misspelt.
         "principal has vouched.ci_jbo",
-        "principal.vouched.ci_job.subject == \"42\"",
-        "principal has vouched.ci_job && principal.vouched.ci_job.ref == \"main\"",
-        "principal has vouched.device && principal.vouched.device.getTag(\"role\") == \"admin\"",
+        "principal.vouched.job.subject == \"42\"",
+        "principal has vouched.job && principal.vouched.job.ref == \"main\"",
+        "principal has vouched.device && principal.vouched.device.getTag(\"role\") == \"owner\"",
         "resource.personal == \"yes\"",
         "context.ip.isLoopback()",
     ] {

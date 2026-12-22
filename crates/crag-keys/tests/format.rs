@@ -58,7 +58,7 @@ fn a_record_of_the_first_version_verifies() {
         "wrapped_key_sha256":"0f48081e9633674efb681239b4f144ede76f57a3e586ddffe1acdba895539420",
         "at":1800000000,
         "by":"emily",
-        "signature":"7w6IBOfhUSWnFzgarvyP0XwQh/Vk19KjcFxNw2F30y58v72n0y4PNHi4gfPwAh+N0suwfE+pjF2zwu5uhkeWCA=="}"#;
+        "signature":"7w6IBOfhUSWnFzgarvyP0XwQh_Vk19KjcFxNw2F30y58v72n0y4PNHi4gfPwAh-N0suwfE-pjF2zwu5uhkeWCA"}"#;
     let record: Sanitised = serde_json::from_str(record).unwrap();
     let server = SigningKey::from_seed(&[9; 32]).unwrap();
     record.verify(&server.verifying_key()).unwrap();

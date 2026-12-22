@@ -16,6 +16,10 @@ description = "Model-name slugs and published test vectors are not credentials"
 regexes = [
   '''claude-[a-z]+-[0-9][-0-9a-z]*''',
   '''deepseek/deepseek-[-0-9a-z.]+''',
+  # In crag-keys' record of a destroyed key: the hash of a wrapped key, which
+  # opens nothing. One in a test, one in the README.
+  '''0f48081e9633674efb681239b4f144ede76f57a3e586ddffe1acdba895539420''',
+  '''de83518435479af840ab95cc25e3c43b7c3e4d30784b6067eeb5e5abeac63483''',
 ]
 
 # Vectors published by NIST, the RFCs, Wycheproof and AWS, copied whole. Their

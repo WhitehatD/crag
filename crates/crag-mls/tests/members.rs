@@ -2,7 +2,7 @@
 //! commits in order and is trusted with nothing else.
 
 use crag_crypto::{ed25519, p256};
-use crag_mls::{Change, Commit, Error, GroupKeys, Member, MemberKey, Op, OpenMls};
+use crag_mls::{Change, Commit, Error, GroupKeys, Member, Op, OpenMls};
 use tempfile::TempDir;
 
 const CORE: &str = "acme/notes";
@@ -89,14 +89,17 @@ impl Device {
 }
 
 fn open(dir: &TempDir, name: &str, suite: Suite, secret: &[u8]) -> OpenMls {
-    let key = match suite {
+    let opened = match suite {
         Suite::X25519 => {
-            let seed = secret.try_into().unwrap();
-            MemberKey::Ed25519(ed25519::SigningKey::from_seed(seed).unwrap())
+            let key = ed25519::SigningKey::from_seed(secret.try_into().unwrap());
+            OpenMls::open(dir.path(), name, key.unwrap())
         }
-        Suite::P256 => MemberKey::P256(p256::SigningKey::from_pkcs8(secret).unwrap()),
+        Suite::P256 => {
+            let key = p256::SigningKey::from_pkcs8(secret);
+            OpenMls::open(dir.path(), name, key.unwrap())
+        }
     };
-    OpenMls::open(dir.path(), name, key).unwrap()
+    opened.unwrap()
 }
 
 fn all(_: &Change) -> bool {

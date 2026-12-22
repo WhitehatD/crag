@@ -17,7 +17,7 @@ server = ["dep:rusqlite"]
 fips = ["crag-crypto/fips"]
 
 [dependencies]
-crag-crypto = { path = "../crag-crypto", features = ["mls"] }
+crag-crypto = { path = "../crag-crypto", features = ["mls", "serde"] }
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

@@ -16,7 +16,9 @@ async.
   server's two checks: of the proof, and of AWS's answer to it.
 - `Transport` is the one door to the network. `Http` is the real one; tests
   use a script. `Http::trusting` reaches a server whose certificate comes from
-  an organisation's own authority.
+  an organisation's own authority, and `Http::public_only` keeps to public
+  addresses, for a URL that a customer chose. crag-keys and crag-principal send
+  all they send through it.
 - `endpoint` is the URL of a service in a region.
 
 The crate's front page has a whole example, and says how long a call can take.
@@ -89,6 +91,9 @@ What it protects against:
   it finds no credentials in CloudShell, Greengrass or Lambda SnapStart. `Http`
   sends plain HTTP to those hosts and the metadata service alone, and follows
   no redirect.
+- **A server sent into its own network.** `Http::public_only` refuses private,
+  loopback, link-local and other special addresses after the name is resolved,
+  and connects to the addresses it checked.
 - **A server tricked into reading instance metadata.** Only version 2 of the
   metadata service is used, with a token that lives 60 seconds. If the token
   does not arrive there is no fallback to version 1. In a container on EC2 that
@@ -145,4 +150,5 @@ brings its own `Transport`, and its own FIPS endpoint URLs for `Signer`.
   machine.
 
 `Http` itself is tested for the URLs it refuses, the headers it sets and the
-certificates it trusts, the last against a TLS server on this machine.
+certificates it trusts, and for keeping to public addresses, to the time and
+to the size a request allows, against a TLS server on this machine.

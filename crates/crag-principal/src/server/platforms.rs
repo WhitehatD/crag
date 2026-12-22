@@ -107,7 +107,7 @@ const GITHUB_ACTIONS: Platform = Platform {
             ],
         },
         Map {
-            kind: Kind::CiJob,
+            kind: Kind::Job,
             subject: &["run_id"],
             attributes: &[
                 ("run_attempt", "run_attempt"),
@@ -152,7 +152,7 @@ const GITLAB_CI: Platform = Platform {
             attributes: &[("id", "project_id"), ("visibility", "project_visibility")],
         },
         Map {
-            kind: Kind::CiJob,
+            kind: Kind::Job,
             subject: &["job_id"],
             attributes: &[
                 ("pipeline_id", "pipeline_id"),
@@ -248,7 +248,7 @@ const CIRCLECI: Platform = Platform {
             attributes: &[("id", "oidc.circleci.com/project-id")],
         },
         Map {
-            kind: Kind::CiJob,
+            kind: Kind::Job,
             subject: &["oidc.circleci.com/job-id"],
             attributes: &[
                 ("workflow_id", "oidc.circleci.com/workflow-id"),
@@ -279,7 +279,7 @@ const BUILDKITE: Platform = Platform {
             attributes: &[("id", "organization_id")],
         },
         Map {
-            kind: Kind::CiJob,
+            kind: Kind::Job,
             subject: &["job_id"],
             attributes: &[
                 ("pipeline", "pipeline_slug"),

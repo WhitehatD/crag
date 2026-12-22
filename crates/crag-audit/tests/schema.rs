@@ -6,6 +6,7 @@
 //! Apache License 2.0, which is beside them.
 
 use crag_audit::{page, Action, Actor, Cursor, Event, Hold, Reader, Reason, Refused, Scope};
+use crag_principal::{ChainLink, Kind, Method, PrincipalChain, Vouch};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
@@ -234,11 +235,39 @@ fn event(what: Action) -> Event {
         core: Some("acme/notes".into()),
         by: Actor::Member {
             label: "emily".into(),
-            uid: Some("4f1c".into()),
+            key: Some(key().parse().unwrap()),
         },
         from: Some("203.0.113.9".parse().unwrap()),
         what,
+        policies: vec![],
         refused: None,
+    }
+}
+
+fn key() -> String {
+    format!("ed25519:{}", "4f".repeat(32))
+}
+
+/// A link that an issuer vouches for.
+fn vouched(kind: Kind, subject: &str, iss: &str, method: Method) -> ChainLink {
+    let vouch = Vouch::Issuer {
+        iss: iss.into(),
+        method,
+        evidence_digest: [7; 32],
+    };
+    ChainLink {
+        vouch,
+        ..ChainLink::self_asserted(kind, subject)
+    }
+}
+
+const CI: &str = "https://ci.example";
+const SERVER: &str = "https://crag.example";
+
+fn chain(links: &[ChainLink]) -> Actor {
+    Actor::Granted {
+        label: None,
+        chain: PrincipalChain::new(links.to_vec()).unwrap(),
     }
 }
 
@@ -256,7 +285,9 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
         let full = event(what);
         let label = "emily".to_string();
         let by_others = [
-            Actor::Member { label, uid: None },
+            Actor::Member { label, key: None },
+            chain(&[vouched(Kind::Person, "alice", CI, Method::Oidc)]),
+            chain(&[ChainLink::self_asserted(Kind::Agent, "main")]),
             Actor::Admin,
             Actor::Service("witness.example".into()),
             Actor::Unknown,
@@ -353,7 +384,7 @@ fn a_refused_push_reads_like_this() {
             },
         },
         "actor": {
-            "user": { "type_id": 99, "type": "Core member", "name": "emily", "uid": "4f1c" },
+            "user": { "type_id": 99, "type": "Core member", "name": "emily", "uid": key() },
         },
         "src_endpoint": { "ip": "203.0.113.9" },
         "api": { "operation": "core.push" },
@@ -409,6 +440,71 @@ fn what_an_event_is_about_is_named() {
     assert_eq!(check["unmapped"]["conclusion"], "failure");
 
     assert_eq!(told("core.rename")["unmapped"]["to"], "acme/memos");
+}
+
+/// Of a chain it is the last link that somebody vouches for by name.
+#[test]
+fn whoever_signed_in_with_a_proof_is_named() {
+    let read = |by: Actor| {
+        let event = Event {
+            by,
+            policies: vec!["crag-read".into()],
+            ..event(Action::Pull { entries: 1 })
+        };
+        let ocsf = ocsf(&event, Reader::Owner);
+        assert_eq!(ocsf["unmapped"]["policies"], json!(["crag-read"]));
+        let Actor::Granted { chain, .. } = &event.by else {
+            unreachable!()
+        };
+        assert_eq!(ocsf["unmapped"]["chain"], json!(chain));
+        ocsf["actor"]["user"].clone()
+    };
+    let claimed = |name| ChainLink::self_asserted(Kind::Agent, name);
+
+    let organisation = vouched(Kind::Organisation, "acme", CI, Method::Oidc);
+    let job = vouched(Kind::Job, "42", CI, Method::Oidc);
+    assert_eq!(
+        read(chain(&[organisation, job, claimed("release-manager")])),
+        json!({ "type_id": 99, "type": "job", "name": "42", "uid": "https://ci.example#42" })
+    );
+
+    // The same `uid` as the member with this key.
+    let device = vouched(Kind::Device, &key(), SERVER, Method::EnrolledKey);
+    let of_device = read(chain(&[device.clone(), claimed("main")]));
+    assert_eq!(
+        of_device,
+        json!({ "type_id": 99, "type": "device", "name": key(), "uid": key() })
+    );
+    let member = ocsf(&event(Action::CoreDelete), Reader::Owner);
+    assert_eq!(member["actor"]["user"]["uid"], of_device["uid"]);
+
+    let helper = vouched(Kind::SubAgent, "reviewer", SERVER, Method::Biscuit);
+    // With what the core's owner calls it.
+    let Actor::Granted { chain: of, .. } = chain(std::slice::from_ref(&device)) else {
+        unreachable!()
+    };
+    let label = Some("emily-laptop".to_string());
+    let named = read(Actor::Granted { label, chain: of });
+    assert_eq!(named["name"], "emily-laptop");
+    assert_eq!(named["uid"], of_device["uid"]);
+    // Any agent can call another by any name.
+    assert_eq!(read(chain(&[device, claimed("main"), helper])), of_device);
+
+    let mut alice = vouched(Kind::Person, "00u1", CI, Method::Oidc);
+    let email = ("email".into(), "alice@acme.example".into());
+    alice.attributes.extend([email]);
+    let earlier = vouched(Kind::Agent, "intern", CI, Method::PriorActor);
+    assert_eq!(
+        read(chain(&[alice, earlier])),
+        json!({
+            "type_id": 1, "type": "User", "name": "00u1", "uid": "https://ci.example#00u1",
+            "email_addr": "alice@acme.example",
+        })
+    );
+    assert_eq!(
+        read(chain(&[claimed("main")])),
+        json!({ "type_id": 99, "type": "agent", "name": "main" })
+    );
 }
 
 /// A change that breaks an event, and what is said about it then.

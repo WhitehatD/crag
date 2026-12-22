@@ -19,12 +19,13 @@ const DATA_KEY: Domain = Domain::new("crag-keys/data-key/v1");
 /// customer's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place<'a> {
-    /// The core's id. A name will do only where it never changes and is never
-    /// given to another core after this one was deleted.
+    /// The core's id, never its name: a name is given to another core after
+    /// this one was deleted.
     pub core: &'a str,
     /// The entry's id, as text.
     pub entry: &'a str,
-    /// Who sealed what the server got, by their key. Members push each other's
+    /// Who sealed what the server got, by the text of their
+    /// [`PublicKey`](crag_crypto::PublicKey). Members push each other's
     /// entries, each under a seal of their own, so the server can have one
     /// entry several times. Each time has a data key of its own.
     pub sealer: &'a str,

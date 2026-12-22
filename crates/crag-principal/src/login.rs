@@ -5,9 +5,8 @@
 //! the server's URL. The URL is the one the client was set up with, never one
 //! the server names, so a server in the middle cannot pass the signature on.
 
-use crate::chain::base64url;
-use crate::{KeyError, KeyStore, PublicKey};
-use crag_crypto::{encoding, Domain};
+use crag_crypto::encoding::{self, bytes};
+use crag_crypto::{Domain, KeyError, KeyStore, Message, PublicKey};
 use serde::{Deserialize, Serialize};
 
 const ENROLL: Domain = Domain::new("crag-principal/enroll/v1");
@@ -24,7 +23,7 @@ pub struct Enrollment {
     pub(crate) token: String,
     pub(crate) name: String,
     pub(crate) key: PublicKey,
-    #[serde(with = "base64url")]
+    #[serde(with = "bytes")]
     pub(crate) signature: Vec<u8>,
 }
 
@@ -44,7 +43,7 @@ impl Enrollment {
             key: key.public_key(),
             signature: Vec::new(),
         };
-        request.signature = key.sign(&request.signed(server))?;
+        request.signature = key.sign(Message::external(&request.signed(server)))?;
         Ok(request)
     }
 
@@ -63,7 +62,7 @@ impl Enrollment {
 pub struct DeviceLogin {
     pub(crate) challenge: String,
     pub(crate) key: PublicKey,
-    #[serde(with = "base64url")]
+    #[serde(with = "bytes")]
     pub(crate) signature: Vec<u8>,
 }
 
@@ -75,7 +74,7 @@ impl DeviceLogin {
             key: key.public_key(),
             signature: Vec::new(),
         };
-        login.signature = key.sign(&login.signed(server))?;
+        login.signature = key.sign(Message::external(&login.signed(server)))?;
         Ok(login)
     }
 
@@ -97,7 +96,7 @@ pub struct CertificateLogin {
     /// Base64 of DER, the workload's own first, as `x5c` has them (RFC 7517,
     /// section 4.7).
     pub(crate) certificates: Vec<String>,
-    #[serde(with = "base64url")]
+    #[serde(with = "bytes")]
     pub(crate) signature: Vec<u8>,
 }
 
@@ -113,7 +112,8 @@ impl CertificateLogin {
     ) -> Result<CertificateLogin, KeyError> {
         let own = certificates.first();
         let own = own.ok_or_else(|| KeyError("it has no certificate".into()))?;
-        let signature = key.sign(&Self::signed(server, challenge, own))?;
+        let signed = Self::signed(server, challenge, own);
+        let signature = key.sign(Message::external(&signed))?;
         Ok(CertificateLogin {
             challenge: challenge.into(),
             certificates: certificates.iter().map(|c| encoding::base64(c)).collect(),

@@ -467,6 +467,7 @@ fn an_actor_gets_nothing_for_who_acted_before() {
     "#;
     let policies = Policies::from_cedar(own).unwrap();
     let core = Core {
+        id: "9f2c41d7".into(),
         name: "acme/notes".into(),
         organisation: "acme".into(),
         personal: false,

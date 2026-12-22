@@ -2,11 +2,11 @@
 //! SQLite on the other, and between them JSON, lost requests and commits in the
 //! wrong order.
 
-use crag_crypto::{ed25519, p256};
+use crag_crypto::{ed25519, p256, KeyStore};
 use crag_mls::server::{self, Session};
 use crag_mls::{
     AuthenticationService, Change, Client, Commit, DeliveryService, Error, GroupKeys, KeyPackages,
-    Member, MemberKey, News, Op, OpenMls, Posted, ServerError,
+    Member, News, Op, OpenMls, Posted, ServerError,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
@@ -125,17 +125,22 @@ impl Server {
 
     fn device(&self, name: &str) -> Device {
         let key = ed25519::SigningKey::generate().unwrap();
-        self.device_with(name, MemberKey::Ed25519(key))
+        self.device_with(name, key)
     }
 
-    fn device_with(&self, name: &str, key: MemberKey) -> Device {
+    fn device_with(&self, name: &str, key: impl KeyStore + Send + Sync + 'static) -> Device {
         let device = self.process(Arc::new(tempfile::tempdir().unwrap()), name, key);
         let member = device.keys.member();
         self.team.known.write().unwrap().push(member);
         device
     }
 
-    fn process(&self, dir: Arc<TempDir>, name: &str, key: MemberKey) -> Device {
+    fn process(
+        &self,
+        dir: Arc<TempDir>,
+        name: &str,
+        key: impl KeyStore + Send + Sync + 'static,
+    ) -> Device {
         let keys = OpenMls::open(dir.path(), name, key).unwrap();
         let member = keys.member();
         Device {
@@ -150,7 +155,7 @@ impl Server {
     /// share its directory and its key, and each has its own way to the server.
     fn processes<const N: usize>(&self, name: &str) -> [Arc<Device>; N] {
         let seed = *ed25519::SigningKey::generate().unwrap().expose_seed();
-        let key = || MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
+        let key = || ed25519::SigningKey::from_seed(&seed).unwrap();
         let dir = self.device_with(name, key()).dir;
         std::array::from_fn(|_| Arc::new(self.process(dir.clone(), name, key())))
     }
@@ -462,7 +467,7 @@ fn a_core_from_its_first_day() {
         let device = |name: &str| match p256 {
             true => {
                 let key = p256::SigningKey::generate().unwrap();
-                server.device_with(name, MemberKey::P256(key))
+                server.device_with(name, key)
             }
             false => server.device(name),
         };
@@ -1407,11 +1412,11 @@ fn a_welcome_waits_for_the_one_it_is_for() {
     // Megan's disk is new. The server cannot help her, and says so.
     let secret = ed25519::SigningKey::generate().unwrap();
     let seed = *secret.expose_seed();
-    let megan = server.device_with("megan/pc", MemberKey::Ed25519(secret));
+    let megan = server.device_with("megan/pc", secret);
     emily.lets_in(&megan);
     megan.sync();
     let dir = Arc::new(tempfile::tempdir().unwrap());
-    let key = MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
+    let key = ed25519::SigningKey::from_seed(&seed).unwrap();
     let empty = Device {
         keys: OpenMls::open(dir.path(), "megan/pc", key).unwrap(),
         dir,
@@ -1556,7 +1561,7 @@ fn a_removed_member_cannot_let_a_new_device_in() {
         let (emily, ben) = (server.core(), server.device("ben/pc"));
         emily.lets_in(&ben);
         let seed = *ed25519::SigningKey::generate().unwrap().expose_seed();
-        let key = || MemberKey::Ed25519(ed25519::SigningKey::from_seed(&seed).unwrap());
+        let key = || ed25519::SigningKey::from_seed(&seed).unwrap();
         let cat = server.device_with("cat/pc", key());
         emily.lets_in(&cat);
 

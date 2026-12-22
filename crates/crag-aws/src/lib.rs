@@ -27,8 +27,8 @@
 //! and when new credentials are asked for can be tested. All cryptography is
 //! `crag-crypto`'s.
 //!
-//! [`Http`] waits 30 seconds for an answer, and 5 for one from the machine's own
-//! services. [`Chain::credentials`] asks once at most when it asks STS, and three
+//! [`Http`] waits 30 seconds for an answer unless the request says less, and 5 for
+//! one from the machine's own services. [`Chain::credentials`] asks once at most when it asks STS, and three
 //! times when it asks EC2's metadata service, so it takes 30 seconds at the
 //! longest, also with many threads. Looking up a host's name comes on top, and
 //! nothing here can cut that short.
@@ -39,6 +39,7 @@ mod chain;
 mod http;
 mod kept;
 mod profile;
+mod public;
 mod sigv4;
 pub mod sts;
 

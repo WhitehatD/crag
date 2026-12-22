@@ -10,8 +10,8 @@ the customer lets it:
 - The data key is wrapped, which means encrypted, by the **customer's key**.
   That one stays in the customer's KMS. The server stores the wrapped data key
   and asks the KMS to unwrap it when the entry is read.
-- Both are bound to the core, the entry's id, who sealed what the server got and
-  the number of the customer's key. Neither opens in the place of another.
+- Both are bound to the core's id, the entry's id, the key of who sealed what the
+  server got and the number of the customer's key. Neither opens in the place of another.
 
 That gives a customer two things:
 
@@ -78,7 +78,8 @@ fn main() -> Result<(), Error> {
     // For a minute, an entry that was opened opens again without the KMS.
     let keys = EntryKeys::new(kms, Duration::from_secs(60));
 
-    let place = Place { core: "acme/notes", entry: "9f2c41d7", sealer: "4f1c", version: 1 };
+    // Ids in hex, and the text of the sealer's `PublicKey`; here cut short.
+    let place = Place { core: "77c1e0", entry: "9f2c41d7", sealer: "ed25519:4f1c", version: 1 };
     let sealed = keys.seal(&place, b"what the device pushed", SystemTime::now())?;
     // Store sealed.text and, in another table, sealed.wrapped_key.
     match keys.open(&place, &sealed, SystemTime::now()) {
@@ -104,6 +105,7 @@ fn others() -> Result<(), Error> {
     let _ = AzureKeyVault::new("https://acme.vault.azure.net/keys/crag-notes", http, env)?;
 
     // A Vault inside a company has a certificate from the company's authority.
+    // Where customers name the address, add `.public_only()`.
     let authority = std::fs::read("/etc/crag/vault-ca.pem").expect("it is there");
     let http = Http::trusting(&authority).map_err(|e| Error::Setup(e.to_string()))?;
     let key = TransitKey {
@@ -143,7 +145,7 @@ So a call can take a minute, and more threads do not make it longer.
 
 **AWS.** A symmetric key, and in its key policy the server's role. The place is
 the encryption context, so the policy can hold the server to the customer's own
-core, and CloudTrail names the core and the entry of each request:
+core, by its id, and CloudTrail names the core and the entry of each request:
 
 ```json
 {
@@ -151,7 +153,7 @@ core, and CloudTrail names the core and the entry of each request:
   "Principal": {"AWS": "arn:aws:iam::444455556666:role/crag-serve"},
   "Action": ["kms:Encrypt", "kms:Decrypt"],
   "Resource": "*",
-  "Condition": {"StringEquals": {"kms:EncryptionContext:crag:core": "acme/notes"}}
+  "Condition": {"StringEquals": {"kms:EncryptionContext:crag:core": "77c1e0..."}}
 }
 ```
 
@@ -201,11 +203,13 @@ server runs. A customer without one has their entries stored as today.
    It is what the server shows after the entry is destroyed, and it cannot be
    computed any more then.
 
-- `Place::sealer` is the key that sealed the envelope. The server keeps a row
-  for each entry and sealer, and each row has a data key.
+- `Place::sealer` is the key that sealed the envelope, always as the text of a
+  `PublicKey`: in another spelling the entry does not open. The server keeps a
+  row for each entry and sealer, and each row has a data key.
 - `Place::core` must never change, and never be another core's later. crag serve
   gives the name of a deleted core to whoever asks for it next, so use the
-  core's id. The policy above then names that id.
+  core's id, as crag-principal, crag-mls and crag-audit do. The policy above then
+  names that id.
 - **Do not take back an entry that was destroyed, from anyone.** Other members
   have it too, and a device pushes what it has under its own seal. Leave that
   entry out and say so in the answer. A push that was refused whole would come
@@ -289,16 +293,16 @@ for the server to read either.
 
 ```json
 {
-  "core": "acme/notes",
-  "entry": "9f2c41d7",
-  "sealer": "4f1c",
+  "core": "77c1e0...",
+  "entry": "9f2c41d7...",
+  "sealer": "ed25519:4f1c...",
   "version": 1,
   "provider": "aws-kms",
   "key_id": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
   "wrapped_key_sha256": "de83518435479af840ab95cc25e3c43b7c3e4d30784b6067eeb5e5abeac63483",
   "at": 1797918536,
   "by": "emily",
-  "signature": "tV1kCH++13ZPooeAMlderFDRVR3EE4NcsfB7adqPtza/l6k/ziT98r3IcieQTL7Ib/KWaxajAznnioKDSZUyBQ=="
+  "signature": "tV1kCH--13ZPooeAMlderFDRVR3EE4NcsfB7adqPtza_l6k_ziT98r3IcieQTL7Ib_KWaxajAznnioKDSZUyBQ"
 }
 ```
 
@@ -342,8 +346,9 @@ What it protects against:
   Azure's URL must be in one of Azure's six domains, AWS's host is made from a
   checked region, Google's is fixed. No part of a name can change the path.
   A Vault's address is the customer's to choose, and so is the token that goes
-  there. A server that takes such addresses from strangers must keep them out
-  of its own network with a firewall.
+  there. A server that takes such addresses from strangers gives `VaultTransit`
+  an `Http` that is `public_only()`. It connects to no address inside the
+  server's own network.
 - **A key used by mistake.** AWS is told which key to decrypt with, though it
   would find out by itself. Azure must name the version it used.
 - **A changed record of destruction.** Every field is signed, with its length.

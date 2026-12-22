@@ -36,6 +36,8 @@
 //! ```
 
 use crate::{AuthenticationService, Commit, KeyPackages, Member, News, Op, Posted};
+use crag_crypto::PublicKey;
+use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 /// The most commits in one answer. A device asks again until it has all.
@@ -119,7 +121,7 @@ pub fn members(db: &Connection, core: &str) -> rusqlite::Result<Vec<Member>> {
     let member = |row: &Row<'_>| {
         Ok(Member {
             name: row.get(0)?,
-            key: row.get(1)?,
+            key: key(row, 1)?,
         })
     };
     db.prepare_cached(sql)?.query_map([core], member)?.collect()
@@ -187,6 +189,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
     /// is lost, it asks again.
     pub fn start(&self, tx: &Transaction<'_>) -> Result<(), Error> {
         let Member { name, key } = self.member;
+        let key = key.as_bytes();
         let sql = "INSERT INTO mls_commits
                    (core, epoch, adds, name, key, message, history, fingerprint)
                    VALUES (?1, 0, 1, ?2, ?3, x'', x'', x'')
@@ -276,6 +279,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
             return Ok(());
         }
         let Member { name, key } = self.member;
+        let key = key.as_bytes();
         let sql = "DELETE FROM mls_key_packages WHERE core = ?1 AND key = ?2";
         tx.execute(sql, params![self.core, key])?;
         let mut insert = tx.prepare_cached(
@@ -304,7 +308,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
         let next = epoch(tx, self.core)?.unwrap_or_default() + 1;
         self.allowed(next, &Op::Add(member.clone()))
             .map_err(Error::Refused)?;
-        let whose = params![self.core, member.name, member.key];
+        let whose = params![self.core, member.name, member.key.as_bytes()];
         let one_time = "DELETE FROM mls_key_packages WHERE id = (
                             SELECT MIN(id) FROM mls_key_packages
                             WHERE core = ?1 AND name = ?2 AND key = ?3 AND last_of IS NULL)
@@ -339,6 +343,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
             return Ok(Posted::Stale { current });
         }
         let Member { name, key } = commit.op.member();
+        let key = key.as_bytes();
         let sql = "INSERT INTO mls_commits
                    (core, epoch, adds, name, key, message, history, fingerprint, welcome)
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
@@ -432,7 +437,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
                 inside: row.get(1)?,
             })
         };
-        let whose = params![self.core, member.key];
+        let whose = params![self.core, member.key.as_bytes()];
         tx.query_row(sql, whose, place).optional()
     }
 
@@ -457,7 +462,7 @@ impl<'a, A: AuthenticationService + ?Sized> Session<'a, A> {
     fn packages(&self, tx: &Transaction<'_>) -> rusqlite::Result<(u64, Vec<u8>)> {
         let sql = "SELECT COUNT(*) - COUNT(last_of), COALESCE(MAX(last_of), x'')
                    FROM mls_key_packages WHERE core = ?1 AND name = ?2 AND key = ?3";
-        let whose = params![self.core, self.member.name, self.member.key];
+        let whose = params![self.core, self.member.name, self.member.key.as_bytes()];
         tx.query_row(sql, whose, |row| Ok((row.get(0)?, row.get(1)?)))
     }
 }
@@ -469,10 +474,16 @@ struct Place {
     inside: bool,
 }
 
+/// The public key in this column.
+fn key(row: &Row<'_>, column: usize) -> rusqlite::Result<PublicKey> {
+    PublicKey::from_bytes(row.get_ref(column)?.as_blob()?)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, Type::Blob, e.into()))
+}
+
 fn commit(row: &Row<'_>) -> rusqlite::Result<Commit> {
     let member = Member {
         name: row.get(2)?,
-        key: row.get(3)?,
+        key: key(row, 3)?,
     };
     Ok(Commit {
         epoch: row.get(0)?,

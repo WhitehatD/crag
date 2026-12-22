@@ -1,7 +1,7 @@
 //! The one door to the network: a request, a response, and the trait between
 //! them, so everything above it is tested without a connection.
 
-use crate::Error;
+use crate::{public, Error};
 use rustls::crypto::ring;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -9,6 +9,7 @@ use rustls::{ClientConfig, RootCertStore};
 use std::error::Error as _;
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,6 +23,12 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// How long to wait for the whole answer: 30 seconds unless it says
+    /// otherwise.
+    pub patience: Duration,
+    /// The most bytes of an answer to take: 16 MiB unless it says otherwise.
+    /// A longer one is an error.
+    pub most: usize,
 }
 
 impl Request {
@@ -31,6 +38,8 @@ impl Request {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            patience: PATIENCE,
+            most: MAX_BODY,
         }
     }
 
@@ -41,6 +50,13 @@ impl Request {
 
     pub fn body(mut self, body: &[u8]) -> Request {
         self.body = body.to_vec();
+        self
+    }
+
+    /// Waits less, and takes less, than usual.
+    pub fn within(mut self, patience: Duration, most: usize) -> Request {
+        self.patience = patience;
+        self.most = most;
         self
     }
 }
@@ -87,8 +103,9 @@ impl fmt::Debug for Response {
 ///
 /// An implementation does not follow redirects, does not change the URL or
 /// the headers, returns a 4xx or 5xx as a [`Response`], and gives up on its
-/// own. A header that comes twice may be sent as one, its values joined by
-/// commas. It reaches link-local addresses directly, never through a proxy.
+/// own, no later and after no more bytes than the request says. A header that
+/// comes twice may be sent as one, its values joined by commas. It reaches
+/// link-local addresses directly, never through a proxy.
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, Error>;
 }
@@ -141,28 +158,49 @@ pub fn endpoint(service: &str, region: &str) -> Result<String, Error> {
 /// HTTPS over ureq and rustls, and plain HTTP to the five link-local hosts
 /// alone. It uses no proxy; a deployment that needs one brings its own
 /// [`Transport`].
+///
+/// Everything a server of crag asks another for goes through this: AWS, the
+/// other key services, and the issuers whose tokens it checks. An address that
+/// a customer chose goes through one that is [`public_only`](Http::public_only).
 pub struct Http {
     remote: ureq::Agent,
     local: ureq::Agent,
+    /// Other authorities than the public ones.
+    tls: Option<Arc<ClientConfig>>,
 }
 
 /// More than any answer this crate or a KMS caller reads.
 const MAX_BODY: usize = 16 << 20;
 
-/// What every connection has in common, with the seconds to wait for it and
-/// for the whole answer.
-fn builder(connect: u64, whole: u64) -> ureq::AgentBuilder {
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The machine's own services answer at once or are not there.
+const LOCAL_PATIENCE: Duration = Duration::from_secs(5);
+
+/// What every connection has in common, with the seconds to wait for it.
+fn builder(connect: u64) -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
         .redirects(0)
+        // One would look a name up by itself, out of reach of `public_only`.
         .try_proxy_from_env(false)
         .timeout_connect(Duration::from_secs(connect))
-        .timeout(Duration::from_secs(whole))
 }
 
 impl Http {
     /// Trusts the public certificate authorities.
     pub fn new() -> Http {
-        Http::over(builder(5, 30))
+        Http::over(builder(5), None)
+    }
+
+    /// The same, and connects to public addresses only. This is for a server
+    /// whose customers name what it asks, such as an issuer or a Vault: without
+    /// it they could have the server knock on doors inside its own network.
+    ///
+    /// A name is looked up once, and the connection goes to the addresses that
+    /// were checked. The machine's own services stay within reach over plain
+    /// HTTP, so a caller refuses such a URL from a customer.
+    pub fn public_only(self) -> Http {
+        Http::over(builder(5).resolver(public::resolve), self.tls)
     }
 
     /// Trusts the certificate authorities in this PEM text and no others, for
@@ -187,37 +225,43 @@ impl Http {
             .expect("ring has the ciphers of TLS 1.2 and 1.3")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Http::over(builder(5, 30).tls_config(tls.into())))
+        Ok(Http::over(builder(5), Some(tls.into())))
     }
 
-    fn over(remote: ureq::AgentBuilder) -> Http {
+    fn over(remote: ureq::AgentBuilder, tls: Option<Arc<ClientConfig>>) -> Http {
+        let remote = match &tls {
+            Some(tls) => remote.tls_config(tls.clone()),
+            None => remote,
+        };
         Http {
             remote: remote.build(),
             // Off AWS these hosts do not exist and nothing refuses the
             // connection, so the wait is what a laptop pays to find out.
-            local: builder(1, 5).build(),
+            local: builder(1).build(),
+            tls,
         }
     }
 
-    fn agent(&self, url: &str) -> Result<&ureq::Agent, Error> {
+    /// The agent for this URL, and the longest it waits.
+    fn agent(&self, url: &str) -> Result<(&ureq::Agent, Duration), Error> {
         match authority(url) {
             // ureq would quietly rewrite such a URL, and the signature is
             // over the one it was given.
             _ if url::Url::parse(url).map_or(true, |parsed| parsed.as_str() != url) => Err(
                 Error::Http("the URL is not in its final, percent-encoded form".into()),
             ),
-            Some(("https", _)) => Ok(&self.remote),
+            Some(("https", _)) => Ok((&self.remote, Duration::MAX)),
             Some(("http", host)) if METADATA.contains(&host) || AGENTS.contains(&host) => {
-                Ok(&self.local)
+                Ok((&self.local, LOCAL_PATIENCE))
             }
             _ => Err(Error::Http("only HTTPS leaves this machine".into())),
         }
     }
 
     fn prepare(&self, request: &Request) -> Result<ureq::Request, Error> {
-        let mut call = self
-            .agent(&request.url)?
-            .request(&request.method, &request.url);
+        let (agent, longest) = self.agent(&request.url)?;
+        let call = agent.request(&request.method, &request.url);
+        let mut call = call.timeout(request.patience.min(longest));
         for (i, (name, _)) in request.headers.iter().enumerate() {
             let same = |other: &&(String, String)| other.0.eq_ignore_ascii_case(name);
             if request.headers[..i].iter().any(|other| same(&other)) {
@@ -264,11 +308,12 @@ impl Transport for Http {
         let mut body = Zeroizing::new(Vec::with_capacity(16 << 10));
         response
             .into_reader()
-            .take(MAX_BODY as u64 + 1)
+            .take(request.most as u64 + 1)
             .read_to_end(&mut body)
             .map_err(|e| Error::Http(format!("{host} stopped answering: {}", e.kind())))?;
-        if body.len() > MAX_BODY {
-            return Err(Error::Http(format!("{host} sent more than 16 MiB")));
+        if body.len() > request.most {
+            let most = request.most;
+            return Err(Error::Http(format!("{host} sent more than {most} bytes")));
         }
         Ok(Response { status, body })
     }
@@ -299,9 +344,10 @@ mod tests {
         }
     }
 
-    #[test]
+    /// Answers every request over TLS on this machine, and gives its URL and the
+    /// PEM text of its own authority.
     #[allow(deprecated)]
-    fn a_private_authority_is_trusted_only_when_it_is_named() {
+    fn serve(status: &'static str, headers: &'static str, body: Vec<u8>) -> (String, String) {
         use rustls::pki_types::PrivateKeyDer;
         use rustls::{ServerConfig, ServerConnection, StreamOwned};
         use std::io::{BufRead, BufReader, Write};
@@ -314,12 +360,17 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![made.cert.der().clone()], key)
             .unwrap();
-        let server = std::sync::Arc::new(server);
+        let server = Arc::new(server);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "https://127.0.0.1:{}/",
             listener.local_addr().unwrap().port()
         );
+        let length = body.len();
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        let answer = [head.as_bytes(), &body].concat();
         std::thread::spawn(move || {
             for connection in listener.incoming() {
                 let tls = ServerConnection::new(server.clone()).unwrap();
@@ -330,14 +381,19 @@ mod tests {
                 while stream.read_line(&mut line).is_ok_and(|read| read > 2) {
                     line.clear();
                 }
-                let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                let _ = stream.get_mut().write_all(answer.as_bytes());
+                // The client may hang up before the end of a long answer.
+                let _ = stream.get_mut().write_all(&answer);
                 let _ = stream.get_mut().flush();
             }
         });
+        (url, made.cert.pem())
+    }
 
+    #[test]
+    fn a_private_authority_is_trusted_only_when_it_is_named() {
+        let (url, authority) = serve("200 OK", "", b"ok".to_vec());
         let request = Request::new("GET", &url);
-        let http = Http::trusting(made.cert.pem().as_bytes()).unwrap();
+        let http = Http::trusting(authority.as_bytes()).unwrap();
         assert_eq!(*http.send(&request).unwrap().body, b"ok");
         let error = Http::new().send(&request).unwrap_err().to_string();
         assert!(error.contains("UnknownIssuer"), "{error}");
@@ -347,6 +403,50 @@ mod tests {
         ] {
             assert!(Http::trusting(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_server_for_customers_stays_off_its_own_network() {
+        let (url, authority) = serve("200 OK", "", b"ok".to_vec());
+        let trusting = Http::trusting(authority.as_bytes()).unwrap();
+        for http in [Http::new().public_only(), trusting.public_only()] {
+            for url in [&url, &url.replace("127.0.0.1", "localhost")] {
+                let error = http.send(&Request::new("GET", url)).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("not a public address"), "{url}: {error}");
+            }
+            // The server's own credentials come from here.
+            let metadata = format!("http://{}/", METADATA[0]);
+            assert_eq!(http.agent(&metadata).unwrap().1, LOCAL_PATIENCE);
+        }
+    }
+
+    #[test]
+    fn an_answer_is_as_long_as_the_request_allows() {
+        let (url, authority) = serve("200 OK", "", vec![b' '; 100]);
+        let http = Http::trusting(authority.as_bytes()).unwrap();
+        let send = |most| http.send(&Request::new("GET", &url).within(PATIENCE, most));
+        assert_eq!(send(100).unwrap().body.len(), 100);
+        let error = send(99).unwrap_err().to_string();
+        assert!(error.ends_with("sent more than 99 bytes"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_comes_when_the_request_wants_it_or_not_at_all() {
+        // Takes connections and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", silent.local_addr().unwrap());
+        let start = std::time::Instant::now();
+        let request = Request::new("GET", &url).within(Duration::from_millis(200), 1);
+        assert!(Http::new().send(&request).is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_redirect_is_an_answer_and_is_not_followed() {
+        let (url, authority) = serve("302 Found", "Location: https://example.com/\r\n", vec![]);
+        let http = Http::trusting(authority.as_bytes()).unwrap();
+        assert_eq!(http.send(&Request::new("GET", &url)).unwrap().status, 302);
     }
 
     #[test]

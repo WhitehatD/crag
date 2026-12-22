@@ -4,9 +4,9 @@ use crate::disk::{Dir, Lock};
 use crate::history::{self, KEY};
 use crate::provider::{Provider, Signing};
 use crate::storage::{pack, unpack, Store, StoreError};
-use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, MemberKey, Op, Wanted};
+use crate::{Change, Commit, Error, GroupKeys, KeyPackages, Member, Op, Wanted};
 use crag_crypto::encoding::hex;
-use crag_crypto::{ct_eq, sha256, Domain, Secret};
+use crag_crypto::{ct_eq, sha256, Domain, KeyStore, PublicKey, Secret};
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     BasicCredential, Capabilities, Credential, CredentialWithKey, GroupId, KeyPackage,
@@ -16,13 +16,14 @@ use openmls::prelude::{
     StagedWelcome,
 };
 use openmls_traits::storage::StorageProvider as _;
+use openmls_traits::types::Ciphersuite;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The exporter's label. The context is the core's name.
+/// The exporter's label. The context is what the caller calls the core: its id.
 const LABEL: &str = "crag core key";
 
 /// Names the file of a core.
@@ -76,7 +77,8 @@ const ID_RANDOM: usize = 16;
 pub struct OpenMls {
     dir: Dir,
     name: String,
-    key: MemberKey,
+    key: Box<dyn KeyStore + Send + Sync>,
+    suite: Ciphersuite,
 }
 
 impl OpenMls {
@@ -85,20 +87,48 @@ impl OpenMls {
     /// refused. Nobody else may be able to rename things where it is, or they
     /// could put a directory of theirs in its place.
     ///
-    /// `name` and `key` are how the cores know this member; the key is not
-    /// stored here, and must be the same each time.
-    pub fn open(dir: &Path, name: &str, key: MemberKey) -> Result<OpenMls, Error> {
+    /// `name` and `key` are how the cores know this member. The key is the one
+    /// the device signs its entries with. It is not stored here, and must be
+    /// the same each time.
+    ///
+    /// What kind of key it is decides the cipher suite. A core has one suite,
+    /// and only members with that kind of key:
+    ///
+    /// - Ed25519: `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`, 0x0001, the
+    ///   default, and the one every MLS implementation has.
+    /// - P-256: `MLS_128_DHKEMP256_AES128GCM_SHA256_P256`, 0x0002, for
+    ///   organisations that may use only algorithms NIST has approved.
+    ///
+    /// Any other is refused.
+    pub fn open(
+        dir: &Path,
+        name: &str,
+        key: impl KeyStore + Send + Sync + 'static,
+    ) -> Result<OpenMls, Error> {
+        let suite = match key.public_key() {
+            PublicKey::Ed25519(_) => Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+            PublicKey::P256(_) => Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
+            PublicKey::P384(_) => return Err(invalid("a P-384 key is in no cipher suite here")),
+        };
         Ok(OpenMls {
             dir: Dir::open(dir)?,
             name: name.to_owned(),
-            key,
+            key: Box::new(key),
+            suite,
         })
+    }
+
+    fn signing(&self) -> Signing<'_> {
+        Signing {
+            key: &*self.key,
+            suite: self.suite,
+        }
     }
 
     fn credential(&self) -> CredentialWithKey {
         CredentialWithKey {
             credential: BasicCredential::new(self.name.as_bytes().to_vec()).into(),
-            signature_key: self.key.public().into(),
+            signature_key: self.key.public_key().as_bytes().to_vec().into(),
         }
     }
 
@@ -119,7 +149,8 @@ impl OpenMls {
     /// How the files begin that have this member's key packages for a core. One
     /// that comes back with a new key leaves new ones.
     fn sets(&self, core: &str) -> String {
-        let whose = [core.as_bytes(), self.name.as_bytes(), &self.key.public()];
+        let key = self.key.public_key();
+        let whose = [core.as_bytes(), self.name.as_bytes(), key.as_bytes()];
         format!("{SET}{}-", hex(&sha256(PACKAGES_FILE.over(&whose))))
     }
 
@@ -132,12 +163,7 @@ impl OpenMls {
         let package = KeyPackage::builder()
             .key_package_lifetime(Lifetime::new(lifetime.as_secs()))
             .leaf_node_capabilities(Capabilities::for_provider(provider.crypto()))
-            .build(
-                self.key.suite(),
-                &provider,
-                &Signing(&self.key),
-                self.credential(),
-            )
+            .build(self.suite, &provider, &self.signing(), self.credential())
             .map_err(invalid)?
             .into_key_package();
         let reference = package.hash_ref(provider.crypto()).map_err(invalid)?;
@@ -228,12 +254,9 @@ impl OpenMls {
                 .load_psks(provider.storage())
                 .map_err(invalid)?
                 .create_group_info(false)
-                .build(
-                    provider.rand(),
-                    provider.crypto(),
-                    &Signing(&self.key),
-                    |_| true,
-                )
+                .build(provider.rand(), provider.crypto(), &self.signing(), |_| {
+                    true
+                })
                 .map_err(invalid)?
                 .stage_commit(provider)
                 .map_err(invalid)
@@ -279,7 +302,7 @@ impl GroupKeys for OpenMls {
     fn member(&self) -> Member {
         Member {
             name: self.name.clone(),
-            key: self.key.public(),
+            key: self.key.public_key(),
         }
     }
 
@@ -333,11 +356,11 @@ impl GroupKeys for OpenMls {
         let provider = Provider::default();
         let group = MlsGroup::builder()
             .with_group_id(GroupId::from_slice(&id))
-            .ciphersuite(self.key.suite())
+            .ciphersuite(self.suite)
             .use_ratchet_tree_extension(true)
             .with_capabilities(Capabilities::for_provider(provider.crypto()))
             .lifetime(Lifetime::new(LIFETIME.as_secs()))
-            .build(&provider, &Signing(&self.key), self.credential())
+            .build(&provider, &self.signing(), self.credential())
             .map_err(invalid)?;
         let key = core_key(group.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
         let state = State {
@@ -382,7 +405,7 @@ impl GroupKeys for OpenMls {
         let leaf = state
             .group
             .members()
-            .find(|m| m.signature_key == member.key)
+            .find(|m| m.signature_key == member.key.as_bytes())
             .filter(|m| m.credential.serialized_content() == member.name.as_bytes())
             .ok_or_else(|| invalid("no such member"))?;
         let wanted = Wanted {
@@ -797,7 +820,7 @@ fn member(credential: &Credential, key: &[u8]) -> Result<Member, Error> {
     let name = BasicCredential::try_from(credential.clone()).map_err(invalid)?;
     Ok(Member {
         name: String::from_utf8(name.identity().to_vec()).map_err(invalid)?,
-        key: key.to_vec(),
+        key: PublicKey::from_bytes(key).map_err(invalid)?,
     })
 }
 
@@ -899,7 +922,7 @@ mod tests {
 
     fn with_key(name: &str, key: SigningKey) -> Device {
         let dir = tempfile::tempdir().unwrap();
-        let keys = OpenMls::open(dir.path(), name, MemberKey::Ed25519(key)).unwrap();
+        let keys = OpenMls::open(dir.path(), name, key).unwrap();
         Device { dir, keys }
     }
 
@@ -969,7 +992,7 @@ mod tests {
             .build(
                 provider.rand(),
                 provider.crypto(),
-                &Signing(&by.keys.key),
+                &by.keys.signing(),
                 |_| true,
             )
             .unwrap()
@@ -1269,7 +1292,7 @@ mod tests {
         let dan = device("dan");
         let package = package(&ben, LIFETIME);
         let place = |device: &Device| device.dir.path().to_owned();
-        let key = |seed| MemberKey::Ed25519(SigningKey::from_seed(&[seed; 32]).unwrap());
+        let key = |seed| SigningKey::from_seed(&[seed; 32]).unwrap();
         let other = OpenMls::open(&place(&emily), "emily", key(9)).unwrap();
         let remove = other.remove_member(CORE, 1, &ben.keys.member());
         assert!(matches!(remove, Err(Error::Storage(_))));

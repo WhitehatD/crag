@@ -95,7 +95,7 @@ impl Proof {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TokenRequest {
     grant_type: String,
-    /// The core, such as `acme/notes`: "the logical name of the target service".
+    /// The core's id: "the logical name of the target service".
     pub audience: String,
     scope: String,
     subject_token: String,
@@ -107,7 +107,8 @@ pub struct TokenRequest {
 }
 
 impl TokenRequest {
-    /// Asks to do `actions` in `core`. The server grants all of them or none.
+    /// Asks to do `actions` in the core with this id. The server grants all of
+    /// them or none.
     ///
     /// `subject` is whom it is done for. `actor`, when that is someone else, is
     /// who does it: a person's token and the token of the workload that acts

@@ -2,9 +2,9 @@
 //! none of its own: it calls the trait below for every primitive.
 
 use crate::storage::Store;
-use crate::MemberKey;
 use crag_crypto::mls::{self, Hpke};
-use crag_crypto::{ed25519, hmac_sha256, p256, sha256, Message, Secret};
+use crag_crypto::{ed25519, hmac_sha256, p256, sha256};
+use crag_crypto::{KeyStore, Message, PublicKey, Secret};
 use openmls::prelude::tls_codec::SecretVLBytes;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
@@ -283,21 +283,29 @@ impl OpenMlsRand for Crypto {
 }
 
 /// Signs for OpenMLS with a member's key.
-pub(crate) struct Signing<'a>(pub &'a MemberKey);
+pub(crate) struct Signing<'a> {
+    pub key: &'a dyn KeyStore,
+    pub suite: Ciphersuite,
+}
 
 impl Signer for Signing<'_> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
         // The payload opens with "MLS 1.0 " and its purpose (RFC 9420,
         // section 5.1.2), which nothing crag signs under this key does.
-        let message = Message::external(payload);
-        match self.0 {
-            MemberKey::Ed25519(key) => Ok(key.sign(message).to_vec()),
-            MemberKey::P256(key) => key.sign_der(message).map_err(|_| SignerError::SigningError),
+        let failed = SignerError::SigningError;
+        let signature = self.key.sign(Message::external(payload));
+        let signature = signature.map_err(|_| failed)?;
+        match self.key.public_key() {
+            PublicKey::P256(_) => match signature[..].try_into() {
+                Ok(fixed) => Ok(p256::to_der(fixed)),
+                Err(_) => Err(SignerError::SigningError),
+            },
+            _ => Ok(signature),
         }
     }
 
     fn signature_scheme(&self) -> SignatureScheme {
-        self.0.suite().signature_algorithm()
+        self.suite.signature_algorithm()
     }
 }
 
@@ -395,15 +403,17 @@ mod tests {
 
     #[test]
     fn a_member_signs_what_others_verify() {
-        for key in [
-            MemberKey::Ed25519(ed25519::SigningKey::generate().unwrap()),
-            MemberKey::P256(p256::SigningKey::generate().unwrap()),
-        ] {
-            let signer = Signing(&key);
+        let keys: [Box<dyn KeyStore>; 2] = [
+            Box::new(ed25519::SigningKey::generate().unwrap()),
+            Box::new(p256::SigningKey::generate().unwrap()),
+        ];
+        for (key, suite) in keys.iter().zip(SUITES) {
+            let signer = Signing { key: &**key, suite };
             let signature = signer.sign(b"payload").unwrap();
             let verify = |payload| {
                 let scheme = signer.signature_scheme();
-                Crypto.verify_signature(scheme, payload, &key.public(), &signature)
+                let key = key.public_key();
+                Crypto.verify_signature(scheme, payload, key.as_bytes(), &signature)
             };
             assert_eq!(verify(b"payload"), Ok(()));
             assert_eq!(verify(b"another"), Err(CryptoError::InvalidSignature));

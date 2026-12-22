@@ -15,8 +15,8 @@ use super::policy::Core;
 use super::trust::USUAL_LIFETIME;
 use super::{at, since_1970, Error, Verified, Verifier};
 use crate::{evidence_digest, ChainLink, DeviceLogin, Enrollment, Kind, Method};
-use crate::{PrincipalChain, PublicKey, Vouch};
-use crag_crypto::{encoding, random, sha256, Domain};
+use crate::{PrincipalChain, Vouch};
+use crag_crypto::{encoding, random, sha256, Domain, Message, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -29,11 +29,13 @@ const PREFIX: &str = "crag-join-";
 /// What a device may do. It comes from the join token, never from the device.
 ///
 /// The [first rules](super::Policies) know three roles: a `reader` reads, a
-/// `writer` appends too, and an `admin` does everything. One with another name
-/// reads, and what else it does is for the organisation's own rules to say.
+/// `writer` appends too, and an `owner` does everything. The last two are the
+/// record's roles. One with another name reads, and what else it does is for
+/// the organisation's own rules to say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub organisation: String,
+    /// The core's [id](Core::id), never its name.
     pub core: String,
     pub role: String,
 }
@@ -50,7 +52,8 @@ pub struct JoinGrant {
 /// An enrolled device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
-    /// This is the device. Its name can be anything.
+    /// This is the device: the key it signs its entries with, and its key in
+    /// the core's team. Its name can be anything.
     pub key: PublicKey,
     /// What the device calls itself, for an administrator's list of devices.
     /// It is not in the device's link, where a rule would take it for
@@ -61,20 +64,27 @@ pub struct Device {
     pub approved: bool,
 }
 
-/// Where a server keeps its grants and devices. An `Err` is for its log.
+/// What went wrong in the caller's store. It is for the server's log.
+pub type StoreError = Box<dyn std::error::Error + Send + Sync>;
+
+fn failed(error: StoreError) -> Error {
+    Error::Store(error.to_string())
+}
+
+/// Where a server keeps its grants and devices.
 ///
 /// A store may be that of one core. The same key can then be enrolled in
 /// several.
 pub trait DeviceStore {
     /// The grant stored under a join token's id.
-    fn grant(&self, token: &[u8; 32]) -> Result<Option<JoinGrant>, String>;
+    fn grant(&self, token: &[u8; 32]) -> Result<Option<JoinGrant>, StoreError>;
 
     /// In one transaction, deletes the grant and adds the device. When the
     /// grant is gone, or a device with this key is there, it does neither and
     /// returns `false`. This is what makes a join token work once.
-    fn enroll(&self, token: &[u8; 32], device: &Device) -> Result<bool, String>;
+    fn enroll(&self, token: &[u8; 32], device: &Device) -> Result<bool, StoreError>;
 
-    fn device(&self, key: &PublicKey) -> Result<Option<Device>, String>;
+    fn device(&self, key: &PublicKey) -> Result<Option<Device>, StoreError>;
 }
 
 /// Makes a join token of 32 random bytes: its text, to show once to the
@@ -105,15 +115,16 @@ impl Verifier {
         let token = request.token.strip_prefix(PREFIX);
         let token = token.and_then(|text| encoding::unbase64url(text).ok());
         let id = token_id(&token.ok_or(Error::JoinToken)?);
-        let grant = store.grant(&id).map_err(Error::Store)?;
+        let grant = store.grant(&id).map_err(failed)?;
         let grant = grant.filter(|grant| grant.expires_at > now);
         let grant = grant.ok_or(Error::JoinToken)?;
         // The device has the secret half of the key, or it could enroll
         // someone else's.
         let signed = request.signed(&self.audience);
-        if !request.key.verifies(&signed, &request.signature) {
-            return Err(Error::Signature);
-        }
+        let verified = request
+            .key
+            .verify(Message::external(&signed), &request.signature);
+        verified.map_err(|_| Error::Signature)?;
         let device = Device {
             key: request.key,
             name: request.name.clone(),
@@ -124,7 +135,7 @@ impl Verifier {
         // goes for the name too: the device may add a link with it.
         let name = ChainLink::self_asserted(Kind::Device, &device.name);
         device.chain(&self.audience, [0; 32])?.with(name)?;
-        match store.enroll(&id, &device).map_err(Error::Store)? {
+        match store.enroll(&id, &device).map_err(failed)? {
             true => Ok(device),
             false => Err(Error::JoinToken),
         }
@@ -157,16 +168,17 @@ impl Verifier {
         // Before the store is asked: only the holder of a key learns whether
         // it is enrolled.
         let signed = login.signed(&self.audience);
-        if !login.key.verifies(&signed, &login.signature) {
-            return Err(Error::Signature);
-        }
-        let device = store.device(&login.key).map_err(Error::Store)?;
+        let verified = login
+            .key
+            .verify(Message::external(&signed), &login.signature);
+        verified.map_err(|_| Error::Signature)?;
+        let device = store.device(&login.key).map_err(failed)?;
         let device = device.ok_or(Error::NotEnrolled)?;
         if !device.approved {
             return Err(Error::NotApproved);
         }
         let scope = (&device.scope.organisation, &device.scope.core);
-        if core.is_some_and(|core| scope != (&core.organisation, &core.name)) {
+        if core.is_some_and(|core| scope != (&core.organisation, &core.id)) {
             return Err(Error::Core);
         }
         let chain = device.chain(&self.audience, evidence_digest(&signed))?;

@@ -23,10 +23,10 @@ cargo tree -p PROGRAM -e normal | grep crag-audit
 
 | | A device | A server |
 | --- | --- | --- |
-| Added to a stripped release program | nothing | 375 KB, for one that has serde_json and crag-crypto already |
+| Added to a stripped release program | nothing | 375 KB, for one that has serde_json, crag-crypto and crag-principal already |
 | Memory | nothing | 32 bytes for a core's policy and 96 for each hold, besides their text |
-| On the wire, for each note | nothing | nothing; a collector gets 750 bytes for each event, before compression |
-| On disk, for each note | nothing | nothing; the log grows by about 230 bytes for each event |
+| On the wire, for each note | nothing | nothing; a collector gets 750 bytes for each event, or 1.3 KB with the chain of an enrolled device, before compression |
+| On disk, for each note | nothing | nothing; the log grows by about 230 bytes for each event, or 670 with such a chain |
 
 A push or a pull is one event, however many notes are in it.
 
@@ -38,12 +38,15 @@ judged against 20 holds in less than one.
 
 ```rust
 use crag_audit::{Entry, Hold, Policy, Reason, Scope, Verdict};
+use crag_crypto::ed25519::SigningKey;
+use crag_crypto::KeyStore;
 use std::num::NonZeroU32;
 
 const DAY: u64 = 86_400_000;
 
 fn main() -> Result<(), crag_audit::Error> {
     let now = 1_850_000_000_000;
+    let joshs = SigningKey::from_seed(&[7; 32]).expect("any seed is a key");
     let on = Scope::Person("Sarah Lopez".into());
     let hold = Hold::new(on, "Acme v. Initech", "Emily Carter", now)?;
     let policy = Policy { keep_days: NonZeroU32::new(365), holds: vec![hold] };
@@ -51,7 +54,7 @@ fn main() -> Result<(), crag_audit::Error> {
     let old = Entry {
         received_at: Some(now - 400 * DAY),
         subject: Some("deploy.database"),
-        writer_key: Some([0x4f; 32]),
+        writer_key: Some(joshs.public_key()),
         writer_label: Some("josh-laptop"),
         person: Some("Josh Miller"),
     };
@@ -125,7 +128,7 @@ added:
     "version": "1.5.0", "uid": "42-1797926400123", "event_code": "core.push",
     "product": { "name": "crag serve", "vendor_name": "crag", "version": "1.0.8" }
   },
-  "actor": { "user": { "type_id": 99, "type": "Core member", "name": "emily", "uid": "4f1c" } },
+  "actor": { "user": { "type_id": 99, "type": "Core member", "name": "emily", "uid": "ed25519:4f1c..." } },
   "src_endpoint": { "ip": "203.0.113.9" },
   "api": { "operation": "core.push" },
   "resources": [{ "type": "Core", "uid": "acme/notes", "name": "acme/notes" }],
@@ -154,8 +157,14 @@ added:
   after a backup was restored, and every server has an event 42.
 - **Refused is `status_id` 2 and `severity_id` 2,** with the reason in
   `status_detail`. Everything else is 1 in both.
+- **Who did it is one `uid`,** however they came in. A member has its key there.
+  Whoever signed in with a proof has the last link of its chain that somebody
+  vouches for: an enrolled device its key, the same one, and anybody else
+  `ISSUER#SUBJECT`. An agent that another started counts as whoever started it.
+  The whole chain, with its name, is in `unmapped.chain`.
 - **`unmapped` has the details** that OCSF has no place for, as the server
-  recorded them.
+  recorded them, and in `policies` the rules that allowed the request or forbade
+  it.
 - **What a later version wrote is passed on.** After a server went back to this
   version, its log can have an event, an actor or a field that this one does not
   know. Such an actor has the `type_id` 99 and its own name for its type, and a
@@ -171,7 +180,7 @@ added:
 core is deleted, its name is free, and whoever makes the next one with it would
 own the log of the first. The record names a core by the id of its first entry.
 Where there is none, make one with the core: `lower(hex(randomblob(16)))` in
-SQLite. The log, the holds and crag-keys' `Place` all go by it.
+SQLite. The log, the holds, crag-keys' `Place`, crag-mls and crag-principal all go by it.
 
 **The log** is one table in place of `events`:
 
@@ -211,7 +220,10 @@ fail if the event cannot be written. Today's `event()` ignores the error.
 - `erase_core` deletes the core's events today. Leave them: they are what the
   admin's collector has not pulled yet, and the only trace of who had been in it.
   The next owner of the name does not get them, because the core has another id.
-- `Actor::Member` takes the key the member registered as `uid`.
+- `Actor::Member` takes the key the member registered. `Actor::Granted` takes the
+  chain of a `Grant` and the label of the member with that key, and
+  `Event::policies` its policies. When the rules refuse,
+  they are those of `Error::Denied`.
 - `from` is the client's address, not the proxy's. An address and a label are
   personal data, so tell the customer, or leave `from` out.
 
@@ -357,7 +369,8 @@ What it does not:
 
 ## FIPS
 
-Nothing here is cryptography. From crag-crypto it takes base64, for the cursor.
+Nothing here is cryptography. From crag-crypto it takes base64, for the cursor,
+and what a public key is.
 
 ## Tests
 
@@ -369,7 +382,9 @@ is deprecated. The definitions are in `tests/ocsf/`, cut down to what is used;
 `excerpt.py` there says how.
 `tests/sqlite.rs` runs the log and the feed on a real database, with a backup that
 is restored, a name that is used again and the old rows. `tests/sweep.rs` runs
-retention there, with crag-keys. No test opens a connection.
+retention there, with crag-keys. `tests/together.rs` takes a company's core
+through crag-principal, crag-mls, crag-keys, crag-tlog and this crate, with one
+key for each device. No test opens a connection.
 
 By hand, on 2026-12-22, when `metadata.uid` was the number alone: 20 events, with
 every kind in the table but `Other`, sent to the validator of schema.ocsf.io. For

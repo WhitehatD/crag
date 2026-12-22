@@ -6,23 +6,24 @@ mod common;
 use common::spiffe::{bundle, p384_key, Signer, BUNDLE, DOMAIN, ID};
 use common::store::Store;
 use common::sts::{credentials, Sts, REGION, ROLE};
-use common::{at, Key, Memory, Web, NOW, SERVER};
-use crag_crypto::ed25519;
+use common::{at, new_key, Key, Web, NOW, SERVER};
+use crag_crypto::ed25519::{self, SigningKey};
+use crag_crypto::KeyStore;
 use crag_principal::server::{
     Core, Device, Error, Grant, Organisation, Policies, Scope, Target, Verifier,
 };
 use crag_principal::{
-    Action, AwsLogin, CertificateLogin, ChainLink, DeviceLogin, KeyStore, Kind, Method, Pass,
-    PrincipalChain, Proof, TokenRequest, Vouch,
+    Action, AwsLogin, CertificateLogin, ChainLink, DeviceLogin, Kind, Method, Pass, PrincipalChain,
+    Proof, TokenRequest, Vouch,
 };
 use serde_json::{json, Value};
 use Action::{Admin, Append, Check, Export, Read};
 
 const GITHUB: &str = "https://token.actions.githubusercontent.com";
 const SSO: &str = "https://login.acme.example";
-const CORE: &str = "acme/notes";
+const CORE: &str = "9f2c41d7";
 
-/// What the owner of `acme/notes` trusts, and the server it is on.
+/// What the owner of the core `acme/notes` trusts, and the server it is on.
 struct World {
     server: Verifier,
     trust: Organisation,
@@ -56,7 +57,7 @@ fn world() -> World {
         [[issuer]]
         preset = 'custom'
         issuer = '{SSO}'
-        kind = 'human'
+        kind = 'person'
         require = {{}}
 
         [[issuer]]
@@ -74,7 +75,8 @@ fn world() -> World {
         server: Verifier::new(SERVER, web),
         trust: Organisation::from_toml(&trust).unwrap(),
         core: Core {
-            name: CORE.into(),
+            id: CORE.into(),
+            name: "acme/notes".into(),
             organisation: "acme".into(),
             personal: false,
         },
@@ -134,12 +136,12 @@ impl World {
     }
 
     /// Enrolls a device for this core.
-    fn device(&self, role: &str) -> Memory {
+    fn device(&self, role: &str) -> SigningKey {
         self.device_for("acme", CORE, role)
     }
 
-    fn device_for(&self, organisation: &str, core: &str, role: &str) -> Memory {
-        let key = Memory::new();
+    fn device_for(&self, organisation: &str, core: &str, role: &str) -> SigningKey {
+        let key = new_key();
         self.devices.put_device(&Device {
             key: key.public_key(),
             name: "laptop".into(),
@@ -153,7 +155,7 @@ impl World {
         key
     }
 
-    fn sign_in(&self, key: &Memory) -> Proof {
+    fn sign_in(&self, key: &SigningKey) -> Proof {
         Proof::Device(DeviceLogin::new(SERVER, &self.challenge(), key).unwrap())
     }
 
@@ -187,7 +189,7 @@ impl World {
 
     /// A pass for the agent on an enrolled laptop.
     fn pass(&self, actions: &[Action]) -> Pass {
-        let grant = self.ask(actions, &self.sign_in(&self.device("admin")));
+        let grant = self.ask(actions, &self.sign_in(&self.device("owner")));
         let grant = grant.unwrap();
         let chain = grant.chain.clone();
         let chain = chain.with(ChainLink::self_asserted(Kind::Harness, "claude-code"));
@@ -293,7 +295,7 @@ fn a_request_is_a_form_as_well_as_json() {
         .append_pair("resource", "https://crag.example/")
         .finish();
     let expected = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange\
-                    &audience=acme%2Fnotes&scope=read+append&subject_token=";
+                    &audience=9f2c41d7&scope=read+append&subject_token=";
     assert!(form.starts_with(expected), "{form}");
 
     let read = url::form_urlencoded::parse(form.as_bytes());
@@ -354,7 +356,7 @@ fn an_actor_comes_after_whom_it_acts_for() {
 
     // The rules see both.
     let own = r#"@id("not-for-alice")
-        forbid (principal in Crag::Human::"alice", action, resource)
+        forbid (principal in Crag::Person::"alice", action, resource)
         when { principal has vouched.workload };"#;
     let not_for_alice = Policies::from_cedar(own).unwrap();
     let denied = Error::Denied {
@@ -390,9 +392,9 @@ fn two_proofs_do_not_make_up_for_what_the_other_lacks() {
         permit (principal in Crag::Repository::"octo-org/app",
                 action == Crag::Action::"admin", resource)
         when {
-          principal has vouched.ci_job &&
-          principal.vouched.ci_job.hasTag("ref") &&
-          principal.vouched.ci_job.getTag("ref") == "refs/heads/main"
+          principal has vouched.job &&
+          principal.vouched.job.hasTag("ref") &&
+          principal.vouched.job.getTag("ref") == "refs/heads/main"
         };"#;
     let policies = Policies::from_cedar(&format!("{readme}\n{own}")).unwrap();
     let ask = |action, subject: &Proof, actor: Option<&Proof>| {
@@ -455,11 +457,11 @@ fn everything_that_is_asked_for_is_allowed_or_nothing_is() {
 #[test]
 fn a_device_gets_what_it_was_enrolled_for() {
     let w = world();
-    let ask = |key: &Memory, action| w.ask(&[action], &w.sign_in(key)).map(|_| ());
+    let ask = |key: &SigningKey, action| w.ask(&[action], &w.sign_in(key)).map(|_| ());
     for (role, allowed) in [
         ("reader", &[Read, Check, Export][..]),
         ("writer", &[Read, Append, Check, Export]),
-        ("admin", &[Read, Append, Admin, Check, Export]),
+        ("owner", &[Read, Append, Admin, Check, Export]),
     ] {
         let key = w.device(role);
         for action in [Read, Append, Admin, Check, Export] {
@@ -471,7 +473,7 @@ fn a_device_gets_what_it_was_enrolled_for() {
     let all = r#"@id("all") permit (principal, action, resource);"#;
     let all = Policies::from_cedar(all).unwrap();
     for (organisation, core) in [("acme", "acme/ops"), ("other", CORE)] {
-        let key = w.device_for(organisation, core, "admin");
+        let key = w.device_for(organisation, core, "owner");
         let request = TokenRequest::new(CORE, &[Read], &w.sign_in(&key), None);
         let result = w.exchange_with(&all, &request, NOW);
         assert_eq!(result, Err(Error::Core), "{organisation} {core}");
@@ -526,14 +528,15 @@ fn a_pass_is_for_the_core_and_the_server_it_was_made_for() {
     let mut w = world();
     let pass = Proof::Pass(w.pass(&[Read]).narrow("a", &[Read], at(NOW + 60)).unwrap());
     let ask = |w: &World| {
-        let request = TokenRequest::new(&w.core.name, &[Read], &pass, None);
+        let request = TokenRequest::new(&w.core.id, &[Read], &pass, None);
         w.exchange(&request, NOW).map(|_| ())
     };
     assert_eq!(ask(&w), Ok(()));
-    w.core.name = "acme/ops".into();
+    // Another core, made later under the name of the first.
+    w.core.id = "4f1c".into();
     let why = ask(&w).unwrap_err().to_string();
-    assert!(why.contains("does not allow read in acme/ops"), "{why}");
-    w.core.name = CORE.into();
+    assert!(why.contains("does not allow read in acme/notes"), "{why}");
+    w.core.id = CORE.into();
     w.core.organisation = "other".into();
     assert!(matches!(ask(&w), Err(Error::Pass(_))));
     w.core.organisation = "acme".into();

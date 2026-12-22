@@ -3,6 +3,7 @@
 
 use super::Error;
 use crag_crypto::encoding::unbase64url;
+use crag_crypto::PublicKey;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -23,6 +24,18 @@ pub(crate) enum Algorithm {
     /// With an Ed25519 key (RFC 8037, section 3.1); Ed448 is not read.
     #[serde(rename = "EdDSA")]
     EdDsa,
+}
+
+impl Algorithm {
+    /// The one algorithm a key of this kind is used with (RFC 8725, section
+    /// 3.1).
+    pub fn of(key: &PublicKey) -> Algorithm {
+        match key {
+            PublicKey::Ed25519(_) => Algorithm::EdDsa,
+            PublicKey::P256(_) => Algorithm::Es256,
+            PublicKey::P384(_) => Algorithm::Es384,
+        }
+    }
 }
 
 /// A token taken apart, with its signature not checked yet.

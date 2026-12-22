@@ -5,7 +5,7 @@ use super::token::{Algorithm, Jws};
 use super::x509::Authority;
 use super::{lock, Error, Fetch};
 use crag_crypto::encoding::{unbase64, unbase64url};
-use crag_crypto::{ed25519, p256, p384, rsa, Message};
+use crag_crypto::{ed25519, p256, p384, rsa, Message, PublicKey};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -32,33 +32,28 @@ const MAX_KEY_ID: usize = 256;
 /// that the issuer chose.
 const MAX_REASON: usize = 500;
 
+/// A key that signs tokens. Issuers have RSA too, which signs nothing of crag's.
 #[derive(Debug, Clone)]
-enum PublicKey {
+enum IssuerKey {
     Rsa(rsa::VerifyingKey),
-    P256(p256::VerifyingKey),
-    P384(p384::VerifyingKey),
-    Ed25519(ed25519::VerifyingKey),
+    Other(PublicKey),
 }
 
-impl PublicKey {
+impl IssuerKey {
     /// A key is used with one algorithm only (RFC 8725, section 3.1), which
     /// its type decides.
     fn algorithm(&self) -> Algorithm {
         match self {
-            PublicKey::Rsa(_) => Algorithm::Rs256,
-            PublicKey::P256(_) => Algorithm::Es256,
-            PublicKey::P384(_) => Algorithm::Es384,
-            PublicKey::Ed25519(_) => Algorithm::EdDsa,
+            IssuerKey::Rsa(_) => Algorithm::Rs256,
+            IssuerKey::Other(key) => Algorithm::of(key),
         }
     }
 
     fn verifies(&self, signed: &str, signature: &[u8]) -> bool {
         let message = Message::external(signed.as_bytes());
         let result = match self {
-            PublicKey::Rsa(key) => key.verify(message, signature),
-            PublicKey::P256(key) => key.verify_fixed(message, signature),
-            PublicKey::P384(key) => key.verify_fixed(message, signature),
-            PublicKey::Ed25519(key) => key.verify(message, signature),
+            IssuerKey::Rsa(key) => key.verify(message, signature),
+            IssuerKey::Other(key) => key.verify(message, signature),
         };
         result.is_ok()
     }
@@ -84,7 +79,7 @@ struct Jwk {
 
 impl Jwk {
     /// The key, when it is one that may sign tokens of this kind.
-    fn public_key(&self, svid: bool) -> Option<PublicKey> {
+    fn public_key(&self, svid: bool) -> Option<IssuerKey> {
         let usage = self.usage.as_deref();
         // A SPIFFE bundle also holds keys for other kinds of identity and says
         // which is which (JWT-SVID, section 6.2). Elsewhere `use` is optional.
@@ -100,21 +95,21 @@ impl Jwk {
         let (key, alg) = match (self.kty.as_str(), self.crv.as_deref()) {
             ("RSA", _) => {
                 let key = rsa::VerifyingKey::from_components(&bytes(&self.n)?, &bytes(&self.e)?);
-                (PublicKey::Rsa(key.ok()?), "RS256")
+                (IssuerKey::Rsa(key.ok()?), "RS256")
             }
             ("EC", Some("P-256")) => {
                 let key = p256::VerifyingKey::from_sec1(&self.point(32)?);
-                (PublicKey::P256(key.ok()?), "ES256")
+                (IssuerKey::Other(PublicKey::P256(key.ok()?)), "ES256")
             }
             ("EC", Some("P-384")) => {
                 let key = p384::VerifyingKey::from_sec1(&self.point(48)?);
-                (PublicKey::P384(key.ok()?), "ES384")
+                (IssuerKey::Other(PublicKey::P384(key.ok()?)), "ES384")
             }
             // JWT-SVID, section 2.1, lists the algorithms, and EdDSA is not one.
             ("OKP", Some("Ed25519")) if !svid => {
                 let x = bytes(&self.x)?.try_into().ok()?;
                 let key = ed25519::VerifyingKey::from_bytes(&x);
-                (PublicKey::Ed25519(key.ok()?), "EdDSA")
+                (IssuerKey::Other(PublicKey::Ed25519(key.ok()?)), "EdDSA")
             }
             _ => return None,
         };
@@ -147,7 +142,7 @@ impl Jwk {
 /// domain the authorities that can sign its certificates.
 #[derive(Debug, Clone)]
 pub(crate) struct KeySet {
-    tokens: Vec<(Option<String>, PublicKey)>,
+    tokens: Vec<(Option<String>, IssuerKey)>,
     pub(super) authorities: Vec<Authority>,
 }
 

@@ -14,11 +14,13 @@ are the daemon's only calls.
 - One Cargo workspace, nine crates, one binary named `crag`.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
 - `crates/crag/`: the binary (daemon, harness hooks, MCP bridge, CLI).
-- `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules.
-- `crates/crag-aws/`: AWS request signing (SigV4) and the AWS credential chain, over a transport trait.
+- `crates/crag-crypto/`: hashing, signatures and sealing over ring, or over the AWS-LC FIPS module with its `fips` feature. New code takes its cryptography from here; its README has the rules. A key, whatever its algorithm, is its `PublicKey`, and what signs is its `KeyStore`: a device has one key, the ledger's.
+- `crates/crag-aws/`: AWS request signing (SigV4) and the AWS credential chain, over a transport trait. Its `Http` is the one HTTPS client of a server; for an address a customer chose, `public_only`.
 - `crates/crag-tlog/`: a transparency log in the C2SP formats. A device checks checkpoints and proofs with it; keeping a log is the `log` feature, for a server's build only.
 - `crates/crag-principal/`: who acted, as a chain of links with who vouches for each. Its `server` feature checks platforms' tokens (OIDC, JWT-SVID) and never goes into a device's program.
 - `crates/crag-mls/`: a core's keys, decided by its members' devices: a new one at every change of members, over MLS (RFC 9420), with the earlier ones sealed under it. Runs on the device; the server stores its messages and links none of it.
+- `crates/crag-keys/`: for a server: a key for each entry under one the customer holds in AWS KMS, Google Cloud KMS, Azure Key Vault or Vault, and the signed record of destroying one.
+- `crates/crag-audit/`: for a server: what retention and legal holds allow it to destroy, and its log as an OCSF feed. `tests/together.rs` takes a core through all of the crates above.
 - `crates/crag-core/src/source.rs`: a source and its origin; `head()` is the one query that reads a source by id.
 - `crates/crag-core/src/store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch.
 - `crates/crag-core/src/refs.rs`: the relations of a saved note (`replaces`, `builds_on`, `see`, `unrelated`) as structured `refs`; stored in `note_refs` with the date they were declared.
@@ -49,6 +51,7 @@ are the daemon's only calls.
 
 ## Rules
 
+- The crates for teams and companies (crag-tlog, crag-principal, crag-mls, crag-keys, crag-audit) know a core by its id, which no other core gets later, and never by its name. In JSON, bytes are `crag_crypto::encoding::bytes`.
 - A test never binds port 8786 and never opens a ledger outside a temp directory: the daemon on 8786 is someone's live memory.
 - Daemon tests drive the router with `Router::oneshot`; they do not start a server.
 - Anything that must answer the same way in two places goes through one function, never two kept in step by hand.

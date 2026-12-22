@@ -3,8 +3,8 @@
 use super::{at, Key, NOW};
 use crag_crypto::encoding::base64;
 use crag_crypto::p384;
+use crag_crypto::{KeyStore, PublicKey};
 use crag_principal::server::Organisation;
-use crag_principal::{KeyStore, PublicKey};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PublicKeyData, SanType, SignatureAlgorithm, SigningKey,

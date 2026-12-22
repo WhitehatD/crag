@@ -8,7 +8,7 @@
 //! use crag_principal::{ChainLink, Kind, PrincipalChain};
 //!
 //! let chain = PrincipalChain::new(vec![
-//!     ChainLink::self_asserted(Kind::Human, "alice"),
+//!     ChainLink::self_asserted(Kind::Person, "alice"),
 //!     ChainLink::self_asserted(Kind::Harness, "claude-code"),
 //! ])?
 //! .with(ChainLink::self_asserted(Kind::Agent, "main"))?;
@@ -20,20 +20,22 @@
 //! ```
 //!
 //! A device that no platform vouches for has a key of its own, and signs in
-//! with it:
+//! with it. It is the key that signs what the device writes in the record; one
+//! in hardware is a [`KeyStore`](crag_crypto::KeyStore) of its own:
 //!
-//! ```no_run
-//! use crag_principal::{DeviceLogin, Enrollment, FileKey};
+//! ```
+//! use crag_crypto::{ed25519::SigningKey, KeyError};
+//! use crag_principal::{DeviceLogin, Enrollment};
 //!
-//! # let (path, token, challenge) = (std::path::Path::new(""), "", "");
+//! # let (seed, token, challenge) = ([7; 32], "", "");
 //! // The server as this device was set up with it.
 //! let server = "https://crag.example";
-//! let key = FileKey::open_or_create(path)?;
+//! let key = SigningKey::from_seed(&seed)?;
 //! // Once, with the token an administrator made:
 //! let request = Enrollment::new(server, token, "alice-laptop", &key)?;
 //! // For each session, with a new challenge from the server:
 //! let login = DeviceLogin::new(server, challenge, &key)?;
-//! # Ok::<(), crag_principal::KeyError>(())
+//! # Ok::<(), KeyError>(())
 //! ```
 //!
 //! With any [`Proof`] of who it is, a program asks for rights in a core with a
@@ -51,8 +53,8 @@
 //! }
 //!
 //! /// What the sub-agent sends to the server.
-//! fn ask(pass: Pass) -> TokenRequest {
-//!     TokenRequest::new("acme/notes", &[Action::Append], &Proof::Pass(pass), None)
+//! fn ask(core: &str, pass: Pass) -> TokenRequest {
+//!     TokenRequest::new(core, &[Action::Append], &Proof::Pass(pass), None)
 //! }
 //! ```
 //!
@@ -65,7 +67,6 @@
 #[cfg(feature = "aws")]
 mod aws;
 mod chain;
-mod key;
 mod login;
 mod pass;
 mod request;
@@ -75,7 +76,6 @@ pub mod server;
 #[cfg(feature = "aws")]
 pub use aws::AwsLogin;
 pub use chain::{evidence_digest, ChainLink, Kind, Method, PrincipalChain, Vouch};
-pub use key::{FileKey, KeyError, KeyStore, PublicKey};
 pub use login::{CertificateLogin, DeviceLogin, Enrollment};
 pub use pass::{Pass, PassError};
 pub use request::{Action, Proof, TokenRequest};

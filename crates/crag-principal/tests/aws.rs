@@ -121,7 +121,7 @@ fn the_settings_say_which_account_and_which_role() {
         "require = { account = '123456789012' }\nsingle_use = false",
         "require = { account = '123456789012' }\njwks_url = 'https://a.example/'",
         "require = { account = '123456789012' }\njwks = '{\"keys\":[]}'",
-        "require = { account = '123456789012' }\nkind = 'human'",
+        "require = { account = '123456789012' }\nkind = 'person'",
     ] {
         let result = try_trusting(bad);
         assert!(matches!(result, Err(Error::Settings(_))), "{bad}");

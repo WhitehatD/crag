@@ -1,8 +1,8 @@
 namespace Crag {
   // Who asks: a principal chain. It is `in` every name an issuer vouches for.
   entity Chain in [
-    Human, Agent, Harness, Session, Workload,
-    CiJob, Repository, Organisation, Device, SubAgent
+    Person, Agent, Harness, Session, Workload,
+    Job, Repository, Organisation, Device, SubAgent
   ] = {
     // The links an issuer vouches for. It is not there when there are none.
     vouched?: Links,
@@ -12,19 +12,19 @@ namespace Crag {
 
   // The name of a link, as `principal in Crag::Repository::"octo-org/app"`.
   // Another issuer can use the same name for something else.
-  entity Human, Agent, Harness, Session, Workload,
-         CiJob, Repository, Organisation, Device, SubAgent;
+  entity Person, Agent, Harness, Session, Workload,
+         Job, Repository, Organisation, Device, SubAgent;
 
   // The links by their kind. Of two of one kind it is the one nearer to who
   // acts; `principal in` sees both. An actor that a token names as an earlier
   // one is in neither.
   type Links = {
-    human?: Link,
+    person?: Link,
     agent?: Link,
     harness?: Link,
     session?: Link,
     workload?: Link,
-    ci_job?: Link,
+    job?: Link,
     repository?: Link,
     organisation?: Link,
     device?: Link,
@@ -41,7 +41,9 @@ namespace Crag {
   } tags String;
 
   entity Core = {
-    // Such as `acme/notes`. It is also the core's id.
+    // What names it for good. No other core has it, later either.
+    id: String,
+    // Such as `acme/notes`, and what a rule calls it: `Crag::Core::"acme/notes"`.
     name: String,
     // The owner's name on this server, which no issuer chose.
     organisation: String,

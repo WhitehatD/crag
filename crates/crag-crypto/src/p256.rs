@@ -90,17 +90,12 @@ impl SigningKey {
             .map_err(|_| Error::Backend)?;
         signature.as_ref().try_into().map_err(|_| Error::Backend)
     }
-
-    /// The same in DER, the form TLS, MLS and X.509 use (RFC 3279, section
-    /// 2.2.3).
-    pub fn sign_der(&self, message: Message<'_>) -> Result<Vec<u8>, Error> {
-        Ok(to_der(&self.sign(message)?))
-    }
 }
 
-/// `r` then `s` as a SEQUENCE of two INTEGERs. An INTEGER has no more leading
-/// zeros than it takes to keep its first bit clear.
-fn to_der(fixed: &[u8; 64]) -> Vec<u8> {
+/// A signature of `r` then `s` in DER, the form TLS, MLS and X.509 use (RFC
+/// 3279, section 2.2.3): a SEQUENCE of two INTEGERs. An INTEGER has no more
+/// leading zeros than it takes to keep its first bit clear.
+pub fn to_der(fixed: &[u8; 64]) -> Vec<u8> {
     let mut body = Vec::with_capacity(70);
     for number in fixed.as_chunks::<32>().0 {
         let zeros = number.iter().take_while(|byte| **byte == 0).count().min(31);
@@ -172,7 +167,7 @@ mod tests {
         // Enough signatures to meet numbers with leading zeros.
         for i in 0..600u32 {
             let bytes = i.to_be_bytes();
-            let signature = key.sign_der(Message::external(&bytes)).unwrap();
+            let signature = to_der(&key.sign(Message::external(&bytes)).unwrap());
             let verify = |message| public.verify_der(Message::external(message), &signature);
             assert_eq!(verify(&bytes), Ok(()));
             assert_eq!(verify(b"other"), Err(Error::Rejected));

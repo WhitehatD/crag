@@ -84,7 +84,7 @@ fn github_actions() {
     let expected = [
         "organisation octo-org id=123456",
         "repository octo-org/octo-repo id=456789 visibility=private",
-        "ci_job 30433642 actor=octocat actor_id=12 environment=prod event_name=workflow_dispatch \
+        "job 30433642 actor=octocat actor_id=12 environment=prod event_name=workflow_dispatch \
          job_workflow_ref=octo-org/octo-automation/.github/workflows/oidc.yml@refs/heads/main \
          ref=refs/heads/main run_attempt=2 runner_environment=github-hosted \
          sha=0f2c3e8c1f6e9d6c6a5b0a7e4f1d2c3b4a596877 \
@@ -177,7 +177,7 @@ fn gitlab_ci() {
     let expected = [
         "organisation my-group id=72",
         "repository my-group/my-project id=20 visibility=public",
-        "ci_job 302 pipeline_id=574 pipeline_source=push ref=refs/heads/feature-branch-1 \
+        "job 302 pipeline_id=574 pipeline_source=push ref=refs/heads/feature-branch-1 \
          ref_protected=false runner_environment=self-hosted \
          sha=714a629c0b401fdce83e847fc9589983fc6f46bc user_id=1 user_login=sample-user",
     ];
@@ -322,7 +322,7 @@ fn circleci() {
     let expected = [
         "organisation 4b3f2a10",
         "repository github.com/my-org/my-repo id=9c0d",
-        "ci_job j1 ref=refs/heads/main ssh_rerun=false sub=org/4b3f2a10/project/9c0d/user/77aa \
+        "job j1 ref=refs/heads/main ssh_rerun=false sub=org/4b3f2a10/project/9c0d/user/77aa \
          workflow_id=w1",
     ];
     for claims in [first, third] {
@@ -370,7 +370,7 @@ fn buildkite() {
     let settings = "preset = 'buildkite'\nrequire = { organization_slug = 'acme-inc' }";
     let expected = [
         "organisation acme-inc id=0184990a-477b-4fa8-9968-496074483cec",
-        "ci_job 0184990a-477b-4fa8-9968-496074483cee agent_id=0184990a-4782-42b5-afc1-16715b10b8ff \
+        "job 0184990a-477b-4fa8-9968-496074483cee agent_id=0184990a-4782-42b5-afc1-16715b10b8ff \
          branch=main build_number=1 build_source=ui pipeline=super-duper-app \
          pipeline_id=0184990a-4782-42b5-afc1-16715b10b1b0 runner_environment=buildkite-hosted \
          sha=9f3182061f1e2cca4702c368cbc039b7dc9d4485 step_key=build",
@@ -484,7 +484,7 @@ fn a_jwt_svid_is_not_signed_with_ed25519() {
 fn a_custom_issuer_says_what_its_subject_is() {
     let iss = "https://login.example";
     let settings = format!(
-        "preset = 'custom'\nissuer = '{iss}'\nkind = 'human'\nattributes = ['email', 'groups', '/org/id']\n\
+        "preset = 'custom'\nissuer = '{iss}'\nkind = 'person'\nattributes = ['email', 'groups', '/org/id']\n\
          require = {{ groups = 'engineering' }}"
     );
     let claims = token(
@@ -498,14 +498,14 @@ fn a_custom_issuer_says_what_its_subject_is() {
         }),
     );
     let chain = verify(&settings, &claims).unwrap();
-    let expected = ["human alice /org/id=7 email=alice@acme.example"];
+    let expected = ["person alice /org/id=7 email=alice@acme.example"];
     assert_eq!(lines(&chain, iss, Method::Oidc), expected);
 }
 
 #[test]
 fn an_issuer_with_a_slash_at_its_end_is_found() {
     let iss = "https://acme.example/oidc/";
-    let settings = format!("preset = 'custom'\nissuer = '{iss}'\nkind = 'human'\nrequire = {{}}");
+    let settings = format!("preset = 'custom'\nissuer = '{iss}'\nkind = 'person'\nrequire = {{}}");
     assert!(verify(&settings, &token(iss, json!({ "sub": "alice" }))).is_ok());
 }
 
@@ -530,7 +530,7 @@ fn an_organisation_trusts_fifty_issuers_at_most() {
         let issuer = |i| {
             format!(
                 "[[issuer]]\npreset = 'custom'\nissuer = 'https://login.example/{i}'\n\
-                 kind = 'human'\nrequire = {{}}\n"
+                 kind = 'person'\nrequire = {{}}\n"
             )
         };
         Organisation::from_toml(&(0..count).map(issuer).collect::<String>()).map(|_| ())
@@ -545,7 +545,7 @@ fn an_organisation_trusts_fifty_issuers_at_most() {
 /// Each would trust more than it seems to say, or nothing at all.
 #[test]
 fn settings_that_cannot_be_meant_are_refused() {
-    let custom = "preset = 'custom'\nkind = 'human'\nrequire = {}\nissuer";
+    let custom = "preset = 'custom'\nkind = 'person'\nrequire = {}\nissuer";
     let good = format!("{custom} = 'https://login.example'");
     assert!(organisation(&good).is_ok());
     let key = Key::es256("a");
@@ -669,11 +669,11 @@ require = { ref_protected = true }"
             format!("{good}\nlongest_lifetime_seconds = 86401"),
             "from 1 to 86400",
         ),
-        (good.replace("kind = 'human'", ""), "needs `kind`"),
-        (good.replace("human", "robot"), "robot"),
+        (good.replace("kind = 'person'", ""), "needs `kind`"),
+        (good.replace("person", "robot"), "robot"),
         (format!("{good}\naudience = 'x'"), "audience"),
         (
-            "preset = 'github-actions'\nkind = 'human'\nrequire.repository = 'a/b'".into(),
+            "preset = 'github-actions'\nkind = 'person'\nrequire.repository = 'a/b'".into(),
             "custom issuers alone",
         ),
         ("preset = 'jenkins'".into(), "jenkins"),

@@ -2,12 +2,13 @@
 //! jobs and workloads, and the logins of those that have a key.
 //!
 //! ```no_run
-//! use crag_principal::server::{Error, Https, Organisation, Verifier};
+//! use crag_aws::Http;
+//! use crag_principal::server::{Error, Organisation, Verifier};
 //! use std::time::SystemTime;
 //!
 //! # fn main() -> Result<(), Error> {
 //! // One for the server.
-//! let verifier = Verifier::new("https://crag.example", Https::public_only());
+//! let verifier = Verifier::new("https://crag.example", Http::new().public_only());
 //!
 //! // One for each organisation, from its settings.
 //! let acme = Organisation::from_toml(
@@ -55,7 +56,8 @@
 //!
 //! The caller passes the time. The only network access is through [`Fetch`],
 //! and only to an issuer the organisation trusts, and through the
-//! [`crag_aws::Transport`] given to `verify_aws`.
+//! [`crag_aws::Transport`] given to `verify_aws`. One [`crag_aws::Http`] is
+//! both.
 
 mod act;
 mod aws;
@@ -73,9 +75,9 @@ mod trust;
 mod verify;
 mod x509;
 
-pub use devices::{join_token, Device, DeviceStore, JoinGrant, Scope};
+pub use devices::{join_token, Device, DeviceStore, JoinGrant, Scope, StoreError};
 pub use exchange::{Grant, Target};
-pub use fetch::{Fetch, Https};
+pub use fetch::Fetch;
 pub use policy::{Core, Decision, Policies};
 pub use trust::Organisation;
 pub use verify::{Verified, Verifier};

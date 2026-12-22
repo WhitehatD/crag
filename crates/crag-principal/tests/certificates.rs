@@ -5,11 +5,11 @@ mod common;
 use common::spiffe::{
     authority_params, bundle, p384_key, trusting, uri, valid, Rsa, Signer, BUNDLE, DOMAIN, ID,
 };
-use common::{at, Key, Memory, Web, NOW, SERVER};
+use common::{at, new_key, Key, Web, NOW, SERVER};
 use crag_crypto::encoding::base64;
-use crag_crypto::{p256, p384};
+use crag_crypto::{p256, p384, KeyStore};
 use crag_principal::server::{Error, Organisation, Verified, Verifier};
-use crag_principal::{evidence_digest, CertificateLogin, KeyStore, Kind, Method, Vouch};
+use crag_principal::{evidence_digest, CertificateLogin, Kind, Method, Vouch};
 use rcgen::{
     BasicConstraints, CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
@@ -77,7 +77,7 @@ fn a_workload_signs_in_whatever_the_algorithms_of_its_authority_and_key() {
     let keys: [Box<dyn KeyStore>; 3] = [
         Box::new(p384_key()),
         Box::new(p256::SigningKey::generate().unwrap()),
-        Box::new(Memory::new()),
+        Box::new(new_key()),
     ];
     let web = Web::default();
     web.put(BUNDLE, bundle(&authorities.each_ref()));

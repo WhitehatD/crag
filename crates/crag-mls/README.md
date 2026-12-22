@@ -35,13 +35,14 @@ fn add_a_laptop(
     keys: &OpenMls,
     server: &impl DeliveryService,
     team: &impl AuthenticationService,
+    core: &str,
     laptop: Member,
 ) -> Result<(), Error> {
     let client = Client { keys, server, team };
-    for change in client.sync("acme/notes")? {
+    for change in client.sync(core)? {
         println!("{} changed the team", change.by.name);
     }
-    client.change("acme/notes", &Op::Add(laptop))?;
+    client.change(core, &Op::Add(laptop))?;
     Ok(())
 }
 ```
@@ -66,10 +67,15 @@ You write two things: `DeliveryService`, four requests to the server, and
 crate docs has both in use.
 
 **A member** is one device, agent or service, with one signature key.
-`MemberKey` takes the Ed25519 key the device already signs its entries with, or
-a P-256 key; the caller stores it, not this crate. A person with three devices
-is three members. `Member::name` is whatever the core's roster calls the
-device.
+`OpenMls::open` takes the key the device already signs its entries with, or one
+in hardware: any `KeyStore` of crag-crypto with an Ed25519 or a P-256 key. The
+caller stores it, not this crate. A person with three devices is three members.
+`Member::name` is whatever the core's roster calls the device.
+
+**A core** is named by its id in every call, here as in crag-principal,
+crag-keys and crag-audit, and never by its name. In the record that is the id of
+its first entry, in hex. A name is free again when its core is deleted, and what
+the old one left here would be taken for the new one's.
 
 **`crag serve`** calls `server::create_tables` on the database it has, and
 answers each request with the method of the same name:
@@ -82,7 +88,8 @@ answers each request with the method of the same name:
 | `key_package` | `key_package` | a key package, or nothing |
 | `post` | `post` | `Posted` |
 
-What goes over the wire is for serde. In JSON, bytes are base64. Every request
+What goes over the wire is for serde. In JSON, bytes are URL-safe base64 and a
+key is the text of a `PublicKey`. Every request
 names the core and gives the device's `Member`:
 
 ```rust
@@ -127,8 +134,9 @@ whose evidence is new each time. A device is asked a third thing: how far the
 core is known to have come (`reached`). A server can answer 0.
 
 - *On the server.* An enrolled device's key is its own identity: the subject of
-  its `device` link is that key. So `validate` looks the key up among the core's
-  enrolled devices, and the key is the principal. A workload that a platform
+  its `device` link is that key, and `PrincipalChain::enrolled_key` gives it. So
+  `validate` looks the key up among the core's enrolled devices, and the key is
+  the principal. crag-audit's `tests/together.rs` has it written out. A workload that a platform
   vouches for has no key in its token. Write down which key is its own the first
   time it signs in and proves that it has one, and never change that row. `may`
   is the core's policy for `admin`.
@@ -152,8 +160,8 @@ It runs while the device's directory is locked, so it must not call a method of
 
 **Making a core**: `create` on the device first, and then `start` on the server.
 If an answer is lost, do both again: `AlreadyAMember` from `create` says that it
-was done. To make one again under its old name, `set_aside` the old one on each
-device and `server::delete_core` it first. Its epochs begin at 0 again, so the
+was done. To make a core's keys again, `set_aside` the old ones on each
+device and call `server::delete_core` first. Its epochs begin at 0 again, so the
 owner's record and `reached` must too.
 
 **Sync** calls `Client::sync` before it seals or opens entries. If the answer to
@@ -277,10 +285,10 @@ RustCrypto's `p256`. The HPKE around it is some 150 lines in
 provider was not used: its HPKE is under the MPL, and it would have been a
 second set of ciphers in the program.)
 
-| `MemberKey` | Cipher suite | |
+| The member's key | Cipher suite | |
 | --- | --- | --- |
-| `Ed25519` | 0x0001, X25519, AES-128-GCM, SHA-256, Ed25519 | The default, which every MLS implementation has |
-| `P256` | 0x0002, P-256, AES-128-GCM, SHA-256, P-256 | Only algorithms NIST approves |
+| Ed25519 | 0x0001, X25519, AES-128-GCM, SHA-256, Ed25519 | The default, which every MLS implementation has |
+| P-256 | 0x0002, P-256, AES-128-GCM, SHA-256, P-256 | Only algorithms NIST approves |
 
 A core has the suite of the member who made it, for life. The sealed history
 uses AES-256-GCM.
@@ -305,7 +313,7 @@ process, so without the network.
 | Program, Linux x86-64 | 1,102 KB |
 | Memory, at its highest | 1 MB more, for a core of 2 or of 100 |
 | Threads | one, while a call runs |
-| A `sync` with nothing new | one request, 157 bytes back, 0.3 to 1.5 ms |
+| A `sync` with nothing new | one request, 155 bytes back, 0.3 to 1.5 ms |
 | Reading a core key | 0.1 to 0.2 ms |
 | In a core of 100: adding a member | 7 to 18 ms |
 | Removing one | 14 to 50 ms, or 38 to 53 ms with P-256 |
@@ -325,7 +333,7 @@ in the workspace's `Cargo.toml`.
 | --- | --- | --- |
 | Per note | 0 | 0 |
 | Key package | 297 | 412 |
-| Key packages a device leaves for a core, as JSON | 1,278 | 1,746 |
+| Key packages a device leaves for a core, as JSON | 1,277 | 1,739 |
 | Commit that adds, at any size of core | 486 | 609 |
 | Commit that removes, in a core of 100 | 8,685 | 12,338 |
 | Welcome, once per member: 2 members | 744 | 935 |

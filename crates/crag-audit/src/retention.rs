@@ -1,6 +1,7 @@
 //! What a server may destroy: retention, and the legal holds that stop it.
 
 use crate::Error;
+use crag_crypto::PublicKey;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroU32;
@@ -53,28 +54,12 @@ pub enum Scope {
     Core,
     /// The notes on this subject.
     Subject(String),
-    /// What was signed with this Ed25519 key. It is the bytes, because a key
-    /// has several spellings as text. In JSON they are lower-case hex.
-    WriterKey(#[serde(with = "hex_key")] [u8; 32]),
+    /// What was signed with this key.
+    WriterKey(PublicKey),
     /// What the member with this label wrote.
     WriterLabel(String),
     /// What this person wrote, and what agents wrote that worked for them.
     Person(String),
-}
-
-mod hex_key {
-    use crag_crypto::encoding::{hex, unhex};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(key: &[u8; 32], to: S) -> Result<S::Ok, S::Error> {
-        to.serialize_str(&hex(key))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<[u8; 32], D::Error> {
-        let key = unhex(&String::deserialize(from)?).ok();
-        let key = key.and_then(|key| key.try_into().ok());
-        key.ok_or_else(|| D::Error::custom("a key is 64 lower-case hex characters"))
-    }
 }
 
 /// What a server knows of an entry that it might destroy. `None` is what it
@@ -90,7 +75,7 @@ pub struct Entry<'a> {
     pub subject: Option<&'a str>,
     /// The key that signed it. Who *sent* the entry is somebody else at times:
     /// members also send what others wrote.
-    pub writer_key: Option<[u8; 32]>,
+    pub writer_key: Option<PublicKey>,
     /// The label of the member who wrote it. An empty one counts as `None`.
     pub writer_label: Option<&'a str>,
     /// The person who wrote it or whom the agent worked for. An empty one
@@ -249,8 +234,14 @@ mod tests {
 
     /// In 2044, so that an entry can be thousands of days old.
     const NOW: u64 = 2_350_000_000_000;
-    const EMILY: [u8; 32] = [0x4f; 32];
-    const JOSH: [u8; 32] = [0x1c; 32];
+
+    fn emily() -> PublicKey {
+        PublicKey::from_bytes(&[0x4f; 32]).unwrap()
+    }
+
+    fn josh() -> PublicKey {
+        PublicKey::from_bytes(&[0x1c; 32]).unwrap()
+    }
 
     fn hold(on: Scope) -> Hold {
         Hold::new(on, "Acme v. Initech", "sarah", NOW - 5).unwrap()
@@ -267,7 +258,7 @@ mod tests {
         Entry {
             received_at: Some(NOW - days_old * DAY),
             subject: Some("deploy.database"),
-            writer_key: Some(EMILY),
+            writer_key: Some(emily()),
             writer_label: Some("emily-laptop"),
             person: Some("Emily Carter"),
         }
@@ -354,7 +345,7 @@ mod tests {
             Scope::Core,
             on("deploy.database"),
             on(" Deploy.Database"),
-            Scope::WriterKey(EMILY),
+            Scope::WriterKey(emily()),
             label("EMILY-laptop "),
             person("emily carter"),
         ] {
@@ -388,7 +379,7 @@ mod tests {
             on("deploy"),
             on("deploy.database.v2"),
             on("Emily Carter"),
-            Scope::WriterKey(JOSH),
+            Scope::WriterKey(josh()),
             label("josh-laptop"),
             label("emily"),
             label("Emily Carter"),
@@ -406,7 +397,7 @@ mod tests {
     fn what_the_server_cannot_tell_is_held() {
         let on_others = [
             on("payroll"),
-            Scope::WriterKey(JOSH),
+            Scope::WriterKey(josh()),
             label("josh-laptop"),
             person("Josh Miller"),
         ];
@@ -501,14 +492,15 @@ mod tests {
 
     #[test]
     fn a_scope_has_one_form_as_json() {
-        let key = "4f".repeat(32);
+        let hex = "4f".repeat(32);
+        let key = format!("ed25519:{hex}");
         for (scope, json) in [
             (Scope::Core, r#"{"type":"core"}"#.to_string()),
             (on("x"), r#"{"type":"subject","name":"x"}"#.into()),
             (label("x"), r#"{"type":"writer_label","name":"x"}"#.into()),
             (person("x"), r#"{"type":"person","name":"x"}"#.into()),
             (
-                Scope::WriterKey(EMILY),
+                Scope::WriterKey(emily()),
                 format!(r#"{{"type":"writer_key","name":"{key}"}}"#),
             ),
         ] {
@@ -516,7 +508,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<Scope>(&json).unwrap(), scope);
         }
         // Another spelling of a key is an error and not another key.
-        for bad in [key.to_uppercase(), format!("ed25519:{key}"), "4f1c".into()] {
+        for bad in [key.to_uppercase(), hex, "ed25519:4f1c".into()] {
             let json = format!(r#"{{"type":"writer_key","name":"{bad}"}}"#);
             assert!(serde_json::from_str::<Scope>(&json).is_err(), "{bad}");
         }
@@ -532,7 +524,7 @@ mod tests {
         );
         for (scope, end) in [
             (on("x"), "does not know its subject)"),
-            (Scope::WriterKey(JOSH), "does not know its writer's key)"),
+            (Scope::WriterKey(josh()), "does not know its writer's key)"),
             (label("x"), "does not know its writer's label)"),
             (person("x"), "does not know which person it is from)"),
         ] {

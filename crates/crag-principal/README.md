@@ -12,9 +12,9 @@ It has two sides:
 
 | Side | What | How to get it |
 | --- | --- | --- |
-| Device | `PrincipalChain` and its links; the device's own key (`FileKey`, `KeyStore`) and what it signs (`Enrollment`, `DeviceLogin`, `CertificateLogin`); `TokenRequest`, which asks for rights in a core; `Pass`, for sub-agents | the crate as it is |
+| Device | `PrincipalChain` and its links; what the device signs with its key to get in (`Enrollment`, `DeviceLogin`, `CertificateLogin`); `TokenRequest`, which asks for rights in a core; `Pass`, for sub-agents | the crate as it is |
 | Device with an AWS role | `AwsLogin` | `features = ["aws"]` |
-| Server | `server`: `Verifier` and its `exchange`, `Organisation`, `Policies`, `DeviceStore`, `Https`, and chains as token claims | `features = ["server"]` |
+| Server | `server`: `Verifier` and its `exchange`, `Organisation`, `Policies`, `DeviceStore`, and chains as token claims | `features = ["server"]` |
 
 The server's side brings Cedar, biscuit-auth, ureq, rustls, webpki, toml and
 url. A device must not turn it on. This prints nothing when a program is clean:
@@ -33,7 +33,7 @@ cargo tree -p PROGRAM -e normal -f "{p} {f}" | grep "crag-principal.*server"
 ]
 ```
 
-- The kinds are `human`, `agent`, `harness`, `session`, `workload`, `ci_job`,
+- The kinds are `person`, `agent`, `harness`, `session`, `workload`, `job`,
   `repository`, `organisation`, `device` and `sub_agent`.
 - The methods are `oidc`, `jwt_svid`, `aws_sts`, `x509_svid`, `enrolled_key`,
   `biscuit`, and `prior_actor` for an actor that a token names as an earlier
@@ -102,7 +102,7 @@ require = { account = "123456789012", role = ["agents", "ci"] }
 [[issuer]]
 preset = "custom"
 issuer = "https://login.acme.example"
-kind = "human"
+kind = "person"
 actor_kind = "agent"
 attributes = ["email"]
 require = {}
@@ -177,8 +177,8 @@ public, so the login also signs with its key. This is instead of TLS client
 certificates, which end at the proxy in front of the server.
 
 ```rust,no_run
-use crag_crypto::{p256, p384};
-use crag_principal::{CertificateLogin, KeyError, KeyStore};
+use crag_crypto::{p256, p384, KeyError, KeyStore};
+use crag_principal::CertificateLogin;
 
 fn svid_login(
     server: &str,
@@ -188,8 +188,7 @@ fn svid_login(
 ) -> Result<CertificateLogin, KeyError> {
     let p384 = p384::SigningKey::from_pkcs8(pkcs8).map(|k| Box::new(k) as Box<dyn KeyStore>);
     let key = p384.or_else(|_| p256::SigningKey::from_pkcs8(pkcs8).map(|k| Box::new(k) as _));
-    let key = key.map_err(|e| KeyError(e.to_string()))?;
-    CertificateLogin::new(server, challenge, certificates, &*key)
+    CertificateLogin::new(server, challenge, certificates, &*key?)
 }
 ```
 
@@ -202,8 +201,7 @@ A workload with an RSA key signs in with a JWT-SVID. ML-DSA is not read at all.
 1. An administrator calls `join_token()` and stores the grant under the id it
    returns: organisation, core, role, when it expires, and whether the device
    has to be approved. The token itself, 32 random bytes, is shown once.
-2. The device makes its key with `FileKey::open_or_create`, and sends
-   `Enrollment::new(server, token, name, &key)`. The name is for the
+2. The device sends `Enrollment::new(server, token, name, &key)`. The name is for the
    administrator's list of devices. It is the device's own word, so it is not in
    the link the server vouches for. A device that wants it in the record adds a
    self-asserted link with it.
@@ -214,14 +212,14 @@ A workload with an RSA key signs in with a JWT-SVID. ML-DSA is not read at all.
 5. For each session: a challenge, `DeviceLogin::new`, and
    `Verifier::verify_device`.
 
-`FileKey` is an Ed25519 key in a file. On Unix the file is its owner's alone
-(mode 0600), and one that other users can read is refused. On Windows it gets
-the permissions of its folder, which are not checked: keep it in the user's
-profile, where the user, the system and its administrators can read it.
+The key is the one the device has already: the Ed25519 key its ledger signs with.
+This crate makes no key and keeps none. So whoever signs in, whoever wrote an
+entry and whoever is in the team are one key, and an administrator approves the
+one that the record shows. `PrincipalChain::enrolled_key` gives it back.
 
-For a key in a TPM or the Secure Enclave, implement `KeyStore`: two functions,
-and the server's side takes P-256 keys already. Its documentation says what each
-of them returns. This crate has no such implementation.
+For a key in a TPM or the Secure Enclave, implement crag-crypto's `KeyStore`: two
+functions, and the server's side takes P-256 keys already. Its documentation
+says what each of them returns. There is no such implementation yet.
 
 ## Sub-agents
 
@@ -250,8 +248,8 @@ A pass is a [Biscuit](https://www.biscuitsec.org) next to the chain it was made
 for. This is what the server's block says, and a sub-agent's:
 
 ```text
-organisation("acme"); core("acme/notes"); right("read"); right("append");
-chain(hex:1653ffb27e12f1f5ea9639bbe76e4658245fbbcec2582ce8cf3f2dbc35a07913);
+organisation("acme"); core("77c1e0..."); right("read"); right("append");
+chain(hex:e92fe15dda241b3e043afe10615afd2651db31627d9a51750ac908be99f8f3ff);
 expires(2027-01-15T09:00:00Z);
 check if time($time), $time <= 2027-01-15T09:00:00Z;
 
@@ -264,7 +262,7 @@ check if operation("append");
 block, and a block without one is refused. So is one that ends the pass earlier
 and does not say so with `expires`, because a grant would outlive it. The server
 tells the checks the `time`, the `operation` and the `resource`, which is the
-core.
+core's id.
 
 Any Biscuit library can narrow a pass too, with this much of its language:
 
@@ -291,12 +289,13 @@ rules every core starts with, in `src/server/policy/default.cedar`:
 | --- | --- | --- |
 | Someone an issuer vouches for | read, check, export, append | the same |
 | An enrolled device with the role `reader`, or one these rules do not know | read, check, export | read, check, export, append |
-| An enrolled device with the role `admin` | everything | everything |
+| An enrolled device with the role `owner` | everything | everything |
 | A sub-agent of that device | read, check, export, append | the same |
 | An enrolled device, or its sub-agent, in any core but the device's own | nothing | nothing |
 | A chain that nobody vouches for | nothing | read, check, export, append |
 
-Only a device that an administrator enrolled on this server has a role. One that
+The roles are the record's, `owner` and `writer`, and `reader`. Only a device
+that an administrator enrolled on this server has one. One that
 another issuer vouches for is like everyone else an issuer vouches for, even if
 its token has a claim named `role`.
 
@@ -308,15 +307,15 @@ its own core is a `forbid`, so no `permit` changes that.
 // Jobs append from the main branch of one repository.
 @id("jobs-append-from-main")
 forbid (principal, action == Crag::Action::"append", resource)
-when { principal has vouched.ci_job }
+when { principal has vouched.job }
 unless {
   principal in Crag::Repository::"octo-org/app" &&
-  principal.vouched.ci_job.hasTag("ref") &&
-  principal.vouched.ci_job.getTag("ref") == "refs/heads/main"
+  principal.vouched.job.hasTag("ref") &&
+  principal.vouched.job.getTag("ref") == "refs/heads/main"
 };
 
 @id("alice-is-admin")
-permit (principal in Crag::Human::"alice@acme.example",
+permit (principal in Crag::Person::"alice@acme.example",
         action == Crag::Action::"admin", resource);
 
 // Agents without anyone to vouch for them may append to one core.
@@ -339,6 +338,9 @@ permit (principal, action == Crag::Action::"append",
   the two have to come from one token, compare their `issuer`.
 - An enrolled device's `subject` is its key, and its tags are the `core` and the
   `role` its administrator gave it. No tag has the name it gave itself.
+- A rule names a core by its name, as people do: `Crag::Core::"acme/notes"`. Its
+  `id` is an attribute. A device's `core` and a pass are for the id, so what was
+  given for a core that is gone opens nothing in the next one with its name.
 - `context.now` is the time. The schema is `src/server/policy/crag.cedarschema`.
 
 Each policy needs an `@id`. `from_cedar` refuses one without, one that does not
@@ -354,9 +356,9 @@ audit log. A policy that fails while it runs refuses the request.
 ```rust,no_run
 use crag_principal::{Action, Proof, TokenRequest};
 
-fn ask(token_of_this_job: String) -> TokenRequest {
+fn ask(core_id: &str, token_of_this_job: String) -> TokenRequest {
     let proof = Proof::Token(token_of_this_job);
-    TokenRequest::new("acme/notes", &[Action::Check], &proof, None)
+    TokenRequest::new(core_id, &[Action::Check], &proof, None)
 }
 ```
 
@@ -368,7 +370,7 @@ fn ask(token_of_this_job: String) -> TokenRequest {
 | `https://crag.sh/token-type/device-login` | `DeviceLogin` as JSON |
 | `https://crag.sh/token-type/pass` | `Pass` as JSON |
 
-`audience` is the core and `scope` the actions. The subject is whom it is done
+`audience` is the core's id and `scope` the actions. The subject is whom it is done
 for. With an actor, who does it, the chain is the subject's links and then the
 actor's. The two have to vouch for links of different kinds, such as a person
 and a workload. Two CI jobs are refused, and so are a CI job and an AWS role,
@@ -423,9 +425,9 @@ has, and returns `grant.pass(&key, chain)?` as JSON. The chain can only add
 self-asserted links to the grant's.
 
 **The parts of it.** Make one `Verifier` when the server starts, with the
-server's own URL as the audience. Use `Https::public_only()` where customers
-write the settings, as on crag.sh, and `Https::any_address()` where the operator
-does. Check settings with `Organisation::from_toml` when they are saved. Where
+server's own URL as the audience, and the server's one `crag_aws::Http`. Use
+`Http::new().public_only()` where customers write the settings, as on crag.sh,
+and `Http::new()` where the operator does. Check settings with `Organisation::from_toml` when they are saved. Where
 customers write them, limit how often: an issuer that was in them a moment ago
 still has its keys in memory, for up to an hour.
 
@@ -573,9 +575,10 @@ What it protects against:
 - **An organisation that fills the server's memory.** It has 50 issuers at most.
   Keys and authorities too large to keep are passed over, and all of an issuer's
   are let go when they are an hour old.
-- **A server used against its own network.** `Https::public_only()` refuses
+- **A server used against its own network.** `Http::public_only` refuses
   private, loopback and link-local addresses after the name is resolved, and
-  connects to the addresses it checked. No redirect is followed. SPIFFE
+  connects to the addresses it checked. It is crag-aws's, and crag-keys sends to
+  a customer's Vault through it too. No redirect is followed. SPIFFE
   Federation suggests following them and allows this.
 
 What it does not:
@@ -589,8 +592,8 @@ What it does not:
   unless the settings allow tokens a longer life. A pass is asked about again at
   each exchange, so a new rule counts from the next one.
 - An agent that starts another may give it any name.
-- Whoever can read the file of a `FileKey` is the device, until it is deleted at
-  the server.
+- Whoever can read the file with the ledger's key is the device, until it is
+  deleted at the server.
 - Whoever has a join token first uses it. Send it like a password, let it expire
   soon, or ask for approval and compare the keys.
 - Nothing shows that a key is in hardware. A device says so or not; there is no
@@ -606,8 +609,8 @@ What it does not:
   the issuer cannot be reached.
 - Whoever controls an issuer, or its https address, is whoever they like.
 - A self-asserted link is what its writer says it is.
-- Private certificate authorities are not known to `Https`. An issuer behind
-  one needs `jwks`, or a `Fetch` of your own.
+- `Http::new()` knows the public certificate authorities alone. An issuer behind
+  a private one needs `Http::trusting`, or its keys in `jwks`.
 - An RSA key from a faulty generator (ROCA) looks like any other.
 
 ## Footprint
@@ -618,7 +621,7 @@ already has serde_json, `crag-crypto` and ureq.
 | Added to the stripped binary | |
 | --- | --- |
 | Device: chains | 46 to 55 KB, by how much of it is called |
-| Device: its own key, enrolling and signing in | 21 KB |
+| Device: enrolling and signing in with its key | 21 KB, measured with a file for the key, which the ledger has now |
 | Device: signing in with a SPIFFE certificate, when it is called | 14 KB |
 | Device: signing in with an AWS role (`aws`), with finding the credentials | 153 KB |
 | Device: asking for a grant (`TokenRequest`) | 6 KB |
@@ -633,13 +636,11 @@ A program that reads chains both from text and from a `serde_json::Value` pays
 | Device | |
 | --- | --- |
 | Memory: a chain | 1.2 KB for a laptop's of 5 links, 2.9 KB for a GitHub job's of 6. No threads, no caches. |
-| Memory: its key | 144 bytes |
 | Memory: a pass | 2 KB |
-| Disk: its key | 51 bytes |
-| Wire: enrolling, once | 248 bytes |
-| Wire: each session | 252 bytes for the login of a device, about 1 KB with one SPIFFE certificate, 2 KB with an AWS role, and 0.2 KB for the request around it. Before it, a challenge of 75 bytes. |
-| Wire: a pass | 355 bytes and about 190 for each sub-agent, in base64, with the chain it was made for. For a laptop's agent and its sub-agent that is 1.5 KB. |
-| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 450 bytes for the two links of an enrolled device, 180 for each sub-agent |
+| Wire: enrolling, once | 269 bytes |
+| Wire: each session | 273 bytes for the login of a device, about 1 KB with one SPIFFE certificate, 2 KB with an AWS role, and 0.2 KB for the request around it. Before it, a challenge of 75 bytes. |
+| Wire: a pass | 399 bytes and about 195 for each sub-agent, in base64, with the chain it was made for. For a laptop's agent and its sub-agent that is 1.5 KB. |
+| Wire and disk: each session's chain | 373 bytes of JSON for the laptop's, 1.2 KB for the GitHub job's, 526 bytes for the two links of an enrolled device, 180 for each sub-agent |
 | Wire and disk: each note | 32 bytes, the digest |
 
 | Server | |
@@ -647,7 +648,7 @@ A program that reads chains both from text and from a `serde_json::Value` pays
 | Memory for each issuer | its keys until they are an hour old: a few KB for the platforms above, 0.2 MB for the most and largest that are taken, so 11 MB for an organisation with 50 of those. And the used tokens that have not expired, at most 6 MB, which takes 100,000 tokens it signed. |
 | Memory for logins | the challenges used in the last five minutes, at most 6 MB. One that nobody answers takes none. |
 | Memory for the rules | 110 KB for the schema and the first rules, and 34 KB for each organisation's `Policies` that is kept |
-| Disk for each device | 164 bytes of JSON. A join token's grant is as long. |
+| Disk for each device | 242 bytes of JSON, and 213 for a join token's grant. |
 | Time | 0.5 ms for the exchange of a device's login, 0.8 ms for that of a pass, 0.15 ms to ask the rules once, 1 ms to read them |
 
 ## FIPS
@@ -660,8 +661,8 @@ cannot be built without. None of it runs: `crag-crypto` signs each block and
 checks each signature, and the library only reads what is in them. An auditor
 will find those crates in the server's program. They are not in a device's.
 
-TLS is not covered: `Https` and `crag_aws::Http` use rustls over ring. A
-deployment that needs FIPS TLS brings its own `Fetch` and `Transport`. With the
+TLS is not covered: `crag_aws::Http` uses rustls over ring. A deployment that
+needs FIPS TLS brings its own `Transport`, which is a `Fetch` too. With the
 feature every test here passes on Linux x86-64 (Debian 12). It was not tried
 elsewhere, and CI does not build it.
 

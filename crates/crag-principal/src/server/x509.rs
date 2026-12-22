@@ -6,8 +6,7 @@
 
 use super::token::Algorithm;
 use super::Error;
-use crate::PublicKey;
-use crag_crypto::{ed25519, p256, p384, rsa, Message};
+use crag_crypto::{ed25519, p256, p384, rsa, Message, PublicKey};
 use rustls_pki_types::{
     alg_id, AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
     TrustAnchor, UnixTime,

@@ -6,9 +6,9 @@
 //! Datalog engine, and a device only adds a block, so the little of the format
 //! that takes is written out here. The tests check it against the crate.
 
-use crate::chain::base64url;
 use crate::{Action, ChainLink, Kind, PrincipalChain};
 use crag_crypto::ed25519::{SigningKey, VerifyingKey};
+use crag_crypto::encoding::bytes;
 use crag_crypto::Message;
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
@@ -28,7 +28,7 @@ pub struct PassError(pub String);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pass {
-    #[serde(with = "base64url")]
+    #[serde(with = "bytes")]
     pub(crate) token: Vec<u8>,
     /// Whom the first one was made for. The token has its digest.
     pub(crate) chain: PrincipalChain,

@@ -1,6 +1,8 @@
 //! One line of the audit log, as the server keeps it.
 
 use crate::{Reason, Scope};
+use crag_crypto::PublicKey;
+use crag_principal::PrincipalChain;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -33,6 +35,11 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<IpAddr>,
     pub what: Action,
+    /// The rules that allowed it or forbade it, by their ids: what a `Grant` of
+    /// crag-principal and its `Error::Denied` name. Empty when none was asked.
+    #[serde(default, deserialize_with = "list_if_known")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
     /// Why it was not done. `None` when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
@@ -46,15 +53,34 @@ fn if_known<'de, T: DeserializeOwned, D: Deserializer<'de>>(
     Ok(serde_json::from_value(stored).ok())
 }
 
+fn list_if_known<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(if_known(from)?.unwrap_or_default())
+}
+
 /// Who did it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Actor {
+    /// A member of the core who came with a token of this server, by the label
+    /// it has there.
     Member {
         label: String,
-        /// What stays the same when the label does not: the member's key.
+        /// What stays the same when the label does not.
         #[serde(skip_serializing_if = "Option::is_none")]
-        uid: Option<String>,
+        key: Option<PublicKey>,
+    },
+    /// Whoever signed in with a proof. In the feed an enrolled device has the
+    /// same `uid` as the member with its key, and a sub-agent that of whoever
+    /// started it.
+    Granted {
+        /// What the core's owner calls it, if anything: the chain of an enrolled
+        /// device has its key and no name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// The chain of the grant they came with.
+        chain: PrincipalChain,
     },
     /// Whoever has the server's admin token.
     Admin,
@@ -185,7 +211,7 @@ impl Event {
         } else {
             Actor::Member {
                 label: actor.into(),
-                uid: None,
+                key: None,
             }
         };
         Event {
@@ -194,6 +220,7 @@ impl Event {
             by,
             from: None,
             what,
+            policies: Vec::new(),
             refused: None,
         }
     }
@@ -207,28 +234,31 @@ mod tests {
     fn member(label: &str) -> Actor {
         Actor::Member {
             label: label.into(),
-            uid: None,
+            key: None,
         }
     }
 
     #[test]
     fn what_is_stored_has_one_form() {
+        let key = format!("ed25519:{}", "4f".repeat(32));
         let event = Event {
             at: 1_797_926_400_123,
             core: Some("acme/notes".into()),
             by: Actor::Member {
                 label: "emily".into(),
-                uid: Some("4f1c".into()),
+                key: Some(key.parse().unwrap()),
             },
             from: Some("203.0.113.9".parse().unwrap()),
             what: Action::HoldPlace {
                 on: Scope::Subject("payroll".into()),
                 reason: "matter 7".into(),
             },
+            policies: vec!["crag-owner".into()],
             refused: Some(Refused::Because("only the core's owner".into())),
         };
-        let stored = r#"{"at":1797926400123,"core":"acme/notes","by":{"member":{"label":"emily","uid":"4f1c"}},"from":"203.0.113.9","what":{"kind":"core.hold.place","on":{"type":"subject","name":"payroll"},"reason":"matter 7"},"refused":"only the core's owner"}"#;
-        assert_eq!(serde_json::to_string(&event).unwrap(), stored);
+        let stored = r#"{"at":1797926400123,"core":"acme/notes","by":{"member":{"label":"emily","key":"KEY"}},"from":"203.0.113.9","what":{"kind":"core.hold.place","on":{"type":"subject","name":"payroll"},"reason":"matter 7"},"policies":["crag-owner"],"refused":"only the core's owner"}"#;
+        let stored = &stored.replace("KEY", &key);
+        assert_eq!(&serde_json::to_string(&event).unwrap(), stored);
         assert_eq!(serde_json::from_str::<Event>(stored).unwrap(), event);
 
         let short = r#"{"at":5,"by":"admin","what":{"kind":"core.delete"}}"#;
