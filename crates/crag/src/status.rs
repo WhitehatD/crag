@@ -119,9 +119,35 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
     // Per agent: what its own files say about running crag (read, not
     // guessed: crate::gates), and when crag's prompt hook last ran from it.
     let home = crate::home_dir();
+    let folders = known_folders(&home);
+    crate::harness::with_folders(folders, || agents(&mut out, &conn, &rows, &home));
+    out
+}
+
+/// Where agents keep their configuration: what this shell's variables name,
+/// and what a variable it does not have named when crag was installed.
+fn known_folders(home: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut folders = crate::harness::named_folders();
+    for (var, seen) in crate::edit::moved(home) {
+        if let Some(last) = seen
+            .last()
+            .filter(|_| folders.iter().all(|(v, _)| *v != var))
+        {
+            folders.push((var, last.into()));
+        }
+    }
+    folders
+}
+
+fn agents(
+    out: &mut String,
+    conn: &rusqlite::Connection,
+    rows: &[crag_core::harness::Sighting],
+    home: &Path,
+) {
     let mut header = false;
     for h in crate::harness::Harness::ALL {
-        if !h.is_present(&home) || !hooked(h, &home) {
+        if !h.is_present(home) || !connected(h, home) {
             continue;
         }
         if !header {
@@ -130,7 +156,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             );
             header = true;
         }
-        let folders = recent_folders(&conn, h.name());
+        let folders = recent_folders(conn, h.name());
         let last = rows
             .iter()
             .find(|s| s.harness == h.name() && s.event == "prompt")
@@ -142,7 +168,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             ),
             None => "prompt hook has never run".to_string(),
         };
-        let saved = last_save(&conn, h.name())
+        let saved = last_save(conn, h.name())
             .map(|at| {
                 format!(
                     ", last save through MCP {}",
@@ -151,7 +177,14 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             })
             .unwrap_or_default();
         out.push_str(&format!("  {:<14} {ran}{saved}\n", h.name()));
-        for f in crate::gates::check(h.name(), &home, &folders) {
+        let mut found = crate::gates::check(h.name(), home, &folders);
+        if h == crate::harness::Harness::OpenCode && last.is_none() {
+            found.extend(plugin_never_ran(!saved.is_empty()));
+            if found.iter().any(|f| !f.ok) {
+                found.retain(|f| !f.ok);
+            }
+        }
+        for f in found {
             out.push_str(&format!(
                 "  {:<14} {} {}\n",
                 "",
@@ -160,7 +193,25 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             ));
         }
     }
-    out
+}
+
+/// Why OpenCode has not run crag's plugin yet, when that can be told: its
+/// file being there does not say it loaded.
+fn plugin_never_ran(saved: bool) -> Option<crate::gates::Finding> {
+    let old = crate::gates::opencode_version().filter(|v| *v < crate::gates::OPENCODE_SINCE);
+    let line = match old {
+        Some((x, y, z)) => {
+            let (a, b, c) = crate::gates::OPENCODE_SINCE;
+            format!("OpenCode {x}.{y}.{z} cannot run crag's plugin: update it to {a}.{b}.{c} or later")
+        }
+        None if saved => "crag's plugin is in place and has never run, though this agent has saved a note: OpenCode's log says why".into(),
+        None => return None,
+    };
+    Some(crate::gates::Finding {
+        ok: false,
+        code: "hook_off",
+        line,
+    })
 }
 
 /// The key the ledger signs with, and what a person should know about it.
@@ -258,18 +309,24 @@ fn under(name: &str, lines: &[String]) -> String {
 /// it: `{agent: {blocked: {code: count}}}`.
 pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
     let home = crate::home_dir();
-    let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
-        .into_iter()
-        .filter(|h| h.is_present(&home) && hooked(*h, &home))
-        .map(|h| (h.name(), recent_folders(conn, h.name())))
-        .collect();
-    crate::gates::report(&home, &agents)
+    crate::harness::with_folders(known_folders(&home), || {
+        let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
+            .into_iter()
+            .filter(|h| h.is_present(&home) && connected(*h, &home))
+            .map(|h| (h.name(), recent_folders(conn, h.name())))
+            .collect();
+        crate::gates::report(&home, &agents)
+    })
 }
 
-/// Whether crag's hooks are written in `h`'s hook config.
-fn hooked(h: crate::harness::Harness, home: &Path) -> bool {
-    std::fs::read_to_string(h.config_path(home))
-        .is_ok_and(|t| t.contains("crag") && t.contains(" hook "))
+/// Whether crag is in `h`'s configuration: its hooks, or its server alone.
+fn connected(h: crate::harness::Harness, home: &Path) -> bool {
+    let holds = |path: std::path::PathBuf, what: &str| {
+        std::fs::read_to_string(path).is_ok_and(|t| t.contains("crag") && t.contains(what))
+    };
+    // `crag hook prompt`, `crag mcp --url ...`.
+    holds(h.config_path(home), " hook ")
+        || h.mcp_config_path(home).is_some_and(|p| holds(p, "--url"))
 }
 
 /// When `harness` last saved a note through crag's MCP server: proof the

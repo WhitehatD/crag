@@ -120,6 +120,18 @@ fn quote_sh(s: &str) -> String {
     }
 }
 
+/// What a command prints, when it ends well.
+fn said(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    out.status.success().then_some(text)
+}
+
 fn run(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
         .args(args)
@@ -168,8 +180,13 @@ pub fn install(home: &Path, crag_home: &Path, exe: &str, db: &Path) -> Result<St
         std::fs::create_dir_all(&dir)?;
         let unit = dir.join(format!("{NAME}.service"));
         std::fs::write(&unit, systemd_unit(exe, db))?;
+        // The state is asked for, not taken from the exit code: containers
+        // (GitHub Codespaces, Microsoft's dev container images) have a
+        // `systemctl` that does nothing and ends with 0.
         if run("systemctl", &["--user", "daemon-reload"])
             && run("systemctl", &["--user", "enable", "--now", NAME])
+            && said("systemctl", &["--user", "is-active", NAME])
+                .is_some_and(|s| matches!(s.as_str(), "active" | "activating"))
         {
             return Ok(Started::Service(format!(
                 "systemd user unit {}",
@@ -177,14 +194,22 @@ pub fn install(home: &Path, crag_home: &Path, exe: &str, db: &Path) -> Result<St
             )));
         }
     }
-    detach(exe, db, &logs.join("daemon.log"))?;
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        // A unit nothing runs is not left behind.
+        let _ = std::fs::remove_file(home.join(format!(".config/systemd/user/{NAME}.service")));
+    }
+    let pid = detach(exe, db, &logs.join("daemon.log"))?;
+    std::fs::write(logs.join(PID_FILE), pid.to_string())?;
     Ok(Started::Detached(
         "started for this login; run `crag init` again after a restart".into(),
     ))
 }
 
-/// Start the daemon detached from this process.
-fn detach(exe: &str, db: &Path, log: &Path) -> Result<()> {
+/// Where the number of a daemon started detached is kept, beside its log.
+const PID_FILE: &str = "daemon.pid";
+
+/// Start the daemon detached from this process. Returns its number.
+fn detach(exe: &str, db: &Path, log: &Path) -> Result<u32> {
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -203,14 +228,45 @@ fn detach(exe: &str, db: &Path, log: &Path) -> Result<()> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     match cmd.spawn() {
-        Ok(_) => Ok(()),
+        Ok(child) => Ok(child.id()),
         Err(e) => bail!("could not start the daemon: {e}"),
     }
 }
 
-/// Remove the registration. The daemon running now is stopped with it where
-/// the platform does that; the memory is never touched.
-pub fn uninstall(home: &Path) -> bool {
+/// Stop the daemon [`detach`] started, if that number is still its own: the
+/// system gives a number out again once its process has ended.
+fn stop_detached(crag_home: &Path) -> bool {
+    let file = crag_home.join("logs").join(PID_FILE);
+    let pid = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    let Ok(pid) = pid.trim().parse::<u32>() else {
+        return false;
+    };
+    let number = pid.to_string();
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let line = said("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"]);
+        return line.is_some_and(|l| l.contains("crag.exe"))
+            && run("taskkill", &["/F", "/PID", &number]);
+    }
+    let line = said("ps", &["-o", "args=", "-p", &number])
+        .or_else(|| {
+            // A small machine may have no `ps`.
+            let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            Some(String::from_utf8_lossy(&raw).replace('\0', " "))
+        })
+        .unwrap_or_default();
+    line.contains("crag daemon ") && run("kill", &[&number])
+}
+
+/// Remove the registration, and stop the daemon running now; the memory is
+/// never touched.
+pub fn uninstall(home: &Path, crag_home: &Path) -> bool {
+    let stopped = stop_detached(crag_home);
+    unregister(home) || stopped
+}
+
+fn unregister(home: &Path) -> bool {
     if cfg!(windows) {
         let had = run("schtasks", &["/Query", "/TN", NAME]);
         let _ = run("schtasks", &["/End", "/TN", NAME]);
@@ -226,13 +282,84 @@ pub fn uninstall(home: &Path) -> bool {
         let had = unit.exists();
         let _ = run("systemctl", &["--user", "disable", "--now", NAME]);
         let _ = std::fs::remove_file(&unit);
+        // The folders made for it, when nothing else is in them.
+        for dir in [".config/systemd/user", ".config/systemd"] {
+            let _ = std::fs::remove_dir(home.join(dir));
+        }
         had
     }
+}
+
+/// The files install.sh puts crag's folder on the PATH in.
+const PROFILES: [&str; 3] = [".profile", ".bashrc", ".zshrc"];
+
+/// Take the lines install.sh added to a person's shell files back out, the
+/// blank before them with them, and nothing else. Returns the files changed.
+pub fn off_the_path(home: &Path, crag_home: &Path) -> Vec<&'static str> {
+    let bin = crag_home.join("bin");
+    let added = format!("\n# crag\nexport PATH=\"{}:$PATH\"\n", bin.display());
+    let mut changed = Vec::new();
+    for name in PROFILES {
+        let path = home.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains(&added)
+            && crate::edit::write(&path, &text.replace(&added, ""), crate::edit::New::Usual).is_ok()
+        {
+            changed.push(name);
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_path_lines_come_out_and_the_rest_of_the_file_is_as_it_was() {
+        let home = std::env::temp_dir().join(format!("crag-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let crag_home = home.join(".crag");
+        // What install.sh runs: printf '\n# crag\n%s\n' "$line" >> "$rc".
+        let line = format!(
+            "\n# crag\nexport PATH=\"{}:$PATH\"\n",
+            crag_home.join("bin").display()
+        );
+        for (name, mine) in [
+            (".profile", "# ~/.profile\n"),
+            (".bashrc", "export EDITOR=vim"),
+        ] {
+            std::fs::write(home.join(name), format!("{mine}{line}")).unwrap();
+        }
+        std::fs::write(home.join(".zshrc"), "compinit\n").unwrap();
+        assert_eq!(off_the_path(&home, &crag_home), [".profile", ".bashrc"]);
+        let now = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+        assert_eq!(now(".profile"), "# ~/.profile\n");
+        assert_eq!(now(".bashrc"), "export EDITOR=vim");
+        assert_eq!(now(".zshrc"), "compinit\n");
+        assert!(off_the_path(&home, &crag_home).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_number_that_is_no_longer_the_daemons_is_left_alone() {
+        let home = std::env::temp_dir().join(format!("crag-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        // This test's own process: it is not `crag daemon`, and it goes on.
+        std::fs::write(
+            home.join("logs").join(PID_FILE),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        assert!(!stop_detached(&home));
+        assert!(!home.join("logs").join(PID_FILE).exists());
+        assert!(!stop_detached(&home));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn each_platform_runs_the_daemon_on_the_recorded_ledger() {

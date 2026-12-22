@@ -26,7 +26,7 @@
       "name": "Cursor",
       "short": "Cursor",
       "notes_with_prompt": false,
-      "notes_after_tool": false,
+      "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
       "instructions": false
@@ -39,13 +39,13 @@
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,
-      "instructions": false
+      "instructions": true
     },
     {
       "id": "copilot",
       "name": "GitHub Copilot",
       "short": "Copilot",
-      "notes_with_prompt": false,
+      "notes_with_prompt": true,
       "notes_after_tool": true,
       "save_and_recall": true,
       "records_session": true,

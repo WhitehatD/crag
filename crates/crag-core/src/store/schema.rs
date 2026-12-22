@@ -519,7 +519,7 @@ fn note_edits(conn: &Connection) -> Result<()> {
               WHERE session_id = ?2 AND tool IN ({tools})
                 AND project IS NOT NULL AND path != ''
                 AND julianday(touched_at) BETWEEN ?3 - {window} AND ?3",
-            tools = crate::files::EDIT_TOOLS_SQL,
+            tools = crate::files::edit_tools_sql(),
             window = crate::files::EDITS_WINDOW_DAYS,
         ))?;
         for (session, at) in &saves {

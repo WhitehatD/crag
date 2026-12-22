@@ -76,7 +76,7 @@ fn seen_block(v: &Value) -> Option<String> {
         let what = match (o["tool"].as_str(), o["subject"].as_str()) {
             (Some(t), Some(sub)) => format!("tool {t} {}", crate::words::clip(sub, 80)),
             (Some(t), None) => format!("tool {t}"),
-            _ => "the operator said".to_string(),
+            _ => speaker(o),
         };
         out.push_str(&format!(
             "
@@ -93,6 +93,18 @@ fn seen_block(v: &Value) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Who wrote words a session saw: the agent, for a reply; the operator only
+/// where the agent's own record says a person wrote the prompt; else the name
+/// that record gives, or that nobody says.
+fn speaker(o: &Value) -> String {
+    match (s(o, "seen"), s(o, "said_by")) {
+        ("reply", _) => "the agent replied".into(),
+        (_, crate::observe::OPERATOR) => "the operator said".into(),
+        (_, "") => "a prompt said".into(),
+        (_, by) => format!("a prompt from {by} said"),
+    }
 }
 
 fn recall_notes(v: &Value) -> String {
@@ -571,6 +583,33 @@ pub fn refused(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_said_is_said_to_be_whose_it_was() {
+        let said = |seen: &str, by: Option<&str>| {
+            let o = serde_json::json!({ "seen": seen, "said_by": by, "seen_at": "2026-12-22T10:00:00Z",
+                                        "folder": "/w", "snippet": "x" });
+            let out = seen_block(&serde_json::json!({ "seen": [o] })).unwrap();
+            out.lines()
+                .last()
+                .unwrap()
+                .split("/w, ")
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(said("reply", None), "the agent replied: \"x\"");
+        assert_eq!(
+            said("message", Some("operator")),
+            "the operator said: \"x\""
+        );
+        // Only the agent's own record makes a prompt the operator's.
+        assert_eq!(said("message", None), "a prompt said: \"x\"");
+        assert_eq!(
+            said("message", Some("sdk")),
+            "a prompt from sdk said: \"x\""
+        );
+    }
     use serde_json::json;
 
     #[test]

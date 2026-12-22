@@ -42,8 +42,8 @@ irm https://crag.sh/install.ps1 | iex          # Windows
 ```
 
 crag finds the agents on your machine, connects each one and runs in the
-background. Then just work. `crag uninstall` removes it and leaves your memory
-file where it is.
+background. Then just work. `crag uninstall` takes it out again, leaves your
+settings files as they were before it, and keeps your memory file.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
 `crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
@@ -67,7 +67,7 @@ update is out. Your notes stay on the machine.
   Cursor and the rest, in every project, with the nearest project first.
 - **It arrives before the agent asks.** crag runs in each agent's own hooks and
   puts what matters next to your prompt, and next to a file when the agent
-  opens one another session changed.
+  opens one that a note is about.
 - **The newest note wins.** An agent names what a note is about, such as
   `deploy.port`. Save a new note on the same subject and every agent gets the
   new value, with the old one shown under it, dated.
@@ -85,10 +85,14 @@ update is out. Your notes stay on the machine.
 | Devin (Windsurf) | ✓ | ✓ | ✓ |
 | Qwen Code | ✓ | ✓ | ✓ |
 | Factory Droid | ✓ | ✓ | ✓ |
-| OpenCode (1.x, 2.x, desktop app) | ✓ | ✓ | ✓ |
-| GitHub Copilot | | ✓ | ✓ |
+| OpenCode (1.3.4 or newer, 2.x, desktop app) | ✓ | ✓ | ✓ |
+| GitHub Copilot | ✓ | ✓ | ✓ |
 | Grok Build | | ✓ | ✓ |
-| Cursor | | | ✓ |
+| Cursor | | ✓ | ✓ |
+
+Cursor, Kiro and Devin run no session before you sign in, so our tests have not
+seen a model of theirs read a note: for those three the first two columns rest
+on their documentation. The other eight were run, against a scripted model.
 
 ## Results
 

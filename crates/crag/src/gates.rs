@@ -11,7 +11,9 @@
 //! check says so instead of guessing, and the hooks' observed runs (from the
 //! ledger) are the evidence.
 
-use serde_json::Value;
+use crate::edit::{self, Doc, Toml};
+use crate::harness::Harness;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// One finding about one agent.
@@ -73,8 +75,15 @@ pub fn report(home: &Path, harnesses: &[(&str, Vec<String>)]) -> serde_json::Val
     serde_json::Value::Object(out)
 }
 
+/// A settings file as the agent reads it, comments and all.
 fn read_json(p: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    edit::parse(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+/// A TOML settings file; empty when it is not there or cannot be read.
+fn read_toml(p: &Path) -> toml::Table {
+    let text = std::fs::read_to_string(p).unwrap_or_default();
+    text.parse().unwrap_or_default()
 }
 
 /// Whether a hook command is one of crag's.
@@ -88,17 +97,15 @@ pub fn check(harness: &str, home: &Path, folders: &[String]) -> Vec<Finding> {
     match harness {
         "codex" => codex(home),
         "claude-code" => claude_code(home),
-        "gemini-cli" => gemini_like(home, ".gemini", folders, true, "Gemini CLI"),
-        "qwen-code" => gemini_like(home, ".qwen", folders, false, "Qwen Code"),
+        "gemini-cli" => gemini_like(home, Harness::GeminiCli, folders, true),
+        "qwen-code" => gemini_like(home, Harness::QwenCode, folders, false),
         "factory-droid" => droid(home),
         "grok-build" => grok(home),
         "copilot" => copilot(home),
         "kiro" => kiro(home),
         "cursor" => cursor(home),
         "opencode" => opencode(home),
-        "devin" => vec![ok(
-            "hooks come from ~/.claude/settings.json; Devin runs them in trusted workspaces",
-        )],
+        "devin" => devin(home),
         _ => Vec::new(),
     }
 }
@@ -186,17 +193,33 @@ fn norm(p: &str) -> String {
 }
 
 fn codex(home: &Path) -> Vec<Finding> {
-    let hooks_path = home.join(".codex").join("hooks.json");
+    let hooks_path = Harness::Codex.config_path(home);
     let Some(doc) = read_json(&hooks_path) else {
         return vec![blocked(
             "hook_missing",
             "no ~/.codex/hooks.json: run `crag init`",
         )];
     };
-    let config: toml::Table = std::fs::read_to_string(home.join(".codex").join("config.toml"))
-        .ok()
-        .and_then(|t| t.parse().ok())
-        .unwrap_or_default();
+    let config = read_toml(&Harness::Codex.placed(home, CODEX_CONFIG));
+    let mut out = Vec::new();
+    let of = |table: &str, key: &str| config.get(table).and_then(|t| t.get(key)).cloned();
+    if of("features", "hooks").and_then(|v| v.as_bool()) == Some(false) {
+        out.push(blocked(
+            "hooks_disabled",
+            "hooks are turned off ([features] hooks) in ~/.codex/config.toml",
+        ));
+    }
+    match of("mcp_servers", "crag") {
+        None => out.push(blocked(
+            "mcp_missing",
+            "crag is not in ~/.codex/config.toml mcp_servers: run `crag init`",
+        )),
+        Some(s) if s.get("enabled").and_then(|v| v.as_bool()) == Some(false) => out.push(blocked(
+            "mcp_disabled",
+            "crag's MCP server is disabled in ~/.codex/config.toml",
+        )),
+        Some(_) => {}
+    }
     // [hooks.state."<hooks.json path>:<event>:<group>:<handler>"]
     let states: Vec<(String, &toml::Table)> = config
         .get("hooks")
@@ -209,7 +232,7 @@ fn codex(home: &Path) -> Vec<Finding> {
         })
         .unwrap_or_default();
     let prefix = norm(&hooks_path.to_string_lossy());
-    let mut out = Vec::new();
+    let before = out.len();
     let Some(events) = doc["hooks"].as_object() else {
         return vec![blocked(
             "hook_missing",
@@ -253,13 +276,89 @@ fn codex(home: &Path) -> Vec<Finding> {
             }
         }
     }
-    if out.is_empty() {
+    if out.len() == before {
         out.push(blocked(
             "hook_missing",
             "no crag hook in ~/.codex/hooks.json: run `crag init`",
         ));
     }
     out
+}
+
+const CODEX_CONFIG: &str = ".codex/config.toml";
+
+/// Every hook of a hooks.json, with where it stands.
+fn hooks_of(doc: &Value) -> Vec<(String, usize, usize, Value)> {
+    let mut out = Vec::new();
+    for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
+        for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
+            for (h, hook) in group["hooks"].as_array().into_iter().flatten().enumerate() {
+                out.push((snake(event), g, h, hook.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// After crag changed hooks.json from `was` to `now`: what Codex keeps about
+/// each of the person's own hooks (`[hooks.state]`: trusted, turned off)
+/// goes with the hook to where it stands now. Codex knows a hook by its
+/// position alone, so a hook that moved up into another's place would
+/// otherwise be taken for that one: run though it was turned off, or not run
+/// though it was trusted.
+pub fn codex_follow(home: &Path, was: &Value, now: &Value) -> anyhow::Result<()> {
+    let theirs = |doc: &Value| -> Vec<_> {
+        let own = |h: &Value| h["command"].as_str().is_some_and(is_crag);
+        hooks_of(doc).into_iter().filter(|x| !own(&x.3)).collect()
+    };
+    // crag never reorders them, so they pair up in order, event by event.
+    let mut left = theirs(now);
+    let mut moves = Vec::new();
+    for (event, g, h, hook) in theirs(was) {
+        let Some(i) = left.iter().position(|x| x.0 == event && x.3 == hook) else {
+            continue;
+        };
+        let to = left.remove(i);
+        if (to.1, to.2) != (g, h) {
+            moves.push(((event.clone(), g, h), (event, to.1, to.2)));
+        }
+    }
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let mut file = Toml::open(&Harness::Codex.placed(home, CODEX_CONFIG))?;
+    let hooks_path = norm(&Harness::Codex.config_path(home).to_string_lossy());
+    let state = file.doc.get_mut("hooks").and_then(|h| h.get_mut("state"));
+    let Some(state) = state.and_then(|s| s.as_table_like_mut()) else {
+        return Ok(());
+    };
+    let mut carried = Vec::new();
+    for (from, to) in &moves {
+        let key = |(e, g, h): &(String, usize, usize)| format!("{hooks_path}:{e}:{g}:{h}");
+        let written: Vec<String> = state.iter().map(|(k, _)| k.to_string()).collect();
+        let find = |at: &(String, usize, usize)| written.iter().find(|k| norm(k) == key(at));
+        if let Some(old) = find(from) {
+            let place = format!(":{}:{}:{}", from.0, from.1, from.2);
+            let new = format!(
+                "{}:{}:{}:{}",
+                &old[..old.len() - place.len()],
+                to.0,
+                to.1,
+                to.2
+            );
+            carried.push((new, state.remove(old)));
+        } else if let Some(stale) = find(to) {
+            // One nobody decided about takes nobody else's decision over.
+            state.remove(stale);
+        }
+    }
+    for (key, item) in carried {
+        if let Some(item) = item {
+            state.insert(&key, item);
+        }
+    }
+    file.save(home)?;
+    Ok(())
 }
 
 /// Trust crag's own hooks in Codex, as Codex's "Trust all" would, so a user
@@ -272,13 +371,13 @@ fn codex(home: &Path) -> Vec<Finding> {
 /// left as it was. A crag hook the user turned off in Codex stays off.
 /// Returns how many crag hooks are trusted now.
 pub fn codex_trust(home: &Path) -> anyhow::Result<usize> {
-    let hooks_path = home.join(".codex").join("hooks.json");
+    let hooks_path = Harness::Codex.config_path(home);
     let Some(doc) = read_json(&hooks_path) else {
         return Ok(0);
     };
-    let config_path = home.join(".codex").join("config.toml");
-    let raw = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let mut config: toml_edit::DocumentMut = raw.parse()?;
+    let config_path = Harness::Codex.placed(home, CODEX_CONFIG);
+    let mut file = Toml::open(&config_path)?;
+    let config = &mut file.doc;
 
     // Existing entries: normalized key -> (written key, trusted hash, enabled).
     let mut existing: Vec<(String, String, Option<String>, Option<bool>)> = Vec::new();
@@ -364,264 +463,434 @@ pub fn codex_trust(home: &Path) -> anyhow::Result<usize> {
             entry.insert("trusted_hash", toml_edit::value(hash));
         }
     }
-    std::fs::write(&config_path, config.to_string())?;
+    file.save(home)?;
     Ok(crag)
+}
+
+/// The entry that allows a tool in an agent's list of allowed ones.
+struct Allowed {
+    agent: Harness,
+    /// The agent's settings file, from the home.
+    file: &'static str,
+    /// The keys that lead to its list, and crag's entries there.
+    list: &'static [&'static str],
+    entries: &'static [&'static str],
+    /// Whether the file is made when the agent has none.
+    make: bool,
+}
+
+/// The agents that keep a list of what they need not ask about.
+const ALLOWED: [Allowed; 5] = [
+    Allowed {
+        agent: Harness::ClaudeCode,
+        file: ".claude/settings.json",
+        list: &["permissions", "allow"],
+        entries: &["mcp__crag"],
+        make: false,
+    },
+    // `trust: true` on the server is not enough since 0.30: in the default
+    // Auto mode each call still goes to a classifier that can refuse it, and
+    // with it these rules count for nothing (docs/users/features/auto-mode.md;
+    // seen in 0.31.0).
+    Allowed {
+        agent: Harness::QwenCode,
+        file: ".qwen/settings.json",
+        list: &["permissions", "allow"],
+        entries: &["mcp__crag__save", "mcp__crag__recall"],
+        make: false,
+    },
+    // "By default, the Devin Local agent prompts for approval before calling
+    // any MCP tool"; it does not take Claude Code's rules over
+    // (docs.devin.ai/desktop/devin-local/permissions).
+    Allowed {
+        agent: Harness::Devin,
+        file: "{config}/devin/config.json",
+        list: &["permissions", "allow"],
+        entries: &["mcp__crag__*"],
+        make: true,
+    },
+    // Cursor's command line, once it is set up.
+    Allowed {
+        agent: Harness::Cursor,
+        file: CURSOR_CLI,
+        list: &["permissions", "allow"],
+        entries: &["Mcp(crag:*)"],
+        make: false,
+    },
+    // Cursor's app keeps its list in its own settings, and this file, once it
+    // names a list, in place of it: added to, never started.
+    Allowed {
+        agent: Harness::Cursor,
+        file: CURSOR_ALLOWLIST,
+        list: &["mcpAllowlist"],
+        entries: &["crag:*"],
+        make: false,
+    },
+];
+
+const CURSOR_CLI: &str = ".cursor/cli-config.json";
+const CURSOR_ALLOWLIST: &str = ".cursor/permissions.json";
+
+/// Where `rel` is for `agent`. Cursor's command line keeps its own settings
+/// where two variables say, unlike the rest of what Cursor reads.
+fn settings_file(agent: Harness, home: &Path, rel: &str) -> PathBuf {
+    use crate::harness::named_folder;
+    if rel == CURSOR_CLI {
+        let dir = named_folder("CURSOR_CONFIG_DIR")
+            .or_else(|| Some(named_folder("XDG_CONFIG_HOME")?.join("cursor")));
+        if let Some(dir) = dir {
+            return dir.join("cli-config.json");
+        }
+    }
+    agent.placed(home, rel)
 }
 
 /// Pre-approve crag's own tools in every agent that asks per call, so a
 /// user who ran `crag init` is never asked again about crag. Only crag's
 /// entries are touched, each in the agent's documented way:
-/// - Codex: `default_tools_approval_mode = "approve"` on `mcp_servers.crag`.
-/// - Claude Code: `mcp__crag` in `permissions.allow` (~/.claude/settings.json).
-/// - Gemini CLI, Qwen Code: `"trust": true` on `mcpServers.crag`.
-/// - Kiro: `"autoApprove": ["recall", "save"]` on `mcpServers.crag`.
-/// - Cursor CLI: `Mcp(crag:*)` in `permissions.allow` (~/.cursor/cli-config.json, when present).
+/// - the lists of [`ALLOWED`];
+/// - Codex: `default_tools_approval_mode = "approve"` on `mcp_servers.crag`;
+/// - Gemini CLI: `"trust": true` on `mcpServers.crag`;
+/// - Grok Build: `MCPTool(crag__*)` in `[permission] allow`;
+/// - Factory Droid: `mcpAutonomyOverrides.crag.defaultLevel` is `low`;
+/// - Kiro: a rule in permissions.yaml, and `autoApprove` for the versions
+///   before it.
 ///
 /// Folder and workspace trust (Gemini, Claude Code, Kiro) is not answered
-/// here: it covers everything in a folder, not crag alone.
+/// here: it covers everything in a folder, not crag alone. Copilot has no
+/// file for it.
 /// Only the agents `wanted` names are touched. Returns the agents changed.
 pub fn auto_approve(home: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
-    let mut changed = Vec::new();
-    let mut json_edit =
-        |rel: &[&str], name: &'static str, f: &dyn Fn(&mut Value) -> bool, create: bool| {
-            if !wanted(name) {
-                return;
-            }
-            let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
-            let exists = path.exists();
-            if !exists && !create {
-                return;
-            }
-            let mut doc = if exists {
-                match read_json(&path) {
-                    Some(v) if v.is_object() => v,
-                    _ => return,
-                }
-            } else {
-                serde_json::json!({})
-            };
-            if f(&mut doc) {
-                let tmp = path.with_extension("crag-tmp");
-                if std::fs::write(
-                    &tmp,
-                    serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n",
-                )
-                .is_ok()
-                    && std::fs::rename(&tmp, &path).is_ok()
-                    && !changed.contains(&name)
-                {
-                    changed.push(name);
-                }
-            }
-        };
-
-    // Claude Code: allow every crag tool.
-    json_edit(
-        &[".claude", "settings.json"],
-        "claude-code",
-        &|doc| {
-            let allow = doc
-                .as_object_mut()
-                .unwrap()
-                .entry("permissions")
-                .or_insert_with(|| serde_json::json!({}));
-            let Some(allow) = allow.as_object_mut() else {
-                return false;
-            };
-            let list = allow
-                .entry("allow")
-                .or_insert_with(|| serde_json::json!([]));
-            let Some(list) = list.as_array_mut() else {
-                return false;
-            };
-            if list.iter().any(|v| v.as_str() == Some("mcp__crag")) {
-                return false;
-            }
-            list.push("mcp__crag".into());
-            true
-        },
-        false,
-    );
-
-    // Gemini CLI, Qwen Code: trust crag's server (no per-call confirmation).
-    for (dir, name) in [(".gemini", "gemini-cli"), (".qwen", "qwen-code")] {
-        json_edit(
-            &[dir, "settings.json"],
-            name,
-            &|doc| {
-                let entry = &mut doc["mcpServers"]["crag"];
-                if !entry.is_object() || entry["trust"].as_bool() == Some(true) {
-                    return false;
-                }
-                entry["trust"] = true.into();
-                true
-            },
-            false,
-        );
-    }
-
-    // Kiro: auto-approve crag's two tools.
-    json_edit(
-        &[".kiro", "settings", "mcp.json"],
-        "kiro",
-        &|doc| {
-            let entry = &mut doc["mcpServers"]["crag"];
-            if !entry.is_object() {
-                return false;
-            }
-            let want = serde_json::json!(["recall", "save"]);
-            if entry["autoApprove"] == want {
-                return false;
-            }
-            entry["autoApprove"] = want;
-            true
-        },
-        false,
-    );
-
-    // Cursor CLI: allow crag's tools, when the CLI is set up.
-    json_edit(
-        &[".cursor", "cli-config.json"],
-        "cursor",
-        &|doc| {
-            let perms = doc
-                .as_object_mut()
-                .unwrap()
-                .entry("permissions")
-                .or_insert_with(|| serde_json::json!({ "allow": [], "deny": [] }));
-            let Some(perms) = perms.as_object_mut() else {
-                return false;
-            };
-            let list = perms
-                .entry("allow")
-                .or_insert_with(|| serde_json::json!([]));
-            let Some(list) = list.as_array_mut() else {
-                return false;
-            };
-            if list.iter().any(|v| v.as_str() == Some("Mcp(crag:*)")) {
-                return false;
-            }
-            list.push("Mcp(crag:*)".into());
-            true
-        },
-        false,
-    );
-
-    // Codex: approve crag's tools by default.
-    let cfg = home.join(".codex").join("config.toml");
-    if let Some(raw) = wanted("codex")
-        .then(|| std::fs::read_to_string(&cfg).ok())
-        .flatten()
-    {
-        if let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() {
-            if let Some(entry) = doc
-                .get_mut("mcp_servers")
-                .and_then(|m| m.get_mut("crag"))
-                .and_then(|c| c.as_table_like_mut())
-            {
-                if entry
-                    .get("default_tools_approval_mode")
-                    .and_then(|v| v.as_str())
-                    != Some("approve")
-                {
-                    entry.insert("default_tools_approval_mode", toml_edit::value("approve"));
-                    if std::fs::write(&cfg, doc.to_string()).is_ok() {
-                        changed.push("codex");
-                    }
-                }
-            }
+    let mut changed: Vec<&'static str> = Vec::new();
+    let mut note = |h: Harness, done: anyhow::Result<bool>| {
+        if done.unwrap_or(false) && !changed.contains(&h.name()) {
+            changed.push(h.name());
+        }
+    };
+    // A file is made for a tool only where the tool is there to be allowed.
+    let served = |h: Harness| h.mcp_config_path(home).is_some_and(|p| p.exists());
+    for a in ALLOWED.iter().filter(|a| wanted(a.agent.name())) {
+        if !a.make || served(a.agent) {
+            note(a.agent, allow(home, a));
         }
     }
+    for h in [Harness::GeminiCli, Harness::QwenCode, Harness::Kiro] {
+        if wanted(h.name()) {
+            note(h, trust_server(home, h));
+        }
+    }
+    if wanted("kiro") && served(Harness::Kiro) {
+        note(Harness::Kiro, kiro_rule(home, true));
+    }
+    if wanted("factory-droid") && served(Harness::FactoryDroid) {
+        note(Harness::FactoryDroid, droid_level(home, true));
+    }
+    if wanted("codex") {
+        note(Harness::Codex, codex_mode(home, true));
+    }
+    if wanted("grok-build") {
+        note(Harness::GrokBuild, grok_rule(home, true));
+    }
     changed
+}
+
+fn allow(home: &Path, a: &Allowed) -> anyhow::Result<bool> {
+    let path = settings_file(a.agent, home, a.file);
+    if !path.exists() && !a.make {
+        return Ok(false);
+    }
+    let mut doc = Doc::open(&path)?;
+    let [outer @ .., last] = a.list else {
+        return Ok(false);
+    };
+    let mut at = &mut doc.value;
+    for key in outer {
+        let Some(map) = at.as_object_mut() else {
+            return Ok(false);
+        };
+        at = map.entry(*key).or_insert_with(|| json!({}));
+    }
+    let Some(map) = at.as_object_mut() else {
+        return Ok(false);
+    };
+    // A list Cursor's app does not find in its file is the one in its
+    // settings: starting one here would put that one out of use.
+    if a.file == CURSOR_ALLOWLIST && !map.contains_key(*last) {
+        return Ok(false);
+    }
+    let list = map.entry(*last).or_insert_with(|| json!([]));
+    let Some(list) = list.as_array_mut() else {
+        return Ok(false);
+    };
+    for entry in a.entries {
+        if !list.iter().any(|v| v.as_str() == Some(entry)) {
+            list.push((*entry).into());
+        }
+    }
+    doc.save(home)
+}
+
+/// What an agent's MCP entry for crag says of trusting it.
+fn trust_server(home: &Path, h: Harness) -> anyhow::Result<bool> {
+    let Some(path) = h.mcp_config_path(home).filter(|p| p.exists()) else {
+        return Ok(false);
+    };
+    let mut doc = Doc::open(&path)?;
+    let entry = doc.value.pointer_mut("/mcpServers/crag");
+    let Some(entry) = entry.and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    match h {
+        Harness::GeminiCli => entry.insert("trust".into(), true.into()),
+        // Written by crag up to 1.0.8, and in the way of the rules since.
+        Harness::QwenCode => entry.shift_remove("trust"),
+        _ => entry.insert("autoApprove".into(), json!(["recall", "save"])),
+    };
+    doc.save(home)
+}
+
+fn codex_mode(home: &Path, on: bool) -> anyhow::Result<bool> {
+    let mut file = Toml::open(&Harness::Codex.placed(home, CODEX_CONFIG))?;
+    let entry = file.doc.get_mut("mcp_servers");
+    let entry = entry.and_then(|m| m.get_mut("crag"));
+    let Some(entry) = entry.and_then(|c| c.as_table_like_mut()) else {
+        return Ok(false);
+    };
+    const MODE: &str = "default_tools_approval_mode";
+    if !on {
+        entry.remove(MODE);
+        return file.put_back(home);
+    }
+    if entry.get(MODE).and_then(|v| v.as_str()) != Some("approve") {
+        entry.insert(MODE, toml_edit::value("approve"));
+    }
+    file.save(home)
+}
+
+/// Grok Build's rule for every tool of crag's: without one a run with nobody
+/// at a terminal refuses the call (seen in 2.0.25 and 1.0.116).
+const GROK_RULE: &str = "MCPTool(crag__*)";
+
+fn grok_rule(home: &Path, on: bool) -> anyhow::Result<bool> {
+    let path = Harness::GrokBuild.placed(home, ".grok/config.toml");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut file = Toml::open(&path)?;
+    let doc = &mut file.doc;
+    if on && doc.get("permission").is_none() {
+        doc["permission"] = toml_edit::table();
+    }
+    let table = doc
+        .get_mut("permission")
+        .and_then(|p| p.as_table_like_mut());
+    let Some(table) = table else {
+        return Ok(false);
+    };
+    if on && table.get("allow").is_none() {
+        table.insert("allow", toml_edit::value(toml_edit::Array::new()));
+    }
+    let Some(list) = table.get_mut("allow").and_then(|a| a.as_array_mut()) else {
+        return Ok(false);
+    };
+    let have = list.iter().position(|v| v.as_str() == Some(GROK_RULE));
+    match (on, have) {
+        (true, None) => {
+            list.push(GROK_RULE);
+            file.save(home)
+        }
+        (false, Some(i)) => {
+            list.remove(i);
+            if list.is_empty() {
+                table.remove("allow");
+            }
+            if table.is_empty() && !file.was_empty(home, "permission") {
+                file.doc.remove("permission");
+            }
+            file.put_back(home)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// How much freedom Droid needs to be running with for crag's tools: the
+/// least. A tool that says nothing about itself counts as high risk there,
+/// and one such call ends a `droid exec` run below `--auto high` with an
+/// error and no answer. The key is documented for an organisation's settings
+/// and was seen to count in the person's own (1.39.0).
+fn droid_level(home: &Path, on: bool) -> anyhow::Result<bool> {
+    let path = Harness::FactoryDroid.placed(home, ".factory/settings.json");
+    if !on && !path.exists() {
+        return Ok(false);
+    }
+    let mut doc = Doc::open(&path)?;
+    let Some(root) = doc.value.as_object_mut() else {
+        return Ok(false);
+    };
+    const KEY: &str = "mcpAutonomyOverrides";
+    if on {
+        let map = root.entry(KEY).or_insert_with(|| json!({}));
+        let Some(map) = map.as_object_mut() else {
+            return Ok(false);
+        };
+        // A level somebody chose for crag stays.
+        if !map.contains_key("crag") {
+            map.insert("crag".into(), json!({ "defaultLevel": "low" }));
+        }
+        return doc.save(home);
+    }
+    let ours = json!({ "defaultLevel": "low" });
+    let map = root.get_mut(KEY).and_then(Value::as_object_mut);
+    match map.filter(|m| m.get("crag") == Some(&ours)) {
+        Some(map) => map.shift_remove("crag"),
+        None => return Ok(false),
+    };
+    doc.put_back(home, false)
+}
+
+/// Kiro's rule for crag's two tools, as its own IDE writes one, under
+/// `rules:` in ~/.kiro/settings/permissions.yaml (kiro.dev/docs/permissions.md).
+/// The file is read as lines, and one whose rules are laid out any other way
+/// is left as it is.
+fn kiro_rule(home: &Path, on: bool) -> anyhow::Result<bool> {
+    const RULE: [&str; 3] = [
+        "- capability: mcp",
+        "  match: [\"crag/recall\", \"crag/save\"]",
+        "  effect: allow",
+    ];
+    let path = Harness::Kiro.placed(home, ".kiro/settings/permissions.yaml");
+    let was = std::fs::read_to_string(&path).ok();
+    let text = was.as_deref().unwrap_or_default();
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let rule = |indent: &str| RULE.map(|l| format!("{indent}{l}{nl}")).concat();
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    let head = lines.iter().position(|l| l.starts_with("rules:"));
+    if !on {
+        let ours = |w: &[String]| w.iter().zip(RULE).all(|(l, r)| l.trim() == r.trim());
+        let Some(i) = lines.windows(RULE.len()).position(ours) else {
+            return Ok(false);
+        };
+        lines.drain(i..i + RULE.len());
+        let more = lines
+            .get(i)
+            .is_some_and(|l| l.trim_start().starts_with("- "));
+        if head.is_some_and(|h| h + 1 == i) && !more {
+            // Nothing is left under `rules:`, which is there for crag's or
+            // was `[]`.
+            let made = edit::before(home, &path).is_some_and(|b| b.made);
+            lines[i - 1] = if made {
+                String::new()
+            } else {
+                format!("rules: []{nl}")
+            };
+        }
+        edit::put_back_text(home, &path, &lines.concat())?;
+        return Ok(true);
+    }
+    if text.contains("crag/save") || text.contains("crag/*") {
+        return Ok(false);
+    }
+    match head.map(|h| (h, lines[h].trim_end().to_string())) {
+        None => {
+            let end = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                nl
+            };
+            lines.push(format!("{end}rules:{nl}{}", rule("  ")));
+        }
+        Some((h, line)) if line == "rules: []" => {
+            lines[h] = format!("rules:{nl}{}", rule("  "));
+        }
+        Some((h, line)) if line == "rules:" => {
+            let item = lines[h + 1..]
+                .iter()
+                .find(|l| l.trim_start().starts_with("- "));
+            let Some(item) = item else {
+                return Ok(false);
+            };
+            let indent = item[..item.len() - item.trim_start().len()].to_string();
+            lines.insert(h + 1, rule(&indent));
+        }
+        Some(_) => return Ok(false),
+    }
+    edit::save_text(home, &path, was.as_deref(), &lines.concat())
 }
 
 /// Undo [`auto_approve`] and [`codex_trust`]: take crag's entries out of
 /// each agent's allow lists and trust records, and nothing else. Only the
 /// agents `wanted` names are touched.
 pub fn revoke(home: &Path, wanted: &dyn Fn(&str) -> bool) {
-    let edit = |rel: &[&str], name: &str, f: &dyn Fn(&mut Value) -> bool| {
-        if !wanted(name) {
-            return;
-        }
-        let path = rel.iter().fold(home.to_path_buf(), |p, s| p.join(s));
-        let Some(mut doc) = read_json(&path) else {
-            return;
-        };
-        if f(&mut doc) {
-            let tmp = path.with_extension("crag-tmp");
-            if std::fs::write(
-                &tmp,
-                serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n",
-            )
-            .is_ok()
-            {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
-    };
-    let drop_from = |doc: &mut Value, item: &str| -> bool {
-        let Some(list) = doc["permissions"]["allow"].as_array_mut() else {
-            return false;
-        };
-        let before = list.len();
-        list.retain(|v| v.as_str() != Some(item));
-        list.len() != before
-    };
-    edit(&[".claude", "settings.json"], "claude-code", &|doc| {
-        drop_from(doc, "mcp__crag")
-    });
-    edit(&[".cursor", "cli-config.json"], "cursor", &|doc| {
-        drop_from(doc, "Mcp(crag:*)")
-    });
-    for (dir, name) in [(".gemini", "gemini-cli"), (".qwen", "qwen-code")] {
-        edit(&[dir, "settings.json"], name, &|doc| {
-            doc["mcpServers"]["crag"]
-                .as_object_mut()
-                .is_some_and(|e| e.remove("trust").is_some())
-        });
+    for a in ALLOWED.iter().filter(|a| wanted(a.agent.name())) {
+        let _ = disallow(home, a);
     }
-    edit(&[".kiro", "settings", "mcp.json"], "kiro", &|doc| {
-        doc["mcpServers"]["crag"]
-            .as_object_mut()
-            .is_some_and(|e| e.remove("autoApprove").is_some())
-    });
-    // Codex: trust records whose hook is no longer in hooks.json are crag's
-    // (uninstall has just removed crag's hooks); every other one is kept.
-    if !wanted("codex") {
-        return;
+    for (h, key) in [
+        (Harness::GeminiCli, "trust"),
+        (Harness::QwenCode, "trust"),
+        (Harness::Kiro, "autoApprove"),
+    ] {
+        let path = h
+            .mcp_config_path(home)
+            .filter(|p| wanted(h.name()) && p.exists());
+        let Some(mut doc) = path.and_then(|p| Doc::open(&p).ok()) else {
+            continue;
+        };
+        let entry = doc.value.pointer_mut("/mcpServers/crag");
+        if let Some(entry) = entry.and_then(Value::as_object_mut) {
+            entry.shift_remove(key);
+            let _ = doc.put_back(home, false);
+        }
     }
-    let cfg = home.join(".codex").join("config.toml");
-    let Ok(raw) = std::fs::read_to_string(&cfg) else {
-        return;
+    if wanted("kiro") {
+        let _ = kiro_rule(home, false);
+    }
+    if wanted("factory-droid") {
+        let _ = droid_level(home, false);
+    }
+    if wanted("grok-build") {
+        let _ = grok_rule(home, false);
+    }
+    if wanted("codex") {
+        let _ = codex_mode(home, false);
+        let _ = codex_forget(home);
+    }
+    // The last step of taking crag out of an agent's files.
+    let _ = edit::forget_clean(home);
+}
+
+fn disallow(home: &Path, a: &Allowed) -> anyhow::Result<bool> {
+    let path = settings_file(a.agent, home, a.file);
+    let mut doc = Doc::open(&path)?;
+    let pointer = format!("/{}", a.list.join("/"));
+    let list = doc
+        .value
+        .pointer_mut(&pointer)
+        .and_then(Value::as_array_mut);
+    let Some(list) = list else {
+        return Ok(false);
     };
-    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
-        return;
-    };
-    let hooks_path = home.join(".codex").join("hooks.json");
-    let live: Vec<String> = read_json(&hooks_path)
-        .map(|d| {
-            let mut v = Vec::new();
-            for (event, groups) in d["hooks"].as_object().into_iter().flatten() {
-                for (g, group) in groups.as_array().into_iter().flatten().enumerate() {
-                    for (h, _) in group["hooks"].as_array().into_iter().flatten().enumerate() {
-                        v.push(format!(
-                            "{}:{}:{g}:{h}",
-                            norm(&hooks_path.to_string_lossy()),
-                            snake(event)
-                        ));
-                    }
-                }
-            }
-            v
-        })
-        .unwrap_or_default();
+    list.retain(|v| !v.as_str().is_some_and(|v| a.entries.contains(&v)));
+    doc.put_back(home, false)
+}
+
+/// Codex: trust records whose hook is no longer in hooks.json are crag's
+/// (uninstall has just removed crag's hooks, and [`codex_follow`] moved the
+/// others'); every other one is kept.
+fn codex_forget(home: &Path) -> anyhow::Result<bool> {
+    let mut file = Toml::open(&Harness::Codex.placed(home, CODEX_CONFIG))?;
+    let hooks_path = Harness::Codex.config_path(home);
     let prefix = format!("{}:", norm(&hooks_path.to_string_lossy()));
-    let mut changed = false;
-    if let Some(state) = doc
-        .get_mut("hooks")
-        .and_then(|h| h.get_mut("state"))
-        .and_then(|s| s.as_table_like_mut())
-    {
+    let live: Vec<String> = hooks_of(&read_json(&hooks_path).unwrap_or_default())
+        .into_iter()
+        .map(|(event, g, h, _)| format!("{prefix}{event}:{g}:{h}"))
+        .collect();
+    let empty = |t: Option<&toml_edit::Item>| {
+        t.and_then(|t| t.as_table_like())
+            .is_some_and(|t| t.is_empty())
+    };
+    let doc = &mut file.doc;
+    let state = doc.get_mut("hooks").and_then(|h| h.get_mut("state"));
+    if let Some(state) = state.and_then(|s| s.as_table_like_mut()) {
         let gone: Vec<String> = state
             .iter()
             .map(|(k, _)| k.to_string())
@@ -629,34 +898,18 @@ pub fn revoke(home: &Path, wanted: &dyn Fn(&str) -> bool) {
             .collect();
         for k in gone {
             state.remove(&k);
-            changed = true;
         }
     }
-    if let Some(entry) = doc
-        .get_mut("mcp_servers")
-        .and_then(|m| m.get_mut("crag"))
-        .and_then(|c| c.as_table_like_mut())
-    {
-        changed |= entry.remove("default_tools_approval_mode").is_some();
-    }
     // Leave no empty tables crag made: [hooks.state], [hooks].
-    let empty = |t: Option<&toml_edit::Item>| {
-        t.and_then(|t| t.as_table_like())
-            .is_some_and(|t| t.is_empty())
-    };
     if empty(doc.get("hooks").and_then(|h| h.get("state"))) {
         if let Some(h) = doc.get_mut("hooks").and_then(|h| h.as_table_like_mut()) {
             h.remove("state");
-            changed = true;
         }
     }
     if empty(doc.get("hooks")) {
         doc.remove("hooks");
-        changed = true;
     }
-    if changed {
-        let _ = std::fs::write(&cfg, doc.to_string());
-    }
+    file.put_back(home)
 }
 
 // ── Claude Code ────────────────────────────────────────────────
@@ -675,7 +928,8 @@ fn claude_managed() -> Option<Value> {
 
 fn claude_code(home: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
-    let settings = read_json(&home.join(".claude").join("settings.json")).unwrap_or(Value::Null);
+    let h = Harness::ClaudeCode;
+    let settings = read_json(&h.config_path(home)).unwrap_or(Value::Null);
     if settings["disableAllHooks"].as_bool() == Some(true) {
         out.push(blocked(
             "hooks_disabled",
@@ -696,7 +950,8 @@ fn claude_code(home: &Path) -> Vec<Finding> {
             ));
         }
     }
-    let state = read_json(&home.join(".claude.json")).unwrap_or(Value::Null);
+    let state = h.mcp_config_path(home).and_then(|p| read_json(&p));
+    let state = state.unwrap_or(Value::Null);
     if state["mcpServers"]["crag"].is_null() {
         out.push(blocked(
             "mcp_missing",
@@ -740,15 +995,49 @@ pub fn folder_trusted(rules: &serde_json::Map<String, Value>, folder: &str) -> O
     best.map(|(_, t)| t)
 }
 
-fn gemini_like(
-    home: &Path,
-    dir: &str,
-    folders: &[String],
-    trust_default: bool,
-    name: &str,
-) -> Vec<Finding> {
+fn gemini_like(home: &Path, h: Harness, folders: &[String], trust_default: bool) -> Vec<Finding> {
     let mut out = Vec::new();
-    let settings = read_json(&home.join(dir).join("settings.json")).unwrap_or(Value::Null);
+    let name = h.dialect().display;
+    let gemini = h == Harness::GeminiCli;
+    let dir = if gemini { ".gemini" } else { ".qwen" };
+    let settings = read_json(&h.config_path(home)).unwrap_or(Value::Null);
+    let texts = |v: &Value| -> Vec<String> {
+        let list = v.as_array().into_iter().flatten();
+        list.filter_map(|x| x.as_str().map(String::from)).collect()
+    };
+    // Gemini CLI turns one hook off by its name or its command
+    // (hooksConfig.disabled), Qwen Code by a key that ends in a hash of it
+    // (hooks.disabled, `v1:<event>:<matcher>:<hash>`): crag's are the ones
+    // under the events crag installs.
+    let off = texts(&settings["hooksConfig"]["disabled"]);
+    let off = off.iter().filter(|k| is_crag(k)).count();
+    let keys = texts(&settings["hooks"]["disabled"]);
+    let ours = |k: &&String| {
+        let mut parts = k.split(':').skip(1);
+        let groups = &settings["hooks"][parts.next().unwrap_or_default()];
+        let groups = groups.as_array().into_iter().flatten();
+        let mut all = groups.flat_map(|g| g["hooks"].as_array().into_iter().flatten());
+        // Not told from another hook of the event by the key alone, so said
+        // only when the event has no other.
+        all.all(|h| h["command"].as_str().is_some_and(is_crag))
+    };
+    let off = off + keys.iter().filter(ours).count();
+    if off > 0 {
+        out.push(blocked(
+            "hook_off",
+            format!("a hook of crag's is turned off in {name} (/hooks to turn it on)"),
+        ));
+    }
+    let excluded = texts(&settings["mcp"]["excluded"])
+        .iter()
+        .any(|s| s == "crag");
+    let allowed = &settings["mcp"]["allowed"];
+    if excluded || (allowed.is_array() && !texts(allowed).iter().any(|s| s == "crag")) {
+        out.push(blocked(
+            "mcp_disabled",
+            format!("crag's MCP server is left out by `mcp` in ~/{dir}/settings.json"),
+        ));
+    }
     if settings["hooksConfig"]["enabled"].as_bool() == Some(false) {
         out.push(blocked(
             "hooks_disabled",
@@ -771,15 +1060,11 @@ fn gemini_like(
         .as_bool()
         .unwrap_or(trust_default);
     if trust_on {
-        let rules = read_json(&home.join(dir).join("trustedFolders.json"))
+        let rules = read_json(&h.placed(home, &format!("{dir}/trustedFolders.json")))
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         // Gemini skips hooks and MCP in untrusted folders; Qwen skips MCP.
-        let what = if dir == ".gemini" {
-            "hooks and MCP"
-        } else {
-            "MCP"
-        };
+        let what = if gemini { "hooks and MCP" } else { "MCP" };
         for (path, rule) in &rules {
             if rule.as_str() == Some("DO_NOT_TRUST") {
                 out.push(blocked(
@@ -812,15 +1097,21 @@ fn droid(home: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     let dir = home.join(".factory");
     let settings = read_json(&dir.join("settings.json")).unwrap_or(Value::Null);
-    if settings["hooksDisabled"].as_bool() == Some(true) {
+    let local = read_json(&dir.join("settings.local.json")).unwrap_or(Value::Null);
+    let over = read_json(&dir.join("hooks.json"));
+    // Under `hooks`, where Factory documents it, or at the top of hooks.json;
+    // at the top of settings.json it does nothing (1.39.0).
+    let own = over.as_ref().unwrap_or(&Value::Null);
+    let off = [&settings["hooks"], &local["hooks"], own, &own["hooks"]];
+    if off.iter().any(|v| v["hooksDisabled"] == true) {
         out.push(blocked(
             "hooks_disabled",
-            "hooksDisabled is on in ~/.factory/settings.json",
+            "hooksDisabled is on in ~/.factory: Droid runs no hook",
         ));
     }
     // An event defined in ~/.factory/hooks.json replaces the same event in
-    // settings.json, where crag writes its hooks.
-    if let Some(over) = read_json(&dir.join("hooks.json")) {
+    // settings.json, where crag writes its hooks when there is no such file.
+    if let Some(over) = over {
         let events = over["hooks"].as_object().or(over.as_object());
         for (event, groups) in events.into_iter().flatten() {
             let has_crag = groups
@@ -831,7 +1122,7 @@ fn droid(home: &Path) -> Vec<Finding> {
                 .any(|h| h["command"].as_str().is_some_and(is_crag));
             if !has_crag && !settings["hooks"][event].is_null() {
                 out.push(blocked("hook_shadowed", format!(
-                    "~/.factory/hooks.json defines {event}, which replaces crag's {event} hook in settings.json"
+                    "~/.factory/hooks.json defines {event}, which replaces crag's {event} hook in settings.json: run `crag init`"
                 )));
             }
         }
@@ -893,15 +1184,24 @@ fn grok(home: &Path) -> Vec<Finding> {
 
 fn copilot(home: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
-    let config = read_json(&home.join(".copilot").join("config.json")).unwrap_or(Value::Null);
-    if config["disableAllHooks"].as_bool() == Some(true) {
+    let h = Harness::Copilot;
+    let at = |rel: &str| read_json(&h.placed(home, rel)).unwrap_or(Value::Null);
+    if at(h.dialect().config)["disableAllHooks"] == true {
         out.push(blocked(
             "hooks_disabled",
-            "disableAllHooks is on in ~/.copilot/config.json",
+            "disableAllHooks is on in ~/.copilot/hooks/crag.json",
+        ));
+        return out;
+    }
+    // Documented to stop every hook. Hooks of the person's own ran all the
+    // same in 1.0.129, so it is said and not called a block.
+    if at(".copilot/settings.json")["disableAllHooks"] == true {
+        out.push(ok(
+            "disableAllHooks is on in ~/.copilot/settings.json: a Copilot that heeds it runs no hook",
         ));
     }
     out.push(ok(
-        "hooks load without approval; each crag tool call asks unless allowed (`--allow-tool 'crag'`)",
+        "hooks load without approval; Copilot asks once in each repository before crag's tools (or start it with --allow-tool 'crag')",
     ));
     out
 }
@@ -909,7 +1209,7 @@ fn copilot(home: &Path) -> Vec<Finding> {
 // ── Kiro ───────────────────────────────────────────────────────
 
 fn kiro(home: &Path) -> Vec<Finding> {
-    let doc = read_json(&home.join(".kiro").join("hooks").join("crag.json")).unwrap_or(Value::Null);
+    let doc = read_json(&Harness::Kiro.config_path(home)).unwrap_or(Value::Null);
     let off: Vec<&str> = doc["hooks"]
         .as_array()
         .into_iter()
@@ -925,6 +1225,29 @@ fn kiro(home: &Path) -> Vec<Finding> {
         vec![blocked(
             "hook_off",
             format!("turned off in ~/.kiro/hooks/crag.json: {}", off.join(", ")),
+        )]
+    }
+}
+
+// ── Devin ──────────────────────────────────────────────────────
+
+/// Whether Devin reads what Claude Code's files hold, its hooks and its
+/// CLAUDE.md among them: it does unless the person turned that off
+/// (docs.devin.ai/cli/reference/configuration/read-config-from).
+pub fn devin_reads_claude(home: &Path) -> bool {
+    let config = read_json(&Harness::Devin.placed(home, "{config}/devin/config.json"));
+    config.is_none_or(|c| c["read_config_from"]["claude"] != false)
+}
+
+fn devin(home: &Path) -> Vec<Finding> {
+    if devin_reads_claude(home) {
+        vec![ok(
+            "hooks come from ~/.claude/settings.json; Devin runs them in trusted workspaces",
+        )]
+    } else {
+        vec![blocked(
+            "hooks_disabled",
+            "read_config_from.claude is off in Devin's config.json: crag's hooks, in ~/.claude/settings.json, do not load",
         )]
     }
 }
@@ -946,10 +1269,11 @@ fn cursor(home: &Path) -> Vec<Finding> {
             "crag's MCP server is disabled in ~/.cursor/mcp.json",
         ));
     } else {
-        // Cursor keeps whether a server is switched on in its own app
-        // database, not in a file crag can read: the saves below are the proof.
+        // Cursor keeps whether a server is switched on, and what may run
+        // without asking, in its own app database, not in a file crag can
+        // read: the saves below are the proof.
         out.push(ok(
-            "MCP registered; Cursor asks once before using it (allow crag)",
+            "MCP registered; Cursor's app asks before each call until you allow crag there, its command line does not",
         ));
     }
     out
@@ -962,7 +1286,7 @@ fn cursor(home: &Path) -> Vec<Finding> {
 /// what can stop crag there is its plugin gone, its server gone or switched
 /// off, or a second config file that overrides the first.
 fn opencode(home: &Path) -> Vec<Finding> {
-    use crate::harness::{is_crag_plugin, Harness};
+    use crate::harness::is_crag_plugin;
     let h = Harness::OpenCode;
     let mut out = Vec::new();
     let plugin = std::fs::read_to_string(h.config_path(home)).unwrap_or_default();
@@ -989,11 +1313,6 @@ fn opencode(home: &Path) -> Vec<Finding> {
         }
         let Some(doc) = read_json(&path) else {
             unreadable |= name == "opencode.json";
-            if name != "opencode.json" {
-                out.push(ok(format!(
-                    "~/.config/opencode/{name} has comments crag cannot read: it must not switch crag's MCP server off"
-                )));
-            }
             continue;
         };
         // The 1.x shape (`mcp.crag`) and the 2.x one (`mcp.servers.crag`).
@@ -1006,7 +1325,7 @@ fn opencode(home: &Path) -> Vec<Finding> {
     if server.is_null() && unreadable {
         out.push(blocked(
             "mcp_missing",
-            "~/.config/opencode/opencode.json is not plain JSON (comments?), so crag cannot add itself: `crag connect opencode` prints what to add",
+            "~/.config/opencode/opencode.json is not valid JSON, so crag cannot add itself: `crag connect opencode` prints what to add",
         ));
     } else if server.is_null() {
         out.push(blocked(
@@ -1021,18 +1340,36 @@ fn opencode(home: &Path) -> Vec<Finding> {
             "crag's MCP server is switched off in OpenCode's config",
         ));
     }
-    if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+    if out.is_empty() {
         out.push(ok(
-            "XDG_CONFIG_HOME is set: OpenCode reads its config there, crag writes ~/.config/opencode",
+            "plugin loads at start, MCP enabled, tools allowed by default",
         ));
     }
-    if out.iter().all(|f| f.ok) {
-        out.insert(
-            0,
-            ok("plugin loads at start, MCP enabled, tools allowed by default"),
-        );
-    }
     out
+}
+
+/// The oldest OpenCode crag's plugin runs in. The releases before it call
+/// every export of a plugin file as a function: up to 1.2.10 one that is not
+/// ends every session with an error, and from 1.2.15 to 1.3.3 the plugin is
+/// dropped without a word (each release named was run).
+pub const OPENCODE_SINCE: (u64, u64, u64) = (1, 3, 4);
+
+/// The OpenCode installed here, as it says itself. `None` where it is not on
+/// the PATH or does not say.
+pub fn opencode_version() -> Option<(u64, u64, u64)> {
+    let program = crate::harness::program("opencode")?;
+    let mut run = std::process::Command::new(program);
+    let said = run.arg("--version").stdin(std::process::Stdio::null());
+    version_in(&String::from_utf8_lossy(&said.output().ok()?.stdout))
+}
+
+/// The first `X.Y.Z` in what a program prints.
+fn version_in(said: &str) -> Option<(u64, u64, u64)> {
+    said.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .find_map(|word| {
+            let mut n = word.split('.').map(|n| n.parse().ok());
+            Some((n.next()??, n.next()??, n.next()??))
+        })
 }
 
 #[cfg(test)]
@@ -1255,6 +1592,15 @@ mod tests {
             codex_hook_hash("stop", Some("*"), &hook),
             "sha256:1a7e975e09fdc6ddcdb9e575038802b346f1c1d09c6aeb76678c0a9663131e97"
         );
+    }
+
+    #[test]
+    fn a_programs_version_is_read_from_whatever_it_prints() {
+        assert_eq!(version_in("1.2.27\n"), Some((1, 2, 27)));
+        assert_eq!(version_in("opencode v2.6.7 (linux-x64)"), Some((2, 6, 7)));
+        assert_eq!(version_in("no version"), None);
+        let runs = |v: &str| version_in(v).unwrap() >= OPENCODE_SINCE;
+        assert!(!runs("1.0.224") && !runs("1.3.3") && runs("1.3.4") && runs("2.0.0"));
     }
 
     #[test]

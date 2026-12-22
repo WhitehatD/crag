@@ -2014,6 +2014,7 @@ fn search(
                     "seen_at": f.observation.seen_at,
                     "folder": f.observation.folder,
                     "seen": f.observation.seen,
+                    "said_by": f.observation.said_by,
                     "tool": f.observation.tool,
                     "subject": f.observation.subject,
                     "snippet": f.snippet,
@@ -2732,19 +2733,33 @@ struct AfterIn {
 }
 
 /// `/after`: a tool call touched files. Answers with the newest note another
-/// session saved after editing one of them, never shown to this session; the
-/// newest note of its subject when it has a newer one. Matched by project and
-/// path, exactly; no search, nothing read from any note's words.
-async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoResponse {
+/// session saved about one of them ([`crag_core::files::note_about`]), never
+/// shown to this session; the newest note of its subject when it has a newer
+/// one. Matched by path, exactly; no search, nothing read from any note's
+/// words.
+async fn after(
+    Ledger(app): Ledger,
+    headers: HeaderMap,
+    Json(body): Json<AfterIn>,
+) -> impl IntoResponse {
     let app2 = app.clone();
+    // The main checkout of the repository the caller stands in, as a note's
+    // files are recorded under it.
+    let root = folder_of(&headers)
+        .and_then(|f| crag_core::identity::main_worktree(std::path::Path::new(f)));
     let hit = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
         let store = app2.reader()?;
         for t in &body.touched {
             let Some(project) = t.project.as_deref() else {
                 continue;
             };
-            let Some(id) =
-                crag_core::files::note_edited(store.conn(), project, &t.path, &body.session_id)?
+            let Some(id) = crag_core::files::note_about(
+                store.conn(),
+                project,
+                root.as_deref(),
+                &t.path,
+                &body.session_id,
+            )?
             else {
                 continue;
             };
@@ -4096,6 +4111,37 @@ refs: builds on #{mine}") }),
         assert!(after("s", "src/other.rs").await["hit"].is_null());
         // The session that saved it already knows it.
         assert!(after("w", "bench/replay.py").await["hit"].is_null());
+
+        // A note that lists the file is about it, though its session only
+        // read it, and comes before one that was saved after an edit.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let listed = {
+            let note = NewNote {
+                story: "Replays read their prompts from the copy too.",
+                headline: Some("prompts come from the copy"),
+                note_type: "decision",
+                project: Some("crag"),
+                ..NewNote::default()
+            };
+            crag_core::save_note(&conn, &note).unwrap()
+        };
+        conn.execute(
+            "INSERT INTO note_files (note_id, path, repo, rel) VALUES (?1, 'bench/replay.py', '/w/crag', 'bench/replay.py')",
+            [listed],
+        )
+        .unwrap();
+        assert_eq!(after("s", "bench/replay.py").await["hit"]["id"], listed);
+        // And one that lists another file is not about this one, whatever its
+        // session edited.
+        conn.execute("UPDATE note_files SET rel = 'docs/other.md'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO note_edits (note_id, session_id, project, path) VALUES (?1, 'x', 'crag', 'bench/replay.py')",
+            [listed],
+        )
+        .unwrap();
+        assert_eq!(after("s", "bench/replay.py").await["hit"]["id"], id);
+        assert_eq!(after("s", "docs/other.md").await["hit"]["id"], listed);
     }
 
     #[tokio::test]

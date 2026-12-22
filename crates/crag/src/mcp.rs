@@ -14,8 +14,9 @@ use std::io::{BufRead, Write};
 /// The two calls, described the way a model reads a tool: what it does, what
 /// each field means, what its optional argument switches, when to reach for
 /// it. The daemon URL, never the ledger path — a bridge speaks HTTP to the
-/// engine, it does not open the database.
-pub fn run(daemon_url: &str) -> Result<()> {
+/// engine, it does not open the database. `named` is the harness whose
+/// configuration starts this bridge, where that says so.
+pub fn run(daemon_url: &str, named: Option<&str>) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut harness: Option<String> = None;
@@ -31,7 +32,12 @@ pub fn run(daemon_url: &str) -> Result<()> {
             // guessed at.
             continue;
         };
-        if let Some(resp) = handle(&req, daemon_url, &mut harness) {
+        let resp = handle(&req, daemon_url, &mut harness);
+        // What crag itself wrote outweighs the name a client gives.
+        if let Some(named) = named.filter(|_| harness.is_some()) {
+            harness = Some(named.to_string());
+        }
+        if let Some(resp) = resp {
             writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
             stdout.flush()?;
         }
@@ -86,21 +92,18 @@ fn handle(req: &Value, daemon_url: &str, harness: &mut Option<String>) -> Option
 /// The harness an `initialize` request names, from the protocol's own
 /// `params.clientInfo.name`.
 ///
-/// A name in crag's harness table is recorded as that harness's canonical
-/// name. Any other name is recorded as the client gave it, sanitised by
-/// [`crate::daemon::sanitise_provenance`] — an unrecognised client is
-/// reported, never mapped onto a harness it might be.
+/// A name in crag's harness table, alone or with more behind it (Cursor's
+/// `cursor-vscode`, Copilot's `copilot-cli`), is recorded as that harness's
+/// canonical name. Any other name is recorded as the client gave it,
+/// sanitised by [`crate::daemon::sanitise_provenance`] — an unrecognised
+/// client is reported, never mapped onto a harness it might be.
 fn client_harness(req: &Value) -> Option<String> {
     let raw = req
         .pointer("/params/clientInfo/name")
         .and_then(Value::as_str)?;
     let name = crate::daemon::sanitise_provenance(raw)?;
-    Some(
-        crate::harness::Harness::ALL
-            .into_iter()
-            .find(|h| h.name().eq_ignore_ascii_case(&name))
-            .map_or(name, |h| h.name().to_string()),
-    )
+    let known = crate::harness::Harness::of_client(&name);
+    Some(known.map_or(name, |h| h.name().to_string()))
 }
 
 /// What the server tells a client about itself at `initialize`.
@@ -139,13 +142,13 @@ fn tool_defs() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "story": { "type": "string", "description": "What to keep, and why it matters. No refs line: relations go in refs." },
+                    "story": { "type": "string", "description": "What to keep, and why it matters. Relations go in refs." },
                     "headline": { "type": "string", "description": "One line (<=200 chars): what it decides, approves or finds; shown first." },
                     "subject": { "type": "string", "description": "Short stable key for what it is about, e.g. deploy.restart-procedure; reuse the existing key." },
                     "note": { "type": "integer", "description": "An existing note to declare refs on instead of writing a new one: no story, no files." },
                     "refs": {
                         "type": "array",
-                        "description": "How this note relates to each note it is about, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
+                        "description": "How this note relates to others, e.g. [{\"note\": 5872, \"rel\": \"replaces\"}]; [] when none.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -168,6 +171,9 @@ fn tool_defs() -> Vec<Value> {
         json!({
             "name": "recall",
             "_meta": { LOAD_UPFRONT: true },
+            // Droid asks before, and headless ends at, a tool that does not
+            // say it only reads.
+            "annotations": { "readOnlyHint": true },
             "description": "Search memory: every project's notes, nearest first, and everything sessions saw (prompts, files, commands, outputs) in every folder. Name what is in play: people, files, projects, numbers. Each note comes dated, with what replaced it, what it replaced and what changed since it was saved. `source_id` opens one note whole. Replies in plain text.",
             "inputSchema": {
                 "type": "object",
@@ -260,6 +266,15 @@ fn unknown_arguments(tool: &str, args: &Value) -> Option<String> {
     ))
 }
 
+/// Whether `args` could be a call to crag's own `tool`: some arguments, and
+/// none its schema does not name. For a harness that reports an MCP call
+/// without saying whose tool it was.
+pub fn takes(tool: &str, args: &Value) -> bool {
+    AGENT_TOOLS.contains(&tool)
+        && args.as_object().is_some_and(|a| !a.is_empty())
+        && unknown_arguments(tool, args).is_none()
+}
+
 /// The required arguments a call left out, said back with the form: the
 /// schema is enforced by refusal, always.
 fn missing_arguments(tool: &str, args: &Value) -> Option<String> {
@@ -296,14 +311,24 @@ fn forward(daemon_url: &str, path: &str, harness: Option<&str>) -> ureq::Request
     // directory lets the daemon default a call's project to the repository
     // the agent is standing in — which is what `save` and `recall` promise.
     // A path a header cannot carry is not sent; the call is then unscoped.
-    match std::env::current_dir()
-        .ok()
-        .and_then(|d| d.to_str().map(str::to_string))
+    let open = std::env::var("WORKSPACE_FOLDER_PATHS").ok();
+    match working_folder(open.as_deref(), std::env::current_dir().ok())
         .filter(|d| d.is_ascii() && !d.chars().any(char::is_control))
     {
         Some(cwd) => req.set(crate::daemon::CWD_HEADER, &cwd),
         None => req,
     }
+}
+
+/// Where the agent is working: the folder this bridge was started in, or the
+/// first of the folders the client says it has open. Cursor's desktop app
+/// starts every server in the home folder and says so in
+/// WORKSPACE_FOLDER_PATHS, separated by commas (3.35.11).
+fn working_folder(open: Option<&str>, cwd: Option<std::path::PathBuf>) -> Option<String> {
+    let first = open.and_then(|o| o.split(',').map(str::trim).find(|p| !p.is_empty()));
+    first
+        .map(str::to_string)
+        .or_else(|| cwd?.to_str().map(str::to_string))
 }
 
 fn post(daemon_url: &str, path: &str, body: &Value, harness: Option<&str>) -> Result<Value> {
@@ -417,6 +442,19 @@ mod tests {
             declared_after_initialize(Some("Claude-Code")).as_deref(),
             Some("claude-code")
         );
+        // So does one with more behind it: what Cursor's desktop app, its
+        // command line and Copilot's call themselves.
+        for (client, harness) in [
+            ("cursor-vscode", "cursor"),
+            ("Cursor", "cursor"),
+            ("copilot-cli", "copilot"),
+            ("codex-mcp-client", "codex"),
+        ] {
+            assert_eq!(
+                declared_after_initialize(Some(client)).as_deref(),
+                Some(harness)
+            );
+        }
         // Any other name is reported as given, trimmed and bounded — never
         // mapped onto a harness it might be.
         assert_eq!(
@@ -444,6 +482,32 @@ mod tests {
         let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         handle(&list, "http://127.0.0.1:1", &mut harness).unwrap();
         assert_eq!(harness.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn a_client_that_starts_the_bridge_in_the_home_folder_says_where_it_works() {
+        let home = || Some(std::path::PathBuf::from("/home/ana"));
+        let at = |open| working_folder(open, home());
+        assert_eq!(at(None).as_deref(), Some("/home/ana"));
+        assert_eq!(at(Some("")).as_deref(), Some("/home/ana"));
+        assert_eq!(at(Some("/w/shop,/w/blog")).as_deref(), Some("/w/shop"));
+    }
+
+    #[test]
+    fn arguments_tell_crags_tools_from_anothers_of_the_same_name() {
+        assert!(takes("save", &json!({ "story": "x", "headline": "h" })));
+        assert!(takes("recall", &json!({ "query": "x" })));
+        assert!(!takes("save", &json!({ "path": "/a", "content": "x" })));
+        assert!(!takes("save", &json!({})));
+        assert!(!takes("open", &json!({ "query": "x" })));
+    }
+
+    #[test]
+    fn recall_says_it_only_reads_and_save_does_not() {
+        for t in tool_defs() {
+            let reads = t["annotations"]["readOnlyHint"] == true;
+            assert_eq!(reads, t["name"] == "recall");
+        }
     }
 
     #[test]

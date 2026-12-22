@@ -5,6 +5,58 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `tests/install`: crag installed for each of the eleven agents on a clean
+  Linux machine and used as that agent uses it, with the agent's own program
+  where it runs without an account.
+- GitHub Copilot gets notes with your prompt, and Cursor when it opens or
+  changes a file. Grok Build gets crag's instructions, in `~/.grok/AGENTS.md`.
+- What Copilot, Gemini CLI, Grok Build, Qwen Code and Cursor print, answer and
+  fail at is recorded, as it is for the other agents.
+- crag's tools are allowed when `crag init` runs in Grok Build, Devin, Factory
+  Droid and Kiro too, each in its own way. In Factory Droid one call to crag
+  ended a `droid exec` run below `--auto high` with an error.
+- An agent that keeps its configuration elsewhere is found there:
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `QWEN_HOME`, `KIRO_HOME`,
+  `XDG_CONFIG_HOME` and `CURSOR_CONFIG_DIR`. So is one that is installed and
+  was never started.
+
+### Fixed
+
+- A note about a file comes when the file is opened, whichever agent saved it:
+  crag knows its own save and each agent's edit tools by the names all eleven
+  use, and a note that lists the file comes before one whose session only
+  changed it. Codex, which opens files through the shell, is read there.
+- A note about a file also comes when the file cannot be opened: Claude Code
+  refused the answer, which named the wrong event.
+- With a ledger crag cannot read, the end of a turn no longer makes the agent
+  go on: one answer cost Claude Code nine requests.
+- Settings files are changed in place: comments, indentation, permissions and
+  links stay. One with comments in it is no longer skipped.
+- `crag uninstall` puts every file back byte for byte, removes the ones crag
+  made and its lines in `.profile`, `.bashrc` and `.zshrc`, and stops the
+  daemon where there is no service manager. One agent's removal no longer
+  takes the hooks another agent shares.
+- Codex: what you decided about your own hooks (trusted, turned off) stays
+  with them when crag's are added or removed. crag's instructions go into
+  `AGENTS.override.md` when you have one.
+- Factory Droid: crag's hooks go into `~/.factory/hooks.json` when you have
+  one, which Droid reads instead. Files changed with a GPT model count.
+- Devin: crag no longer hides your `~/.windsurf/global_rules.md`, and its
+  instructions are given once when Claude Code is installed too.
+- Qwen Code: crag's tools run in its default Auto mode without a classifier
+  being asked about each call.
+- Cursor: a note saved in the desktop app goes to the project that is open.
+- OpenCode before 1.3.4 is told to update instead of being given a plugin that
+  stops it. A note about a file a Code Mode script opens reaches the model.
+- `crag init` starts the daemon in containers whose `systemctl` does nothing,
+  GitHub Codespaces among them.
+- `recall` says who said something: you, the agent, or that nobody recorded it.
+- `crag status` says when crag is switched off in the agent's own settings.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

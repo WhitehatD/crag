@@ -474,6 +474,8 @@ pub(crate) struct Attempt {
     failed: std::cell::Cell<bool>,
     /// Why it failed, as one of [`crag_core::usage::FAIL_REASONS`].
     reason: std::cell::Cell<Option<&'static str>>,
+    /// The event as the payload names it: the answer names it back.
+    named: std::cell::RefCell<Option<String>>,
 }
 
 impl Attempt {
@@ -485,6 +487,7 @@ impl Attempt {
             session: std::cell::RefCell::new(None),
             failed: std::cell::Cell::new(false),
             reason: std::cell::Cell::new(None),
+            named: std::cell::RefCell::new(None),
         }
     }
 }
@@ -555,7 +558,13 @@ pub(crate) fn guarded(
     attempt
         .reason
         .set(Some(crag_core::usage::fail_kind(&reason)));
-    harness::render_context(harness, event, &failure_line(event, &reason))
+    let named = attempt.named.borrow();
+    harness::render_answer(
+        harness,
+        event,
+        named.as_deref(),
+        &failure_line(event, &reason),
+    )
 }
 
 /// `crag: <event> hook failed: <reason>.`, on one line, the event as words
@@ -624,6 +633,7 @@ fn try_run(
         .get()
         .unwrap_or_else(|| harness::detect_from_payload(&payload));
     attempt.harness.set(Some(harness));
+    *attempt.named.borrow_mut() = harness::field(&payload, &["hook_event_name"]);
 
     let mut incoming = harness::normalize(harness, &payload);
     if event == Event::Prompt {
@@ -679,9 +689,12 @@ fn try_run(
         }
     }
 
+    let answer = |context: &str| {
+        harness::render_answer(harness, event, attempt.named.borrow().as_deref(), context)
+    };
     let Some(here) = standing else {
         // Not in a repository. Nothing to say, and saying so would be noise.
-        return Ok(String::new());
+        return Ok(answer(""));
     };
 
     let caller = caller_of(harness, &incoming);
@@ -702,12 +715,11 @@ fn try_run(
             }
         }
         Event::PreTool => before_acting(&incoming, daemon_url),
-        // The reply is recorded above. A turn's end reads JSON on stdout in
-        // Codex, plain text invalid there, so an empty object says nothing.
-        Event::Reply => return Ok("{}".to_string()),
+        // The reply is recorded above.
+        Event::Reply => String::new(),
     };
 
-    Ok(harness::render_context(harness, event, &context))
+    Ok(answer(&context))
 }
 
 /// How one request to the daemon ended.
@@ -3452,6 +3464,20 @@ Shall I rotate the deploy key?"
             v["hookSpecificOutput"]["additionalContext"],
             "crag: post tool hook failed: payload not understood."
         );
+    }
+
+    #[test]
+    fn a_turns_end_that_fails_is_counted_and_never_spoken_at() {
+        // What a hook says at a turn's end makes the agent go on: with an
+        // unreadable ledger one answer cost Claude Code 2.1.355 nine
+        // requests, one for each time it was told so.
+        let db = never_answered_ledger("fail-reply");
+        let url = serve(&db);
+        for h in Harness::ALL {
+            let out = hook_run(Event::Reply, h.name(), &db, "not json", &url);
+            assert_eq!(out, "{}", "{}", h.name());
+            assert_eq!(tally(&db, h.name(), "reply"), (1, 0, 1), "{}", h.name());
+        }
     }
 
     #[test]
