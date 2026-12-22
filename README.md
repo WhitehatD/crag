@@ -181,7 +181,7 @@ crag agents                    every agent crag supports and what it gets
 crag status                    what the memory holds
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag connect <agent>           print the config for one agent
-crag index                     embed every note now, at idle priority
+crag index                     have the encoder read every note now, at idle priority
 crag daemon | mcp | hook       what the agent attachments run
 ```
 

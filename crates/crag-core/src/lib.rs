@@ -54,9 +54,12 @@ pub mod subject;
 // The files a note declares, and what git says of each since its save.
 pub mod files;
 
-// Notes, recall by words and by meaning, and the leaked tool-call markup a
+// Notes, what a question finds among them, and the leaked tool-call markup a
 // story is refused for.
 pub mod recall;
+
+// What notes are found by, kept in the ledger beside them.
+pub mod index;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
 // the status block, and the manifest CI reads.
@@ -76,5 +79,6 @@ pub mod clock;
 // Counts per day, what an opt-in usage report is made of.
 pub mod usage;
 
+pub use index::notes::Ask;
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};

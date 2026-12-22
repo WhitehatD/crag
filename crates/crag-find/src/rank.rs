@@ -3,8 +3,9 @@
 //! Every note gets a few numbers, [`SIGNS`] of them, each saying one thing:
 //! how much of the question's words it has, how much of its word pieces, how
 //! old it is, whether it is of the project asked from. Its score is what they
-//! add up to, each times its [weight](WEIGHTS). There is no score below which
-//! a note is left out: which ones still stand, and how many are shown, is for
+//! add up to, each times its [weight](WEIGHTS). A note that has no word of what
+//! is asked, nor a piece of one, is not found; beyond that there is no score below
+//! which one is left out. Which ones still stand, and how many are shown, is for
 //! the caller.
 
 use crate::{lists, maths::ln_1p, wordpiece, words, Doc, HEAVIEST};
@@ -24,6 +25,8 @@ pub struct Ask<'a> {
 }
 
 /// Every note there is: the facts of each part, and the notes in no part yet.
+/// A place that holds number 0 holds no note (any more): it is as if it were not
+/// there, whatever lists still name it.
 #[derive(Debug, Clone, Copy)]
 pub struct Index<'a> {
     pub parts: &'a [&'a [u8]],
@@ -65,6 +68,8 @@ pub const WEIGHTS: [f32; SIGNS] = [
 pub struct Found {
     pub numbers: Vec<u32>,
     pub signs: Vec<[f32; SIGNS]>,
+    /// Whether the note has any word of what is asked, or any piece of one.
+    pub shares: Vec<bool>,
 }
 
 /// A word counts for less each further time a note has it, ...
@@ -96,8 +101,10 @@ fn terms(asked: [Option<&str>; 3], of: impl Fn(&str) -> Vec<(u32, f32)>) -> Vec<
 }
 
 /// The notes of `index` that `term` is in, each with what it weighs there.
+/// `empty` are the places that hold no note.
 fn holders<E>(
     index: &Index,
+    empty: &[bool],
     term: u32,
     lists: &mut impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
     out: &mut Vec<(usize, u8)>,
@@ -120,6 +127,9 @@ fn holders<E>(
             out.push((base + i, w));
         }
     }
+    if !empty.is_empty() {
+        out.retain(|&(i, _)| !empty[i]);
+    }
     Ok(())
 }
 
@@ -140,6 +150,7 @@ pub fn signs<E>(
     let mut out = Found {
         numbers: notes.iter().map(|d| d.number).collect(),
         signs: notes.iter().map(|d| standing(d, ask)).collect(),
+        shares: vec![false; notes.len()],
     };
     let asked = [
         Some(ask.prompt),
@@ -147,12 +158,16 @@ pub fn signs<E>(
         ask.record,
     ];
     let mut found = Vec::new();
+    let empty: Vec<bool> = notes.iter().map(|d| d.number == 0).collect();
+    let there = notes.len() - empty.iter().filter(|e| **e).count();
+    let empty = if there < notes.len() { empty } else { vec![] };
 
     // Words, as BM25 weighs them. Lengths are added as whole numbers, so that
     // the average is the same whatever order the notes are in.
-    let n = notes.len() as f32;
+    let n = there as f32;
     let mean = |of: fn(&Doc) -> u16| {
-        let all: u64 = notes.iter().map(|d| u64::from(of(d))).sum();
+        let notes = notes.iter().filter(|d| d.number != 0);
+        let all: u64 = notes.map(|d| u64::from(of(d))).sum();
         (all as f32 / n.max(1.0)).max(1.0)
     };
     let (body, label) = (mean(|d| d.body), mean(|d| d.label));
@@ -169,7 +184,7 @@ pub fn signs<E>(
     let each_word =
         |q: &str| -> Vec<(u32, f32)> { words::query(q).into_iter().map(|w| (w, 1.0)).collect() };
     for (word, by) in terms(asked, each_word) {
-        holders(index, word, &mut lists, &mut found)?;
+        holders(index, &empty, word, &mut lists, &mut found)?;
         let has = found.len() as f32;
         let rare = ln_1p((n - has + 0.5) / (has + 0.5));
         for (a, b) in all.iter_mut().zip(by) {
@@ -179,6 +194,7 @@ pub fn signs<E>(
             let often =
                 f32::from(times >> 4) * by_length[i][0] + f32::from(times & 15) * by_length[i][1];
             let worth = often * (AGAIN + 1.0) / (often + AGAIN) * rare;
+            out.shares[i] = true;
             let s = &mut out.signs[i];
             for k in 0..2 {
                 s[WORDS[k]] += by[k] * worth;
@@ -200,6 +216,12 @@ pub fn signs<E>(
         s[RECORD] *= part[2] / (AGAIN + 1.0);
     }
 
+    let marks: Vec<u32> = asked
+        .iter()
+        .flat_map(|q| wordpiece::marks(q.unwrap_or_default()))
+        .map(u32::from)
+        .collect();
+
     // Word pieces, each question's as a share of all it asks for.
     let each_piece = |q: &str| -> Vec<(u32, f32)> {
         let q = wordpiece::query(q);
@@ -210,8 +232,10 @@ pub fn signs<E>(
             .collect()
     };
     for (piece, by) in terms(asked, each_piece) {
-        holders(index, piece, &mut lists, &mut found)?;
+        holders(index, &empty, piece, &mut lists, &mut found)?;
+        let mark = marks.contains(&piece);
         for &(i, w) in &found {
+            out.shares[i] |= !mark;
             for (s, by) in out.signs[i][PIECES..].iter_mut().zip(by) {
                 *s += by * f32::from(w);
             }
@@ -231,8 +255,8 @@ fn standing(d: &Doc, ask: &Ask) -> [f32; SIGNS] {
     s
 }
 
-/// Every note with its score, best first, and the newer of two that score the
-/// same. `lists` is as in [`signs`].
+/// Every note found, with its score, best first, and the newer of two that
+/// score the same. `lists` is as in [`signs`].
 pub fn rank<E>(
     ask: &Ask,
     index: &Index,
@@ -244,7 +268,9 @@ pub fn rank<E>(
         .numbers
         .iter()
         .zip(&found.signs)
-        .map(|(n, s)| (*n, score(s)))
+        .zip(&found.shares)
+        .filter(|((n, _), shares)| **n != 0 && **shares)
+        .map(|((n, s), _)| (*n, score(s)))
         .collect();
     out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
     Ok(out)
@@ -326,11 +352,54 @@ mod tests {
         assert_eq!(first(&[1]), 1);
         assert_eq!(first(&[2]), 3);
         assert_eq!(first(&[]), 3, "of two that say the same, the newer");
-        assert_eq!(
-            ask_of(&notes(), 0, 0, &ask(&[])).len(),
-            5,
-            "no note is left out"
-        );
+    }
+
+    #[test]
+    fn a_note_that_shares_nothing_with_the_question_is_not_found() {
+        let ask = |prompt| Ask {
+            prompt,
+            here: &[1],
+            now: NOW,
+            ..Default::default()
+        };
+        let found = |prompt| -> Vec<u32> {
+            let got = ask_of(&notes(), 3, 2, &ask(prompt));
+            got.into_iter().map(|x| x.0).collect()
+        };
+        assert_eq!(found("teapot"), [2]);
+        assert!(found("zebra").is_empty());
+        assert!(found("zebra, giraffe").is_empty(), "a comma is no word");
+        assert!(found("").is_empty());
+    }
+
+    #[test]
+    fn a_place_that_holds_no_note_is_as_if_it_were_not_there() {
+        let ask = Ask {
+            prompt: "which port does the kettle use at night?",
+            here: &[1],
+            now: NOW,
+            ..Default::default()
+        };
+        let bits = |v: Vec<(u32, f32)>| -> Vec<(u32, u32)> {
+            v.into_iter().map(|(n, s)| (n, s.to_bits())).collect()
+        };
+        let mut left = notes();
+        left.remove(2);
+        let want = bits(ask_of(&left, 0, 0, &ask));
+        // The third note's facts are blank; its words are still in the lists.
+        let mut p = part(&notes());
+        p.facts[2 * lists::FACTS..3 * lists::FACTS].fill(0);
+        let index = Index {
+            parts: &[&p.facts],
+            new: &[],
+        };
+        let got = rank(&ask, &index, |_, term, read| {
+            if let Ok(at) = p.lists.binary_search_by_key(&term, |l| l.0) {
+                read(&p.lists[at].1);
+            }
+            Ok::<_, Infallible>(())
+        });
+        assert_eq!(bits(got.unwrap()), want);
     }
 
     #[test]
@@ -373,12 +442,12 @@ mod tests {
     fn nothing_asked_nothing_kept_and_a_wrong_clock_are_no_trouble() {
         assert_eq!(ask_of(&[], 0, 0, &Ask::default()), []);
         let early = Ask {
-            prompt: "",
+            prompt: "the kettle",
             now: 5,
             ..Default::default()
         };
         let got = ask_of(&notes(), 5, 5, &early);
-        assert_eq!(got.len(), 5);
+        assert!(got.len() >= 3);
         assert!(got.iter().all(|x| x.1.is_finite()));
     }
 

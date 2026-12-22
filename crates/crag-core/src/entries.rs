@@ -352,6 +352,7 @@ pub fn merge(conn: &Connection, core: &str, entries: &[Entry]) -> Result<Merged>
     }
     apply_deletions(conn)?;
     m.waiting = apply_waiting(conn)?;
+    crate::index::settle(conn)?;
     Ok(m)
 }
 
@@ -533,9 +534,18 @@ fn settle_replacement(conn: &Connection, old: i64) -> Result<()> {
     Ok(())
 }
 
-/// Delete note `id` from its core: its text goes now, and from every copy of
-/// the core at its next merge. Returns the note's key.
+/// Delete note `id` from its core: its text goes now, and with it, in one
+/// transaction, what the index had of its words; and from every copy of the core
+/// at its next merge. Returns the note's key.
 pub fn delete(conn: &Connection, id: i64) -> Result<String> {
+    crate::index::together(conn, |conn| {
+        let key = delete_words(conn, id)?;
+        crate::index::settle(conn)?;
+        Ok(key)
+    })
+}
+
+fn delete_words(conn: &Connection, id: i64) -> Result<String> {
     let origin =
         crate::origin::of(conn, id)?.ok_or_else(|| anyhow!("#{id} is not a saved note"))?;
     let core = crate::cores::of(conn, id)?.unwrap_or_else(|| crate::cores::PERSONAL.into());

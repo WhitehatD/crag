@@ -57,8 +57,8 @@ pub struct Engine {
     pub(crate) maintains: bool,
     started: std::time::Instant,
     /// The embedding model and every stored vector, once loaded. Empty until
-    /// then, and for good when no model can be had: recall is full-text only
-    /// and says so.
+    /// then, and for good when no model can be had: what was said is then found
+    /// by its words alone. Notes are found without it.
     semantic: OnceLock<Arc<Semantic>>,
     /// Wakes this ledger's maintenance ([`maintain`]): something was written
     /// that still needs embedding.
@@ -323,8 +323,8 @@ pub fn build_many(
     })))
 }
 
-/// [`build`], with `semantic` already loaded — recall fuses meaning from the
-/// first request.
+/// [`build`], with `semantic` already loaded: what was said is found by meaning
+/// from the first request.
 #[cfg(test)]
 pub fn build_with(db: PathBuf, roots: Option<PathBuf>, semantic: Semantic) -> Result<Router> {
     let engine = engine(db, roots)?;
@@ -480,15 +480,15 @@ pub fn serve(
         .maintains = true;
     let _ = engine.port.set(port);
     // The model is loaded before the port is bound: no call is ever answered
-    // by a daemon still loading it. Without a model, recall is full-text by
-    // design and says so.
+    // by a daemon still loading it. Without one, what was said is found by its
+    // words alone.
     let embed = models.and_then(|models| {
         let started = std::time::Instant::now();
         let workers = crag_core::recall::engine::default_workers();
         match embed::open_engine(&models, workers) {
             Ok(e) => {
                 eprintln!(
-                    "crag: recall ranks by meaning too: {} in {workers} workers, loaded from {} in {} ms",
+                    "crag: what was said is found by meaning too: {} in {workers} workers, loaded from {} in {} ms",
                     e.model(),
                     models.display(),
                     started.elapsed().as_millis()
@@ -496,7 +496,7 @@ pub fn serve(
                 Some(e)
             }
             Err(e) => {
-                eprintln!("crag: no embedding model ({e:#}); recall is full-text only");
+                eprintln!("crag: no embedding model ({e:#}); what was said is found by its words alone");
                 None
             }
         }
@@ -704,28 +704,23 @@ fn fail(e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// Keep one ledger's vectors complete for as long as it is served: what was
-/// said gets its passage vectors (a write: an answer may need them next), then
-/// notes without a vector from this model and the sentences of old notes are
-/// embedded in the background. Woken by each write ([`Engine::work`]); with
-/// nothing to do it sleeps. One task per ledger, all sharing one engine, which
-/// serves every ledger's queries before any of this.
+/// Keep one ledger's index complete for as long as it is served: the encoder
+/// reads the notes saved since ([`read_notes`]), and what was said gets its
+/// vectors. Woken by each write ([`Engine::work`]); with nothing to do it
+/// sleeps. One task per ledger.
 async fn maintain(app: App) {
-    let Some(sem) = app.semantic.get().cloned() else {
-        return;
-    };
     loop {
         if app.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let started = std::time::Instant::now();
-        let step = maintain_step(&app, &sem).await;
+        let step = maintain_step(&app).await;
         match step {
             Ok(Step::Idle) => {
                 let _ = tokio::time::timeout(MAINTAIN_IDLE, app.work.notified()).await;
             }
             Ok(Step::Wrote) => {}
-            // Background work takes at most half of what the engine gives it.
+            // Background work takes at most half of a processor's time.
             Ok(Step::Background) => tokio::time::sleep(started.elapsed()).await,
             Err(e) => {
                 eprintln!("crag: maintaining {}: {e:#}", app.db.display());
@@ -769,7 +764,7 @@ async fn sync_cores(app: App) {
         })
         .await;
         match merged {
-            // New notes from other machines get their vectors next.
+            // New notes from other machines are read by the encoder next.
             Ok(Ok(n)) if n > 0 => app.work.notify_one(),
             Ok(Err(e)) => eprintln!("crag: syncing cores: {e:#}"),
             _ => {}
@@ -795,7 +790,46 @@ enum Step {
     Background,
 }
 
-async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
+/// How many notes the encoder reads before others get a turn: a fifth of a
+/// second's work.
+const READ_AT_ONCE: usize = 4;
+
+/// Index what something else wrote to the ledger, have the encoder read a few
+/// of the notes it has not read, newest first, and fold those it has once there
+/// are enough. The writer is taken only to put down what is ready. Whether
+/// there was anything to read.
+async fn read_notes(app: &App) -> Result<bool> {
+    use crag_core::index::{self, notes};
+    on_ledger(app, |a| {
+        let writer = || a.write.lock().unwrap_or_else(|e| e.into_inner());
+        let store = a.reader()?;
+        if notes::waits(store.conn())? {
+            index::settle(&writer())?;
+        }
+        let unread = notes::unread(store.conn(), READ_AT_ONCE)?;
+        let any = !unread.is_empty();
+        if any {
+            let encoder = notes::Encoder::open();
+            let read = unread.into_iter().map(|n| n.read(&encoder)).collect();
+            notes::keep(&writer(), read)?;
+        }
+        if let Some(fold) = notes::fold(store.conn(), notes::WAITING)? {
+            fold.put(&writer())?;
+        }
+        Ok(any)
+    })
+    .await
+}
+
+async fn maintain_step(app: &App) -> Result<Step> {
+    let read = if read_notes(app).await? {
+        Step::Background
+    } else {
+        Step::Idle
+    };
+    let Some(sem) = app.semantic.get().cloned() else {
+        return Ok(read);
+    };
     let model = sem.model().to_string();
     // What was said, first: a passage without a vector cannot be recalled.
     let passages = on_ledger(app, |a| {
@@ -820,7 +854,7 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
         .await?;
         return Ok(Step::Wrote);
     }
-    // Notes with no vector from this model: saved before it, or by an older one.
+    // Notes with no vector from this model lead to no passage yet.
     let notes = on_ledger(app, move |a| {
         embed::pending(a.reader()?.conn(), &model, embed::BACKFILL_BATCH)
     })
@@ -841,37 +875,7 @@ async fn maintain_step(app: &App, sem: &Arc<Semantic>) -> Result<Step> {
         .await?;
         return Ok(Step::Background);
     }
-    // The sentences of notes saved before sentences were recorded.
-    let old = on_ledger(app, |a| {
-        crag_core::recall::sentences::pending(a.reader()?.conn(), 2)
-    })
-    .await?;
-    if old.is_empty() {
-        return Ok(Step::Idle);
-    }
-    let mut rows = Vec::with_capacity(old.len());
-    for (id, content, headline) in old {
-        let flat = crag_core::recall::sentences::flat_body(&content);
-        let spans = crag_core::recall::sentences::split(&flat);
-        let vectors = if spans.is_empty() {
-            Vec::new()
-        } else {
-            let texts = crag_core::recall::sentences::texts(&flat, headline.as_deref(), &spans);
-            embedded(app, texts, false, Priority::Background)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("embedding sentences failed"))?
-        };
-        rows.push((id, spans, vectors));
-    }
-    on_ledger(app, move |a| {
-        let conn = a.write.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, spans, vectors) in &rows {
-            crag_core::recall::sentences::store(&conn, *id, spans, vectors)?;
-        }
-        Ok(())
-    })
-    .await?;
-    Ok(Step::Background)
+    Ok(read)
 }
 
 /// Passages embedded together.
@@ -883,16 +887,12 @@ const MAINTAIN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long maintenance waits after a failed step before trying again.
 const MAINTAIN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The vector for `text`, computed off the async workers — or `None` when no
-/// model is loaded or it fails. Never an error: a save or a recall without a
-/// vector is still a save or a recall.
-async fn vector_for(app: &App, text: String, query: bool) -> Option<Vec<f32>> {
-    let priority = if query {
-        Priority::Query
-    } else {
-        Priority::Write
-    };
-    embedded(app, vec![text], query, priority).await?.pop()
+/// The vector for a query, or `None` when no model is loaded or it fails.
+/// Never an error: a recall without a vector is still a recall.
+async fn vector_for(app: &App, query: String) -> Option<Vec<f32>> {
+    embedded(app, vec![query], true, Priority::Query)
+        .await?
+        .pop()
 }
 
 /// Vectors for `texts` from the shared engine, awaited without holding a
@@ -918,23 +918,6 @@ async fn embedded(
         .ok()
 }
 
-/// The sentences of `story` and a vector for each, or `None` when no model
-/// is loaded.
-async fn sentences_for(
-    app: &App,
-    story: &str,
-    headline: Option<&str>,
-) -> Option<(Vec<(usize, usize)>, Vec<Vec<f32>>)> {
-    let flat = crag_core::recall::sentences::flat_body(story);
-    let spans = crag_core::recall::sentences::split(&flat);
-    if spans.is_empty() {
-        return None;
-    }
-    let texts = crag_core::recall::sentences::texts(&flat, headline, &spans);
-    let vectors = embedded(app, texts, false, Priority::Write).await?;
-    Some((spans, vectors))
-}
-
 async fn health(Ledger(app): Ledger) -> impl IntoResponse {
     Json(health_body(&app))
 }
@@ -952,6 +935,9 @@ fn health_body(app: &Engine) -> serde_json::Value {
         "calls": CALLS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
         "device_id": app.device,
         "uptime_seconds": app.started.elapsed().as_secs(),
+        "notes_unread": app.reader()
+            .ok()
+            .and_then(|s| crag_core::index::notes::unread_count(s.conn()).ok()),
         "passages_pending": app.reader()
             .ok()
             .and_then(|s| crag_core::observe::passages::pending_count(s.conn()).ok()),
@@ -1062,14 +1048,13 @@ fn declare_on_note(app: &App, id: i64, body: &SaveIn) -> (StatusCode, Json<serde
                   WHERE id = ?3",
                 rusqlite::params![body.headline.as_deref().map(str::trim), subject, id],
             );
-            if let Err(e) = set {
+            let set = set.map_err(anyhow::Error::from);
+            // It is found by its headline and subject from now on; the encoder
+            // reads it again under them.
+            if let Err(e) = set.and_then(|_| crag_core::index::settle(&conn)) {
                 return fail(e);
             }
-            // Its sentences are embedded with the headline: the background
-            // indexer embeds them again.
-            if body.headline.is_some() {
-                let _ = conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id]);
-            }
+            app.work.notify_one();
         }
         if body.refs.is_none() {
             return (
@@ -1133,29 +1118,11 @@ async fn save(
     if let Some(id) = body.note {
         return declare_on_note(&app, id, &body).into_response();
     }
-    // A new note's vector is computed before the write lock is taken, so a
-    // slow model never holds up another writer; it is stored under the lock
-    // right after the note, and is simply absent if there is no model.
     let headline = body
         .headline
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty());
-    let vector = match (body.source_id, body.story.as_deref()) {
-        (None, Some(story)) => {
-            let text = embed::text_of(story, body.tags.as_deref());
-            let text = match headline {
-                Some(h) => format!("{h}\n{text}"),
-                None => text,
-            };
-            vector_for(&app, text, false).await
-        }
-        _ => None,
-    };
-    let sentence_vectors = match (body.source_id, body.story.as_deref()) {
-        (None, Some(story)) => sentences_for(&app, story, headline).await,
-        _ => None,
-    };
     let session = session_of(&headers);
     let created = body.source_id.is_none();
     let conn = app.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -1305,9 +1272,8 @@ async fn save(
                 }
                 given_files = Some(out);
             }
-            // Every note in the whole ledger close to this one by meaning
-            // must have a declared relation: crag asks, the agent declares,
-            // nothing is inferred. A refused save stores nothing.
+            // A relation to a note that does not exist is refused, and a
+            // refused save stores nothing.
             let subject = body
                 .subject
                 .as_deref()
@@ -1331,14 +1297,25 @@ async fn save(
                 .filter(|r| r.relation == Relation::Supersedes)
                 .map(|r| r.id)
                 .collect();
-            match crag_core::save_note(
+            // The note, its relations and its own words in the index are on
+            // disk together or not at all.
+            let tx = match rusqlite::Transaction::new_unchecked(
                 &conn,
-                story,
-                project.as_deref(),
-                &body.r#type,
-                body.tags.as_deref(),
-                superseded.first().copied(),
+                rusqlite::TransactionBehavior::Immediate,
             ) {
+                Ok(tx) => tx,
+                Err(e) => return fail(e).into_response(),
+            };
+            let note = crag_core::recall::New {
+                story,
+                project: project.as_deref(),
+                note_type: &body.r#type,
+                tags: body.tags.as_deref(),
+                supersedes: superseded.first().copied(),
+                headline,
+                subject: subject.as_deref(),
+            };
+            match crag_core::recall::save(&conn, &note) {
                 Ok(id) => {
                     if let Some(h) = session.harness.as_deref() {
                         if let Err(e) = crag_core::origin::record_harness(&conn, id, h) {
@@ -1389,41 +1366,18 @@ async fn save(
                     if let Err(e) = crag_core::files::record(&conn, id, &files) {
                         eprintln!("crag: recording note {id}'s files failed: {e:#}");
                     }
-                    if let Some(h) = headline {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET headline = ?1 WHERE id = ?2",
-                            rusqlite::params![h, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s headline failed: {e:#}");
-                        }
-                    }
-                    if let Some(key) = subject.as_deref() {
-                        if let Err(e) = conn.execute(
-                            "UPDATE insights SET subject = ?1 WHERE id = ?2",
-                            rusqlite::params![key, id],
-                        ) {
-                            eprintln!("crag: recording note {id}'s subject failed: {e:#}");
-                        }
-                    }
                     // What it was saved over on its subject, as this machine
                     // holds it now: how another machine tells an update from
                     // a value saved before the two had synced.
                     if let Err(e) = crag_core::origin::record_follows(&conn, id) {
                         eprintln!("crag: recording what note {id} follows failed: {e:#}");
                     }
-                    if let Some((spans, vectors)) = sentence_vectors {
-                        if let Err(e) =
-                            crag_core::recall::sentences::store(&conn, id, &spans, &vectors)
-                        {
-                            eprintln!("crag: storing note {id}'s sentences failed: {e:#}");
-                        }
+                    let kept = crag_core::index::settle(&conn)
+                        .and_then(|_| tx.commit().map_err(anyhow::Error::from));
+                    if let Err(e) = kept {
+                        return fail(e).into_response();
                     }
-                    if let (Some(v), Some(sem)) = (vector, app.semantic.get()) {
-                        match embed::store(&conn, id, sem.model(), &v) {
-                            Ok(()) => sem.put(id, v),
-                            Err(e) => eprintln!("crag: storing note {id}'s vector failed: {e:#}"),
-                        }
-                    }
+                    app.work.notify_one();
                     id
                 }
                 Err(e) => return fail(e).into_response(),
@@ -1500,6 +1454,14 @@ struct RecallIn {
     /// What to search for. Required when `check_id` is absent.
     #[serde(default)]
     query: Option<String>,
+    /// The query with the agent's last reply after it, when it answers one
+    /// ("yes, do it"): what the prompt hook sends beside the prompt.
+    #[serde(default)]
+    with_reply: Option<String>,
+    /// What the session has been doing: the files its agent touched last and
+    /// the searches it ran.
+    #[serde(default)]
+    record: Option<String>,
     /// Return the ranked notes as they are, without answering an older note
     /// of a subject by its newest: what plain search would return, for a
     /// comparison.
@@ -1599,24 +1561,25 @@ async fn recall(
         .wait_ms
         .map(std::time::Duration::from_millis)
         .map_or(RECALL_WAIT, |w| w.min(RECALL_WAIT));
-    let query = query.to_string();
-    // A query the model cannot embed in half the wait is ranked by words
-    // alone. A quarter was too little for a prompt searched with its reply
-    // (~1,000 characters) on a busy machine: 108 of 241 replayed recalls and
-    // 10 of 62 live ones fell back to words.
-    // The query is embedded in the engine's first class: before any save,
-    // passage or backfill of any ledger. A caller with its own deadline (the
-    // prompt hook) still gets its reply in time, and is told when meaning
-    // did not make it; every other caller gets meaning.
+    // What the query is asked with: its own words, and the reply it answers.
+    let asked = body.with_reply.as_deref().unwrap_or(query).to_string();
+    // The model finds what was said near the query. One it cannot embed in half
+    // the wait finds that by words alone; the notes are the same either way. The
+    // query is embedded in the engine's first class: before any passage or
+    // backfill of any ledger.
+    let wants_said = !body.notes_only || body.said.is_some_and(|n| n > 0);
     let query_vector = match body.wait_ms {
-        Some(_) => tokio::time::timeout(wait / 2, vector_for(&app, query.clone(), true))
+        _ if !wants_said => None,
+        Some(_) => tokio::time::timeout(wait / 2, vector_for(&app, asked.clone()))
             .await
             .ok()
             .flatten(),
-        None => vector_for(&app, query.clone(), true).await,
+        None => vector_for(&app, asked.clone()).await,
     };
-    let degraded = (app.semantic.get().is_some() && query_vector.is_none())
-        .then(|| "the query was not embedded in time; ranked by words alone".to_string());
+    let degraded =
+        (wants_said && app.semantic.get().is_some() && query_vector.is_none()).then(|| {
+            "the query was not embedded in time; what was said is found by words alone".to_string()
+        });
     if let Some(d) = &degraded {
         eprintln!("crag: recall degraded: {d}");
     }
@@ -1629,7 +1592,7 @@ async fn recall(
             &app2,
             &headers,
             &body,
-            &query,
+            &asked,
             query_vector,
             started,
             embed_ms,
@@ -1643,14 +1606,14 @@ async fn recall(
     }
 }
 
-/// A recall's search, ranked and with each delivered note's checks read
-/// again until `until`.
+/// A recall's search: the notes that answer the query, and what was seen and
+/// said about it. `asked` is the query with the reply it answers.
 #[allow(clippy::too_many_arguments)]
 fn search(
     app: &App,
     headers: &HeaderMap,
     body: &RecallIn,
-    query: &str,
+    asked: &str,
     query_vector: Option<Vec<f32>>,
     started: std::time::Instant,
     embed_ms: u128,
@@ -1683,134 +1646,49 @@ fn search(
         .get()
         .zip(query_vector.as_deref())
         .map(|(s, v)| (s.as_ref(), v));
-    // The pool is wider than the reply: ranking chose it by the readings it
-    // had, and a note re-read on the way out can rise or fall. It is ranked
-    // again by what this delivery read, then cut to `limit`.
-    // The pool is ranked again with the caller's projects at [`NEAR`] times,
-    // so it is wide whatever the limit: a note of the project the caller
-    // stands in, sixth across every project, is first once boosted.
-    let pool = body.limit.max(RERANK_POOL_CAP);
     // Every folder is searched: what one project needs was often learnt in
     // another (30% of real prompts needed a note from another project). The
-    // projects the caller stands in only rank, [`NEAR`] times, below.
+    // projects the caller stands in only rank higher. An older note of a
+    // subject is answered by the newest, in its place, and said under it.
     let near = scope.projects().to_vec();
-    let recalled = match embed::ranked_for(store.conn(), meaning, query, &near, pool) {
+    let query = body.query.as_deref().unwrap_or_default();
+    let ask = crag_core::Ask {
+        prompt: query,
+        with_reply: body.with_reply.as_deref(),
+        record: body.record.as_deref(),
+        here: &near,
+        as_ranked: body.as_ranked,
+    };
+    let hits = match crag_core::recall(store.conn(), &ask, body.limit) {
         Ok(r) => r,
         Err(e) => return fail(e).into_response(),
     };
-    let ranking = match recalled.ranking {
-        embed::Ranking::FtsEmbed => "words+meaning",
-        embed::Ranking::Fts => "words",
-    };
-    let hits = &recalled.hits;
-    // The model is loaded and the query embedded, yet nothing could be ranked
-    // by meaning: the notes found have no vectors yet. Said, never hidden.
-    let degraded = degraded.or_else(|| {
-        (app.semantic.get().is_some()
-            && recalled.ranking == embed::Ranking::Fts
-            && !hits.is_empty())
-        .then(|| "the notes found have no vectors yet; ranked by words alone".to_string())
-    });
     let rank_ms = started.elapsed().as_millis() - embed_ms;
     // Counted for usage: who asked (a hook gives a deadline, an agent does
-    // not), and whether meaning was missing from the ranking.
+    // not), and whether meaning was missing from what was said.
     app.recalls.add(body.wait_ms.is_some(), degraded.is_some());
 
-    let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(hits.len());
-    for h in hits {
-        let (mut hit, rank) = hit_json(h, query, store.conn(), query_vector.as_deref(), false);
-        let here = near.is_empty()
-            || h.project
-                .as_deref()
-                .is_none_or(|p| p.is_empty() || near.iter().any(|n| n == p));
-        // The ranker already weighs the caller's projects; a words-only
-        // recall does not, so there they rank [`NEAR`] times.
-        let rank = if here && recalled.ranking == embed::Ranking::Fts {
-            rank * NEAR
-        } else {
-            rank
-        };
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
+    for h in &hits {
+        let mut hit = hit_json(h, store.conn());
+        // Shown to this session already.
         if let Some(sid) = session.session_id.as_deref() {
-            let shown: bool = store
+            let shown = store
                 .conn()
-                .query_row(
-                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
-                    rusqlite::params![sid, h.id],
-                    |_| Ok(true),
-                )
+                .prepare_cached("SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2")
+                .and_then(|mut st| st.exists(rusqlite::params![sid, h.id]))
                 .unwrap_or(false);
             if shown {
                 hit["shown"] = serde_json::json!(true);
             }
         }
-        out.push((rank, hit));
+        out.push(hit);
     }
-    // Best first by what this delivery read, with a note nothing verifies
-    // ranked at half again; then cut to what was asked for.
-    // The newest note of a subject speaks for it: an older one is said under
-    // it, never beside it. A hit whose subject has a newer note is replaced
-    // in the reply by that note when it is not a hit already.
-    let mut seen_subjects: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut resolved: Vec<(f64, serde_json::Value)> = Vec::with_capacity(out.len());
-    out.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (rank, hit) in out {
-        // Only what the reply carries is resolved.
-        if resolved.len() == body.limit {
-            break;
-        }
-        if body.as_ranked {
-            resolved.push((rank, hit));
-            continue;
-        }
-        let key = hit["subject"].as_str().map(str::to_string);
-        let current = hit["current_on_subject"]["id"].as_i64();
-        let hit = match (current, &key) {
-            (Some(cur), Some(_)) => {
-                match crag_core::recall::by_id(store.conn(), query, cur)
-                    .ok()
-                    .flatten()
-                    .map(|h| {
-                        let mut j =
-                            hit_json(&h, query, store.conn(), query_vector.as_deref(), false).0;
-                        j["stood_in_for"] = hit["id"].clone();
-                        // Shown to this session or not, as the note it is.
-                        if session.session_id.as_deref().is_some_and(|sid| {
-                            store
-                                .conn()
-                                .query_row(
-                                    "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2",
-                                    rusqlite::params![sid, h.id],
-                                    |_| Ok(()),
-                                )
-                                .is_ok()
-                        }) {
-                            j["shown"] = serde_json::json!(true);
-                        }
-                        j
-                    }) {
-                    Some(j) => j,
-                    None => hit,
-                }
-            }
-            _ => hit,
-        };
-        if let Some(k) = &key {
-            if !seen_subjects.insert(k.clone()) {
-                continue;
-            }
-        }
-        if resolved.iter().any(|(_, h)| h["id"] == hit["id"]) {
-            continue;
-        }
-        resolved.push((rank, hit));
-    }
-    let mut out = resolved;
-    out.truncate(body.limit);
     // The first `full` hits a caller can still show: one this session was
     // shown, or that a newer note replaced, is passed over and not counted.
     let full = body.full.unwrap_or(body.limit);
     let mut detailed = 0;
-    for (_, hit) in out.iter_mut() {
+    for hit in out.iter_mut() {
         if detailed == full {
             break;
         }
@@ -1820,7 +1698,7 @@ fn search(
         {
             continue;
         }
-        detail_hit(hit, store.conn(), query, query_vector.as_deref());
+        detail_hit(hit, store.conn(), asked);
         detailed += 1;
     }
     if !body.reports_shown {
@@ -1828,7 +1706,7 @@ fn search(
         // the agent.
         let ids: Vec<i64> = out
             .iter()
-            .flat_map(|(_, h)| {
+            .flat_map(|h| {
                 h["id"].as_i64().into_iter().chain(
                     h["later"]
                         .as_array()
@@ -1843,7 +1721,7 @@ fn search(
     let elapsed_ms = started.elapsed().as_millis();
     eprintln!(
         "{} embed_ms={embed_ms} rank_ms={rank_ms} read_ms={}",
-        recall_log_line(query, &scope, &recalled, elapsed_ms),
+        recall_log_line(query, &scope, &hits, elapsed_ms),
         elapsed_ms.saturating_sub(embed_ms + rank_ms)
     );
     // What was seen, from any folder, ranked nearest the caller first: the
@@ -1855,7 +1733,7 @@ fn search(
     let seen: Vec<serde_json::Value> = if body.notes_only {
         Vec::new()
     } else {
-        crag_core::observe::search(store.conn(), query, near.as_deref(), body.limit)
+        crag_core::observe::search(store.conn(), asked, near.as_deref(), body.limit)
             .unwrap_or_default()
             .into_iter()
             .map(|f| {
@@ -1902,7 +1780,7 @@ fn search(
             store.conn(),
             meaning,
             &leading,
-            query,
+            asked,
             scope.projects(),
             body.said.unwrap_or(PASSAGES).min(PASSAGES_MAX),
         )
@@ -1929,29 +1807,21 @@ fn search(
         "said": said,
         "projects": scope.projects(),
         "checked": crag_core::clock::now_minute(),
-        "ranking": ranking,
+        // How what was said was found; notes are always found the same way.
+        "ranking": if meaning.is_some() { "words+meaning" } else { "words" },
         "degraded": degraded,
         "elapsed_ms": elapsed_ms,
-        "hits": out.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+        "hits": out,
         "seen": seen,
     });
     Json(reply).into_response()
 }
-
-/// How much a note of a project the caller stands in outranks one of another
-/// project. Measured on the replay benchmark (`study/retrieval`, 188 real
-/// prompts): every project at x2 found the needed note in the top 10 48% of
-/// the time, against 45% for searching the caller's projects alone.
-const NEAR: f64 = 2.0;
 
 /// How many passages of what was said one recall returns beside the notes.
 const PASSAGES: usize = 10;
 
 /// The most passages one recall may ask for.
 const PASSAGES_MAX: usize = 50;
-
-/// The most candidates one recall re-reads and re-ranks.
-const RERANK_POOL_CAP: usize = 40;
 
 /// The longest a recall takes to reply, embedding, ranking and re-reading
 /// together; a caller may ask for less.
@@ -1977,30 +1847,9 @@ const EARLIER_CHARS: usize = 240;
 /// not buried under its neighbours.
 const RELATIONS_PER_HIT: usize = 2;
 
-/// One recall hit: how many of its statements have each fact, its
-/// statements, and the first of its story, never the whole of it, which
-/// `recall(source_id=N)` returns. The second value is its rank: the hit's
-/// score, halved for being dated or superseded, and again when none of its
-/// statements holds.
-fn hit_json(
-    h: &crag_core::Hit,
-    query: &str,
-    conn: &rusqlite::Connection,
-    query_vector: Option<&[f32]>,
-    detail: bool,
-) -> (serde_json::Value, f64) {
-    let historical = historical_of(h);
-    // A note is ranked by how well it answers the query, and lower when it
-    // was replaced by a newer one.
-    let rank =
-        h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
-    // The fragment of the note that carries the query's words, not how it
-    // opens: a long note's decision is rarely in its first sentence.
-    let story = if detail {
-        story_of(conn, h.id, &h.content, query, query_vector)
-    } else {
-        String::new()
-    };
+/// One recall hit without its words: what it is called, when it was saved, and
+/// its place on its subject. [`detail_hit`] adds what it says.
+fn hit_json(h: &crag_core::Hit, conn: &rusqlite::Connection) -> serde_json::Value {
     let headline: Option<String> = conn
         .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
             r.get(0)
@@ -2018,59 +1867,35 @@ fn hit_json(
         "project": h.project,
         "type": h.note_type,
         "saved": h.created_at.as_deref().map(crag_core::clock::date),
-        "story": story,
+        "story": "",
         "chars": h.content.chars().count(),
         "whole": format!("recall(source_id={})", h.id),
-        "relevance": {
-            "score": h.score, "matched": h.matched, "terms": h.terms,
-            "similarity": h.similarity, "rank": rank,
-        },
+        "relevance": { "score": h.score },
     });
-    if let Some(why) = historical {
+    if let Some(old) = h.stood_in_for {
+        hit["stood_in_for"] = serde_json::json!(old);
+    }
+    if let Some(why) = historical_of(h) {
         hit["historical"] = serde_json::json!(why);
     }
     if let Some(current) = h.superseded_by_newer {
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
-    (hit, rank)
-}
-
-/// The fragment of note `id` that answers `query`: the sentence nearest it
-/// by meaning when the note's sentences are recorded, with the whole
-/// sentences around it; otherwise the window the query's rare words pick.
-/// Either way it only chooses what to show.
-fn story_of(
-    conn: &rusqlite::Connection,
-    id: i64,
-    content: &str,
-    query: &str,
-    query_vector: Option<&[f32]>,
-) -> String {
-    let body = crag_core::recall::sentences::flat_body(content);
-    match query_vector
-        .and_then(|qv| crag_core::recall::sentences::nearest(conn, id, &body, query, qv))
-    {
-        Some((s, e)) => crag_core::recall::sentences::sentences_around(&body, s, e, STORY_CHARS),
-        None => crag_core::later::window(&body, Some(query), STORY_CHARS),
-    }
+    hit
 }
 
 /// Fill in what a hit shows in full: its fragment, what was declared about
 /// it since, what it named, and what git did to its declared files. Only for
 /// the hits a reply shows whole; the rest go by headline and subject.
-fn detail_hit(
-    hit: &mut serde_json::Value,
-    conn: &rusqlite::Connection,
-    query: &str,
-    query_vector: Option<&[f32]>,
-) {
+fn detail_hit(hit: &mut serde_json::Value, conn: &rusqlite::Connection, query: &str) {
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
     if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
         r.get::<_, String>(0)
     }) {
-        hit["story"] = serde_json::json!(story_of(conn, id, &content, query, query_vector));
+        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
+        hit["story"] = serde_json::json!(story);
     }
     // What was saved after this note about the same things: said with the
     // note, never as a verdict on it.
@@ -2222,23 +2047,19 @@ fn whole_note(app: &Engine, headers: &HeaderMap, source_id: i64) -> axum::respon
 /// How much of a query the recall log line keeps.
 const LOGGED_QUERY_CHARS: usize = 40;
 
-/// One stderr line per `/recall`, so the similarity floor and the latency
-/// can be read off what recall actually did:
+/// One stderr line per `/recall`, so the latency and the ranking can be read
+/// off what recall actually did:
 ///
-/// `recall "<query, 40 chars>" scope=<p,q> ranking=<r> top=[id:sim, …] floor=<f> dropped=<n> ms=<t>`
+/// `recall "<query, 40 chars>" scope=<p,q> top=[id:score, …] ms=<t>`
 ///
-/// `scope` is the projects searched, comma-joined, `-` for every project;
-/// `floor` is `-` for a full-text ranking, as is a hit's `sim` when it has
-/// no vector. `top` is every hit returned, best first, similarity to three
-/// places. `dropped` is how many full-text candidates the floor removed.
-/// `ms` is the whole call, the re-read of the delivered checks included;
-/// ` refresh_failed=<n>` follows when any note's checks could not be read
-/// again. Quotes and line breaks in the query are written as `'` and a
+/// `scope` is the projects asked from, comma-joined, `-` for none; `top` is
+/// every hit returned, best first, with what the ranking gave it. `ms` is the
+/// whole call. Quotes and line breaks in the query are written as `'` and a
 /// space, so the line stays one line.
 fn recall_log_line(
     query: &str,
     scope: &crag_core::Scope,
-    r: &embed::Recalled,
+    hits: &[crag_core::Hit],
     elapsed_ms: u128,
 ) -> String {
     let q: String = query
@@ -2250,21 +2071,14 @@ fn recall_log_line(
             c => c,
         })
         .collect();
-    let top = r
-        .hits
+    let top = hits
         .iter()
-        .map(|h| match h.similarity {
-            Some(s) => format!("{}:{s:.3}", h.id),
-            None => format!("{}:-", h.id),
-        })
+        .map(|h| format!("{}:{:.3}", h.id, h.score))
         .collect::<Vec<_>>()
         .join(", ");
-    let floor = r.floor.map_or("-".to_string(), |f| format!("{f:.3}"));
     format!(
-        "recall \"{q}\" scope={} ranking={} top=[{top}] floor={floor} dropped={} ms={elapsed_ms}",
-        scope.label(),
-        r.ranking.as_str(),
-        r.dropped
+        "recall \"{q}\" scope={} top=[{top}] ms={elapsed_ms}",
+        scope.label()
     )
 }
 
@@ -2583,10 +2397,12 @@ async fn after(Ledger(app): Ledger, Json(body): Json<AfterIn>) -> impl IntoRespo
             else {
                 continue;
             };
-            let id = crag_core::subject::newer(store.conn(), id)?.map_or(id, |n| n.id);
-            if let Some(h) = crag_core::recall::by_id(store.conn(), &t.path, id)? {
-                let mut hit = hit_json(&h, &t.path, store.conn(), None, false).0;
-                detail_hit(&mut hit, store.conn(), &t.path, None);
+            let Some(id) = crag_core::subject::current(store.conn(), id)? else {
+                continue;
+            };
+            if let Some(h) = crag_core::recall::by_id(store.conn(), id)? {
+                let mut hit = hit_json(&h, store.conn());
+                detail_hit(&mut hit, store.conn(), &t.path);
                 return Ok(Some(hit));
             }
         }
@@ -3604,9 +3420,8 @@ refs: builds on #{mine}") }),
         );
     }
 
-    /// A router over a fresh ledger whose recall fuses a model-free stand-in
-    /// embedder ([`embed::Hashed`]) with full-text — the daemon's own wiring,
-    /// without loading ONNX.
+    /// A router over a fresh ledger with a model-free stand-in embedder
+    /// ([`embed::Hashed`]): the daemon's own wiring, without loading ONNX.
     fn semantic_bed(tag: &str) -> (Router, PathBuf) {
         let dir = std::env::temp_dir().join(format!("crag-daemon-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3958,113 +3773,147 @@ refs: none" }),
     }
 
     #[tokio::test]
-    async fn recall_without_a_model_says_it_ranked_by_words_alone() {
-        let Bed { app, .. } = bed("ranking-fts");
-        post(
-            &app,
-            "/save",
-            serde_json::json!({"story": "the daemon binds loopback"}),
-        )
-        .await;
-        let r = post(
-            &app,
-            "/recall",
-            serde_json::json!({"query": "daemon loopback"}),
-        )
-        .await;
-        assert_eq!(r["ranking"], "words", "{r}");
-        assert_eq!(r["hits"].as_array().unwrap().len(), 1, "{r}");
-    }
-
-    fn logged_hit(id: i64, similarity: Option<f32>) -> crag_core::recall::Hit {
-        crag_core::recall::Hit {
-            id,
-            project: None,
-            note_type: "decision".into(),
-            content: String::new(),
-            tags: None,
-            score: 1.0,
-            matched: 1,
-            terms: 1,
-            labelled: false,
-            similarity,
-            fused: None,
-            dated: false,
-            superseded_by_newer: None,
-            created_at: None,
+    async fn notes_are_found_the_same_with_and_without_a_model() {
+        let Bed { app: plain, .. } = bed("notes-plain");
+        let (with_model, _) = semantic_bed("notes-model");
+        let mut replies = Vec::new();
+        for app in [&plain, &with_model] {
+            for story in [
+                "the daemon binds loopback port 8786",
+                "the teapot is green, as agreed",
+                "nothing about it at all",
+            ] {
+                post(app, "/save", serde_json::json!({ "story": story })).await;
+            }
+            let ask = serde_json::json!({ "query": "which port does the daemon bind" });
+            replies.push(post(app, "/recall", ask).await);
         }
+        let hits = |r: &serde_json::Value| -> Vec<serde_json::Value> {
+            let hits = r["hits"].as_array().unwrap();
+            hits.iter().map(|h| h["id"].clone()).collect()
+        };
+        assert_eq!(hits(&replies[0])[0], 1, "{}", replies[0]);
+        assert_eq!(hits(&replies[0]), hits(&replies[1]));
+        // Only what was said depends on the model, and the reply says how.
+        assert_eq!(replies[0]["ranking"], "words");
+        assert_eq!(replies[1]["ranking"], "words+meaning");
     }
 
     #[test]
-    fn the_recall_log_line_names_the_query_scope_ranking_hits_floor_and_drops() {
-        let r = embed::Recalled {
-            hits: vec![logged_hit(5298, Some(0.71234)), logged_hit(12, None)],
-            ranking: embed::Ranking::FtsEmbed,
-            floor: Some(0.55),
-            dropped: 3,
+    fn the_recall_log_line_names_the_query_scope_and_hits() {
+        let hit = |id, score| crag_core::Hit {
+            id,
+            score,
+            ..Default::default()
         };
         assert_eq!(
             recall_log_line(
                 "where did we \"leave\" off
 with the hooks and the daemon",
                 &crag_core::Scope::within(["crag", "infra"]),
-                &r,
+                &[hit(5298, 9.71234), hit(12, 0.5)],
                 412
             ),
             concat!(
                 "recall \"where did we 'leave' off with the hooks \" scope=crag,infra ",
-                "ranking=fts+embed top=[5298:0.712, 12:-] floor=0.550 dropped=3 ms=412"
+                "top=[5298:9.712, 12:0.500] ms=412"
             )
         );
-        let fts = embed::Recalled {
-            hits: Vec::new(),
-            ranking: embed::Ranking::Fts,
-            floor: None,
-            dropped: 0,
-        };
         assert_eq!(
-            recall_log_line("q", &crag_core::Scope::All, &fts, 7),
-            "recall \"q\" scope=- ranking=fts top=[] floor=- dropped=0 ms=7"
+            recall_log_line("q", &crag_core::Scope::All, &[], 7),
+            "recall \"q\" scope=- top=[] ms=7"
         );
     }
 
-    #[tokio::test]
-    async fn a_saved_note_is_embedded_at_once_and_recalled_by_both_rankings() {
-        let (app, db) = semantic_bed("ranking-embed");
-        let saved = post(
-            &app,
-            "/save",
-            serde_json::json!({"story": "the daemon binds loopback port 8786", "tags": "network"}),
-        )
-        .await;
-        let id = saved["source_id"].as_i64().unwrap();
-        post(
-            &app,
-            "/save",
-            serde_json::json!({"story": "recall fuses two rankings"}),
-        )
-        .await;
-        let stored: i64 = rusqlite::Connection::open(&db)
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM source_embeddings WHERE source_id = ?1",
-                [id],
+    /// How many notes of the ledger at `db` the encoder has read, and has not.
+    fn read_and_unread(db: &Path) -> (i64, i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let of = |read: i64| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM note_new WHERE read = ?1",
+                [read],
                 |r| r.get(0),
             )
-            .unwrap();
-        assert_eq!(stored, 1, "the vector is written with the note");
+            .unwrap()
+        };
+        (of(1), of(0))
+    }
 
-        let r = post(
-            &app,
-            "/recall",
-            serde_json::json!({"query": "which port does the daemon bind"}),
-        )
-        .await;
-        assert_eq!(r["ranking"], "words+meaning", "{r}");
-        assert_eq!(r["hits"][0]["id"].as_i64(), Some(id), "{r}");
-        assert!(
-            r["hits"][0]["relevance"]["similarity"].as_f64().unwrap() > 0.0,
-            "{r}"
+    #[tokio::test]
+    async fn a_saved_note_is_found_at_once_and_read_by_the_encoder_after() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let engine = engine(db.clone(), None).unwrap();
+        let app = router(Registry::single(engine.clone()));
+        let save = |story: &str| {
+            let body = serde_json::json!({ "story": story, "headline": story, "subject": "a.b" });
+            post_raw(&app, "/save", body)
+        };
+        let first = save("Backups are copied to the second disk each night").await;
+        let id = first["source_id"].as_i64().unwrap();
+        let ask = |q: &str| post_raw(&app, "/recall", serde_json::json!({ "query": q }));
+        assert_eq!(ask("which disk has the backups").await["hits"][0]["id"], id);
+        assert_eq!(read_and_unread(&db), (0, 1));
+        assert_eq!(health_body(&engine)["notes_unread"], 1);
+        // A note written past the daemon is found and read like any other.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO insights (project, type, content) VALUES ('p', 'decision', 'the teapot is green')",
+                [],
+            )
+            .unwrap();
+        assert!(!ask("teapot").await["hits"][0]["id"].is_null());
+        assert_eq!(read_and_unread(&db), (0, 1), "marked, not indexed yet");
+        while matches!(maintain_step(&engine).await.unwrap(), Step::Background) {}
+        assert_eq!(read_and_unread(&db), (2, 0));
+        assert_eq!(ask("which disk has the backups").await["hits"][0]["id"], id);
+    }
+
+    #[tokio::test]
+    async fn enough_notes_that_were_read_are_folded_and_found_as_before() {
+        let dir = std::env::temp_dir().join(format!("crag-daemon-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        let engine = engine(db.clone(), None).unwrap();
+        let app = router(Registry::single(engine.clone()));
+        for i in 0..crag_core::index::notes::WAITING {
+            let story = format!("Shelf {i} holds the box of year {}", 1900 + i);
+            post_raw(&app, "/save", serde_json::json!({ "story": story, "headline": story, "subject": format!("shelf.{i}") })).await;
+        }
+        let ask = serde_json::json!({ "query": "where is the box of 1931?" });
+        while matches!(maintain_step(&engine).await.unwrap(), Step::Background) {}
+        assert_eq!(read_and_unread(&db), (0, 0), "all are in a part");
+        let hits = post_raw(&app, "/recall", ask).await;
+        assert_eq!(hits["hits"][0]["id"], 32, "{hits}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_is_answered_in_the_light_of_the_reply_and_the_record() {
+        let Bed { app, .. } = bed("reply-and-record");
+        for story in [
+            "the kettle is blue",
+            "the teapot is green",
+            "backups run at night",
+        ] {
+            post(&app, "/save", serde_json::json!({ "story": story })).await;
+        }
+        let first = |body: serde_json::Value| {
+            let app = app.clone();
+            async move { post(&app, "/recall", body).await["hits"][0]["id"].clone() }
+        };
+        let yes = "yes, do that";
+        let reply = format!("{yes}\nShall I paint the teapot?");
+        assert_eq!(
+            first(serde_json::json!({ "query": yes, "with_reply": reply })).await,
+            2
+        );
+        assert_eq!(
+            first(serde_json::json!({ "query": yes, "record": "nightly backups" })).await,
+            3
         );
     }
 
@@ -4087,7 +3936,7 @@ with the hooks and the daemon",
     }
 
     #[tokio::test]
-    async fn named_ledgers_are_separate_memories_on_one_engine_and_rank_by_meaning() {
+    async fn named_ledgers_are_separate_memories_on_one_engine() {
         let dir = std::env::temp_dir().join(format!("crag-daemon-many-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4144,21 +3993,16 @@ with the hooks and the daemon",
     }
 
     #[tokio::test]
-    async fn a_nonsense_recall_returns_nothing() {
-        let (app, _) = semantic_bed("ranking-nonsense");
-        post(
-            &app,
-            "/save",
-            serde_json::json!({"story": "the daemon binds loopback port 8786"}),
-        )
-        .await;
+    async fn a_query_that_shares_nothing_with_any_note_returns_nothing() {
+        let Bed { app, .. } = bed("ranking-nonsense");
+        let story = serde_json::json!({ "story": "the daemon binds loopback port 8786" });
+        post(&app, "/save", story).await;
         let r = post(
             &app,
             "/recall",
-            serde_json::json!({"query": "xqzv plorth wimble"}),
+            serde_json::json!({ "query": "zebra crossing" }),
         )
         .await;
-        assert_eq!(r["ranking"], "words+meaning", "{r}");
         assert!(r["hits"].as_array().unwrap().is_empty(), "{r}");
     }
 

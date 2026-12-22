@@ -45,8 +45,8 @@ USAGE:
     crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
     crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
                                             What a harness runs at each moment
-    crag index     [--db <path>]            Index the sentences of every note that
-                                            has none, at idle priority
+    crag index     [--db <path>]            Have the encoder read every note it has
+                                            not read yet, at idle priority
     crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
@@ -346,54 +346,51 @@ fn models_dir() -> PathBuf {
         .unwrap_or_else(|| crag_home().join("models"))
 }
 
-/// `crag index`: record the sentences of every note that has none yet, at
-/// idle priority, so it takes only what no other program on the machine
-/// wants. Writes only `note_sentences`, rows derived from each note's own
-/// words; the daemon backfills the same rows slowly, and either may run.
+/// `crag index`: have the encoder read every note it has not read yet, at idle
+/// priority, so it takes only what no other program on the machine wants. The
+/// daemon does the same slowly, and either may run. Writes only the index, which
+/// is worked out from the notes.
 fn index(db: &std::path::Path) -> Result<()> {
+    use crag_core::index::{self, notes};
+    /// Notes put down together: a few seconds' reading.
+    const BATCH: usize = 64;
     idle_priority();
-    let sem = crag_core::recall::embed::Semantic::open(&models_dir())?;
     let conn = rusqlite::Connection::open(db)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM insights i
-          WHERE i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
-            AND NOT EXISTS (SELECT 1 FROM note_sentences s WHERE s.note_id = i.id)",
-        [],
-        |r| r.get(0),
-    )?;
-    println!("{total} notes to index at idle priority");
+    crag_core::store::schema::ensure(&conn)?;
+    index::settle(&conn)?;
+    println!(
+        "{} notes to read at idle priority",
+        notes::unread_count(&conn)?
+    );
     let started = std::time::Instant::now();
+    let encoder = notes::Encoder::open();
+    let hands = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(4));
     let mut done = 0usize;
     loop {
-        let batch = crag_core::recall::sentences::pending(&conn, 32)?;
+        let mut batch = notes::unread(&conn, BATCH)?;
         if batch.is_empty() {
             break;
         }
-        // One model call for the whole batch: per note, the model ran a few
-        // sentences at a time and sat mostly idle.
-        let mut spans = Vec::with_capacity(batch.len());
-        let mut texts: Vec<String> = Vec::new();
-        for (_, content, headline) in &batch {
-            let flat = crag_core::recall::sentences::flat_body(content);
-            let s = crag_core::recall::sentences::split(&flat);
-            texts.extend(crag_core::recall::sentences::texts(
-                &flat,
-                headline.as_deref(),
-                &s,
-            ));
-            spans.push(s);
-        }
-        let vectors = sem.embed(&texts)?;
-        let mut at = 0;
-        let tx = conn.unchecked_transaction()?;
-        for ((id, _, _), s) in batch.iter().zip(&spans) {
-            crag_core::recall::sentences::store(&tx, *id, s, &vectors[at..at + s.len()])?;
-            at += s.len();
-        }
-        tx.commit()?;
         done += batch.len();
-        println!("  {done} indexed, {} s", started.elapsed().as_secs());
+        let read = std::thread::scope(|s| {
+            let each = batch.len().div_ceil(hands);
+            let mut work = Vec::new();
+            while !batch.is_empty() {
+                let mine = batch.split_off(batch.len().saturating_sub(each));
+                let encoder = &encoder;
+                work.push(s.spawn(move || -> Vec<notes::Read> {
+                    mine.into_iter().map(|n| n.read(encoder)).collect()
+                }));
+            }
+            let read = work.into_iter().map(|w| w.join().expect("a reader ran"));
+            read.flatten().collect()
+        });
+        notes::keep(&conn, read)?;
+        if let Some(fold) = notes::fold(&conn, notes::WAITING)? {
+            fold.put(&conn)?;
+        }
+        println!("  {done} read, {} s", started.elapsed().as_secs());
     }
     println!("done: {done} notes in {} s", started.elapsed().as_secs());
     Ok(())

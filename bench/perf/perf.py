@@ -24,6 +24,10 @@ LONG = {"prompts": 113, "notices": 24, "tools": 671, "recalls": 15, "opens": 8, 
 FULL = {"rounds": 5, "alone": 20, "ten": 40, "calls": 1000, "idle": 60, "events": 300}
 QUICK = {"rounds": 2, "alone": 8, "ten": 20, "calls": 200, "idle": 15, "events": 40}
 SQUEEZED_MB = 64
+# One time for whatever is compared answer by answer. A note's age counts in its place, so two that nearly
+# tie change places as minutes pass, on any machine: of 200 prompts asked again ten minutes later one is
+# answered in another order, and an hour later twenty.
+NOW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 SURFACES = [("prompt", "prompt hook"), ("after tool", "tool hook, after"), ("before tool", "tool hook, before"),
             ("turn end", "turn end hook"), ("session start", "session start"), ("recall cold", "recall, new process"),
@@ -656,6 +660,7 @@ class Box:
                              "-v", f"{self.volume}:/data", "-v", f"{rig.slash(self.dir)}:/in:ro", "--entrypoint", "/data/bin/drive", self.image])
         self.d.do("prog", "/data/bin/crag")
         self.d.do("env", "HOME")
+        self.d.do("env", "CRAG_REPLAY_AT", NOW)
         for k, v in {"DO_NOT_TRACK": "1", "CRAG_TELEMETRY_URL": "http://127.0.0.1:9", "CRAG_API_URL": "http://127.0.0.1:9", "TMPDIR": "/tmp"}.items():
             self.d.do("env", k, v)
         if self.models:
@@ -1018,6 +1023,8 @@ def main():
     r.add_argument("--no-models", action="store_true", help="the binary needs no model files")
     r.add_argument("--work", help="where copies and private text are kept (default: a folder in the system's temp)")
     r.add_argument("--only", default="speed,weight,offline,tokens,quality", help="comma separated parts")
+    r.add_argument("--sets", default="own,silence,seen,public",
+                   help="comma separated parts of quality; public needs no private ledger and runs on any machine")
     r.add_argument("--quick", action="store_true", help="a look in a few minutes; too little to judge a change by")
     r.add_argument("--baseline", help="a rows file of an earlier run to compare quality with, instead of --against")
     r.add_argument("--out", help="the JSON file (default: in the work folder)")
@@ -1089,7 +1096,7 @@ def main():
                 sessions, before = lived(work, a.ledger, folders, n)
                 b["tokens"] = tokens_of(pl, a.ledger, asks, sessions, before)
             if "quality" in parts:
-                rows = quality.run(pl, work, a.ledger, folders, a.quick)
+                rows = quality.run(pl, work, a.ledger, folders, a.quick, a.sets.split(","))
                 b["quality"] = quality.summary(rows)
                 b["quality"]["rows"] = os.path.splitext(out_path)[0] + f".{b['name']}.rows.json"
                 json.dump(rows, open(b["quality"]["rows"], "w", encoding="utf-8"))
@@ -1097,6 +1104,7 @@ def main():
         if places and a.linux:
             pl = places[0]
             pl.use(a.ledger, "same")
+            pl.d.do("env", "CRAG_REPLAY_AT", NOW)
             pl.start()
             got = sorted(pl.go("run", [pl.hook_line("prompt", prompt_payload(f"box-{i}", cwd, t)) for i, (t, cwd) in enumerate(asks.prompts[:20])]), key=lambda r: r["i"])
             here = [delivered(context(r.get("out")))[0] for r in got]

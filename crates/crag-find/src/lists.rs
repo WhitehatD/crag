@@ -133,6 +133,37 @@ pub fn docs<'a>(facts: &[u8], lists: impl IntoIterator<Item = (u32, &'a [u8])>) 
     out
 }
 
+/// The number of each note of a part, from its facts; 0 at a place that holds
+/// none.
+pub fn numbers(facts: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    let notes = facts.as_chunks::<FACTS>().0;
+    notes.iter().map(|f| u32_at(f, 0))
+}
+
+/// Empty a place of a part: of the note that was there nothing is left in
+/// `facts`, and the others stay where they are.
+pub fn clear(facts: &mut [u8], place: usize) {
+    if let Some(f) = facts.as_chunks_mut::<FACTS>().0.get_mut(place) {
+        f.fill(0);
+    }
+}
+
+/// `list` without the notes at the places for which `gone` is true, or none
+/// when it holds none of them.
+pub fn without(list: &[u8], gone: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
+    let (mut out, mut last, mut any) = (Vec::with_capacity(list.len()), 0, false);
+    each(list, |place, weight| {
+        if gone(place) {
+            any = true;
+        } else {
+            put(&mut out, (place - last) as u32);
+            out.push(weight);
+            last = place;
+        }
+    });
+    any.then_some(out)
+}
+
 /// Call `f` with the place in its part of each note of `list`, and with what
 /// the term weighs there.
 pub fn each(list: &[u8], mut f: impl FnMut(usize, u8)) {
@@ -201,6 +232,31 @@ mod tests {
         let lists = p.lists.iter().map(|(t, l)| (*t, l.as_slice()));
         assert_eq!(docs(&p.facts, lists), docs_in);
         assert_eq!(part(&[]), Part::default());
+    }
+
+    #[test]
+    fn a_note_taken_out_of_the_lists_leaves_the_others_where_they_were() {
+        let all = some_docs(400);
+        let p = part(&all);
+        let gone = |place: usize| place == 0 || place == 300;
+        let left: Vec<_> = p
+            .lists
+            .iter()
+            .map(|(t, l)| (*t, without(l, gone).unwrap_or(l.clone())))
+            .collect();
+        let got = docs(&p.facts, left.iter().map(|(t, l)| (*t, l.as_slice())));
+        for (i, (a, b)) in all.iter().zip(&got).enumerate() {
+            let want = if gone(i) { &[][..] } else { &a.terms };
+            assert_eq!(b.terms, want, "{i}");
+        }
+        assert_eq!(without(&p.lists[0].1, |place| place > 400), None);
+        let mut facts = p.facts.clone();
+        clear(&mut facts, 300);
+        clear(&mut facts, 9999);
+        for (i, (a, n)) in all.iter().zip(numbers(&facts)).enumerate() {
+            assert_eq!(n, if i == 300 { 0 } else { a.number });
+        }
+        assert_eq!(without(&[], |_| true), None);
     }
 
     #[test]

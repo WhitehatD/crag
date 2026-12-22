@@ -1,6 +1,8 @@
 //! The sentences of a note. The encoder reads them one at a time, each under
 //! the note's headline, so that a sentence is read in the light of what the
-//! note is about.
+//! note is about. And one of them is what a note is shown by: [`nearest`].
+
+use crate::{wordpiece, words};
 
 /// Shorter than this many characters, a sentence is joined to the next: a few
 /// words alone say little.
@@ -45,9 +47,65 @@ pub fn under(headline: &str, sentence: &str) -> String {
     }
 }
 
+/// The sentence of `text` that has the most of `question`, as [`split`] gives
+/// it; none when no sentence has any of it.
+///
+/// A word counts for less the more of the sentences have it, so one the whole
+/// note is about does not choose among them. The question's word pieces, all of
+/// them together, count as much as one word that stands in one sentence: enough
+/// to choose when no whole word is shared, not enough to outweigh two.
+pub fn nearest(text: &str, question: &str) -> Option<(usize, usize)> {
+    let spans = split(text);
+    let asked = words::query(question);
+    let pieces = wordpiece::query(question);
+    let all = pieces.iter().fold(0.0, |a, p| a + f32::from(p.1)).max(1.0);
+    let has: Vec<Vec<bool>> = spans
+        .iter()
+        .map(|&(a, b)| {
+            let mut has = vec![false; asked.len()];
+            words::each(&text[a..b], |w, _, _| {
+                if let Some(i) = asked.iter().position(|x| *x == w) {
+                    has[i] = true;
+                }
+            });
+            has
+        })
+        .collect();
+    let often: Vec<f32> = (0..asked.len())
+        .map(|i| has.iter().filter(|h| h[i]).count() as f32)
+        .collect();
+    let mut best = (0.0, None);
+    for (&(a, b), has) in spans.iter().zip(&has) {
+        let whole = has.iter().zip(&often).filter(|(h, _)| **h);
+        let whole = whole.fold(0.0, |s, (_, n)| s + 1.0 / n);
+        let own = wordpiece::pieces(&text[a..b], 512);
+        let shared = pieces.iter().filter(|p| own.contains(&p.0));
+        let score = whole + shared.fold(0.0, |s, p| s + f32::from(p.1)) / all;
+        if score > best.0 {
+            best = (score, Some((a, b)));
+        }
+    }
+    best.1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_is_shown_by_the_sentence_that_has_the_most_of_the_question() {
+        let text = "The kettle database moved to port 5433 on a Friday morning. \
+                    The kettle was filled and boiled twice by the whole team. \
+                    Restarting the kettle goes through the scheduled task.";
+        let of = |q: &str| nearest(text, q).map(|(a, b)| &text[a..b]);
+        assert!(of("how is the kettle restarted?")
+            .unwrap()
+            .starts_with("Restarting"));
+        assert!(of("which port").unwrap().starts_with("The kettle database"));
+        assert!(of("who boils the kettle").unwrap().contains("boiled"));
+        assert_eq!(of("zebra"), None);
+        assert_eq!(nearest("", "kettle"), None);
+    }
 
     #[test]
     fn a_short_sentence_goes_with_the_next_and_a_short_end_with_the_last() {

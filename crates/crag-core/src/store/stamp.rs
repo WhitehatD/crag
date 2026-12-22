@@ -78,8 +78,12 @@ pub fn parse_iso_micros(s: &str) -> Option<u64> {
 /// Never SQLite's `datetime('now')`, whose space-separated form sorts BEFORE
 /// ISO-T lexically and silently corrupts same-day ordering.
 pub fn utcnow_iso() -> String {
-    let now = now();
-    let (secs, nanos) = (now.as_secs() as i64, now.subsec_nanos());
+    iso(now())
+}
+
+/// The [`utcnow_iso`] form of the instant `at` after the epoch.
+pub fn iso(at: Duration) -> String {
+    let (secs, nanos) = (at.as_secs() as i64, at.subsec_nanos());
     let (y, mo, d, h, mi, s) = civil_from_unix(secs);
     format!(
         "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}+00:00",

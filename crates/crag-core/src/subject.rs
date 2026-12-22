@@ -5,8 +5,9 @@
 //! are found exactly, not searched for: at save each must have a declared
 //! relation, and at delivery the newest is named beside an older one.
 
+use crate::store::stamp;
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// Longest subject key, in characters.
 pub const MAX_CHARS: usize = 80;
@@ -47,6 +48,14 @@ pub struct Same {
     pub headline: Option<String>,
 }
 
+impl Same {
+    /// Whether this note is newer than the one saved at `at` as number `id`:
+    /// the later one, and of two saved at one moment the one numbered later.
+    fn newer_than(&self, at: &str, id: i64) -> bool {
+        (self.saved.as_str(), self.id) > (at, id)
+    }
+}
+
 /// The live notes of `subject` in `project` other than `except`, newest
 /// first.
 pub fn live(
@@ -72,6 +81,49 @@ pub fn live(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The note that answers for note `id`: itself when it is live and has no
+/// subject or is the newest on it, the newest one when that is another, and
+/// none when `id` was replaced, deleted or never a note. The one place that
+/// says which note of a subject stands.
+pub fn current(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    const LIVE: &str = "origin = 'ledger' AND status = 'active' AND superseded_by IS NULL";
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .prepare_cached(&format!(
+            "SELECT subject, project FROM insights WHERE id = ?1 AND {LIVE}"
+        ))?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((subject, project)) = row else {
+        return Ok(None);
+    };
+    let Some(subject) = subject.filter(|s| !s.is_empty()) else {
+        return Ok(Some(id));
+    };
+    let newest = conn
+        .prepare_cached(&format!(
+            "SELECT id FROM insights
+              WHERE subject = ?1 AND COALESCE(project, '') = COALESCE(?2, '') AND {LIVE}
+              ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))?
+        .query_row(params![subject, project], |r| r.get(0))?;
+    Ok(Some(newest))
+}
+
+/// The date of a note saved on `subject` when the clock says `now`: `now`, or
+/// just after the newest note of the subject when that one is dated later. A
+/// clock that was set back does not make the newest value an old one.
+pub fn dated(conn: &Connection, project: Option<&str>, subject: &str, now: &str) -> Result<String> {
+    let newest = live(conn, project, subject, None)?.into_iter().next();
+    let after = newest.filter(|n| n.saved.as_str() >= now).and_then(|n| {
+        let at = stamp::parse_iso_micros(&n.saved)?;
+        // A date written to the second sorts after the same second with a
+        // fraction, so there the next second is the one that follows it.
+        let next = [1, 1_000_000].map(|us| stamp::iso(std::time::Duration::from_micros(at + us)));
+        next.into_iter().find(|t| *t > n.saved)
+    });
+    Ok(after.unwrap_or_else(|| now.to_string()))
+}
+
 /// The note saved after `id` with the same subject and project, the newest,
 /// when there is one: what a reader of `id` sees beside it, so an update
 /// nobody declared still cannot hide behind an older value.
@@ -88,7 +140,7 @@ pub fn newer(conn: &Connection, id: i64) -> Result<Option<Same>> {
     };
     Ok(live(conn, project.as_deref(), &subject, Some(id))?
         .into_iter()
-        .find(|s| s.saved > at))
+        .find(|s| s.newer_than(&at, id)))
 }
 
 /// A note's place on its subject: the key, the newest live note when it is
@@ -202,10 +254,10 @@ pub fn slot(conn: &Connection, id: i64, n: usize) -> Result<Option<Slot>> {
     };
     let at = at.unwrap_or_default();
     let all = live(conn, project.as_deref(), &subject, Some(id))?;
-    let current = all.iter().find(|s| s.saved > at).cloned();
+    let current = all.iter().find(|s| s.newer_than(&at, id)).cloned();
     let earlier = all
         .iter()
-        .filter(|s| s.saved <= at)
+        .filter(|s| !s.newer_than(&at, id))
         .take(n)
         .map(|s| Earlier {
             id: s.id,
@@ -290,10 +342,79 @@ mod tests {
         assert_eq!(same, [new, old]);
         assert_eq!(newer(&conn, old).unwrap().unwrap().id, new);
         assert!(newer(&conn, new).unwrap().is_none());
+        let speaks = |id| current(&conn, id).unwrap();
+        assert_eq!(
+            [speaks(old), speaks(new), speaks(other), speaks(99)],
+            [Some(new), Some(new), Some(other), None]
+        );
         assert!(newer(&conn, other).unwrap().is_none());
         assert_eq!(
             used(&conn, Some("p"), 5).unwrap()[0],
             "user.wearable_device"
+        );
+        crate::source::supersede(&conn, other, new).unwrap();
+        assert_eq!(
+            [speaks(old), speaks(new)],
+            [Some(old), None],
+            "what replaced the newest leaves the one before it"
+        );
+    }
+
+    #[test]
+    fn of_two_notes_saved_at_one_moment_the_later_number_stands() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO insights (id, project, type, content, subject, created_at)
+                 VALUES (?1, 'p', 'decision', 'a port', 'port', '2026-01-01T00:00:00.000000+00:00')",
+                [id],
+            )
+            .unwrap();
+        }
+        assert_eq!(current(&conn, 1).unwrap(), Some(2));
+        assert_eq!(newer(&conn, 1).unwrap().unwrap().id, 2);
+        assert!(newer(&conn, 2).unwrap().is_none());
+        let first = slot(&conn, 1, 3).unwrap().unwrap();
+        assert_eq!((first.current.unwrap().id, first.earlier.len()), (2, 0));
+        let second = slot(&conn, 2, 3).unwrap().unwrap();
+        assert_eq!((second.current.is_none(), second.earlier[0].id), (true, 1));
+    }
+
+    #[test]
+    fn a_note_is_dated_after_the_one_it_follows_whatever_the_clock_says() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let at = |saved: &str, now: &str| {
+            conn.execute("DELETE FROM insights", []).unwrap();
+            conn.execute(
+                "INSERT INTO insights (project, type, content, subject, created_at)
+                 VALUES ('p', 'decision', 'a port', 'port', ?1)",
+                [saved],
+            )
+            .unwrap();
+            dated(&conn, Some("p"), "port", now).unwrap()
+        };
+        let (then, later) = (
+            "2026-12-22T10:00:00.999999+00:00",
+            "2026-12-22T10:00:01.000000+00:00",
+        );
+        assert_eq!(at(then, "1999-12-31T00:00:00.000000+00:00"), later);
+        assert_eq!(at(then, then), later);
+        assert_eq!(
+            at(then, "2027-01-01T00:00:00.000000+00:00"),
+            "2027-01-01T00:00:00.000000+00:00"
+        );
+        let got = at("2026-12-22T10:00:00Z", "1999-12-31T00:00:00.000000+00:00");
+        assert_eq!(got, later, "a date written to the second");
+        assert_eq!(
+            at("no date", "1999-12-31T00:00:00.000000+00:00"),
+            "1999-12-31T00:00:00.000000+00:00"
+        );
+        assert_eq!(
+            dated(&conn, None, "port", then).unwrap(),
+            then,
+            "another project's"
         );
     }
 }

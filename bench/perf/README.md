@@ -29,6 +29,7 @@ say nothing about real hardware; whether it runs, what it answers and what it sa
 | Option | |
 |---|---|
 | `--only speed,weight,offline,tokens,quality` | some of the parts |
+| `--sets own,silence,seen,public` | some of the parts of quality. `public` (LoCoMo, the changing facts, the strangers) needs nobody's ledger and runs on any machine; the others are asked of the owner's, and stay on it |
 | `--quick` | a look in about ten minutes; too few questions and runs to judge a change by |
 | `--work DIR` | where copies and private text are kept, outside any repository; default the system's temp |
 | `--models DIR`, `--no-models` | the model files the binary uses (default `~/.crag/models`), or that it uses none |

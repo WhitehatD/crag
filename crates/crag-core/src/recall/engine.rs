@@ -94,7 +94,6 @@ struct Shared {
 /// The shared engine. Cheap to clone through its `Arc`.
 pub struct EmbedEngine {
     model: String,
-    min_similarity: f32,
     shared: Arc<Shared>,
 }
 
@@ -119,7 +118,6 @@ impl EmbedEngine {
             .first()
             .ok_or_else(|| anyhow!("an engine needs at least one worker"))?;
         let model = first.model().to_string();
-        let min_similarity = first.min_similarity();
         if embedders.iter().any(|e| e.model() != model) {
             bail!("every worker of one engine must run the same model");
         }
@@ -135,19 +133,11 @@ impl EmbedEngine {
                 .name(format!("crag-embed-{i}"))
                 .spawn(move || work(shared, embedder))?;
         }
-        Ok(Arc::new(EmbedEngine {
-            model,
-            min_similarity,
-            shared,
-        }))
+        Ok(Arc::new(EmbedEngine { model, shared }))
     }
 
     pub fn model(&self) -> &str {
         &self.model
-    }
-
-    pub fn min_similarity(&self) -> f32 {
-        self.min_similarity
     }
 
     /// One vector per text, served in `priority`'s turn. Blocks until done.

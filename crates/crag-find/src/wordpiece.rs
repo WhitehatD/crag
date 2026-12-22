@@ -168,9 +168,32 @@ pub fn query(question: &str) -> Vec<(u16, u8)> {
         .collect()
 }
 
+/// The pieces of a question that are marks: a comma, an underscore. They count
+/// in how well a note matches; a note that has only them in common with the
+/// question has nothing in common with it.
+pub fn marks(question: &str) -> Vec<u16> {
+    let marks = question
+        .chars()
+        .filter(|c| stands_alone(*c) && !c.is_alphanumeric());
+    let mut ids: Vec<u16> = marks
+        .filter_map(|c| lookup(c.encode_utf8(&mut [0; 4]).as_bytes()))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_is_told_from_a_word() {
+        let all = |q: &str| pieces(q, 99).len();
+        assert_eq!(marks("a_b, c_d?").len(), 3);
+        assert_eq!(marks("port 5433"), [0u16; 0]);
+        assert_eq!((marks("東京、").len(), all("東京、")), (1, 3));
+    }
 
     fn read(text: &str) -> Vec<String> {
         let mut by_id = vec![0; PIECES];

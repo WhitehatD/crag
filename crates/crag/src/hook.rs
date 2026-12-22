@@ -1043,52 +1043,25 @@ fn prompt(
     // opened. The working set is that evidence, and it is a fact the harness
     // reported rather than a guess about what might matter.
     let names = recall_projects(&conn, here)?;
-    // A prompt answers the agent's last reply ("yes do it", "why"), so it is
-    // searched with that reply: measured on 235 replayed real prompts, the
-    // note the agent then opened was in the top 8 for 32% against 22% for
-    // the prompt alone (study/replay).
+    // A prompt answers the agent's last reply ("yes do it", "why"), and goes on
+    // with what the session was doing: the files its agent touched last and the
+    // searches it ran. The notes are found by all three, in one ranking that
+    // knows which is which.
     let asked = with_last_reply(&conn, here, query);
-    let query = asked.as_str();
-
-    // THROUGH THE DAEMON, always: the daemon is the only writer and
-    // refresh-on-delivery is a write. It reads each delivered note's local
-    // checks at the moment of delivery. A note recalled straight from the
-    // file would carry whatever its checks last said, which is the
-    // stale-but-looks-verified case crag exists to prevent, so with no
-    // daemon nothing is delivered at all.
-    //
-    // ONE recall, across every project in scope at once: the daemon ranks
-    // them together and reads the delivered checks within one budget. A
-    // session standing in no known project and touching none recalls
-    // unscoped, and keeps only its project-less notes (`in_scope`).
-    //
-    // Beside it, at the same time, a recall for the session's own record:
-    // the files its agent touched last and the searches it ran. The two
-    // rankings are fused. Measured on 235 replayed real prompts (study/replay):
-    // the note the agent then opened was in the top 3 for 24.7%, against
-    // 20.4% for the prompt and its reply alone.
     let record = session_record(&conn, here);
-    let (asked, beside) = std::thread::scope(|s| {
-        let beside = record.as_deref().map(|r| {
-            s.spawn(|| recall_via_daemon(daemon_url, here.root(), r, &names, RECALLED, caller))
-        });
-        let asked = recall_with_said(
-            daemon_url,
-            here.root(),
-            query,
-            &names,
-            RECALLED,
-            SAID_ASKED,
-            caller,
-        );
-        (asked, beside.and_then(|b| b.join().ok()))
-    });
-    let Some((batch, said)) = asked.answered()? else {
-        return Ok(DAEMON_DOWN_MEMORY.to_string());
+    let question = Question {
+        prompt: query,
+        asked: &asked,
+        record: record.as_deref(),
     };
-    let batch = match beside {
-        Some(Asked::Answered(b)) => fused(batch, b),
-        _ => batch,
+
+    // THROUGH THE DAEMON, always: ONE recall, across every project in scope at
+    // once. A session standing in no known project and touching none recalls
+    // unscoped, and keeps only its project-less notes (`in_scope`).
+    let Some((batch, said)) =
+        recall_via_daemon(daemon_url, here.root(), &question, &names, caller).answered()?
+    else {
+        return Ok(DAEMON_DOWN_MEMORY.to_string());
     };
     // The daemon searched every project and ranked these first. Another
     // project's note is delivered too, at most [`ELSEWHERE`] of them, so a
@@ -1107,10 +1080,8 @@ fn prompt(
         }
         hits.push(hit);
     }
-    // Best first across the whole chain. The innermost project does not
-    // automatically outrank the outer one: the query decides, at the rank
-    // recall gave each note.
-    hits.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
+    // Best first across the whole chain, in the order recall gave them. The
+    // innermost project does not automatically outrank the outer one.
     let block = memory_block(&hits, query, &checked, &broken);
     // What the block put in front of the session, so the next prompt does
     // not say it again unless its fact changed.
@@ -1145,7 +1116,7 @@ fn prompt(
             &body,
         );
     }
-    Ok(with_said(&block, &said, query, &here.session_id, &checked))
+    Ok(with_said(&block, &said, &asked, &here.session_id, &checked))
 }
 
 /// Passages of what was said the prompt's recall asks for: more than it
@@ -1597,31 +1568,6 @@ Whole notes: {}
     out
 }
 
-/// How far down a ranking a note still counts in [`fused`]: reciprocal rank
-/// with this constant, the one sentence choice uses.
-const FUSE_K: f64 = 2.0;
-
-/// Two rankings as one, by reciprocal rank: a note high in either rises, a
-/// note in both rises most. Each hit's rank is its fused score, so the
-/// block's own ordering keeps it.
-fn fused(first: Vec<Hit>, second: Vec<Hit>) -> Vec<Hit> {
-    let mut out: Vec<Hit> = Vec::new();
-    for list in [first, second] {
-        for (i, mut hit) in list.into_iter().enumerate() {
-            let score = 1.0 / (FUSE_K + i as f64 + 1.0);
-            match out.iter_mut().find(|h| h.id == hit.id) {
-                Some(h) => h.relevance.rank += score,
-                None => {
-                    hit.relevance.rank = score;
-                    out.push(hit);
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| b.relevance.rank.total_cmp(&a.relevance.rank));
-    out
-}
-
 /// How many of the files a session touched last, and of the searches it
 /// ran last, its record carries.
 const RECORD_FILES: usize = 5;
@@ -1742,8 +1688,6 @@ struct Hit {
     /// The newest handoff of the note's project, when this is an older one.
     #[serde(default)]
     superseded_by_newer: Option<i64>,
-    #[serde(default)]
-    relevance: Relevance,
     /// The fragment of the note around the query's words, as the daemon sends it.
     #[serde(default)]
     story: String,
@@ -1791,52 +1735,35 @@ struct LaterNote {
     relation: String,
 }
 
-/// Where recall ranked a note.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct Relevance {
-    /// Recall's order across projects: its score with its demotions.
-    #[serde(default)]
-    rank: f64,
+/// What a prompt asks memory: its own words, those with the reply it answers,
+/// and what the session has been doing.
+struct Question<'a> {
+    prompt: &'a str,
+    asked: &'a str,
+    record: Option<&'a str>,
 }
 
-/// Ask the daemon to recall across `projects` (every project when empty).
-/// A daemon that is not there is [`Asked::Unreachable`]; one that was
-/// reached and failed is [`Asked::Failed`].
+/// Ask the daemon to recall for `question` from `projects` (from none in
+/// particular when empty): the notes, best first, and passages of what was said.
+/// A daemon that is not there is [`Asked::Unreachable`]; one that was reached
+/// and failed is [`Asked::Failed`].
 ///
 /// The daemon is told how long this hook waits for it, less what the hook
-/// needs to print the block, and replies within it: a check not read again
-/// in time is delivered with its last reading, dated, which the block says.
+/// needs to print the block, and replies within it.
 fn recall_via_daemon(
     daemon_url: &str,
     cwd: &Path,
-    query: &str,
+    question: &Question,
     projects: &[String],
-    limit: usize,
-    caller: &crag_core::store::stamp::Session,
-) -> Asked<Vec<Hit>> {
-    match recall_with_said(daemon_url, cwd, query, projects, limit, 0, caller) {
-        Asked::Answered((hits, _)) => Asked::Answered(hits),
-        Asked::Unreachable => Asked::Unreachable,
-        Asked::Failed(why) => Asked::Failed(why),
-    }
-}
-
-/// [`recall_via_daemon`], with up to `said` passages of what was said
-/// beside the notes.
-fn recall_with_said(
-    daemon_url: &str,
-    cwd: &Path,
-    query: &str,
-    projects: &[String],
-    limit: usize,
-    said: usize,
     caller: &crag_core::store::stamp::Session,
 ) -> Asked<(Vec<Hit>, Vec<Said>)> {
     let wait = wait_or(std::time::Duration::from_secs(3));
     let body = serde_json::json!({
-        "query": query,
+        "query": question.prompt,
+        "with_reply": question.asked,
+        "record": question.record,
         "projects": projects,
-        "limit": limit,
+        "limit": RECALLED,
         "wait_ms": wait.saturating_sub(HOOK_MARGIN).as_millis(),
         // The block shows some of these, and says which through /delivered.
         "reports_shown": true,
@@ -1844,7 +1771,7 @@ fn recall_with_said(
         // The notes the block can show whole are read in full: its first
         // few, with room for the ones the project scope passes over.
         "full": MEMORY_NOTES + BRIEF_NOTES,
-        "said": said,
+        "said": SAID_ASKED,
     });
     let req = located(
         declared(to_daemon(&format!("{daemon_url}/recall")), caller),
@@ -2417,19 +2344,6 @@ mod tests {
     }
 
     #[test]
-    fn two_rankings_fuse_so_a_note_in_both_rises() {
-        let hit = |id| Hit {
-            id,
-            ..Hit::default()
-        };
-        let got: Vec<i64> = fused(vec![hit(1), hit(2), hit(3)], vec![hit(3), hit(4)])
-            .iter()
-            .map(|h| h.id)
-            .collect();
-        assert_eq!(got, vec![3, 1, 2, 4]);
-    }
-
-    #[test]
     fn a_session_record_is_its_last_files_and_searches() {
         let dir = std::env::temp_dir().join(format!("crag-hook-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2976,13 +2890,12 @@ Shall I rotate the deploy key?"
             .unwrap();
         let (url, daemon) = one_shot_daemon(
             format!(
-                r#"{{"ok":true,"hits":[{},
-                {{"id":2,"project":null,"story":"shared meeting slot","relevance":{{"rank":1.0}}}}]}}"#,
+                r#"{{"ok":true,"hits":[
+                {{"id":2,"project":null,"story":"shared meeting slot"}},{}]}}"#,
                 (0..=ELSEWHERE)
                     .map(|i| format!(
-                        r#"{{"id":{},"project":"p{i}","story":"elsewhere {i} meeting slot","relevance":{{"rank":{}}}}}"#,
+                        r#"{{"id":{},"project":"p{i}","headline":"h{i}","story":"elsewhere {i} meeting slot"}}"#,
                         10 + i,
-                        0.99 - i as f64 / 100.0
                     ))
                     .collect::<Vec<_>>()
                     .join(",")
@@ -3006,7 +2919,11 @@ Shall I rotate the deploy key?"
             !out.contains(&format!("#{} ", 10 + ELSEWHERE)),
             "and only ELSEWHERE of them: {out}"
         );
-        assert!(out.contains("shared meeting slot"), "{out}");
+        let at = |what: &str| out.find(what).unwrap_or_else(|| panic!("{what}: {out}"));
+        assert!(
+            at("shared meeting slot") < at("elsewhere 0") && at("elsewhere 0") < at("elsewhere 1"),
+            "in the order the daemon ranked them: {out}"
+        );
         assert!(in_scope(None, &[]));
         assert!(!in_scope(Some("leyoda"), &[]));
         assert!(!in_scope(Some("leyoda"), &["crag".to_string()]));
@@ -3728,12 +3645,16 @@ Memory: x
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", silent.local_addr().unwrap());
         set_wait(std::time::Duration::from_secs(1));
+        let question = Question {
+            prompt: "anything",
+            asked: "anything",
+            record: None,
+        };
         let Asked::Failed(why) = recall_via_daemon(
             &url,
             Path::new("/repo"),
-            "anything",
+            &question,
             &[],
-            1,
             &crag_core::store::stamp::Session::default(),
         ) else {
             panic!("a silent daemon is a failure");

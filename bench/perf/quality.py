@@ -27,7 +27,7 @@ LOCOMO = "https://raw.githubusercontent.com/snap-research/locomo/cbfbc1dba6bc53d
 LOCOMO_SHA = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
 SAVED = 5      # LoCoMo conversations whose facts are saved
 STRANGER = 9   # the one nobody saved
-HANDS = 4      # real prompts asked side by side, each on a service of its own
+HANDS = 4      # real prompts asked side by side, each on a service of its own (CRAG_BENCH_HANDS)
 GIVES_UP_MS = 300  # how long a hook that records something waits before it lets it go
 NOTICE = "<task-notification>background work finished</task-notification>"
 
@@ -128,7 +128,19 @@ def row(set_, key, gold, out, **more):
                 failed=bool(rig.FAILED.match(text)) or out.get("gave_up", False) or out.get("code", 0) != 0, ms=out.get("ms"), **more)
 
 
-def ask_own(place, base, rows, hands=HANDS):
+def readied(place, base):
+    """`base` with everything this binary works out from the notes already worked out, so that it is
+    done once and not again before every prompt. A binary with nothing to do beforehand leaves it as it is."""
+    place.use(base, "ready")
+    subprocess.run([place.exe, "index", "--db", place.db], env=place.env(), capture_output=True)
+    place.close()
+    out = os.path.join(place.dir, "ready.db")
+    rig.scratch(place.db).close()
+    os.replace(place.db, out)
+    return out
+
+
+def ask_own(place, base, rows, hands):
     """Each real prompt on the ledger as it stood the moment before it, from a session that had just
     heard the same reply, touched the same files and searched for the same things."""
     out, lock = [], threading.Lock()
@@ -375,28 +387,38 @@ FOLDERS = None
 LATE = []
 
 
-def run(place, work, ledger, folders, quick=False):
+# What needs the owner's ledger, and what is public and can be asked on any machine.
+PRIVATE, PUBLIC = ("own", "silence", "seen"), ("public",)
+
+
+def run(place, work, ledger, folders, quick=False, sets=PRIVATE + PUBLIC):
     global FOLDERS
     FOLDERS = folders
     LATE.clear()
-    base, rows = prepare(work, ledger, folders)
+    base, rows = prepare(work, ledger, folders) if {"own", "silence"} & set(sets) else (None, [])
     if quick:
         rows = rows[::6]
-    data = locomo(work)
+    data = locomo(work) if "public" in sets else None
     for c in list(range(SAVED)) + [STRANGER]:
         folders.of(f"locomo-{c}")
     folders.of("fixtures")
     folders.save()
     out = []
     if rows:
-        log(f"  quality: {len(rows)} real prompts")
-        out += ask_own(place, base, rows)
-        log("  quality: prompts nothing is about")
-        out += ask_silence(place, base, rows)
-    log("  quality: what was seen")
-    out += ask_seen(place, ledger, 40 if quick else 150)
-    log("  quality: public questions")
-    out += ask_public(place, data, 1 if quick else SAVED)
+        log("  quality: reading the notes")
+        base = readied(place, base)
+        if "own" in sets:
+            log(f"  quality: {len(rows)} real prompts")
+            out += ask_own(place, base, rows, int(os.environ.get("CRAG_BENCH_HANDS", HANDS)))
+        if "silence" in sets:
+            log("  quality: prompts nothing is about")
+            out += ask_silence(place, base, rows)
+    if "seen" in sets:
+        log("  quality: what was seen")
+        out += ask_seen(place, ledger, 40 if quick else 150)
+    if "public" in sets:
+        log("  quality: public questions")
+        out += ask_public(place, data, 1 if quick else SAVED)
     place.close()
     return sorted(out, key=lambda r: r["q"])
 

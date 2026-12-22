@@ -113,7 +113,24 @@ const MIGRATIONS: &[Migration] = &[
     (60, "core_remotes", core_remotes),
     (61, "note_follows", note_follows),
     (62, "jobs_done", jobs_done),
+    // 63 and 64 are reserved for concurrent changes; 65 keeps its number.
+    (65, "note_index", note_index),
 ];
+
+/// What notes are found by ([`crate::index::notes`]), and every note there is
+/// indexed by its own words; the encoder reads them after. An older crag may go
+/// on writing to this ledger: the triggers mark what it writes. The full-text
+/// index and the vectors it found notes by stay as they are, for its sake.
+fn note_index(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "insights", "created_at", "TEXT")?;
+    crate::index::notes::ensure(conn)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO note_changed (note) SELECT id FROM insights",
+        [],
+    )?;
+    crate::index::settle(conn)?;
+    Ok(())
+}
 
 /// One-time work the daemon has finished, by name, so it is never redone.
 fn jobs_done(conn: &Connection) -> Result<()> {
@@ -1733,11 +1750,16 @@ mod tests {
                 "insights_fts",
                 "jobs_done",
                 "line_reasons",
+                "note_changed",
                 "note_deletions",
                 "note_edits",
                 "note_files",
                 "note_follows",
+                "note_list",
+                "note_new",
                 "note_origin",
+                "note_part",
+                "note_project",
                 "note_refs",
                 "note_sentences",
                 "notes_shown",
@@ -2153,13 +2175,12 @@ mod tests {
 
         // The ledger searches as before: the note is found, the file's old
         // story (its path) is not a note any more.
-        let hits = crate::recall::recall(
-            &conn,
-            "loopback",
-            &crate::recall::Scope::project(Some("crag")),
-            8,
-        )
-        .unwrap();
+        let ask = crate::Ask {
+            prompt: "loopback",
+            here: &["crag".to_string()],
+            ..Default::default()
+        };
+        let hits = crate::recall::recall(&conn, &ask, 8).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
     }

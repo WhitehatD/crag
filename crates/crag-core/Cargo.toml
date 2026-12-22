@@ -15,6 +15,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+crag-find = { path = "../crag-find" }
 anyhow.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true
@@ -31,12 +32,8 @@ ring = "0.17"
 fastembed = { workspace = true, optional = true }
 ort = { workspace = true, optional = true }
 
-[dev-dependencies]
-# Only to hold what the two still do both to one answer (tests/one_answer.rs).
-crag-find = { path = "../crag-find" }
-
 [features]
 default = ["embed"]
-# Recall ranks by meaning as well as by words: a local embedding model joins
-# the full-text index. Without it recall is full-text only and says so.
+# What was said is found by meaning as well as by words, through a local
+# embedding model. Without it, by words alone. Notes are found the same either way.
 embed = ["dep:fastembed", "dep:ort"]
