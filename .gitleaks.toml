@@ -23,4 +23,5 @@ regexes = [
 paths = [
   '''crates/crag-crypto/tests/vectors/''',
   '''crates/crag-aws/tests/aws-signing-test-suite/''',
+  '''crates/crag-principal/tests/vectors/''',
 ]

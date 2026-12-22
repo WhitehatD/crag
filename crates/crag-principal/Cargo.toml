@@ -1,0 +1,33 @@
+[package]
+name = "crag-principal"
+description = "Who acted, as a chain from the organisation to the sub-agent, and the server's checks of the tokens that prove it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# What only a server needs: checking tokens, and the trust settings and network
+# access for it. Off by default, so a program for a device gets the chain alone.
+server = ["dep:toml", "dep:ureq", "dep:url"]
+# Hashes and signatures come from the AWS-LC FIPS module: crag-crypto's switch.
+fips = ["crag-crypto/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself, with the server side on: `cargo test` and `clippy --all-targets`
+# cover both sides, and a plain build stays the device's.
+crag-principal = { path = ".", features = ["server"] }
+# Signs RS256 test tokens. crag-crypto verifies RSA and never signs with it.
+ring = "0.17"
