@@ -165,6 +165,13 @@ pub fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     Ok(talk.into_iter().map(|t| t.0).collect())
 }
 
+/// How many passages of what was said there are, and how many have each word of
+/// `question`, in the order [`crag_find::words::query`] gives them. Those of an
+/// older ledger count once the encoder has read them.
+pub fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
+    at_one_moment(conn, |conn| talk::held(conn, question))
+}
+
 /// Make what was just recorded findable, in the transaction that recorded it.
 pub(crate) fn heard(conn: &Connection) -> Result<()> {
     talk::cut(conn, true)

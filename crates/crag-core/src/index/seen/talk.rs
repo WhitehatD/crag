@@ -262,6 +262,38 @@ pub(super) fn unread_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(unread, [READ], |r| r.get(0))?)
 }
 
+pub(super) fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
+    let asked = words::query(question);
+    let mut has = vec![0; asked.len()];
+    let mut all = 0;
+    let mut parts =
+        conn.prepare_cached("SELECT facts FROM seen_part WHERE said = 1 AND rows > 0")?;
+    let mut parts = parts.query([])?;
+    while let Some(p) = parts.next()? {
+        all += lists::numbers(p.get_ref(0)?.as_blob()?).count() as u64;
+    }
+    let mut list = conn.prepare_cached(
+        "SELECT rows FROM seen_list WHERE term = ?1
+            AND part IN (SELECT id FROM seen_part WHERE said = 1 AND rows > 0)",
+    )?;
+    for (word, has) in asked.iter().zip(&mut has) {
+        let mut lists_of = list.query([stored(*word)])?;
+        while let Some(l) = lists_of.next()? {
+            lists::each(l.get_ref(0)?.as_blob()?, |_, _| *has += 1);
+        }
+    }
+    let mut new = conn.prepare_cached("SELECT doc FROM seen_new WHERE read >= ?1")?;
+    let mut new = new.query([OWN])?;
+    while let Some(p) = new.next()? {
+        let doc = p.get_ref(0)?.as_blob()?;
+        all += 1;
+        for (word, has) in asked.iter().zip(&mut has) {
+            *has += u64::from(lists::weight_in(doc, *word).is_some());
+        }
+    }
+    Ok((all, has))
+}
+
 pub(super) fn read_some(conn: &Connection, encoder: &Encoder, most: usize) -> Result<usize> {
     let marked = conn
         .prepare_cached("SELECT 1 FROM seen_new WHERE read = ?1")?

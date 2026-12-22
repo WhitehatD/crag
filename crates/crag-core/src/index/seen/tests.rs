@@ -412,6 +412,38 @@ fn what_was_said_is_found_the_same_read_folded_and_packed() {
 }
 
 #[test]
+fn how_many_passages_have_a_word_is_counted_wherever_they_are() {
+    let conn = ledger();
+    // Each a session of its own, so that each is a passage of its own.
+    for i in 0..100 {
+        let text = match i % 10 {
+            0 => "the kettle and the teapot are on the shelf",
+            _ => "the kettle boils, and the kettle is hot",
+        };
+        keep(&conn, &seen("/w/p", &format!("t{i}"), Seen::Message, text));
+    }
+    fill(&conn, 5);
+    let question = "a teapot, a kettle or a zebra?";
+    let as_asked = |of: &[(&str, u64)]| -> Vec<u64> {
+        let number = |w: &str| crag_find::words::query(w)[0];
+        let of: Vec<(u32, u64)> = of.iter().map(|(w, n)| (number(w), *n)).collect();
+        let has = |w: &u32| of.iter().find(|o| o.0 == *w).unwrap().1;
+        crag_find::words::query(question).iter().map(has).collect()
+    };
+    let expected = (
+        100,
+        as_asked(&[("kettle", 100), ("teapot", 10), ("zebra", 0)]),
+    );
+    assert_eq!(held(&conn, question).unwrap(), expected, "just said");
+    read_all(&conn);
+    assert!(count(&conn, "seen_part WHERE said = 1") > 0);
+    fold_all(&conn);
+    assert_eq!(held(&conn, question).unwrap(), expected, "read and folded");
+    assert_eq!(held(&conn, "").unwrap(), (100, vec![]));
+    assert_eq!(held(&ledger(), "kettle").unwrap(), (0, vec![0]));
+}
+
+#[test]
 fn what_was_said_is_among_what_was_seen_and_given_once() {
     let conn = ledger();
     talk(&conn);
