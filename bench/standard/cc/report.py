@@ -14,7 +14,7 @@ import tests as T  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
-PUBLISHED = os.getenv("CRAG_PUBLISHED") or "D:/playground/crag-wt/docs/bench/standard/published.json"
+PUBLISHED = T.STANDARD + "/published.json"
 NAMES = {"claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5-6": "Claude Opus 5.6"}
 TITLE = {"lme": "LongMemEval_S", "beam": "BEAM 100K", "locomo": "LoCoMo"}
 JUDGE = {"lme": "LongMemEval's own judge, gpt-4o-2024-08-06", "beam": "OmniMemEval's BEAM judge, gpt-4o-mini-2024-07-18", "locomo": "the Mem0 paper's judge, gpt-4o-mini-2024-07-18"}
@@ -34,6 +34,10 @@ def interval(g, z=1.96):
     else:
         mid, half = p, z * math.sqrt(sum((x - p) ** 2 for x in g) / (n - 1) / n)
     return [round(100 * (mid - half), 1), round(100 * (mid + half), 1)]
+
+
+def chance(p):
+    return "p below 0.001" if p < 0.001 else f"p = {p}"
 
 
 def last(path):
@@ -91,10 +95,11 @@ def whole():
 
 
 def above(test, least):
-    """The published scores at or above `least`, from published.json."""
+    """The published scores at or above `least`, from ../published.json: (with the same judge as crag's, with another one)."""
     want = {"lme": "longmemeval", "beam": "beam", "locomo": "locomo"}[test]
-    rows = next(t["rows"] for t in json.load(open(PUBLISHED, encoding="utf-8"))["tests"] if t["id"].startswith(want))
-    return sorted(((r["score"], r["name"], r.get("answered") or "not stated", r.get("graded") or "not stated") for r in rows if r.get("score") is not None and r["score"] >= least), reverse=True)
+    t = next(t for t in json.load(open(PUBLISHED, encoding="utf-8"))["tests"] if t["id"] == want)
+    rows = [(r["score"], f"[{r['name']}]({r['source']})", r["answered"], r["graded"], "; ".join(f"{x[0]} {x[1]}" for x in r.get("also") or []), r["grader"] == t["crag"]["grader"]) for r in t["rows"] if r["score"] >= least]
+    return [r[:5] for r in rows if r[5]], [r[:5] for r in rows if not r[5]]
 
 
 def page(test, d, doc):
@@ -108,20 +113,33 @@ def page(test, d, doc):
           f"| Claude Sonnet 5.5, published on December 21 | {show(p)} | {span(p)} | {show(p['not_set_aside'])} |"]
     L += [f"| {NAMES[m]} | {show(x)} | {span(x)} | {show(x['not_set_aside'])} |" for m, x in d["models"].items()]
     L += ["", "## Is the difference more than chance?", ""]
-    L += [f"- {NAMES[m]} against Sonnet 5.5, question by question. Better on {x['beside_sonnet']['better']}, worse on {x['beside_sonnet']['worse']} (p = {x['beside_sonnet']['p']})." for m, x in d["models"].items()]
+    L += [f"- {NAMES[m]} against Sonnet 5.5, question by question. Better on {x['beside_sonnet']['better']}, worse on {x['beside_sonnet']['worse']} ({chance(x['beside_sonnet']['p'])})." for m, x in d["models"].items()]
     if "opus_5_6_beside_5_5" in d:
         x = d["opus_5_6_beside_5_5"]
-        L += [f"- Opus 5.6 against Opus 5.5: better on {x['better']}, worse on {x['worse']} (p = {x['p']})."]
+        L += [f"- Opus 5.6 against Opus 5.5: better on {x['better']}, worse on {x['worse']} ({chance(x['p'])})."]
     if "same_answers_graded_twice" in d:
         x = d["same_answers_graded_twice"]
         L += [f"- The judge is not fully steady. The same published Sonnet answers graded a second time gave {show(x)}: {x['better']} went up and {x['worse']} went down. The published figure stays the first grading."]
     L += ["", "## By kind of question", "", "| Kind | Sonnet 5.5 | " + " | ".join(NAMES[m].replace("Claude ", "") for m in d["models"]) + " |", "|---|" + "---:|" * (1 + len(d["models"]))]
     L += [f"| {k} | {v} | " + " | ".join(str(x["by_kind"].get(k, "")) for x in d["models"].values()) + " |" for k, v in p["by_kind"].items()]
-    up = above(test, min([p["score"], *(x["score"] for x in d["models"].values())]))
-    L += ["", "## Published scores at or above crag's lowest figure here", "", "Each maker reports its own score. Models and judges differ.", "", f"| Memory | {unit} | Answered by | Graded by |", "|---|---:|---|---|"]
-    ours = [(p["score"], "**crag**", "Claude Sonnet 5.5", "as above")] + [(x["score"], "**crag**", NAMES[m], "as above") for m, x in d["models"].items()]
-    L += [f"| {w} | {s} | {a} | {g} |" for s, w, a, g in sorted(up + ours, key=lambda r: (-r[0], "crag" not in r[1]))]
+    same, other = above(test, min([p["score"], *(x["score"] for x in d["models"].values())]))
+    ours = [(p["score"], "**crag**", "Claude Sonnet 5.5", "as above", "")] + [(x["score"], "**crag**", NAMES[m], "as above", "") for m, x in d["models"].items()]
+    L += ["", "## Published scores at or above crag's lowest figure here", "", "The other makers report their own scores. We did not grade their answers.", "", "With the same grading model as crag:", ""]
+    head = [f"| Memory | {unit} | Answered by | Graded by | The same memory in other settings |", "|---|---:|---|---|---|"]
+    L += head + [f"| {w} | {s} | {a} | {g} | {also} |" for s, w, a, g, also in sorted(same + ours, key=lambda r: -r[0])]
+    L += ["", "With another judge, or where the grading model is not named. These cannot be ranked against crag's:", "", *head] + [f"| {w} | {s} | {a} | {g} | {also} |" for s, w, a, g, also in other]
     return L
+
+
+def channel(test):
+    """The 40 questions Sonnet 5.5 answered through Claude Code, beside the published answers to the same ones."""
+    g, off = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.claude-sonnet-5-5.official.jsonl").items()}, T.official(test)
+    if len(g) < 40:
+        return "**The way of asking is not yet checked on this test.** On LongMemEval_S it added nothing we could measure. The same check runs here next."
+    x, a, b = beside(g, off), score(list(g.values())), score([off[k] for k in g])
+    show = lambda v: str(v["right"]) + " right" if test != "beam" else str(v["score"]) + " points"
+    return (f"**The way of asking.** We gave 40 of these questions to Sonnet 5.5 through Claude Code as well. It had {show(a)}, and the published run had {show(b)} on the same 40: better on {x['better']}, worse on {x['worse']} ({chance(x['p'])}). "
+            "Claude Code tells the model today's date, which the published runs did not.")
 
 
 def main():
@@ -130,7 +148,7 @@ def main():
         test, path = sys.argv[sys.argv.index("--md") + 1:][:2]
         os.makedirs(os.path.dirname(path), exist_ok=True)
         extra, cost = f"{T.OUT}/notes.{test}.md", sum(r["usd"] for r in T.rows(T.OUT + "/spent.jsonl") if r["test"] == test and r["who"] in NAMES)   # what a person adds below the tables
-        text = "\n".join(page(test, doc["tests"][test], doc)) + "\n" + ("\n" + open(extra, encoding="utf-8").read().replace("COST", f"${cost:.2f}") if os.path.exists(extra) else "")
+        text = "\n".join(page(test, doc["tests"][test], doc)) + "\n" + ("\n" + open(extra, encoding="utf-8").read().replace("COST", f"${cost:.2f}").replace("**CHANNEL**", channel(test)) if os.path.exists(extra) else "")
         open(path, "w", encoding="utf-8", newline="\n").write(text)
         return print(text)
     if "--write" in sys.argv:

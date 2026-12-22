@@ -32,6 +32,16 @@ SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|BASE_URL|BEDROCK|VERTEX|FOUNDRY"
 # every look at which memory is short or the processor has been over 90% for a minute, and one more for every look at which neither is.
 
 USUAL, MOST = 6, 8
+FIRST, GIVEN_WAY = "D:/playground/crag-wt/lme-top/bench/standard/cc/out/busy.json", 3   # a run that goes first: while its file is fresh, three places at most
+
+
+def gives_way():
+    try:
+        return time.time() - os.path.getmtime(FIRST) < 180
+    except OSError:
+        return False
+
+
 _places, _held, _now, _look, _busy = threading.Condition(), [0], [USUAL], [0.0], [None]
 
 
@@ -48,7 +58,7 @@ def allowed():
             _now[0] += 1
         elif _now[0] > USUAL and (free < 4 or cpu > 85):
             _now[0] -= 1
-    return _now[0]
+    return min(_now[0], GIVEN_WAY) if gives_way() else _now[0]
 
 
 @contextlib.contextmanager
