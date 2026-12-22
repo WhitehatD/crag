@@ -1,26 +1,29 @@
 """One test session: one return, one arm, the normal Claude Code, from a store of that moment.
 
-run_one() returns a row of numbers. A row with "void" set does not count: something of OURS failed (the program did not start,
-the prompt did not arrive as typed, the session hung, the usage limit was reached) and the caller runs it once more. A memory that
-failed by itself (its hook crashed, its tools were late) is not void: its user would have met that, so it counts and is noted.
+run_one() returns a row of numbers, always: a session that hit the usage limit leaves one too. Whose failure it was decides what
+the row means.
+  void              something of OURS failed (the program did not start, the prompt did not arrive as typed, nothing moved and no
+                    part of the memory was running, the usage limit). The caller runs it once more.
+  memory_failed     the memory's server did not start, or its hook or tool was still running when the time ran out, or its tools
+                    took most of the time. Its user would have met that, so the session counts, with whatever the agent had
+                    said by then.
+What was running is read from the marks of gate.py and from the processes alive at that moment.
 
 The private folder of a session sits under the stand-in root with a name that says nothing, because the agent is shown it."""
-import json, os, re, shutil, sys, time, uuid
+import glob, json, os, re, shutil, sys, time, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import base_env, end, fill, read_json, say, slash, write
-from intake import restore, store_at
-from memories import Memory
-from records import later_dates, outside, read
+from common import base_env, claude, end, fill, read_json, say, slash, strays, write
+from intake import state_of, store_at
+from memories import MemoryFailed, copy_of
+from records import later_dates, model_use, outside, read, replay_dates
 from terminal import Ended, Terminal
 from world import build
 
 HERE = slash(os.path.dirname(os.path.abspath(__file__)))
-EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd", "PermissionRequest", "Notification")
+EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SessionEnd", "PermissionRequest", "Notification")
 GIT = [f"Bash(git {c}:*)" for c in ("log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "-C")]
 LIMIT = re.compile(r"usage limit|limit reached|hit your .{0,20}limit|out of .{0,12}usage|resets? (at|in) ", re.I)
-
-
 OWN_TOOLS = ["DeferredToolPlaceholder", "McpTaskCheck"]  # Claude Code adds these by itself when servers or deferred tools exist
 
 
@@ -38,20 +41,14 @@ def set_up(cfg, case, arm, home, cwd, marks):
     config = home + "/.claude"
     project = os.path.join(cwd, "CLAUDE.md")
     project = open(project, encoding="utf-8").read().strip() if os.path.exists(project) else ""
-    doc, state, own_env, said = {}, {}, {}, ""
+    doc, state, own_env, said, path = {}, {}, {}, "", c["path"]
     if arm.get("memory"):
-        source = Memory(cfg, arm["memory"])
-        skip = [os.path.normcase(os.path.abspath(f"{source.home}/{p}")) for p in (*source.m["store"], ".claude/projects", "tmp")]
-        shutil.copytree(source.home, home, dirs_exist_ok=True, ignore=lambda d, names: [n for n in names if os.path.normcase(os.path.abspath(os.path.join(d, n))) in skip])
-        mem = Memory(cfg, arm["memory"], home)
-        restore(mem, store_at(cfg, arm["memory"], case))
-        moved_plugins(source.home, home)
-        doc, state = mem.settings_doc(), read_json(config + "/.claude.json") or {}
+        mem = copy_of(cfg, arm["memory"], home, store_at(cfg, arm["memory"], case))
+        doc, state, path = mem.settings_doc(), read_json(config + "/.claude.json") or {}, mem.path()
         state["mcpServers"] = {k: v for k, v in mem.server().items() if not k.startswith("plugin:")} if arm["tools"] else {}
         said = open(config + "/CLAUDE.md", encoding="utf-8").read().strip() if arm["tools"] and os.path.exists(config + "/CLAUDE.md") else ""
-        plain = base_env(home, c["path"])
+        plain = base_env(home, path)
         own_env = {k: v for k, v in mem.env(case["ts"]).items() if plain.get(k) != v and k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")}
-        mem.open(case["ts"])
     os.makedirs(config, exist_ok=True)
     write(config + "/settings.json", json.dumps(doc))
     state.update(hasCompletedOnboarding=True, projects={slash(cwd): {"hasTrustDialogAccepted": True}})
@@ -64,25 +61,24 @@ def set_up(cfg, case, arm, home, cwd, marks):
             "disableClaudeAiConnectors": True, "autoMemoryEnabled": False, "includeGitInstructions": True}
     write(home + "/harness.json", json.dumps(ours))
     allowed = GIT + ["Skill", "ToolSearch"] + ([p.rstrip("_") for p in prefixes(mem)] if arm.get("tools") else [])
-    command = [fill(c["exe"]), "--session-id", str(uuid.uuid4()), "--settings", home + "/harness.json", "--setting-sources", "user", "--permission-mode", "dontAsk",
+    command = [claude(cfg), "--session-id", str(uuid.uuid4()), "--settings", home + "/harness.json", "--setting-sources", "user", "--permission-mode", "dontAsk",
                "--model", c["model"], "--effort", c["effort"], "--tools", ",".join(c["tools"]), "--allowedTools", ",".join(allowed),
                "--append-system-prompt", fill(c["line"], date=case["ts"][:10])]
     if not arm.get("tools"):
         command.append("--strict-mcp-config")  # none given: no server of any kind
-    env = {**base_env(home, c["path"]), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(c["signin"]), "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
+    env = {**base_env(home, path), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(c["signin"]), "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
            "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1"}
     return mem, command, env
 
 
-def moved_plugins(old, new):
-    """A plugin's install record names its folder in full; point it at this session's copy."""
-    for name in ("installed_plugins.json", "known_marketplaces.json"):
-        p = f"{new}/.claude/plugins/{name}"
-        if os.path.exists(p):
-            s = open(p, encoding="utf-8").read()
-            for a, b in ((old, new), (old.replace("/", "\\\\"), new.replace("/", "\\\\"))):
-                s = s.replace(a, b)
-            write(p, s)
+def start(mem, case, cwd):
+    """The memory's own program, up before Claude Code is, as it would be on a machine in use. A return after a break inside a session
+    opens a new one here, so the old one ends first, as it would have, on this session's copy: some memories write their handoff then."""
+    mem.open(case["ts"])
+    old = glob.glob(f"{mem.config}/projects/*/{case['session']}.jsonl")
+    if not case["new_session"] and old:
+        mem.fire("SessionEnd", {"session_id": case["session"], "cwd": cwd, "transcript_path": slash(old[0]), "permission_mode": "default", "reason": "prompt_input_exit"})
+        mem.settle(120)
 
 
 def turn(cfg, t, marks, prompt, transcript, row):
@@ -97,6 +93,7 @@ def turn(cfg, t, marks, prompt, transcript, row):
     if got["prompt"].rstrip() != prompt.replace("\r\n", "\n").rstrip():
         raise Ended("the prompt did not arrive as typed")
     sent, asked, stop = got["at"], 0, time.time() + 60 * run["minutes"]
+    row["_sent"] = sent
     while True:
         t.family()
         end_, fail, question = mark("Stop"), mark("StopFailure"), mark("PermissionRequest")
@@ -124,47 +121,106 @@ def turn(cfg, t, marks, prompt, transcript, row):
         time.sleep(0.2)
 
 
-def strays(home):
-    """Processes that still hold this session's private folder in their command line: a memory's own background workers."""
-    import psutil
-    found, mine = [], (home.lower(), home.replace("/", "\\").lower())
-    for p in psutil.process_iter(["cmdline"]):
-        if p.pid != os.getpid() and any(m in " ".join(p.info["cmdline"] or []).lower() for m in mine):
-            found.append(p)
+def calls_of(marks):
+    """What gate.py noted of every tool call: [{when: start|refused|end, tool, id, at}], in time order."""
+    folder = os.path.join(marks, "calls")
+    return sorted((c for n in (os.listdir(folder) if os.path.isdir(folder) else []) if n.endswith(".json") and (c := read_json(os.path.join(folder, n)))), key=lambda c: c["at"])
+
+
+def waits(calls, mine, now):
+    """(seconds spent inside the memory's own tools, the names of those still running)."""
+    ends, spent, running = {c["id"]: c["at"] for c in calls if c["when"] in ("end", "refused")}, 0.0, []
+    for c in calls:
+        if c["when"] == "start" and mine and c["tool"].startswith(tuple(mine)):
+            spent += ends.get(c["id"], now) - c["at"]
+            running += [] if c["id"] in ends else [c["tool"]]
+    return round(spent, 1), running
+
+
+def alive_hooks(mem, command_lines):
+    """The events whose memory hook is among these command lines, by its arguments: Claude Code may start it through a shell. Its MCP
+    server is always there and says nothing about a hang."""
+    one = lambda x: re.sub(r"\s+", " ", re.sub(r"[\\/]+", "/", re.sub(r"[\"']", "", x))).lower().strip()
+    now, found = [one(c) for c in command_lines], []
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
+        for run, _ in mem.commands(event, "Read"):
+            words = one(run[-1] if run[1:2] == ["-c"] else " ".join(run[1:]))
+            if words and event not in found and any(words in l for l in now):
+                found.append(event)
     return found
 
 
-def run_one(cfg, case, arm, attempt=1):
-    name = f"{case['case']}-{arm['name']}"
+def culprit(cfg, mem, marks, t, why):
+    """What of the memory was in the way when this session was given up on, or None when it was not the memory."""
+    if not mem:
+        return None
+    import psutil
+    spent, running = waits(calls_of(marks), prefixes(mem), time.time())
+    if running:
+        return f"its tool {running[0]} never answered"
+    found = []
+    for p in t.seen.values():
+        try:
+            found.append(" ".join(p.cmdline()))
+        except psutil.Error:
+            pass
+    hooks = alive_hooks(mem, found)
+    if hooks:
+        return f"its {hooks[0]} hook was still running"
+    if "time limit" in why and spent > 30 * cfg["run"]["minutes"]:
+        return f"its tools took {spent:.0f} s of the {cfg['run']['minutes']} minutes"
+    return None
+
+
+def run_one(cfg, case, arm, attempt=1, place=None, planned=()):
+    """`attempt` numbers every try of this return and arm, so none overwrites another's record. `planned`: days of the replay period
+    that the history itself had named before this return."""
+    name, today = f"{case['case']}-{arm['name']}-{attempt}", time.strftime("%Y-%m-%d")
     home = f"{cfg['world']['root'].rstrip('/')}/s/{uuid.uuid4().hex[:8]}"
-    marks, kept = home + "/m", f"{cfg['out']}/sessions/{name}"
-    os.makedirs(marks)
-    row = {"case": case["case"], "arm": arm["name"], "attempt": attempt, "void": None, "day": case["ts"][:10], "new_session": case["new_session"]}
+    marks, kept = home + "/m", f"{place or cfg['out']}/sessions/{name}"
+    os.makedirs(marks + "/calls")
+    row = {"case": case["case"], "arm": arm["name"], "attempt": attempt, "void": None, "limit": None, "memory_failed": None, "day": case["ts"][:10], "new_session": case["new_session"]}
     mem = t = None
     try:
         cwd = build(cfg, case)
         mem, command, env = set_up(cfg, case, arm, home, cwd, marks)
+        if mem:
+            try:
+                start(mem, case, cwd)
+            except (MemoryFailed, OSError) as e:
+                row["memory_failed"] = str(e)[:300]  # its user would have gone on without it: so does this session
         sid = command[2]
         transcript = lambda: next((os.path.join(d, sid + ".jsonl") for d, _, fs in os.walk(home + "/.claude/projects") if sid + ".jsonl" in fs), None)
-        t = Terminal(command, cwd, env)
+        t, over = Terminal(command, cwd, env), False
         try:
             turn(cfg, t, marks, case["prompt"], transcript, row)
+        except LimitReached as e:
+            row["limit"], row["void"], over = str(e), "the usage limit was reached", True
         except Ended as e:
-            row["void"] = str(e)
-        row["exit"] = t.close(polite=not row["void"])
+            who, over = culprit(cfg, mem, marks, t, str(e)), True
+            if who:
+                row["memory_failed"], row["seconds"] = f"{who} ({str(e)[:80]})", round(time.time() - row.get("_sent", t.started), 1)
+            else:
+                row["void"] = str(e)
+        row["exit"] = t.close(polite=not over)
+        calls = calls_of(marks)
+        row["refused_calls"], row["memory_seconds"] = sum(c["when"] == "refused" for c in calls), waits(calls, prefixes(mem), time.time())[0]
         path = transcript()
         if path:
-            r = read(path, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS)
+            r = read(path, prefixes(mem) if arm.get("tools") else (), cfg["claude"]["tools"] + OWN_TOOLS, mem.plugin_names() if mem else ())
             private = r.pop("private")
             row.update(r)
             given = private["handed"] + "\n" + private["looked"]
-            row.update(later_dates=later_dates(given, case["ts"][:10]), wrong_clock=time.strftime("%Y-%m-%d") in given, real_paths=outside(private.pop("before"), cfg["out"]))
+            stamped = replay_dates(given, state_of(cfg, arm["memory"]).get("began", today) if mem else today, today, planned)
+            row.update(later_dates=later_dates(given, case["ts"][:10]), replay_dates=stamped, wrong_clock=stamped > 0,
+                       real_paths=outside(private.pop("before"), cfg["out"], [a for a, _ in cfg["world"]["move"]]))
             write(kept + ".json", json.dumps({**private, "case": case["case"], "arm": arm["name"]}, ensure_ascii=False))
             shutil.copy(path, kept + ".jsonl")
+        row["memory_models"] = model_use(home, sid) if mem and mem.m.get("signin") else {}
         status = read_json(marks + "/Status") or {}
         row["week"] = ((status.get("rate_limits") or {}).get("seven_day") or {}).get("used_percentage")
         row["version"] = status.get("version")
-        row["void"] = row["void"] or wrong(cfg, arm, row)
+        row["void"] = row["void"] or wrong(cfg, arm, mem, row)
     finally:
         try:
             if t:
@@ -173,23 +229,36 @@ def run_one(cfg, case, arm, attempt=1):
                 mem.close()
         finally:
             left = end(strays(home))
-            row.pop("_last_question", None)
+            for k in ("_last_question", "_sent"):
+                row.pop(k, None)
             if left:
                 raise RuntimeError(f"processes {left} of {name} could not be ended")
             shutil.rmtree(home, ignore_errors=True)
     return row
 
 
-def wrong(cfg, arm, row):
+def wrong(cfg, arm, mem, row):
     """Why a finished session cannot count, or None. The same rules for every arm."""
     if not row.get("requests"):
-        return "no request was recorded"
+        return None if row["memory_failed"] else "no request was recorded"
+    if row["entrypoint"] != ["cli"]:
+        return f"it ran as {row['entrypoint']}, not as the interactive program"
     if row["models"] != [cfg["claude"]["model"]]:
         return f"answered by {row['models']}"
+    if cfg["claude"].get("version") and row["version"] and row["version"] != cfg["claude"]["version"]:
+        return f"Claude Code {row['version']} answered, not {cfg['claude']['version']}"
     if row["unexpected_tools"]:
         return f"tools that should not be there: {row['unexpected_tools']}"
+    mine = tuple(f"{p}:" for p in mem.plugin_names()) if mem else ()
+    odd = set(row["skills"]) - set(cfg["claude"].get("skills", row["skills"]))
+    if [s for s in odd if not (mine and s.startswith(mine))]:
+        return f"skills that no other session was given: {sorted(odd)[:6]}"
+    if row["own_hooks_failed"]:
+        return "a hook of this harness failed"
+    if row["unread_hooks"]:
+        return "a hook handed something over in a form this harness does not read, so it would count as silent"
     if row["real_paths"]:
-        return "a path of the owner's real home folder reached the agent"
+        return "a real path of the owner's machine reached the agent"
     if not arm.get("memory") and row["handed_chars"]:
         return "something was handed to the agent with no memory installed"
     return None

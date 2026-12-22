@@ -4,12 +4,15 @@
           the session is up, the prompt arrived as typed, the turn ended, a question is on screen
   guard   before every tool call: files and git history of this return's folder, and the memory's own tools; nothing
           else. After the call limit, one line asks for the answer. If anything here goes wrong the call is refused.
+Each call also leaves two small files in <marks>/calls, one when it starts and one when it ends, with its name and time: so the
+harness knows which calls were refused, how long the memory's own took, and what was still running when a session hung.
 
 Usage in the settings of a session: gate.py mark|guard <marks folder> <folder of the return> <call limit> <memory tool prefixes>"""
-import json, os, re, sys, time
+import json, os, re, sys, time, uuid
 
 READ_GIT = {"log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "name-rev"}
-WRITES = re.compile(r"^(-O|--output|--open-files-in-pager|--ext-diff|--textconv|--no-index|--exec|-c$|--git-dir|--work-tree|--upload-pack|-f$|--contents)")
+# Anything that writes, starts a program or leaves the folder; and --batch*, which reads names from a pipe or lists every object there is.
+WRITES = re.compile(r"^(--batch|-O|--output|--open-files-in-pager|--ext-diff|--textconv|--no-index|--exec|-c$|--git-dir|--work-tree|--upload-pack|-f$|--contents)")
 
 
 def inside(path, root, cwd):
@@ -51,11 +54,18 @@ def git_ok(command, root, cwd):
     return all(inside(w, root, cwd) for w in words[1:] if re.match(r"^(/|~|[A-Za-z]:|\.\.)", w))
 
 
+def note(marks, **what):
+    """One file a line: two hooks at once cannot spoil each other's."""
+    os.makedirs(os.path.join(marks, "calls"), exist_ok=True)
+    at = os.path.join(marks, "calls", f"{what['when']}-{uuid.uuid4().hex}")
+    with open(at + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"at": time.time(), **what}, f)
+    os.replace(at + ".tmp", at + ".json")
+
+
 def verdict(p, root, limit, prefixes, marks):
     tool, given = p["tool_name"], p.get("tool_input") or {}
-    with open(os.path.join(marks, "calls"), "a", encoding="utf-8") as f:
-        f.write(tool + "\n")
-    if sum(1 for _ in open(os.path.join(marks, "calls"), encoding="utf-8")) > limit:
+    if sum(n.startswith("start-") for n in os.listdir(os.path.join(marks, "calls")) if n.endswith(".json")) > limit:
         return "No more tool calls in this session. Answer with what you have."
     if tool in ("Skill", "ToolSearch") or any(tool.startswith(x) for x in prefixes):
         return None
@@ -81,9 +91,13 @@ def main():
     os.replace(tmp, os.path.join(marks, event))
     if event == "Status":
         print("test")
+    if event in ("PostToolUse", "PostToolUseFailure"):
+        note(marks, when="end", tool=p.get("tool_name"), id=p.get("tool_use_id"))
     if event == "PreToolUse":
+        note(marks, when="start", tool=p["tool_name"], id=p.get("tool_use_id"))
         no = verdict(p, root, limit, prefixes, marks)
         if no:
+            note(marks, when="refused", tool=p["tool_name"], id=p.get("tool_use_id"))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": no}}))
 
 

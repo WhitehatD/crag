@@ -1,5 +1,5 @@
 """Shared by every part of the Claude Code test: the settings, the environment a program gets, small helpers."""
-import json, os, socket, subprocess, sys, time, tomllib, urllib.request
+import atexit, functools, hashlib, json, os, re, shutil, socket, subprocess, sys, time, tomllib, urllib.request
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +77,7 @@ def epoch(ts):
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
 
+@functools.cache  # asked for at every hook run: without this, each one would start a git as well
 def git_dirs():
     """Where git and its shell are, for a PATH that holds nothing of the owner's own tools."""
     exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True).stdout.strip()
@@ -94,7 +95,7 @@ def base_env(home, path=()):
     for k, sub in own.items():
         env[k] = os.path.join(home, sub).rstrip("/\\")
         os.makedirs(env[k], exist_ok=True)
-    env.update(USERNAME="dev", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", NO_COLOR="1")
+    env.update(USERNAME="dev", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", NO_COLOR="1", DO_NOT_TRACK="1")
     return env
 
 
@@ -111,6 +112,53 @@ def http(url, body=None, headers=None, timeout=60):
         return json.loads(raw)
     except ValueError:
         return {}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def claude(cfg):
+    """The Claude Code this run uses: a copy in <out>/bin, so an update of the owner's own program cannot change it halfway."""
+    own = fill(cfg["claude"]["exe"])
+    copy = f"{cfg['out']}/bin/claude{os.path.splitext(own)[1]}"
+    if not os.path.exists(copy) and os.path.exists(own):
+        os.makedirs(os.path.dirname(copy), exist_ok=True)
+        shutil.copy2(own, copy + ".part")
+        os.replace(copy + ".part", copy)
+    return copy
+
+
+def user_path():
+    """A fingerprint of the user's own PATH (Windows keeps it in the registry, which a private home folder does not redirect). Read only."""
+    if not WINDOWS:
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            return hashlib.sha256(str(winreg.QueryValueEx(k, "Path")).encode()).hexdigest()[:16]
+    except OSError:
+        return "none"
+
+
+def only_one(cfg, what):
+    """One heavy part of the test at a time: two of them share the stand-in root, and the machine belongs to somebody."""
+    import psutil
+    path = cfg["out"] + "/busy.json"
+    held = read_json(path)
+    if held:
+        try:
+            p = psutil.Process(held["pid"])
+            if abs(p.create_time() - held["started"]) < 1:
+                sys.exit(f"{held['what']} is running (process {held['pid']}): wait for it")
+        except psutil.Error:
+            pass
+    write(path, json.dumps({"what": what, "pid": os.getpid(), "started": psutil.Process().create_time()}))
+    atexit.register(lambda: os.path.exists(path) and os.remove(path))
 
 
 def tree(pid):
@@ -132,6 +180,19 @@ def end(procs, wait=5):
         except psutil.Error:
             pass
     return [p.pid for p in psutil.wait_procs(procs, timeout=wait)[1]]
+
+
+def holds(home, words):
+    """Is `home` itself, not a folder whose name only starts like it, in this command line?"""
+    one = lambda x: re.sub(r"[\\/]+", "/", x).lower()
+    return re.search(re.escape(one(home)) + r"(?![\w.-])", one(words)) is not None
+
+
+def strays(home):
+    """Processes that hold this private folder in their command line: a memory's own background workers."""
+    import psutil
+    mine = {os.getpid(), *(p.pid for p in psutil.Process().parents())}
+    return [p for p in psutil.process_iter(["cmdline"]) if p.pid not in mine and holds(home, " ".join(p.info["cmdline"] or []))]
 
 
 def yield_to_owner():

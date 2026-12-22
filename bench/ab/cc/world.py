@@ -4,11 +4,12 @@
   python -I cc/world.py choose     draw the returns; prints counts and why others were left out
   python -I cc/world.py build 41   rebuild the folder of return 41 and print where it is
 
-One change of path is applied to the whole history, for every memory, the prompt and the judge: the real drive and
-home folder become the stand-in ones ([world] in bench.toml). Folder names and nearness stay as they were, and
-nothing a test session can open is a real project. A return inside a git repository gets a new repository
-with only the commit of that moment and its ancestors, on the branch of that moment, with no remote. Work that was not
-committed at that moment cannot be rebuilt. The owner's repositories are only read."""
+One change of path is applied to the whole history, for every memory, the prompt, the project's instructions and the judge: the
+real drive and home folder become the stand-in ones ([world] in bench.toml). Folder names and nearness stay as they were, and
+nothing a test session can open is a real project. A return inside a git repository gets a new repository with an object store of
+its own, holding only the commit of that moment and its ancestors, on the branch of that moment, with no remote: a later commit is
+not hidden there, it is not there. Work that was not committed at that moment cannot be rebuilt. The owner's repositories are
+only read."""
 import json, os, random, re, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -20,7 +21,8 @@ MOVED = re.compile(r"checkout: moving from (\S+) to (\S+)")
 
 
 class Moves:
-    """The path change, in the spellings a transcript holds: D:/x, D:\\x, the doubled D:\\\\x inside JSON, and /d/x."""
+    """The path change, in the spellings a transcript holds: D:/x, D:\\x, the doubled D:\\\\x inside JSON, /d/x, and D--x, the name
+    Claude Code gives a project's folder."""
 
     def __init__(self, cfg):
         self.pairs = [(fill(a).rstrip("/"), fill(b, root=cfg["world"]["root"]).rstrip("/")) for a, b in cfg["world"]["move"]]
@@ -32,10 +34,13 @@ class Moves:
             alts.append(rf"(?P<w{k}>(?<![A-Za-z0-9]){sep.join(map(re.escape, src.split('/')))}{tail})")
             if re.match(r"[A-Za-z]:", src):
                 alts.append(rf"(?P<p{k}>(?<![\w./-])/{src[0]}{re.escape(src[2:])}{'(?=/)' if drive else tail})")
+                alts.append(rf"(?P<n{k}>(?<![\w-]){re.escape(re.sub(r'[^A-Za-z0-9]', '-', src))}{'(?=-[A-Za-z0-9-])' if drive else '(?![A-Za-z0-9])'})")
         self.pattern = re.compile("|".join(alts), re.I)
 
     def _one(self, m):
-        k, (_, dst) = int(m.lastgroup[1:]), self.pairs[int(m.lastgroup[1:])]
+        dst = self.pairs[int(m.lastgroup[1:])][1]
+        if m.lastgroup[0] == "n":
+            return re.sub(r"[^A-Za-z0-9]", "-", dst)
         if m.lastgroup[0] == "p":
             return f"/{dst[0].lower()}{dst[2:]}" if re.match(r"[A-Za-z]:", dst) else dst
         after = re.match(r"\\{1,2}", m.string[m.end():])
@@ -115,32 +120,52 @@ def without_crag(text):
     return "\n\n".join(p for p in re.split(r"\n\s*\n", MARKED.sub("", text)) if not CRAG_TEXT.search(p))
 
 
+def gone(folder):
+    shutil.rmtree(folder, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+
+
+def empty(cfg):
+    """Clear the stand-in root of every rebuilt project. A root is only ever cleared when it was empty the first time it was used:
+    from then on it holds a file saying so."""
+    root = cfg["world"]["root"]
+    if not os.path.isdir(root) or leaks(root):
+        sys.exit(f"the stand-in root {root} is missing or not clean: {leaks(root)}")
+    mark, held = os.path.join(root, ".stand-in"), os.listdir(root)
+    if not os.path.exists(mark):
+        if held:
+            sys.exit(f"the stand-in root {root} holds {held[:4]} and was not made by this test: give it an empty folder")
+        write(mark, "Everything beside this file is rebuilt and deleted by bench/ab/cc.\n")
+    for n in held:
+        if os.path.isdir(os.path.join(root, n)):
+            gone(os.path.join(root, n))
+    done = os.path.join(cfg["out"], "built.json")
+    if os.path.exists(done):
+        os.remove(done)
+
+
 def build(cfg, case):
-    """The folder of one return, rebuilt once and shared by every arm: no arm can write to it."""
+    """The folder of one return, rebuilt once and shared by every arm: no arm can write to it. Nothing of another return is left."""
     mv, repo = Moves(cfg), top_of(case["cwd"])
     top, cwd = mv.path(repo), mv.path(case["cwd"])
     done = os.path.join(cfg["out"], "built.json")
-    if read_json(done, {}).get("sha") == case["sha"] and read_json(done)["top"] == top:
+    if (read_json(done) or {}) == {"case": case["case"], "sha": case["sha"], "top": top} and os.path.isdir(top):
         return cwd
-    store = os.path.join(cfg["out"], "git", re.sub(r"[^\w.-]+", "_", repo) + ".git")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_LFS_SKIP_SMUDGE": "1"}
-    if not os.path.isdir(store):
-        subprocess.run(["git", "init", "-q", "--bare", store], check=True, env=env)
-    if git(store, "cat-file", "-t", case["sha"], ok=True) != "commit":
-        git(store, "fetch", "-q", "--no-tags", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack", repo, case["sha"], env=env)
     root = cfg["world"]["root"]
     if not top.lower().startswith(root.lower()) or len(top) <= len(root):
         raise RuntimeError(f"{top} is not inside the stand-in root {root}")
-    if os.path.isdir(top):
-        shutil.rmtree(top, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+    empty(cfg)
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_LFS_SKIP_SMUDGE": "1"}
     os.makedirs(top)
     git(top, "init", "-q", env=env)
-    write(os.path.join(top, ".git/objects/info/alternates"), slash(store) + "/objects\n")
-    for k, v in (("core.longpaths", "true"), ("core.autocrlf", "false"), ("core.hooksPath", os.devnull), ("filter.lfs.required", "false"), ("user.name", "dev"), ("user.email", "dev@localhost")):
+    for k, v in (("core.longpaths", "true"), ("core.autocrlf", "false"), ("core.hooksPath", os.devnull), ("filter.lfs.required", "false"), ("gc.auto", "0"), ("user.name", "dev"), ("user.email", "dev@localhost")):
         git(top, "config", k, v, env=env)
+    git(top, "fetch", "-q", "--no-tags", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack", repo, case["sha"], env=env)
     git(top, "update-ref", "refs/heads/" + case["branch"], case["sha"], env=env)
     git(top, "symbolic-ref", "HEAD", "refs/heads/" + case["branch"], env=env)
     git(top, "reset", "-q", "--hard", env=env)
+    for name in ("FETCH_HEAD", "ORIG_HEAD"):  # the first names the real folder it came from
+        if os.path.exists(os.path.join(top, ".git", name)):
+            os.remove(os.path.join(top, ".git", name))
     for name in ("CLAUDE.md", "AGENTS.md", ".mcp.json"):
         p = os.path.join(top, name)
         if os.path.isfile(p):
@@ -148,11 +173,11 @@ def build(cfg, case):
             if name == ".mcp.json":
                 os.remove(p)
             else:
-                write(p, without_crag(open(p, encoding="utf-8", errors="replace").read()))
+                write(p, mv.text(without_crag(open(p, encoding="utf-8", errors="replace").read())))
             if tracked:
                 git(top, "update-index", "--skip-worktree", name, env=env)
     os.makedirs(cwd, exist_ok=True)
-    write(done, json.dumps({"sha": case["sha"], "top": top}))
+    write(done, json.dumps({"case": case["case"], "sha": case["sha"], "top": top}))
     return cwd
 
 
