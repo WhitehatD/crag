@@ -7,17 +7,18 @@
 
 mod account;
 mod arrival;
-mod auth;
 mod calls;
 mod core_cmd;
-mod daemon;
 mod gates;
 mod harness;
+#[cfg(any(target_env = "musl", test))]
+mod heap;
 mod hook;
 mod instructions;
 mod mcp;
 mod moving;
 mod say;
+#[cfg(any(feature = "server", test))]
 mod serve;
 mod service;
 mod standing;
@@ -33,10 +34,9 @@ const USAGE: &str = "\
 crag: the memory layer for AI agents
 
 USAGE:
-    crag init      [--db <path>] [--no-service] [--telemetry on|off] [--agent <name>]...
+    crag init      [--db <path>] [--telemetry on|off] [--agent <name>]...
                                             Set crag up on this machine: the
-                                            memory, the daemon as a background
-                                            service, and every agent found, or
+                                            memory, and every agent found, or
                                             only the agents named (`crag agents`
                                             lists the names)
     crag uninstall [--agent <name>]...      Detach it from every agent, or only
@@ -44,22 +44,26 @@ USAGE:
     crag connect   <harness>                Print what init would write for one
                                             harness, to paste by hand; writes
                                             nothing
-    crag daemon    [--db <path>] [--roots <file>] [--port N] [--ledgers <dir>]
-                                            The one process that writes the
-                                            ledger, on 127.0.0.1
-    crag mcp       [--url <daemon-url>]     stdio MCP bridge to the daemon
-    crag hook <prompt|post-tool> [--db <path>] [--roots <file>] [--url <daemon-url>]
+    crag mcp       [--db <path>] [--roots <file>]
+                                            The two tools, over stdio, for as long
+                                            as a session lasts
+    crag hook <prompt|post-tool|pre-tool|reply> [--db <path>] [--roots <file>]
                                             What a harness runs at each moment
-    crag index     [--db <path>]            Have the encoder read every note it has
-                                            not read yet, at idle priority
+    crag tidy      [--db <path>]            Put what has gathered in its place. A
+                                            session starts it by itself
+    crag index     [--db <path>]            The same, waited for and to the end
+    crag unpack    <new file> [--db <path>] A copy of the ledger that crag 1.0
+                                            can read, with everything in it
     crag core      <list|new|use|which|move|export|import|delete-note> [--db <path>]
                                             Memory cores: named memories, and
                                             which one a repository saves to
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
-                                            it stores sealed entries it cannot read
-    crag status    [--db <path>]            The ledger, the daemon, and how the
-                                            hooks are doing. Read-only
+                                            it stores sealed entries it cannot read.
+                                            A program of its own: the image
+                                            ghcr.io/whitehatd/crag-serve
+    crag status    [--db <path>]            The ledger, and how the hooks are
+                                            doing. Read-only
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
@@ -71,11 +75,13 @@ USAGE:
                                             and whether reports are sent
     crag --version                          The version of this binary
 
-Everything else goes through the agent: save and recall are the daemon's two
-calls, reached through `crag mcp`.
+Everything else goes through the agent: save and recall are its two tools,
+reached through `crag mcp`.
 ";
 
 fn main() -> Result<()> {
+    #[cfg(target_env = "musl")]
+    heap::to_sqlite();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
@@ -84,7 +90,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // The two commands that change the machine take only the flags they know,
-    // so a typo stops them instead of being ignored.
+    // so a typo stops them instead of being ignored. `--no-service` is one an
+    // installer may still give: there is no service any more.
     match args.first().map(String::as_str) {
         Some("init") => known_flags(
             &args[1..],
@@ -98,9 +105,14 @@ fn main() -> Result<()> {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(&args[1..]),
         Some("connect") => connect(&args[1..]),
-        Some("mcp") => mcp::run(
-            &flag(&args[1..], "--url").unwrap_or_else(|| "http://127.0.0.1:8786".to_string()),
-        ),
+        // An entry an older `crag init` wrote also names a daemon (`--url`),
+        // here and for a hook: there is none to ask any more.
+        Some("mcp") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            mcp::run(&db, flag(&args[1..], "--roots").map(PathBuf::from))
+        }
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
                 // The two moments crag no longer has: a config written before
@@ -110,7 +122,7 @@ fn main() -> Result<()> {
                     args.get(1).map(String::as_str),
                     Some("session-start" | "session-end")
                 ) {
-                    eprintln!("crag hook: expected prompt|post-tool");
+                    eprintln!("crag hook: expected prompt|post-tool|pre-tool|reply");
                 }
                 return Ok(());
             };
@@ -123,13 +135,17 @@ fn main() -> Result<()> {
                 &db,
                 flag(&args[2..], "--roots").map(PathBuf::from),
                 Some(&captures_dir()),
-                &flag(&args[2..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
             )
         }
-        // Step 6 turns this into `moving::end_service`; its flags are then ignored.
+        // What an older crag registered to run at every login, with whatever
+        // flags it gave: it ends that, and is done.
         Some("daemon") => {
-            let args = parse_args(&args[1..])?;
-            daemon::serve(args.db, args.roots, args.port.unwrap_or(8786), args.ledgers)
+            if moving::end_service(&home_dir())? {
+                println!("the background service is removed: crag runs without one now");
+            } else {
+                println!("crag runs without a daemon now: there is nothing to start");
+            }
+            Ok(())
         }
         Some("index") => {
             let db = flag(&args[1..], "--db")
@@ -166,6 +182,12 @@ fn main() -> Result<()> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             core_cmd::command(&rest, &db)
         }
+        #[cfg(not(any(feature = "server", test)))]
+        Some("serve" | "serve-health") => bail!(
+            "crag serve is a program of its own: run the image ghcr.io/whitehatd/crag-serve, \
+             or build crag with the feature `server`"
+        ),
+        #[cfg(any(feature = "server", test))]
         Some("serve") => {
             known_flags(&args[1..], &["--data", "--port", "--bind"], &["--open"])?;
             let data = flag(&args[1..], "--data")
@@ -181,6 +203,7 @@ fn main() -> Result<()> {
             serve::run(data, port, &bind, args.iter().any(|a| a == "--open"))
         }
         // The container's health probe: the image has no shell or wget.
+        #[cfg(any(feature = "server", test))]
         Some("serve-health") => {
             let url = args
                 .get(1)
@@ -201,10 +224,7 @@ fn main() -> Result<()> {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
-            std::process::exit(status::run(
-                &db,
-                &flag(&args[1..], "--url").unwrap_or_else(|| hook::DAEMON_URL.to_string()),
-            )?)
+            std::process::exit(status::run(&db)?)
         }
         Some("-V") | Some("--version") | Some("version") => {
             println!("crag {}", env!("CARGO_PKG_VERSION"));
@@ -266,36 +286,6 @@ fn selected_agents(argv: &[String]) -> Result<Vec<harness::Harness>> {
     })
 }
 
-struct Args {
-    db: PathBuf,
-    roots: Option<PathBuf>,
-    port: Option<u16>,
-    ledgers: Option<PathBuf>,
-}
-
-fn parse_args(argv: &[String]) -> Result<Args> {
-    let mut db = None;
-    let mut roots = None;
-    let mut port = None;
-    let mut ledgers = None;
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--db" => db = it.next().map(PathBuf::from),
-            "--roots" => roots = it.next().map(PathBuf::from),
-            "--port" => port = it.next().and_then(|p| p.parse().ok()),
-            "--ledgers" => ledgers = it.next().map(PathBuf::from),
-            other => bail!("unknown flag {other:?}"),
-        }
-    }
-    Ok(Args {
-        db: db.unwrap_or_else(default_db),
-        roots,
-        port,
-        ledgers,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Attaching to the machine
 // ---------------------------------------------------------------------------
@@ -325,15 +315,48 @@ pub(crate) fn flag(argv: &[String], name: &str) -> Option<String> {
 }
 
 pub(crate) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    known_home().unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// crag's own directory: the ledger, the installed binary, the one setting.
+/// The home folder, where somebody has said which it is: in a container or a
+/// cloud function often nobody has.
+pub(crate) fn known_home() -> Option<PathBuf> {
+    let said = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    said("HOME")
+        .or_else(|| said("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// crag's own directory: the ledger, the installed binary, the one setting. In
+/// the home folder; where nobody has said which that is (a container, a cloud
+/// function), a folder of this account's own among the temporary ones.
 pub(crate) fn crag_home() -> PathBuf {
-    home_dir().join(".crag")
+    known_home().map_or_else(temporary_home, |home| home.join(".crag"))
+}
+
+/// A folder under the temporary one that only this account can look into. On a
+/// machine several people use, one of that name that is somebody else's is not
+/// taken: what is remembered then lasts as long as this process.
+fn temporary_home() -> PathBuf {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: a question without arguments that cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let private = |dir: PathBuf| {
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+            // Asked of the name itself: a link would lead somewhere else.
+            let mine = std::fs::symlink_metadata(&dir)
+                .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0);
+            mine.then_some(dir)
+        };
+        private(temp.join(format!("crag-{me}")))
+            .unwrap_or_else(|| temp.join(format!("crag-{me}-{}", std::process::id())))
+    }
+    // Windows gives every account a temporary folder of its own.
+    #[cfg(not(unix))]
+    temp.join("crag")
 }
 
 /// The file that records which ledger this machine uses.
@@ -357,9 +380,9 @@ fn captures_dir() -> PathBuf {
 /// is spawned by a harness that was started who-knows-when, and an environment
 /// variable set after that harness launched is a variable the hook will never
 /// see. A machine whose ledger lives somewhere unusual would then have its
-/// daemon writing to one file and its hooks to another, both succeeding, for
+/// bridge writing to one file and its hooks to another, both succeeding, for
 /// as long as it took someone to notice. A file on disk is read at the moment
-/// it is needed and has no such window.
+/// it is needed and has no such window. The default is in [`crag_home`].
 pub(crate) fn default_db() -> PathBuf {
     if let Some(env) = std::env::var_os("CRAG_DB") {
         return PathBuf::from(env);
@@ -367,7 +390,14 @@ pub(crate) fn default_db() -> PathBuf {
     if let Some(configured) = configured_db(&config_file()) {
         return configured;
     }
-    crag_home().join("engine.db")
+    let home = crag_home();
+    let db = home.join("engine.db");
+    // A home folder can be one nothing can be made in: `/`, in a container
+    // whose root is only to be read.
+    if db.exists() || std::fs::create_dir_all(&home).is_ok() {
+        return db;
+    }
+    temporary_home().join("engine.db")
 }
 
 /// The `db` key of a config file, if it has one. Never an error: an
@@ -417,63 +447,6 @@ fn own_exe() -> Result<String> {
         bail!("crag's own path contains '%' ({s}): cmd.exe would expand it; move the binary");
     }
     Ok(s)
-}
-
-/// Where the bridge looks for the engine. One machine, one daemon, one port.
-pub(crate) const DAEMON_URL: &str = "http://127.0.0.1:8786";
-
-/// Whether whatever answers on this URL can be asked crag's five calls.
-///
-/// A capability handshake, not a version check: `/health` lists the calls the
-/// daemon actually put on its router, and this asks whether the five are among
-/// them. Something else answering on the port — an older engine, another
-/// product — reports as exactly that, and the caller can decline rather than
-/// register a bridge that will 404 on every write.
-/// What answers on crag's port.
-enum Daemon {
-    /// crag's daemon, offering save and recall.
-    Ours,
-    /// Nothing yet. A daemon still starting is ours, and registering the
-    /// bridge against it is safe: the bridge waits for it.
-    Silent,
-    /// Something that is not crag. The bridge is not registered against it.
-    Foreign(String),
-}
-
-fn daemon_at(url: &str) -> Daemon {
-    match daemon_speaks_the_five_calls(url) {
-        Ok(()) => Daemon::Ours,
-        Err(why) if why.contains("is not answering") => Daemon::Silent,
-        Err(why) => Daemon::Foreign(why),
-    }
-}
-
-fn daemon_speaks_the_five_calls(url: &str) -> std::result::Result<(), String> {
-    let resp = ureq::get(&format!("{url}/health"))
-        .timeout(std::time::Duration::from_millis(1500))
-        .call()
-        .map_err(|_| format!("{url} is not answering: start it with `crag daemon`"))?;
-    let body: serde_json::Value = resp
-        .into_json()
-        .map_err(|_| format!("{url}/health did not return JSON"))?;
-    let spoken: Vec<&str> = body["calls"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    let missing: Vec<&str> = daemon::CALLS
-        .iter()
-        .map(|(_, name)| *name)
-        .filter(|n| !spoken.contains(n))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let who = body["engine"].as_str().unwrap_or("something else");
-    Err(format!(
-        "{url} is answering, but as {who}: it does not offer {}. \
-         Not registering the MCP bridge against it.",
-        missing.join(", ")
-    ))
 }
 
 /// Attach crag to this machine.
@@ -544,42 +517,15 @@ fn init(argv: &[String]) -> Result<()> {
     }
     println!("binary      {exe}");
 
-    // An MCP registration points a harness at a bridge that will only ever
-    // reach ONE daemon. Registering without asking whether that daemon can
-    // answer the five calls is how a session ends up with working reads and
-    // silently dead writes — the registration looks attached, the bridge
-    // starts, and every save 404s. So ask first, and say so when the answer
-    // is no. Reads capability, never a version or an engine name: a future
-    // engine that answers save and recall is a fine thing to register against.
-    let mut speaks = daemon_at(DAEMON_URL);
-    // Nothing answers: register the daemon to start at every login and start
-    // it now, then wait for it to answer before anything is registered
-    // against it. A daemon already answering is left as it is.
-    if !matches!(speaks, Daemon::Ours) && !argv.iter().any(|a| a == "--no-service") {
-        match service::install(&home, &crag_home(), &exe, &db) {
-            Ok(service::Started::Service(how) | service::Started::Detached(how)) => {
-                println!("service     {how}");
-                // A first start on a new machine can take most of a minute
-                // (measured 25 s on a fresh Windows runner).
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while std::time::Instant::now() < until {
-                    speaks = daemon_at(DAEMON_URL);
-                    if !matches!(speaks, Daemon::Silent) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-            Err(e) => println!("service     could not start the daemon: {e}"),
-        }
+    if moving::end_service(&home)? {
+        println!("service     the one an older crag kept running is removed: crag needs none now");
     }
-    match &speaks {
-        Daemon::Ours => println!("daemon      {DAEMON_URL} answers save and recall"),
-        Daemon::Silent => {
-            println!("daemon      still starting; agents connect to it as soon as it answers")
-        }
-        Daemon::Foreign(why) => println!("daemon      {why}"),
+    if moving::daemon_left(&db)? {
+        println!("daemon      an older crag still runs one on this ledger; end it, and the ledger is packed");
     }
+    // The encoder reads the notes there are, and an older ledger is moved over,
+    // while nobody waits for it. Where that cannot be started here, a hook does.
+    let _ = tidy::start(&db);
 
     let mut attached = 0usize;
     for &h in &agents {
@@ -623,23 +569,10 @@ fn init(argv: &[String]) -> Result<()> {
             Ok(None) => {}
             Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
         }
-        // A harness with no established registration shape has nothing to
-        // skip, so an unreachable daemon is not news about IT. Reporting one
-        // problem three times, twice against products it does not concern,
-        // is how a useful line becomes noise.
-        if h.mcp_config_path(&home).is_some() {
-            match &speaks {
-                Daemon::Foreign(why) => println!("  {:<12} mcp not touched: {why}", h.name()),
-                Daemon::Ours | Daemon::Silent => {
-                    match harness::register_mcp(h, &home, &exe, DAEMON_URL) {
-                        Ok(Some(path)) => {
-                            println!("  {:<12} mcp registered in {}", h.name(), path.display())
-                        }
-                        Ok(None) => {}
-                        Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
-                    }
-                }
-            }
+        match harness::register_mcp(h, &home, &exe) {
+            Ok(Some(path)) => println!("  {:<12} mcp registered in {}", h.name(), path.display()),
+            Ok(None) => {}
+            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
         }
     }
 
@@ -757,10 +690,7 @@ fn connect(argv: &[String]) -> Result<()> {
     let Some(h) = argv.first().and_then(|n| harness::Harness::parse(n)) else {
         bail!("crag connect <harness>: one of {}", names.join(", "));
     };
-    print!(
-        "{}",
-        harness::snippet(h, &home_dir(), &own_exe()?, DAEMON_URL)
-    );
+    print!("{}", harness::snippet(h, &home_dir(), &own_exe()?));
     Ok(())
 }
 
@@ -800,8 +730,9 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     }
     // crag's allow-list and trust entries, now that its hooks and server are gone.
     gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
-    // The daemon serves every agent: it stays while any of them is attached.
-    if every && service::uninstall(&home) {
+    // An older crag's service serves every agent: it stays while any of them is
+    // attached.
+    if every && moving::end_service(&home)? {
         removed += 1;
         println!("  {:<12} background service removed", "daemon");
     }
@@ -927,10 +858,9 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_and_the_mcp_bridge_never_write_the_ledger() {
-        // The daemon is the only writer. The hook and the MCP bridge are
-        // relays: outside their tests they open the ledger read-only, if at
-        // all, and every write goes to the daemon.
+    fn the_hook_and_the_mcp_bridge_write_only_through_the_calls() {
+        // One way to open a ledger (`store::open`) and one place for each write
+        // (`crate::calls`, `crag_core`): neither has SQL that writes of its own.
         for (name, src) in [
             ("hook.rs", include_str!("hook.rs")),
             ("mcp.rs", include_str!("mcp.rs")),
@@ -946,7 +876,7 @@ mod tests {
             ] {
                 assert!(
                     !code.contains(forbidden),
-                    "{name} writes the ledger: it contains `{forbidden}`"
+                    "{name} writes past the calls: it contains `{forbidden}`"
                 );
             }
         }

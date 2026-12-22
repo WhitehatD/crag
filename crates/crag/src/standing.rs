@@ -55,6 +55,15 @@ impl Standing {
         &self.chain[0].root
     }
 
+    /// The folder the session's row goes by ([`crag_core::session::Now`]): the top
+    /// of the innermost repository, or of the folder that is a project. In a
+    /// folder that only holds projects it is `cwd` itself, since which of them
+    /// comes first changes as the session works.
+    pub(crate) fn folder(&self, cwd: Option<&Path>) -> String {
+        let holds = cwd.filter(|cwd| !is_ancestor_of(self.root(), cwd));
+        crag_core::observe::folder_key(&holds.unwrap_or(self.root()).to_string_lossy())
+    }
+
     /// Every project in the chain, innermost first, deduplicated.
     pub fn projects(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
@@ -105,8 +114,6 @@ pub(crate) fn try_standing(
     let Some(cwd) = incoming.cwd.as_deref() else {
         return Ok(None);
     };
-    let known = crag_core::store::projects(conn)?;
-
     let mut chain: Vec<RepoContext> = Vec::new();
     let Some(mut probe) = crag_core::identity::git_toplevel(cwd) else {
         // cwd is not itself a repository — but may be the parent of several
@@ -119,13 +126,19 @@ pub(crate) fn try_standing(
         // directory that merely contains some. A cwd that is neither a
         // repository nor an ancestor of any known project has nothing here,
         // same as always.
-        let siblings: Vec<RepoContext> = known
-            .iter()
+        let mut below = roots.said_to_be_below(conn, cwd)?;
+        if let Some(real) = respelled(cwd) {
+            below.extend(roots.said_to_be_below(conn, &real)?);
+            below.sort();
+            below.dedup();
+        }
+        let siblings: Vec<RepoContext> = below
+            .into_iter()
             .filter_map(|p| {
-                let root = roots.resolve_on(conn, p)?;
+                let root = roots.resolve_on(conn, &p)?;
                 is_ancestor_of(cwd, &root).then_some(RepoContext {
                     root,
-                    project: Some(p.clone()),
+                    project: Some(p),
                 })
             })
             .collect();
@@ -136,11 +149,10 @@ pub(crate) fn try_standing(
         if siblings.is_empty() {
             // No git here: the folder is the project, or the known project
             // whose folder holds it. Nothing for home or a filesystem root.
-            let Some(root) = folder_root(cwd, &known, conn, roots) else {
+            let Some(root) = folder_root(cwd, conn, roots)? else {
                 return Ok(None);
             };
-            let project = project_among(&known, conn, roots, &root)
-                .or_else(|| new_project(&known, conn, roots, &root));
+            let project = project_or_new(conn, roots, &root)?;
             return Ok(Some(Standing {
                 chain: vec![RepoContext { root, project }],
                 session_id,
@@ -160,8 +172,7 @@ pub(crate) fn try_standing(
         // linked worktree, its main checkout's root — against the device's
         // known roots; a repository none is rooted at is named here
         // ([`new_project`]).
-        let project = project_among(&known, conn, roots, &probe)
-            .or_else(|| new_project(&known, conn, roots, &probe));
+        let project = project_or_new(conn, roots, &probe)?;
         chain.push(RepoContext {
             root: probe.clone(),
             project,
@@ -229,20 +240,41 @@ pub(crate) fn touched_among(
 /// The project folder for a `cwd` outside every git repository: the innermost
 /// known project rooted at `cwd` or above it, else `cwd` itself. `None` for
 /// the home folder and a filesystem root, which hold everything and are no
-/// one project.
+/// one project; nothing at or above one is looked at.
 pub(crate) fn folder_root(
     cwd: &Path,
-    known: &[String],
     conn: &Connection,
     roots: &DeviceRoots,
-) -> Option<PathBuf> {
-    let too_broad = |d: &Path| d.parent().is_none() || same_dir(d, &crate::home_dir());
-    let held = known
-        .iter()
-        .filter_map(|p| roots.resolve_on(conn, p))
-        .filter(|r| !too_broad(r) && is_ancestor_of(r, cwd))
-        .max_by_key(|r| normalize_path_str(r).len());
-    held.or_else(|| (!too_broad(cwd)).then(|| cwd.to_path_buf()))
+) -> Result<Option<PathBuf>> {
+    let too_broad = too_broad(crate::known_home().as_deref());
+    let real = respelled(cwd);
+    for from in std::iter::once(cwd).chain(real.as_deref()) {
+        for dir in from.ancestors().take_while(|d| !too_broad(d)) {
+            for project in roots.said_to_be_at(conn, dir)? {
+                let root = roots.resolve_on(conn, &project);
+                if let Some(root) = root.filter(|r| same_dir(r, dir)) {
+                    return Ok(Some(root));
+                }
+            }
+        }
+    }
+    let broad = too_broad(cwd) || real.is_some_and(|r| too_broad(&r));
+    Ok((!broad).then(|| cwd.to_path_buf()))
+}
+
+/// Whether a folder is `home` or a filesystem root. Where nobody has said which
+/// folder is home, none is taken for it.
+fn too_broad(home: Option<&Path>) -> impl Fn(&Path) -> bool {
+    let homes = home.map(|h| [normalize_path_str(h), resolved_path_str(h)]);
+    let is_home = move |d: &Path| homes.iter().flatten().any(|h| *h == normalize_path_str(d));
+    move |d| d.parent().is_none() || is_home(d)
+}
+
+/// `dir` with every link in it resolved, where that spells it another way.
+fn respelled(dir: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(dir).ok()?;
+    let real = PathBuf::from(crag_core::identity::strip_verbatim(&real.to_string_lossy()));
+    (normalize_path_str(&real) != normalize_path_str(dir)).then_some(real)
 }
 
 /// Forward-slash, lower-case, no trailing slash — comparable across shells
@@ -282,37 +314,45 @@ pub(crate) fn is_ancestor_of(ancestor: &Path, descendant: &Path) -> bool {
         || under(resolved_path_str(ancestor), resolved_path_str(descendant))
 }
 
-pub(crate) fn known_projects(conn: &Connection) -> Vec<String> {
-    crag_core::store::projects(conn).unwrap_or_default()
-}
-
-/// Which project a repository root is, on this device.
-pub(crate) fn project_of(conn: &Connection, roots: &DeviceRoots, repo: &Path) -> Option<String> {
-    project_among(&known_projects(conn), conn, roots, repo)
-}
-
-/// Which of `known` the repository rooted at `repo` is: the project whose
-/// root IS `repo`, else — when `repo` is a linked worktree (`git worktree
-/// add`) — the project whose root is the checkout it was added from. A
-/// worktree is that project's working tree checked out somewhere else, so
-/// its files are that project's files.
-pub(crate) fn project_among(
-    known: &[String],
+/// Which project the repository rooted at `repo` is, on this device: the one
+/// whose root IS `repo`, else — when `repo` is a linked worktree (`git worktree
+/// add`) — the one whose root is the checkout it was added from. A worktree is
+/// that project's working tree checked out somewhere else, so its files are that
+/// project's files.
+///
+/// Asked of the folder first, which is one look-up. Only a repository no session
+/// was seen in by this spelling is compared with the root of every project.
+pub(crate) fn project_of(
     conn: &Connection,
     roots: &DeviceRoots,
     repo: &Path,
-) -> Option<String> {
-    let rooted_at = |dir: &Path| {
-        known
-            .iter()
-            .find(|p| roots.resolve_on(conn, p).is_some_and(|r| same_dir(&r, dir)))
-            .cloned()
+) -> Result<Option<String>> {
+    let is_at =
+        |p: &String, dir: &Path| roots.resolve_on(conn, p).is_some_and(|r| same_dir(&r, dir));
+    let said_at = |dir: &Path| -> Result<Option<String>> {
+        let said = roots.said_to_be_at(conn, dir)?;
+        Ok(said.into_iter().find(|p| is_at(p, dir)))
     };
-    rooted_at(repo).or_else(|| {
-        crag_core::identity::main_worktree(repo)
-            .filter(|main| !same_dir(main, repo))
-            .and_then(|main| rooted_at(&main))
-    })
+    if let Some(p) = said_at(repo)? {
+        return Ok(Some(p));
+    }
+    let main = crag_core::identity::main_worktree(repo).filter(|main| !same_dir(main, repo));
+    if let Some(p) = main.as_deref().map(said_at).transpose()?.flatten() {
+        return Ok(Some(p));
+    }
+    let known = crag_core::store::projects(conn)?;
+    let dirs = std::iter::once(repo).chain(main.as_deref());
+    let mut found = dirs.filter_map(|d| known.iter().find(|p| is_at(p, d)));
+    Ok(found.next().cloned())
+}
+
+/// [`project_of`], or the name a repository not seen before is given
+/// ([`new_project`]).
+fn project_or_new(conn: &Connection, roots: &DeviceRoots, repo: &Path) -> Result<Option<String>> {
+    match project_of(conn, roots, repo)? {
+        Some(p) => Ok(Some(p)),
+        None => new_project(conn, roots, repo),
+    }
 }
 
 /// The project a repository no project is rooted at becomes: its directory's
@@ -324,25 +364,28 @@ pub(crate) fn project_among(
 /// known from then on: without this a repository crag had never seen stayed
 /// nameless, and nothing was ever delivered or checked in it.
 pub(crate) fn new_project(
-    known: &[String],
     conn: &Connection,
     roots: &DeviceRoots,
     repo: &Path,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let main = crag_core::identity::main_worktree(repo).unwrap_or_else(|| repo.to_path_buf());
-    let own = slug(&main.file_name()?.to_string_lossy())?;
-    let taken = |name: &str| {
-        known.iter().any(|k| k == name)
-            && roots
-                .resolve_on(conn, name)
-                .is_some_and(|r| !same_dir(&r, &main))
+    let named = |dir: Option<&Path>| slug(&dir?.file_name()?.to_string_lossy());
+    let Some(own) = named(Some(&main)) else {
+        return Ok(None);
     };
-    if !taken(&own) {
-        return Some(own);
+    let taken = |name: &str| -> Result<bool> {
+        let elsewhere = |r: PathBuf| !same_dir(&r, &main);
+        Ok(crag_core::store::is_known(conn, name)?
+            && roots.resolve_on(conn, name).is_some_and(elsewhere))
+    };
+    if !taken(&own)? {
+        return Ok(Some(own));
     }
-    let parent = slug(&main.parent()?.file_name()?.to_string_lossy())?;
-    let both = format!("{parent}-{own}");
-    (!taken(&both)).then_some(both)
+    let both = named(main.parent()).map(|parent| format!("{parent}-{own}"));
+    Ok(match both {
+        Some(both) if !taken(&both)? => Some(both),
+        _ => None,
+    })
 }
 
 /// `name` lowercased, each run of characters other than ASCII letters and
@@ -393,4 +436,19 @@ pub(crate) fn touched_projects(
 pub(crate) fn roots_file(db: &Path) -> Option<PathBuf> {
     let f = db.parent()?.join(".project-roots.toml");
     f.exists().then_some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_and_a_root_are_no_project_and_an_unknown_home_is_no_folder() {
+        let here = std::env::current_dir().unwrap();
+        let root = here.ancestors().last().unwrap();
+        let broad = too_broad(Some(&here));
+        assert!(broad(root) && broad(&here) && !broad(&here.join("x")));
+        let broad = too_broad(None);
+        assert!(broad(root) && !broad(&here), "the folder it runs in");
+    }
 }

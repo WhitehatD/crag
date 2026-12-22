@@ -140,6 +140,10 @@ pub struct Turn {
 /// the newest turns are at the end, and a hook runs as its turn is written.
 const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
+/// How much of it is read first for a prompt that was just sent: a harness that
+/// writes the turn before its hook runs has it among the last lines.
+const LAST_BYTES: u64 = 256 * 1024;
+
 /// The value at dotted path `at` in `v`, `Null` where there is none.
 fn get<'a>(v: &'a Value, at: &str) -> &'a Value {
     at.split('.').fold(v, |v, key| &v[key])
@@ -341,52 +345,81 @@ fn read_turns(lines: &[Value], record: &Record) -> Vec<Turn> {
 /// an id (a prompt queued while the agent worked) whose text is the prompt.
 /// `None` when the transcript cannot be read, holds no such turn yet (a
 /// harness may write the turn after its hook runs), or does not say.
+///
+/// Further back than the last lines is only looked where one line is longer than
+/// all that was read. A turn missed here is found at its end ([`recent_turns`]).
 pub fn turn_author(path: &Path, record: &Record, turn_id: &str, prompt: &str) -> Option<String> {
+    for bytes in [LAST_BYTES, TAIL_BYTES] {
+        let tail = tail(path, record, bytes)?;
+        if let Some(found) = turn_among(&tail.lines, record, turn_id, prompt) {
+            return found.2;
+        }
+        if tail.whole_lines {
+            break;
+        }
+    }
+    None
+}
+
+/// The turn of `lines` that [`turn_author`] looks for.
+fn turn_among(lines: &[Value], record: &Record, turn_id: &str, prompt: &str) -> Option<LineTurn> {
     let prompt = prompt.trim();
-    let all: Vec<LineTurn> = tail_lines(path)?
-        .iter()
-        .flat_map(|l| line_turns(l, record))
-        .collect();
-    let found = all
-        .iter()
-        .find(|(turn, text, _)| turn.as_deref() == Some(turn_id) && text.trim() == prompt)
-        .or_else(|| {
-            all.iter()
-                .rev()
-                .find(|(turn, text, _)| turn.is_none() && text.trim() == prompt)
-        })?;
-    found.2.clone()
+    let mut all: Vec<LineTurn> = lines.iter().flat_map(|l| line_turns(l, record)).collect();
+    all.retain(|(_, text, _)| text.trim() == prompt);
+    let named = |t: &LineTurn| t.0.as_deref() == Some(turn_id);
+    let at = all.iter().position(named);
+    let at = at.or_else(|| all.iter().rposition(|t| t.0.is_none()))?;
+    Some(all.swap_remove(at))
 }
 
 /// The user turns of the end of the transcript at `path` that belong to
 /// `session`, read by `record`: what a turn's end settles authors from.
 pub fn recent_turns(path: &Path, record: &Record, session: &str) -> Vec<Turn> {
-    let lines = tail_lines(path).unwrap_or_default();
+    let lines = tail(path, record, TAIL_BYTES).map_or_else(Vec::new, |t| t.lines);
     read_turns(&lines, record)
         .into_iter()
         .filter(|t| t.session == session)
         .collect()
 }
 
-/// The JSON lines of the last [`TAIL_BYTES`] of `path`, oldest first. A
-/// line cut by the start of the window is skipped.
-fn tail_lines(path: &Path) -> Option<Vec<Value>> {
+/// The end of a transcript.
+struct Tail {
+    /// Its lines that may be a user turn or name the session, oldest first.
+    lines: Vec<Value>,
+    /// Whether it held a whole line at all.
+    whole_lines: bool,
+}
+
+/// The last `bytes` of the transcript at `path`. A line cut by the start of the
+/// window is skipped. Most of a transcript is what tools returned: a line that
+/// lacks what every shape of `record` asks for is passed over unread.
+fn tail(path: &Path, record: &Record, bytes: u64) -> Option<Tail> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(bytes);
     file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    let mut read = Vec::new();
+    file.take(bytes).read_to_end(&mut read).ok()?;
+    let text = String::from_utf8_lossy(&read);
     let mut lines = text.lines();
     if start > 0 {
         lines.next();
     }
-    Some(
-        lines
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .collect(),
-    )
+    let mut wanted: Vec<Vec<String>> = record.shapes.iter().map(|s| quoted(s.when)).collect();
+    if let Session::FirstLine { when, .. } = record.session {
+        wanted.push(quoted(when));
+    }
+    let may_match = |l: &&str| wanted.iter().any(|w| w.iter().all(|v| l.contains(v)));
+    let mut whole_lines = false;
+    let lines = lines.inspect(|_| whole_lines = true).filter(may_match);
+    let lines = lines.filter_map(|l| serde_json::from_str(l).ok()).collect();
+    Some(Tail { lines, whole_lines })
+}
+
+/// The values `when` asks for, as a line of JSON spells them.
+fn quoted(when: &[(&str, &str)]) -> Vec<String> {
+    let as_json = |(_, v): &(&str, &str)| Value::from(*v).to_string();
+    when.iter().map(as_json).collect()
 }
 
 /// Every user turn of the transcript at `path` with the author the live
@@ -395,10 +428,11 @@ fn tail_lines(path: &Path) -> Option<Vec<Value>> {
 pub fn dump(path: &Path, record: &Record, tag: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    for line in tail_lines(path).unwrap_or_default() {
-        for (turn, text, _) in line_turns(&line, record) {
+    let lines = tail(path, record, TAIL_BYTES).map_or_else(Vec::new, |t| t.lines);
+    for line in &lines {
+        for (turn, text, _) in line_turns(line, record) {
             let id = turn.as_deref().unwrap_or("-");
-            let by = turn_author(path, record, id, &text);
+            let by = turn_among(&lines, record, id, &text).and_then(|t| t.2);
             let opening: String = text.chars().take(80).collect();
             writeln!(out, "{tag}\t{id}\t{by:?}\t{opening:?}").unwrap();
         }
@@ -579,6 +613,31 @@ mod tests {
         assert!(all
             .iter()
             .all(|t| t.session == "s9" && t.turn.as_deref() == Some("t")));
+    }
+
+    #[test]
+    fn a_prompt_is_looked_for_among_the_last_lines_and_at_its_turns_end_further_back() {
+        let turn =
+            |id: &str, said: String| json!({"kind":"turn","sid":"s","id":id,"said":said,"by":"me"});
+        let output = json!({"kind":"output","sid":"s","said":"x".repeat(LAST_BYTES as usize)});
+        let path = file(
+            "far",
+            &[turn("1", "first".into()), output, turn("2", "next".into())],
+        );
+        let by = |id: &str, text: &str| turn_author(&path, &PLAIN, id, text);
+        assert_eq!(by("2", "next").as_deref(), Some(OPERATOR));
+        assert_eq!(by("1", "first"), None, "not a prompt that was just sent");
+        assert_eq!(recent_turns(&path, &PLAIN, "s").len(), 2);
+        // A prompt that is longer than the last lines are.
+        let long = "y".repeat(2 * LAST_BYTES as usize);
+        let path = file(
+            "long",
+            &[turn("1", "first".into()), turn("2", long.clone())],
+        );
+        assert_eq!(
+            turn_author(&path, &PLAIN, "2", &long).as_deref(),
+            Some(OPERATOR)
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The moments of a session: what a hook reads and records at each.
 
-use super::{Caller, Refused};
+use super::Caller;
 use anyhow::Result;
 use crag_core::observe::author;
 use crag_core::read::tool_log::{Touch, Touched};
@@ -17,18 +17,25 @@ const HANDOFF_MAX_AGE_DAYS: i64 = 14;
 const HANDOFF_CHARS: usize = 600;
 
 /// A session's first prompt: the session is recorded, with the conversation it
-/// resumes when its payload says so. Answers with where the last session left
-/// off: the newest session record of the projects it stands in. Writes.
-pub(crate) fn first_prompt(
+/// resumes when its payload says so. Writes.
+pub(crate) fn begun(
     conn: &Connection,
     by: &Caller,
     first: &crate::arrival::FirstPrompt,
-) -> Result<Option<crate::say::Handoff>> {
+) -> Result<()> {
     together(conn, |conn| {
         crate::arrival::first_prompt(conn, by, first)?;
         crag_core::usage::session_started(conn)
-    })?;
-    let last = crag_core::recall::latest_handoff(conn, &first.projects)?;
+    })
+}
+
+/// Where the last session left off: the newest session record of `projects`.
+/// Reads.
+pub(crate) fn handoff(
+    conn: &Connection,
+    projects: &[String],
+) -> Result<Option<crate::say::Handoff>> {
+    let last = crag_core::recall::latest_handoff(conn, projects)?;
     let now = stamp::now().as_secs() as i64;
     // One older than this is history, not where the last session left off: it is
     // found by asking, never handed over.
@@ -120,7 +127,8 @@ pub(crate) fn after(
         };
         if let Some(h) = crag_core::recall::by_id(conn, id)? {
             let mut hit = super::recall::hit_json(&h, conn);
-            super::recall::detail_hit(&mut hit, conn, &t.path);
+            let until = Deadline::within(super::recall::RECALL_WAIT);
+            super::recall::detail_hit(&mut hit, conn, &t.path, until);
             return Ok(Some(hit));
         }
     }
@@ -221,18 +229,6 @@ pub(crate) struct Authors {
 }
 
 impl Authors {
-    /// Where the harness's transcript names who wrote a turn; none for a harness
-    /// that records no author.
-    pub(crate) fn record(&self) -> Result<Option<author::Record>> {
-        let Some(harness) = crate::harness::Harness::parse(&self.harness) else {
-            return Err(Refused(format!("no harness {:?}", self.harness)).into());
-        };
-        Ok(match harness.dialect().author {
-            crate::harness::Author::Recorded(record) => Some(record),
-            _ => None,
-        })
-    }
-
     /// The turns the transcript records with their authors: the slow part,
     /// which needs no ledger.
     pub(crate) fn read(&self, record: &author::Record) -> Vec<author::Turn> {
@@ -299,3 +295,6 @@ pub(crate) fn sighting(conn: &Connection, run: &Sighting) -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests;

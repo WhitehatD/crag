@@ -5,23 +5,21 @@
 //! the account page, and polls until the person approves it there. The API
 //! then hands back a machine token, kept in `~/.crag/account.toml`.
 //!
-//! A linked machine tells its account how it is doing: the daemon sends a
-//! heartbeat at start and once an hour (crag version, connected agents, a
-//! band for the memory's size), and the same usage counts the improvement
-//! data holds, tied to the account: each finished day, and today so far. Being logged in is that
-//! consent, and `crag login` says so before it starts. `crag logout` stops
-//! both and revokes the token.
+//! A linked machine tells its account how it is doing: `crag tidy` sends a
+//! heartbeat, at most once an hour and only while crag is in use (crag version,
+//! connected agents, a band for the memory's size), and the same usage counts
+//! the improvement data holds, tied to the account: each finished day, and
+//! today so far. Being logged in is that consent, and `crag login` says so
+//! before it starts. `crag logout` stops both and revokes the token.
 
 use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The API. `CRAG_API_URL` moves it (staging, a test server).
 const API: &str = "https://api.crag.sh";
-
-/// How often the daemon tells the account it is alive.
-const EVERY: Duration = Duration::from_secs(3600);
 
 /// How far back an unsent day of usage is still sent.
 const DAYS_BACK: i64 = 7;
@@ -188,12 +186,8 @@ pub fn notes_band(n: i64) -> &'static str {
     }
 }
 
-fn memory(db: &Path) -> Value {
-    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
-        return json!({ "notes_band": "0", "projects": 0 });
-    };
-    let notes: i64 = store
-        .conn()
+fn memory(conn: &Connection) -> Value {
+    let notes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM insights
              WHERE status = 'active' AND superseded_by IS NULL AND origin = 'ledger'",
@@ -201,7 +195,7 @@ fn memory(db: &Path) -> Value {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let projects = store.projects().map(|p| p.len()).unwrap_or(0).min(10_000);
+    let projects = crag_core::store::projects(conn).map_or(0, |p| p.len().min(10_000));
     json!({ "notes_band": notes_band(notes), "projects": projects })
 }
 
@@ -351,8 +345,10 @@ pub fn login(argv: &[String]) -> Result<()> {
                 if v["account"]["founding_member"] == true {
                     println!("Founding member. Thank you for being here early.");
                 }
-                // Tell the account at once rather than at the daemon's next hour.
-                let _ = heartbeat(&l, &crate::default_db());
+                // Tell the account at once rather than within the hour.
+                if let Ok(store) = crag_core::store::Store::open_readonly(crate::default_db()) {
+                    let _ = heartbeat(&l, store.conn());
+                }
                 return Ok(());
             }
             Reply::Refused(_, e) => match e.as_str() {
@@ -443,10 +439,10 @@ fn revoked(r: &Reply) -> bool {
     matches!(r, Reply::Refused(401, _))
 }
 
-fn heartbeat(l: &Linked, db: &Path) -> Result<()> {
+fn heartbeat(l: &Linked, conn: &Connection) -> Result<()> {
     let mut body = machine();
     body["agents"] = json!(connected_agents());
-    body["memory"] = memory(db);
+    body["memory"] = memory(conn);
     let r = post(
         &format!("{}/v1/machine/heartbeat", l.api),
         Some(&l.token),
@@ -461,11 +457,7 @@ fn heartbeat(l: &Linked, db: &Path) -> Result<()> {
 }
 
 /// Send each finished day of usage the account has not taken yet.
-fn send_usage(l: &mut Linked, db: &Path) -> Result<()> {
-    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
-        return Ok(());
-    };
-    let conn = store.conn();
+fn send_usage(l: &mut Linked, conn: &Connection) -> Result<()> {
     let today = crag_core::usage::today();
     for day in crate::telemetry::unsent_days_since(&today, l.usage_through.as_deref(), DAYS_BACK) {
         let has = crag_core::usage::any(conn, &day).unwrap_or(false);
@@ -506,20 +498,15 @@ fn send_usage(l: &mut Linked, db: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The daemon's side: a heartbeat at start and once an hour, then any
-/// finished days of usage. On its own thread; nothing waits on it, and a
-/// failure is retried at the next hour without a word.
-pub fn spawn(db: PathBuf) {
-    let _ = std::thread::Builder::new()
-        .name("crag-account".into())
-        .spawn(move || loop {
-            if let Some(mut l) = load() {
-                if heartbeat(&l, &db).is_ok() {
-                    let _ = send_usage(&mut l, &db);
-                }
-            }
-            std::thread::sleep(EVERY);
-        });
+/// Tell the account this machine is linked to how it is doing: a heartbeat, then
+/// the usage it has not taken yet. Nothing on a machine that is not linked. A
+/// failure is tried again an hour later without a word.
+pub(crate) fn report_due(conn: &Connection) {
+    if let Some(mut l) = load() {
+        if heartbeat(&l, conn).is_ok() {
+            let _ = send_usage(&mut l, conn);
+        }
+    }
 }
 
 #[cfg(test)]

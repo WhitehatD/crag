@@ -26,11 +26,12 @@ are the daemon's only calls.
 - `crates/crag-core/src/later.rs`: what was declared about a note (`replaced by`, `built on by`) and the notes it names, quoted, down a whole chain of replacements.
 - `crates/crag-core/src/recall/`: notes, search by words and by meaning.
 - `crates/crag-core/src/text.rs`: the plain text an agent reads back from a tool call.
+- `crates/crag-core/src/session.rs`: what each session is doing, in one row. `session/goes_on.rs` says whether a session's first prompt goes on with what the last session in the folder did: it names a file that session touched, shares a word with it that is not common, or has no subject of its own. That is counted (in how many notes and passages a word is), in any language: no list of phrases, no score of likeness.
 - `crates/crag/src/daemon.rs`: the HTTP daemon, the only writer of the ledger.
 - `crates/crag/src/calls/`: what the daemon's routes do, as plain functions on an open ledger.
 - `crates/crag/src/say.rs`: the words of every block a hook prints, and what the MCP server says of itself.
 - `crates/crag/src/mcp.rs`: the stdio MCP bridge the agent calls; its two tools, `save` and `recall`, are the daemon's two calls.
-- `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
+- `crates/crag/src/hook.rs`: the harness hooks. At a prompt it recalls with the prompt, the agent's last reply and the session's record, and delivers up to three notes; a session's first prompt is also pointed to where the last one stopped, when it goes on with it; after a tool call it delivers the note another session saved after editing the file touched (`note_edits`); at a turn's end it records the agent's reply.
 - `crates/crag/src/instructions.rs`: the block `crag init` keeps in each harness's instruction file, between its markers.
 - `crates/crag/src/opencode/crag.js`: the plugin `crag init` writes for OpenCode, which has hooks only as plugins; one file for both plugin APIs (1.x `server`, 2.x `setup`). It spawns `crag hook` at each moment and passes on what it prints; it decides nothing.
 - `bench/`: the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, LoCoMo and STALE. Every published number comes from here.

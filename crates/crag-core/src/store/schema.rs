@@ -24,7 +24,33 @@ use rusqlite::{params, Connection};
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // The migrations change these tables. A ledger that has run them all may
+    // have put them away ([`crate::moving`]), and does not get them again.
+    if user_version(conn)? < number_of("attic") {
+        conn.execute_batch(RETIRED)?;
+    }
     migrate(conn, MIGRATIONS)
+}
+
+/// The version of the last crag that found notes without an index of its own
+/// and packed nothing: what `crag unpack` writes.
+pub fn older() -> u32 {
+    let new = number_of("note_index");
+    let before = MIGRATIONS.iter().map(|m| m.0).filter(|n| *n < new);
+    before.max().unwrap_or(0)
+}
+
+/// [`ensure`], as far as [`older`].
+pub fn ensure_older(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(RETIRED)?;
+    let end = MIGRATIONS.partition_point(|m| m.0 <= older());
+    migrate(conn, &MIGRATIONS[..end])
+}
+
+fn number_of(name: &str) -> u32 {
+    let named = MIGRATIONS.iter().find(|m| m.1 == name);
+    named.map_or(u32::MAX, |m| m.0)
 }
 
 /// One migration: its version, its name, and what it does.
@@ -1420,17 +1446,21 @@ pub fn user_version(conn: &Connection) -> Result<u32> {
 
 /// Apply every migration in `migrations` above the ledger's version, each in
 /// its own transaction with the version bump inside it, so a migration that
-/// fails leaves the ledger exactly at the version before it.
+/// fails leaves the ledger exactly at the version before it. Several processes
+/// may find an older ledger at once: each waits for the writer's place, and then
+/// looks again whether the migration is still to be done.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
-    let current = user_version(conn)?;
     for (version, name, apply) in migrations {
-        if *version <= current {
+        if *version <= user_version(conn)? {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
-        apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
-        tx.pragma_update(None, "user_version", version)?;
-        tx.commit()?;
+        super::together(conn, |conn| {
+            if *version <= user_version(conn)? {
+                return Ok(());
+            }
+            apply(conn).with_context(|| format!("migration {version} ({name})"))?;
+            Ok(conn.pragma_update(None, "user_version", version)?)
+        })?;
     }
     Ok(())
 }
@@ -1473,9 +1503,9 @@ pub fn is_established(conn: &Connection) -> bool {
 /// ledger has many more on `insights`; those columns keep working and crag
 /// keeps ignoring them, because a superset is still a match.
 const SCHEMA: &str = r#"
--- Notes. `content` is the story; `context` exists because the FTS triggers
--- below index it, and a trigger that references a missing column is a
--- syntax error at write time rather than at create time.
+-- Notes. `content` is the story; `context` exists because the triggers of the
+-- full-text index name it, and a trigger that references a missing column is
+-- a syntax error at write time rather than at create time.
 CREATE TABLE IF NOT EXISTS insights (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project       TEXT,
@@ -1495,6 +1525,63 @@ CREATE INDEX IF NOT EXISTS idx_insights_project ON insights (project);
 CREATE INDEX IF NOT EXISTS idx_insights_not_superseded
     ON insights (id) WHERE superseded_by IS NULL;
 
+-- Sessions, as observed. `cwd` is how a project slug gets a directory on THIS
+-- device without anyone configuring one.
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_uuid TEXT PRIMARY KEY,
+    project      TEXT NOT NULL,
+    cwd          TEXT,
+    started_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    source       TEXT NOT NULL DEFAULT 'unknown'
+);
+CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta (project);
+CREATE INDEX IF NOT EXISTS idx_session_meta_last_seen
+    ON session_meta (last_seen_at DESC);
+
+-- What this session actually put its hands on. Paths are repo-relative and
+-- forward-slash so an intersection with a substrate fingerprint is an exact
+-- match rather than a guess.
+CREATE TABLE IF NOT EXISTS working_set (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    project    TEXT,
+    path       TEXT NOT NULL,
+    tool       TEXT NOT NULL,
+    touched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_working_set_session
+    ON working_set (session_id, touched_at);
+CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
+
+-- Which harness actually spoke, and whether crag understood it.
+--
+-- One row per (harness, event) forever: a tally, not a log, so it costs a
+-- bounded handful of rows no matter how many sessions run. This is not
+-- watching the world; it is crag watching its own attachment.
+--
+-- `understood` is the column that earns the table. A harness update that
+-- renames an event drops `seen` to zero, and a harness update that MOVES a
+-- payload field leaves `seen` climbing while `understood` stays put. Those are
+-- different failures with different fixes, and neither is visible from a
+-- config file, which still holds a perfectly valid-looking entry in both cases.
+-- `errored` (migration 8) counts the runs that printed a failure line.
+CREATE TABLE IF NOT EXISTS harness_sightings (
+    harness       TEXT NOT NULL,
+    event         TEXT NOT NULL,
+    seen          INTEGER NOT NULL DEFAULT 0,
+    understood    INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    last_cwd      TEXT,
+    last_session  TEXT,
+    PRIMARY KEY (harness, event)
+);
+"#;
+
+/// The tables only older engines read. A new ledger has them until it is moved
+/// ([`crate::moving`]), since the migrations above work on them.
+const RETIRED: &str = r#"
 -- Search. `content=` makes this an external-content index: the text lives in
 -- `insights` and the triggers keep the index in step, which is why recall can
 -- rank without the ledger storing every note twice. Migration 52
@@ -1654,35 +1741,6 @@ CREATE TABLE IF NOT EXISTS git_watermarks (
     updated_at TEXT NOT NULL
 );
 
--- Sessions, as observed. `cwd` is how a project slug gets a directory on THIS
--- device without anyone configuring one.
-CREATE TABLE IF NOT EXISTS session_meta (
-    session_uuid TEXT PRIMARY KEY,
-    project      TEXT NOT NULL,
-    cwd          TEXT,
-    started_at   TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL,
-    source       TEXT NOT NULL DEFAULT 'unknown'
-);
-CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta (project);
-CREATE INDEX IF NOT EXISTS idx_session_meta_last_seen
-    ON session_meta (last_seen_at DESC);
-
--- What this session actually put its hands on. Paths are repo-relative and
--- forward-slash so an intersection with a substrate fingerprint is an exact
--- match rather than a guess.
-CREATE TABLE IF NOT EXISTS working_set (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    project    TEXT,
-    path       TEXT NOT NULL,
-    tool       TEXT NOT NULL,
-    touched_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_working_set_session
-    ON working_set (session_id, touched_at);
-CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
-
 -- Every tool call a session made, in order: what a `session` check is
 -- answered against at the next session's start. `seq` counts within one
 -- session; `subject` is the command, the file path, or the call's compact
@@ -1701,30 +1759,6 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_project
     ON tool_calls (project, session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls (session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_at ON tool_calls (at);
-
--- Which harness actually spoke, and whether crag understood it.
---
--- One row per (harness, event) forever: a tally, not a log, so it costs a
--- bounded handful of rows no matter how many sessions run. This is not
--- watching the world; it is crag watching its own attachment.
---
--- `understood` is the column that earns the table. A harness update that
--- renames an event drops `seen` to zero, and a harness update that MOVES a
--- payload field leaves `seen` climbing while `understood` stays put. Those are
--- different failures with different fixes, and neither is visible from a
--- config file, which still holds a perfectly valid-looking entry in both cases.
--- `errored` (migration 8) counts the runs that printed a failure line.
-CREATE TABLE IF NOT EXISTS harness_sightings (
-    harness       TEXT NOT NULL,
-    event         TEXT NOT NULL,
-    seen          INTEGER NOT NULL DEFAULT 0,
-    understood    INTEGER NOT NULL DEFAULT 0,
-    first_seen_at TEXT NOT NULL,
-    last_seen_at  TEXT NOT NULL,
-    last_cwd      TEXT,
-    last_session  TEXT,
-    PRIMARY KEY (harness, event)
-);
 "#;
 
 #[cfg(test)]
@@ -1817,6 +1851,25 @@ mod tests {
         ensure(&conn).unwrap();
         ensure(&conn).unwrap();
         assert_eq!(tables(&conn), before);
+    }
+
+    #[test]
+    fn a_ledger_that_put_its_old_tables_away_does_not_get_them_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        conn.execute_batch("DROP TABLE checks; DROP TABLE tool_calls")
+            .unwrap();
+        ensure(&conn).unwrap();
+        assert!(!has_table(&conn, "checks").unwrap());
+        assert!(!has_table(&conn, "tool_calls").unwrap());
+        // An older crag has them, and none of the tables that came since.
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_older(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), older());
+        assert!(has_table(&conn, "checks").unwrap());
+        assert!(!has_table(&conn, "note_part").unwrap() && !has_table(&conn, "attic").unwrap());
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
     }
 
     #[test]
@@ -1930,6 +1983,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(PRE_V6_CHECKS_AND_LANES).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(RETIRED).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 0);
         conn
     }

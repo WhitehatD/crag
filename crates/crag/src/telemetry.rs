@@ -6,15 +6,17 @@
 //! a CI machine. The counts are kept in the ledger either way
 //! ([`crag_core::usage`]); this only decides whether a day's report leaves.
 //!
-//! The daemon checks once an hour. For each finished day not yet sent (at
-//! most a week back), it writes the report to `~/.crag/telemetry/<day>.json`
-//! first, then sends that file, waiting at most 3 s. Then it sends today's
-//! report so far, the same counts as they stand, which the server keeps in
-//! place of the last one for that day; today is marked sent only once it is
-//! over. A failure is retried at the next check and never shown. `crag telemetry show` prints the report
-//! exactly as it would be sent.
+//! `crag tidy` sends what is due, at most once an hour and only while crag is
+//! in use ([`crate::tidy`]). For each finished day not yet sent (at most a week
+//! back), it writes the report to `~/.crag/telemetry/<day>.json` first, then
+//! sends that file, waiting at most 3 s. Then it sends today's report so far,
+//! the same counts as they stand, which the server keeps in place of the last
+//! one for that day; today is marked sent only once it is over. A failure is
+//! tried again an hour later and never shown. `crag telemetry show` prints the
+//! report exactly as it would be sent.
 
 use anyhow::{bail, Result};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
 /// Where reports go. `CRAG_TELEMETRY_URL` moves it (a test server).
@@ -22,9 +24,6 @@ const ENDPOINT: &str = "https://api.crag.sh/v1/usage";
 
 /// How far back an unsent day is still sent.
 const DAYS_BACK: i64 = 7;
-
-/// How often the daemon sends: finished days not yet sent, and today so far.
-const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The setting, in `~/.crag/telemetry.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -159,7 +158,7 @@ fn report(conn: &rusqlite::Connection, day: &str, install: &str) -> Result<serde
             install,
             crag: env!("CARGO_PKG_VERSION"),
             os: os(),
-            unreached: crag_core::usage::unreached(&crate::crag_home(), day),
+            unreached: crag_core::usage::unkept(&crate::crag_home(), day),
         },
     )?;
     // Today's report carries what each connected agent's own settings say
@@ -203,23 +202,19 @@ pub(crate) fn unsent_days_since(today: &str, sent_through: Option<&str>, back: i
         .collect()
 }
 
-/// Send what is due. Called by the daemon once an hour; returns the days the
-/// server took, today's report so far included.
-pub fn send_due(db: &Path) -> Vec<String> {
+/// Send what is due: the finished days not yet sent, then today so far. Returns
+/// the days the server took.
+pub(crate) fn send_due(conn: &Connection) -> Vec<String> {
     let mut s = load();
     if !sending(&s) {
         return Vec::new();
     }
-    let Ok(store) = crag_core::store::Store::open_readonly(db) else {
-        return Vec::new();
-    };
-    let conn = store.conn();
     let url = std::env::var("CRAG_TELEMETRY_URL").unwrap_or_else(|_| ENDPOINT.to_string());
     let mut took = Vec::new();
     for day in unsent_days(&crag_core::usage::today(), s.sent_through.as_deref()) {
         // A day nothing ran on has nothing to say, and is not waited for.
         let has = crag_core::usage::any(conn, &day).unwrap_or(false)
-            || crag_core::usage::unreached(&crate::crag_home(), &day) > 0;
+            || crag_core::usage::unkept(&crate::crag_home(), &day) > 0;
         if has {
             let Ok(body) = report(conn, &day, &s.install) else {
                 break;
@@ -243,7 +238,7 @@ pub fn send_due(db: &Path) -> Vec<String> {
     // Today so far. Not marked sent: it is sent again, grown, next hour.
     let today = crag_core::usage::today();
     let has = crag_core::usage::any(conn, &today).unwrap_or(false)
-        || crag_core::usage::unreached(&crate::crag_home(), &today) > 0;
+        || crag_core::usage::unkept(&crate::crag_home(), &today) > 0;
     if has {
         if let Ok(body) = report(conn, &today, &s.install) {
             let sent = ureq::post(&url)
@@ -255,20 +250,6 @@ pub fn send_due(db: &Path) -> Vec<String> {
         }
     }
     took
-}
-
-/// The daemon's sender: checks a minute after start, then once an hour, on
-/// its own thread so no call ever waits on it.
-pub fn spawn(db: PathBuf) {
-    let _ = std::thread::Builder::new()
-        .name("crag-usage".into())
-        .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            loop {
-                send_due(&db);
-                std::thread::sleep(EVERY);
-            }
-        });
 }
 
 /// What `crag init` says about improvement data, before it asks.
@@ -355,7 +336,8 @@ pub fn command(argv: &[String], db: &Path) -> Result<()> {
             eprintln!(
                 "\n{}",
                 match (sending(&s), overridden()) {
-                    (true, _) => format!("reports are on; sent every hour to {ENDPOINT}"),
+                    (true, _) =>
+                        format!("reports are on; sent every hour crag is in use to {ENDPOINT}"),
                     (false, Some(why)) => format!("nothing is sent: {why}"),
                     (false, None) =>
                         "reports are off; nothing is sent (`crag telemetry on`)".into(),

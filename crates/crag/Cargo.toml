@@ -27,6 +27,11 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+[features]
+# `crag serve`, the server shared cores sync through: its own image
+# (deploy/serve), not part of a device's program.
+server = ["dep:axum", "dep:tokio"]
+
 [dependencies]
 crag-core = { path = "../crag-core" }
 anyhow.workspace = true
@@ -37,18 +42,18 @@ base64 = "0.22"
 ring = "0.17"
 ureq.workspace = true
 rusqlite.workspace = true
-axum.workspace = true
-# Already built for axum; named here for `FutureExt::catch_unwind`, which the
-# daemon's panic-catching layer awaits a request through.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio.workspace = true
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 serde.workspace = true
 toml.workspace = true
 time.workspace = true
 toml_edit.workspace = true
 regex.workspace = true
 
+# The tests hold the server whatever is built: core sync is tried against it.
 [dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

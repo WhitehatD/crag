@@ -151,7 +151,7 @@ moved out of older tables.
 | `seen_block` | rows of `observations`, packed 128 KB at a time |
 | `seen_part`, `seen_list` | the word index of those rows; and, in parts of their own, passages of what was said with their learned terms |
 | `seen_new`, `seen_folder` | passages that are not in a part yet, with their terms and how far they have been read; the number each folder goes by, with its project and harness |
-| `session_now` | one row a session: files touched, last reply, searches, notes already shown |
+| `session_now` | one row a session: files touched, last prompt and reply, searches |
 | `attic` | rows of tables only the retired engine read, packed whole |
 
 `insights`, `note_refs`, `note_files`, `note_origin` and the other tables notes live in do not change.
@@ -236,10 +236,10 @@ bridge, or the old service at the next login.
    that note is found by its own words.
 4. **Pack.** Old rows move into blocks a few hundred at a time. Each batch is unpacked again and
    compared before the originals are deleted, in the same transaction. Until this ends, the old
-   full-text index answers for the rows it still covers. Then the retired tables are packed into
-   `attic` the same way.
-5. **Give the space back.** The file is rebuilt once when nobody is using it and there is room. If not,
-   it stays larger and its free pages are used first.
+   full-text index answers for the rows it still covers. Then the old indexes and vectors go, and the
+   retired tables are packed into `attic` the same way.
+5. **Give the space back.** The file is rebuilt once when nobody has written for a second and there is
+   room for it twice. If not, it stays larger and its free pages are used first.
 6. **The model folder** `models--Xenova--bge-small-en-v1.5` is deleted from crag's own home. A folder
    named by `CRAG_MODELS` is left alone, since others may use it.
 
@@ -247,7 +247,7 @@ Hook and tool entries written by an older `crag init` keep working: `--url` is a
 
 **The way back.** An older crag cannot read a packed ledger. `crag unpack <new file>` writes a copy in
 the old format. The same command is the proof that nothing is lost: a test packs a ledger, unpacks it
-and compares every row of every table.
+and compares every row of every table but the vectors, which the older crag makes again.
 
 ## What becomes of each part
 
@@ -523,6 +523,209 @@ talk is found as step 3 found it (Linux):
 - The golden test of `crag-find` gives the same bytes with step 2's weights on x64 with and without AVX2, and on
   emulated ARM64, ARMv7 and RISC-V; the crate builds as WebAssembly.
 
+## What step 4 settled
+
+`crag/src/calls/` does all that stood behind the daemon's routes, and the daemon is a shell over it: 954
+lines of handlers became 200. Numbers are from Daytona sandboxes (Linux, 4 vCPU), the commit before and this
+one built the same way, without the model.
+
+| | n | Before | After |
+|---|---|---|---|
+| LoCoMo, first 3 | 630 | 74.0% | 74.0% |
+| LoCoMo, 1/rank | 630 | 67.1% | 67.1% |
+| LoCoMo, recall tool | 630 | 79.2% | 79.2% |
+| current / stranger | 20 / 80 | 100% / 0% | 100% / 0% |
+| questions whose score moved | 1,360 | | 0 |
+| slowest `/health` while 64 clients save, observe and recall, three runs of 10 s | | 402 to 623 ms | 19 to 54 ms |
+| program of the server image | | 12.7 MB | 11.5 MB |
+
+- **The same calls, the same answers.** 697 made-up calls on every route, sent to the old daemon and the new
+  one, are answered alike but for five refusals, reworded because they named what crag no longer has. What the
+  two wrote is the same in all 65 tables, but for random keys and when the encoder ran, which also differ
+  between two runs of the old one.
+- **Writes left the async workers.** A handler used to wait for the ledger on a worker, so a few waiting
+  writers kept everything else from being answered, `/health` too. That was the shape of the live failure.
+- **A save is all or nothing.** The note, its relations, its files, its place in the index and the record that
+  it was tried are one transaction. Before, a relation that could not be written was only logged, and a headline
+  was kept beside relations that were refused. What git, folders and the system are asked comes before it.
+- **Nothing under `calls/` can name an HTTP type**: crag builds without `server`, and then holds no axum,
+  tokio or hyper. CI checks both. The tests hold the server whatever is built, so no test depends on a feature.
+- **Until step 3 is merged a build with the model does not use it to answer**: what was said is found by its
+  words. That is why 3 comes before 4.
+- **A deadline is looked at between two questions to git**, never during one, and `past::find` is not given one. One
+  git may take 10 s at most (`read/git.rs`).
+
+## What step 5 settled
+
+A hook opens the ledger, answers, keeps what it saw and ends. The bridge calls save and recall itself. What the
+daemon did beside that is `crag tidy`. Nothing runs when no session is open.
+
+All figures but the Windows ones are from Daytona sandboxes (Linux, 4 vCPU), on a made-up ledger of 5,590 notes
+and 38,892 things seen, brought to rest first. "Joined" is steps 2, 3, 4, 7, 5 and 6 merged for the trial,
+without the daemon. "Before" is the commit the steps began from, with its daemon, without the model. The two
+took turns in one sandbox.
+
+| Own time, p95 | Limit | Before | Joined |
+|---|---|---|---|
+| prompt | 10 ms | 37.5 | **20.0, not met** |
+| after a tool / before a tool / turn end | 10 ms | 7.7 / 4.3 / 6.6 | 3.8 / 2.2 / 6.6 |
+| prompt, 10 at once | | 386 | 48 |
+| after a tool, 10 at once | | 38.9 | 11.3 |
+| recall / save, in an open bridge | | 14.2 / 10.4 | 32.0 / 28.2 |
+
+| Many at once, and killed | Before | Joined |
+|---|---|---|
+| 1,200 hooks, 200 at a time | 292 failed, 188 of 960 things kept, slowest 24.6 s | 0 failed, 960 kept, slowest 1.0 s |
+| a minute of random kills | 0 of 3,963 answered saves lost, a process left running | 0 of 4,895 lost, nothing left running |
+| 64 MB, a tenth of a core: the same answers as with room to spare | | 5 runs out of 5, 0 of 675 calls failed |
+| step 8's 20 places | 17, given a home folder | 20, without one |
+| 10 sessions at once in 64 MB with a tenth of a core | prompts lost in 4 of 10 runs | nothing lost in 10 of 10 |
+
+**This step changes no answer.** With step 4 alone beside it, the public sets give the same first note on all of
+1,360 questions, and no guarded measure moves. The quicker choice of sentences changes no word of 200 prompts
+and 100 searches.
+
+**The prompt is over its limit because of what it asks for, not of how.** One prompt is 79 million instructions.
+Opening the ledger, the session's row, the answer and the write are about 5 million of them. The rest is recall:
+50 million to find what was said, 11 million to find the notes, 10 million to choose their sentences. The
+prototype's whole prompt took a fifth of the processor time. Three places to begin:
+
+- `say::PROMPT_ASKS.said` asks for eight passages, and a prompt quotes one. Each unpacks a block of 128 KB: 15
+  million. The session's own words are passed over before they are counted now, so two or three are enough.
+- `crag_find::rank` sorts every note and passage that shares a word with the prompt. Only the best few are read.
+- The word pieces of every sentence that may win are looked up one by one.
+
+A bridge's save is slower since each waits until the encoder has read the note before it (12 ms).
+
+**On Windows**, one short run with turbo off, on a laptop that was 10 to 25% busy with other work, 24 to 40 calls of
+each: a prompt has an own p50 of 21 ms, the other hooks 5 to 7. The p95 of a prompt (80 to 120 ms) says more about
+the laptop than about crag, but the limit of 10 ms is not met there either.
+
+**A session is pointed to the last one only when its first prompt goes on with it**
+(`crag-core/src/session/goes_on.rs`). Before, every first prompt was, and agents followed the pointer on
+prompts that had nothing to do with it. It is given when the prompt names a file the last session touched,
+shares a word with it that is not common, or has no subject of its own. The index says which words are
+common, so it works in any language; a nearly empty ledger tells every session, as before.
+
+On the owner's real first prompts, through the joined program on a copy of the ledger as it is now, with a
+last session in the folder (n=80):
+
+| | Before | Now |
+|---|---|---|
+| given | 80 | 36 |
+| of those, the prompt did go on with it | 28 | 25 |
+| of those, it did not | 52 | 11 |
+| left out though it did | 0 | 3 |
+
+- One reader judged them, and had read the prompts before the limits were chosen, so these numbers are a
+  little kind. The limits hardly matter: rare at 1 in 33, 50 or 100 changes one or two answers.
+- Two of the three left out do ask where the last session left off, and name a subject beside it that nothing
+  kept of that session mentions. The notes and the quote still come.
+- With the ledger as it was before each prompt, the rule gives it to 37 (by a copy of the rule, not the program).
+- Cursor, Grok Build and Copilot drop what a prompt hook prints, so there nobody can be pointed anywhere.
+  Copilot, Kiro and Factory Droid send no reply: of their sessions the files, searches and last prompt are known.
+
+What was found on the way, beside the rules above:
+
+- **A crowd needs a line.** With only SQLite's waits, 12 of 960 things were lost: some asked again and again and
+  were passed over for 3 s. Hooks now lock the file `<ledger>-line` first. The system wakes them one at a time
+  in the order they came, and one that dies gives its place up. A bridge and `crag tidy` do not stand in it: they
+  have 10 s.
+- **Waits grow** from 0.2 to about 8 ms. Two hundred that ask every half millisecond leave no processor to the
+  one that writes.
+- **Emptying the log waits for the disk twice**, 6.5 ms. A turn's end does it past 512 KB, a hook somebody waits for
+  only past 1 MB. One hook adds 40 to 60 KB.
+- **A sandbox holds a crowd back.** Daytona stops all processes for the rest of a tenth of a second once four
+  processors' worth is used. That is what the 60 to 90 ms at 10 at once are.
+- **No home folder is not the current folder.** A prompt without `HOME` was answered with nothing.
+- **musl's memory** cost 1,871 system calls a prompt and 4 ms of processor. With `heap.rs`, 303.
+
+Changed at the seams:
+
+- `moments::first_prompt` is two: `begun` writes that a session began, `handoff` reads the last one's.
+- `session::did(conn, session, folder, at, &Did)` reads the row again and changes it, in the caller's transaction, so
+  two hooks of one session lose nothing of each other's.
+- Hooks no longer write `tool_calls`: which tool was called, and on what, is in what was seen. `arrival::link_resumed`
+  reads `session_now`.
+- `index::notes::held` and `index::seen::held` are new: how many notes, and passages, have each word. The second
+  reads today's `passages` and is written again for `seen_list` when step 3 is merged.
+- Before a tool nothing is written, so usage reports no longer count those runs, unless one failed.
+
+## What step 6 settled
+
+**What is kept, and what is made again.** The word indexes and the vectors are dropped, with only how their
+tables were made kept. Everything else a retired engine left is packed into `attic`: the rows of each table a
+megabyte at a time, column by column, and first of all its SQL, so `crag unpack` makes the very table again.
+Passages were to be made again from what was said. They are packed instead, without their vectors, because the
+code that grouped them goes with step 3. On the owner's ledger that costs 2.1 MB.
+
+**What does not come back.** The vectors, in `note_sentences`, `source_embeddings` and `passages.vector`. An
+older crag makes each again with its model, as it does for a new note, and finds by words until it has.
+
+**How far a ledger has come is not written down.** Its tables show it. So a move that is killed goes on where
+it was, and a ledger whose old tables an older crag has made again is moved again. Numbers go on from where
+they were, so no number ever stands for two rows.
+
+**Who is waited for.** The service an older `crag init` registered is ended first, by the first `crag tidy`, by
+`crag init`, or by itself at the next login. Any other `crag daemon` on the ledger is found among the
+processes or on port 8786, and nothing is packed until it is gone. The notes are read meanwhile.
+
+| Measured in a sandbox with 4 vCPU, on a synthetic ledger of 515 MB | |
+|---|---|
+| Peak memory while moving, the encoder's reading included | 33.7 MB (limit 40; the prototype took 65) |
+| Peak memory of `crag unpack` | under 25 MB |
+| The ledger afterwards | 116 MB, 22% |
+| Three writers and a reader beside it: writes that were given up after 3 s | 0 of 8,550 |
+| The longest a write waited | 1.1 s, while parts of the index of what was seen were joined; p99 90 ms |
+
+The move rests after each piece for as long as the piece took. Without that it takes 54 s instead of 83, and
+the p99 of a write is 155 ms.
+
+These were taken with step 3's packing as it stood that evening, joined to this step by hand. The owner's
+ledger may not leave the owner's machine. Its retired tables, 169 MB with their indexes, come to 10.5 MB,
+computed from a copy that was only read. What was seen and the index of the notes come on top, so whether it ends below
+a quarter has to be measured there once all steps are joined.
+
+**Checked on real systems.** With a real crag 1.0.8 and a user's systemd, the service was gone whether the login,
+`crag daemon` by hand or `crag tidy` came first. A 1.0.8 daemon somebody had started stayed, went on saving and
+finding on the ledger with the new tables in it, and packing waited. 1.0.8 then found notes and talk in what
+`crag unpack` wrote. The Windows build passed the tests of the move and of the kills under Wine; that Windows
+itself answers what the listing of processes asks was seen on a Windows 11. **Not checked:** the Task
+Scheduler and launchd themselves. `.github/e2e/old_service.py` does that, on a CI machine of each system.
+
+## What joining steps 4, 5 and 6 settled
+
+The daemon is gone from the code: `daemon.rs`, `auth.rs`, `wire.rs`, the feature `daemon`, and step 5's stand-in for
+save and recall. The hooks' and the bridge's tests run against the real calls. Steps 3 and 7 are not in it, so what
+was said is still found by the old index, `crag tidy` says that three of its jobs are not built, and no ledger is packed.
+
+From one Daytona sandbox (Linux, 4 vCPU), on a made-up ledger in the format of crag 1.0 with 5,590 notes, 38,892
+things seen and 14,620 passages. "Before" is the commit the steps began from, with its daemon. Both without the model,
+by turns. This table has the old search of passages in it; step 5's has steps 3 and 7 instead.
+
+| | Limit | Before | Joined |
+|---|---|---|---|
+| public questions whose score moved | | | 0 of 1,360 |
+| prompt, own p95 | 10 ms | 60.8 | **41.4, not met** |
+| after a tool / before a tool / turn end, own p95 | 10 ms | 7.7 / 4.1 / 6.6 | 7.4 / 1.6 / 7.1 |
+| prompt, 10 at once, own p95 | | 1,314 | 93 |
+| recall / save in an open bridge, own p95 | | 22.4 / 10.4 | 14.5 / 23.5 |
+| peak memory of a hook | 40 MB | 61, with its daemon | **47, not met** |
+| running when nobody uses it | nothing | 16 MB | nothing |
+| 1,200 hooks, 200 at a time | | | 0 failed, 960 of 960 kept, slowest 1.2 s |
+| a minute of random kills | | | 0 of 4,635 answered saves lost, nothing left running |
+| program, static | 8 MB | 12.3 | **11.3, not met** |
+
+**The passages are part of both misses of a prompt.** Forty plain prompts on the same ledger with them peak at 35 MB
+and take 23.0 ms at the p95; without them 24 MB and 17.5 ms. So step 3, which replaces that search, should bring the
+memory under its limit, and the time not by itself.
+
+**The 20 places of step 8** pass once the three jobs of step 3 are left out of `tidy::JOBS`. As the branch stands, the
+13 that begin with `crag index` stop there, because it ends with 1 when a job fails.
+
+Two gaps no step owned are closed. **A git that hangs is ended after 10 s**; before, it held an open bridge's call for
+ever. **The end of a reply in `session_now` loses its lines with credentials**, like all else that is recorded.
+
 ## The steps
 
 Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
@@ -574,16 +777,16 @@ than the arm of a command of theirs.
 | every row seen, packed or not | `index::seen::each(conn, after, f)` | 3, built |
 | bytes packed | `store::pack::{pack, unpack}` | 3, built |
 | the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
-| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4 |
-| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4 |
+| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4, built |
+| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4, built |
 | the past beside a recall's notes | `calls::past::find(conn, &Ask)` | 3, built |
-| a moment read or recorded | `calls::moments::{first_prompt, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
+| a moment read or recorded | `calls::moments::{begun, handoff, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
 | the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
 | a session's row | `crag_core::session::{read, before, write}` | 5, built |
 | background work | `tidy::JOBS` runs one function of each step | 5 runs it; 2, 3 and 6 fill it |
-| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5 |
-| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6 |
-| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6 |
+| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5, built |
+| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6, built; packs nothing until 3 is in |
+| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6, built |
 | the words of a block | `say::{prompt, after_tool, before_tool, left_off_paragraph, handoff_paragraph}` | 7; built with today's words |
 | how much a prompt asks for | `say::PROMPT_ASKS` | 7 |
 | what the server says of itself | `say::{INSTRUCTIONS, tool_defs}` | 7 |
@@ -606,9 +809,8 @@ than the arm of a command of theirs.
 6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
    `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
    its own tables, in place: no ledger outside a temp folder has them.
-7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. Step 4 adds the feature
-   `server` with `axum`, `tokio` and `futures-util`; step 5 takes the last use of them out of the device's
-   program. A conflict in `Cargo.lock` is settled by building again, never by hand.
+7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. `axum` and `tokio`
+   come only with the feature `server`, for `crag serve`. A conflict in `Cargo.lock` is settled by building again, never by hand.
 8. **Documents.** Only step 8 edits `README.md`, `AGENTS.md` and `CHANGELOG.md`. The others put the lines
    they want there in their result, and report their numbers here, under a heading of their own.
 9. An `#[allow(dead_code)]` with a reason goes with the call it waits for.
