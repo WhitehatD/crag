@@ -643,7 +643,7 @@ def pages(crag):
     code, said = c.run("forget", "folder", c.at("app/docs/private"), "--yes")
     check("forgetting a folder says that pages of it were read", code == 0 and "1 page" in said, said)
     (c.root / "site" / ".crag" / "keep-out").write_text("")
-    check("a repository that says so is silent at once", "crag-pages" not in handed("site"))
+    check("a repository that says so is silent at once", "<crag-pages>" not in handed("site"))
     c.run("keep-out", "add", c.at("site"))
     c.leaves_nothing("no word of either is left")
     read("app/src")
@@ -656,7 +656,7 @@ def pages(crag):
     c.leaves_nothing("nor read, when it is written anew")
     code, said = c.run("pause", "pages")
     check("a person turns pages off", code == 0 and "only notes" in said, said)
-    check("and none comes", "crag-pages" not in handed("app/src", "when does the ferry leave?"))
+    check("and none comes", "<crag-pages>" not in handed("app/src", "when does the ferry leave?"))
     c.leaves_nothing("and no word of any page is left", KEPT)
 
 

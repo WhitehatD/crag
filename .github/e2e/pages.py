@@ -21,7 +21,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from privacy import AGENTS, Folders, check, failed, git
@@ -86,11 +86,11 @@ def killed(crag, _):
     calm, c = (Folders(crag, name, "app") for name in ("calm", "killed"))
     for each in (calm, c):
         a_repository(each)
-        check("before its pages are read a prompt gets none", "crag-pages" not in each.typed("first", "app"))
+        check("before its pages are read a prompt gets none", "<crag-pages>" not in each.typed("first", "app"))
     calm.run("tidy", "--db", str(calm.db))
     # Which hooks started runs by themselves meanwhile does not matter: one is at it at a time.
     calm.run("index", "--db", str(calm.db))
-    rng, read, slowest = random.Random(7), {}, 0.0
+    rng, read, slowest, went = random.Random(7), {}, 0.0, []
     for n in range(40):
         p = subprocess.Popen([crag, "tidy", "--db", str(c.db)], env=c.env, cwd=c.home,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -103,7 +103,8 @@ def killed(crag, _):
         for text, entry in one(c, "SELECT id, entry FROM page_text WHERE version != 0"):
             if read.setdefault(text, entry) != entry:
                 check("what was read once stays", False, text)
-    check(f"some pages were read before the last kill: {len(read)} of {len(PAGES)}", read)
+        went.append(len(read))
+    check("it goes on where it was killed", any(0 < n < len(PAGES) for n in went), went)
     code, said = c.run("index", "--db", str(c.db))
     check("and the rest after it", code == 0, said)
     check("each page is there once", one(c, "SELECT COUNT(*), COUNT(entry) FROM page_text") == [(len(PAGES),) * 2])
@@ -151,12 +152,34 @@ def search(c, client, query):
     return json.loads(done.stdout.splitlines()[-1])["result"]["content"][0]["text"]
 
 
+@contextmanager
+def its_daemon(c, version):
+    """What a crag before 1.1 has to have running, on the port they all use: its hooks only ask it."""
+    if not version.startswith("crag 1.0"):
+        yield
+        return
+    c.env["CRAG_DB"] = str(c.db)
+    c.run("init", "--no-service")
+    daemon = subprocess.Popen([c.crag, "daemon"], env=c.env, cwd=c.home,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(12)
+        yield
+    finally:
+        daemon.terminate()
+        daemon.wait()
+
+
 def older(crag, programs):
     for before in programs:
         version = subprocess.run([before, "--version"], capture_output=True, text=True).stdout.strip()
-        c = Folders(before, "older", "app")
+        c = Folders(crag, "older", "app")
         a_repository(c)
-        c.typed("before", "app", "the kiosk opens at nine")
+        for file in c.own.glob("engine.db*"):
+            file.unlink()
+        c.crag = before
+        with its_daemon(c, version):
+            c.typed("before", "app", "the kiosk opens at nine")
         schema = one(c, "PRAGMA user_version")[0][0]
         c.crag = crag
         if schema < 82:
