@@ -166,6 +166,7 @@ const MIGRATIONS: &[Migration] = &[
     (79, "import_rows", crate::index::seen::imported_rows),
     (80, "first_notes", first_notes),
     (81, "left_alone", left_alone),
+    (82, "project_folders", project_folders),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -884,7 +885,7 @@ fn checks_stay_with_their_note(conn: &Connection) -> Result<()> {
         let reason = if owner == holder {
             "carried onto a note it was not written for".to_string()
         } else {
-            crate::source::replaced_reason(holder)
+            format!("its note was replaced by #{holder}")
         };
         conn.execute(
             "UPDATE checks SET insight_id = ?1, retired_at = ?2, updated_at = ?2,
@@ -1686,6 +1687,19 @@ fn left_alone(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Where a project is on this device when only a saved note says so: a tool without
+/// hooks leaves no session behind. Without it a second repository whose folder has the
+/// same name was taken for the first one, moved, and the two shared their notes.
+fn project_folders(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_folders (
+             project TEXT PRIMARY KEY,
+             folder  TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
 /// One vector for each note, from a model an older crag found notes by. Nothing
 /// reads or fills it now.
 fn embeddings(conn: &Connection) -> Result<()> {
@@ -2204,6 +2218,7 @@ mod tests {
                 "observations_fts",
                 "passages",
                 "passages_fts",
+                "project_folders",
                 "public_logs",
                 "record_entries",
                 "record_outs",

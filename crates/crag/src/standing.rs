@@ -81,6 +81,11 @@ impl Standing {
 
 /// The project of the innermost known repository at `cwd`, if any.
 pub(crate) fn project_at(cwd: &Path, conn: &Connection, roots: &DeviceRoots) -> Option<String> {
+    place_at(cwd, conn, roots).map(|(project, _)| project)
+}
+
+/// The same, with where that repository is.
+fn place_at(cwd: &Path, conn: &Connection, roots: &DeviceRoots) -> Option<(String, PathBuf)> {
     let incoming = Incoming {
         cwd: Some(cwd.to_path_buf()),
         ..Incoming::default()
@@ -88,7 +93,28 @@ pub(crate) fn project_at(cwd: &Path, conn: &Connection, roots: &DeviceRoots) -> 
     standing(&incoming, conn, roots)?
         .chain
         .into_iter()
-        .find_map(|c| c.project)
+        .find_map(|c| Some((c.project?, c.root)))
+}
+
+/// Keeps where `project` is, when a note is saved for it in `cwd` and nothing says so
+/// yet. A tool with hooks says it with its session. One without has only the note, and
+/// the next repository with a folder of that name would be taken for this one.
+pub(crate) fn remember(
+    cwd: &Path,
+    project: &str,
+    conn: &Connection,
+    roots: &DeviceRoots,
+) -> Result<()> {
+    if roots.resolve_on(conn, project).is_some() {
+        return Ok(());
+    }
+    match place_at(cwd, conn, roots) {
+        Some((here, root)) if here == project => {
+            let main = crag_core::identity::main_worktree(&root).unwrap_or(root);
+            crag_core::store::remember_folder(conn, project, &main)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Where the agent is standing, resolved to a chain of repositories.

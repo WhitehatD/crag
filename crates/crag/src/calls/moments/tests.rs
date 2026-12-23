@@ -63,20 +63,17 @@ fn what_is_observed_is_added_to_the_record() {
 }
 
 #[test]
-fn touch_records_the_call_and_the_working_set() {
+fn touch_records_the_working_set() {
     let bed = Bed::new("touch");
     let left = json!({
         "session_id": "s",
-        "call": { "project": "crag", "tool": "Edit", "subject": "src/a.rs" },
+        "call": null,
         "touched": [
             { "project": "crag", "path": "src/a.rs", "tool": "Edit" },
             { "project": null, "path": "", "tool": "Edit" }
         ]
     });
     touch(&bed.conn, &serde_json::from_value(left).unwrap()).unwrap();
-    let calls = crag_core::read::tool_log::calls_of(&bed.conn, "crag", "s").unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].tool, "Edit");
     let rows: Vec<(Option<String>, String)> = bed
         .conn
         .prepare("SELECT project, path FROM working_set WHERE session_id = 's' ORDER BY id")

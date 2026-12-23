@@ -641,7 +641,6 @@ pub(super) fn note(conn: &Connection, id: i64) -> Result<bool> {
         };
         if !was || replaced_by != Some(first) {
             set("superseded", Some(first))?;
-            crate::source::retire_checks(conn, first, id)?;
         }
     } else if unused || (replaced_by.is_some() && stated(replaced_by)?) {
         // What rests on no row was never this function's to take back.

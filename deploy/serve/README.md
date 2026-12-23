@@ -77,7 +77,8 @@ crag core share acme/shop --server https://cores.example.com --admin-token <the 
 `crag core use` writes the file `.crag/core`, and from then on what agents save in this
 repository goes to `acme/shop`. Once the file is committed, that is so for everybody who
 has the repository. Older notes stay where they are. `crag core move acme/shop 12` puts
-note 12 into the shared memory.
+note 12 into the shared memory. A note that holds what looks like a key or a password
+stays where it is until you add `--anyway`.
 
 ## 5. Let somebody in
 

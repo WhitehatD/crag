@@ -56,7 +56,13 @@ fn public(of: u8) -> [u8; 32] {
 fn ledger() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     schema::ensure(&conn).unwrap();
+    pack(&conn);
     conn
+}
+
+/// Takes the tables of older versions away, as every ledger loses them.
+fn pack(conn: &Connection) {
+    while crate::moving::step(conn, crate::Deadline::never()).unwrap() {}
 }
 
 /// An empty folder of its own, removed with it.
@@ -115,6 +121,7 @@ impl Machine {
     fn on_disk(name: &str, ledger: &Path) -> Machine {
         let conn = Connection::open(ledger).unwrap();
         schema::ensure(&conn).unwrap();
+        pack(&conn);
         Machine::over(conn, install(name, None, Some(file_of(ledger))))
     }
 
@@ -2161,7 +2168,10 @@ fn a_seat_ends_with_the_entry_that_made_it() {
 fn erased_words_are_in_no_table_and_not_in_the_file() {
     let folder = Folder::new();
     let ledger = folder.0.join("a.db");
-    let m = Machine::on_disk("laptop", &ledger);
+    // It still has the tables of an older crag, which hold words too.
+    let conn = Connection::open(&ledger).unwrap();
+    schema::ensure(&conn).unwrap();
+    let m = Machine::over(conn, install("laptop", None, Some(file_of(&ledger))));
     m.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     let ana = Machine::new("ana", 1);
     let words = Payload::Note(Note {

@@ -132,6 +132,9 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 - History an agent keeps in a form crag cannot read is named with the reason.
 - crag for Linux on ARM64, ARMv7 and RISC-V, for Windows on ARM64 and for
   FreeBSD. `install.sh`, `install.ps1` and `npx @whitehatd/crag` know them all.
+- `crag core move` does not put a note in a shared core while it holds what looks like
+  a key or a password. crag 1.0 kept every word as it came. It names the note and says
+  what to do, and `--anyway` moves it when it is no secret.
 - crag works where there is next to nothing: with no home folder, no network, a
   read-only disk but for a temp folder, 64 MB of memory and a tenth of a
   processor. With a full disk it still answers, and says what it cannot keep.
@@ -272,6 +275,9 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 
 ### Fixed
 
+- Two repositories whose folders have the same name no longer share their notes when the
+  first was only ever saved to by a tool without hooks. The second is now named after the
+  folder above it as well, as it was after a session.
 - Hooks no longer wait for a daemon that has stopped answering.
 - A save is written whole or not at all, with its relations and its files.
 - A git that hangs is ended after 10 seconds.

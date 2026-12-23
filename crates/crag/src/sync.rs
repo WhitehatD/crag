@@ -1989,6 +1989,33 @@ mod tests {
         }
     }
 
+    /// Emily's note says that it replaces an older one, and one comes after it.
+    #[test]
+    fn a_note_that_replaces_another_arrives_and_so_does_what_comes_after_it() {
+        let bed = Bed::new("replaces");
+        let emily = bed.owner();
+        let josh = bed.member(&emily, "josh");
+        let old = emily.save("port", "the port is 4001");
+        emily.synced();
+        josh.synced();
+        let new = emily.save("address", "the port is 4002");
+        let refs = [crag_core::refs::Ref {
+            relation: crag_core::refs::Relation::Supersedes,
+            id: old,
+        }];
+        record::declare(&emily.conn, &emily.install, new, &refs).unwrap();
+        emily.save("tea", "the kettle is blue");
+        emily.synced();
+        josh.synced();
+        let status = |story: &str| -> String {
+            let sql = "SELECT status FROM insights WHERE content = ?1";
+            josh.conn.query_row(sql, [story], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(status("the port is 4001"), "superseded");
+        assert_eq!(status("the port is 4002"), "active");
+        assert_eq!(status("the kettle is blue"), "active");
+    }
+
     pub(super) struct Machine {
         pub(super) conn: Connection,
         pub(super) install: Install,
@@ -2002,6 +2029,7 @@ mod tests {
             let conn = Connection::open(ledger).unwrap();
             conn.busy_timeout(Duration::from_secs(10)).unwrap();
             schema::ensure(&conn).unwrap();
+            crate::calls::bed::pack(&conn);
             Machine {
                 conn,
                 install: Install {

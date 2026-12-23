@@ -33,8 +33,11 @@ USAGE:
     crag core use <name>           This repository saves to that core: writes
                                    .crag/core at its top, to commit
     crag core which                The core this folder saves to, and why
-    crag core move <core> <#id>... Put notes in a core, and take them out of
-                                   the one they are in
+    crag core move <core> <#id>... [--anyway]
+                                   Put notes in a core, and take them out of the
+                                   one they are in. A note that holds what looks
+                                   like a key or a password moves only with
+                                   --anyway
     crag core show <name> [<subject>] [--at <date>]
                                    What stands on each subject of a core, or on one
                                    of them. With --at, what stood on that date
@@ -211,6 +214,7 @@ struct Given<'a> {
     words: Vec<&'a str>,
     core: Option<record::Id>,
     complete: bool,
+    anyway: bool,
     server: Option<&'a str>,
     admin: Option<&'a str>,
     label: Option<&'a str>,
@@ -234,6 +238,10 @@ impl<'a> Given<'a> {
             );
             if arg == "--complete" {
                 given.complete = true;
+                continue;
+            }
+            if arg == "--anyway" {
+                given.anyway = true;
                 continue;
             }
             let value = args
@@ -472,8 +480,8 @@ impl Here<'_> {
     // --- Notes
 
     fn move_notes(&self, args: &[String]) -> Result<String> {
-        let shape = "move <core> <#id>...";
-        let given = Given::read(args, &[], shape)?;
+        let shape = "move <core> <#id>... [--anyway]";
+        let given = Given::read(args, &["--anyway"], shape)?;
         let [name, ids @ ..] = &given.words[..] else {
             bail!("crag core {shape}\n\n{USAGE}");
         };
@@ -487,6 +495,10 @@ impl Here<'_> {
             .collect::<Result<Vec<_>>>()?;
         let conn = self.open_to_sign()?;
         let to = self.core(&conn, name)?;
+        let to_others = cores::name_of(&conn, to)? != cores::PERSONAL;
+        if to_others && !given.anyway {
+            no_secret_goes(&conn, name, &ids)?;
+        }
         self.sign(&conn, Scope::Core(to))?;
         for id in &ids {
             if let Some(from) = cores::of(&conn, *id)? {
@@ -1749,6 +1761,36 @@ fn still_asked(askers: &[record::Asker]) -> String {
     )
 }
 
+/// Refuses to put notes in core `name` while one of them holds what looks like a key or
+/// a password. What crag saves now has none, but crag 1.0 kept every word as it came,
+/// and a signed note goes to everybody in the core and is never changed.
+fn no_secret_goes(conn: &Connection, name: &str, ids: &[i64]) -> Result<()> {
+    let mut found = Vec::new();
+    for id in ids {
+        // What is not there is for the move itself to say.
+        if crag_core::source::head(conn, *id)?.is_some() {
+            if let Some(kind) = record::secret_in(conn, *id)? {
+                found.push((*id, crag_core::words::a(kind)));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let said: Vec<String> = found
+        .iter()
+        .map(|(id, what)| format!("#{id} holds what looks like {what}."))
+        .collect();
+    let all: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    bail!(
+        "nothing was moved. {} Everybody who has {name} would get it, and a signed note is \
+         never changed. Save a new note without it and move that one. If it is no secret: \
+         crag core move {name} {} --anyway",
+        said.join(" "),
+        all.join(" ")
+    )
+}
+
 fn moved_text(moved: &[(i64, record::Moved)]) -> String {
     let Some((_, first)) = moved.first() else {
         return String::new();
@@ -2158,6 +2200,72 @@ mod tests {
             listed.contains("acme/backend, which is not on this machine"),
             "{listed}"
         );
+    }
+
+    #[test]
+    fn a_core_with_a_note_that_replaces_another_goes_into_a_new_memory() {
+        let ana = Bed::new("replaces-out", "laptop");
+        let ids = [
+            ana.save("port", "the port is 4001"),
+            ana.save("address", "4002 now"),
+        ];
+        let refs = [crag_core::refs::Ref {
+            relation: crag_core::refs::Relation::Supersedes,
+            id: ids[0],
+        }];
+        record::declare(&ana.conn(), ana.here().install, ids[1], &refs).unwrap();
+        ana.here().make(&args("acme/backend")).unwrap();
+        ana.here().move_notes(&args("acme/backend #1 #2")).unwrap();
+        let path = ana.dir.join("core.jsonl").to_string_lossy().into_owned();
+        ana.here()
+            .export(&["acme/backend".into(), path.clone()])
+            .unwrap();
+
+        let ben = Bed::new("replaces-in", "desktop");
+        crate::calls::bed::pack(&ben.conn());
+        ben.here().import(&[path]).unwrap();
+        let sql = "SELECT group_concat(status) FROM (SELECT status FROM insights ORDER BY id)";
+        let status: String = ben.conn().query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "superseded,active");
+    }
+
+    /// crag 1.0 kept every word of a note, so a password can be in one that is moved now.
+    #[test]
+    fn a_note_with_a_password_in_it_does_not_go_to_others_by_itself() {
+        let ana = Bed::new("move-secret", "laptop");
+        ana.here().make(&args("acme/backend")).unwrap();
+        ana.save("shop", "The shop sells tea.");
+        ana.save("shop.login", "The admin password is hunter2-Xk9vQ!");
+        let words = "acme/backend #1 #2";
+        let refused = why(ana.here().move_notes(&args(words)));
+        assert!(
+            refused.starts_with("nothing was moved. #2 holds what looks like a password. Every")
+                && refused.ends_with("crag core move acme/backend #1 #2 --anyway")
+                && !refused.contains("hunter2"),
+            "{refused}"
+        );
+        let in_core = || -> i64 {
+            let sql = "SELECT COUNT(*) FROM note_origin WHERE core != 1";
+            ana.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(in_core(), 0);
+        // It says so in every part of a note that goes along.
+        let key = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+        for column in ["project", "tags", "headline", "type"] {
+            let id = ana.save("s", "plain words");
+            let sql = format!("UPDATE insights SET {column} = ?2 WHERE id = ?1");
+            ana.conn()
+                .execute(&sql, rusqlite::params![id, key])
+                .unwrap();
+            let moved = ana.here().move_notes(&args(&format!("acme/backend {id}")));
+            assert!(why(moved).contains("GitHub token"), "{column}");
+        }
+        // A person who knows better says so, and what is only for oneself is not asked about.
+        let moved = format!("{words} --anyway");
+        ana.here().move_notes(&args(&moved)).unwrap();
+        assert_eq!(in_core(), 2);
+        ana.here().move_notes(&args("personal #2")).unwrap();
+        assert_eq!(in_core(), 1);
     }
 
     #[test]

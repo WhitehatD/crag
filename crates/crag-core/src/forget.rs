@@ -680,8 +680,10 @@ impl Taken {
 /// The projects crag saw only in the folder. A name that is also used elsewhere
 /// says nothing about where something was.
 fn projects(conn: &Connection, within: &Within, skim: &Skim) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT DISTINCT project, cwd FROM session_meta WHERE cwd IS NOT NULL")?;
+    let mut stmt = conn.prepare(
+        "SELECT project, cwd FROM session_meta WHERE cwd IS NOT NULL
+         UNION SELECT project, folder FROM project_folders",
+    )?;
     let known = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let known = known.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
     let mut only_here: BTreeMap<&str, bool> = BTreeMap::new();
@@ -1112,6 +1114,7 @@ fn by_folder(conn: &Connection, crag_home: &Path, folder: &Folder, found: &Found
     for (table, column, change) in [
         ("notes_shown_in", "folder", "DELETE FROM notes_shown_in"),
         ("session_now", "folder", "DELETE FROM session_now"),
+        ("project_folders", "folder", "DELETE FROM project_folders"),
         (
             "save_attempts",
             "folder",

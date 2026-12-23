@@ -265,6 +265,7 @@ fn every_table_that_knows_a_session_or_a_folder_is_dealt_with() {
         "save_attempts.folder",
         "notes_shown_in.folder",
         "session_now.folder",
+        "project_folders.folder",
         "seen_new.session",
         "import_records.session_id",
         "git_watermarks.repo_path",

@@ -88,6 +88,9 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
     let tags = new.tags.map(&mut hide);
     // A subject is a key others name the note by. One with a secret in it is none.
     let subject = new.subject.filter(|subject| hide(subject) == *subject);
+    // The same with the project, which goes out with the note as they do.
+    let project = new.project.filter(|project| hide(project) == *project);
+    let note_type = hide(new.note_type);
     // It is read under both: a password alone is one under a headline that says so.
     let above = [headline.as_deref(), new.subject].map(Option::unwrap_or_default);
     let (story, found) = crate::read::redact::hide_under(&above, new.story);
@@ -99,6 +102,8 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
         headline: headline.as_deref(),
         tags: tags.as_deref(),
         subject,
+        project,
+        note_type: &note_type,
         ..new.clone()
     };
     within(conn, |conn| {

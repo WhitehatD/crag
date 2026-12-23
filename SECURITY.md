@@ -49,7 +49,9 @@ anything is stored. It knows the forms of the big providers' keys, private keys,
 passwords in web addresses, and a value beside a name or a word that says password,
 token, secret or key, in several languages. Only the secret goes and its line stays. In
 a note that happens before it is signed, and the agent is told. crag looks again at
-everything it hands to an agent. It cannot know every secret. A password that is an
+everything it hands to an agent. An older version stored notes as they came, so
+`crag core move` looks at a note before it goes to other people, and names the one that
+holds something like it. It cannot know every secret. A password that is an
 ordinary word in an ordinary sentence is kept as it was typed. So treat the memory
 file like the history of your shell. If a secret got in, change the secret.
 

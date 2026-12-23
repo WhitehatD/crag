@@ -855,6 +855,23 @@ pub struct Moved {
     pub asks_left: Vec<String>,
 }
 
+/// What note `id` holds that looks like a key or a password, by kind. crag 1.0 saved
+/// every word as it came, so a note is asked this before it goes to other people.
+pub fn secret_in(conn: &Connection, id: i64) -> Result<Option<&'static str>> {
+    use crate::read::redact::{hide, hide_under};
+    let [story, note_type, headline, subject, project, tags] =
+        texts_of(conn, id)?.map(Option::unwrap_or_default);
+    let files = crate::files::of_note(conn, id)?;
+    let files = files.into_iter().flat_map(|f| [Some(f.path), f.rel]);
+    let (_, in_story) = hide_under(&[&headline, &subject], &story);
+    let others = [note_type, headline, subject, project, tags];
+    let others = others.into_iter().chain(files.flatten());
+    let mut found = in_story
+        .into_iter()
+        .chain(others.flat_map(|text| hide(&text).1));
+    Ok(found.next())
+}
+
 /// Puts note `id` in core `core`, and takes it out of the one it is in. Its
 /// number and its words stay. In the record it is a new entry with a blinder of
 /// its own, which says nothing about the core it was in.

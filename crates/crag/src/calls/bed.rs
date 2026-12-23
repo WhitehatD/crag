@@ -28,6 +28,12 @@ pub(crate) fn own_key(db: &Path) -> Install {
     }
 }
 
+/// Takes the tables of older versions away, as every ledger loses them soon after it is
+/// made. What asks for one of them fails in a test too then.
+pub(crate) fn pack(conn: &Connection) {
+    while crag_core::moving::step(conn, Deadline::never()).unwrap() {}
+}
+
 /// An agent that works in `folder`, as the bridge says it: no session.
 pub(crate) fn in_folder(folder: impl AsRef<Path>) -> Caller {
     Caller::new(None, None, Some(&folder.as_ref().to_string_lossy()))
@@ -66,6 +72,7 @@ impl Bed {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
         let conn = open(&db, Who::Bridge).unwrap().conn;
+        pack(&conn);
         let roots = DeviceRoots::load(None);
         Bed {
             dir,

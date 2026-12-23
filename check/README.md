@@ -22,21 +22,23 @@ change is wrong.
 
 ## Share your notes first
 
-A pull request can only wait for a note your team shares. On the machine that has your
-notes, in your copy of the repository, run
+A pull request can only wait for a note your team shares. For that you need a server of
+your own that GitHub can reach, and [its guide](../deploy/serve/README.md) sets one up.
+Then, on the machine that has your notes, in your copy of the repository, run
 
 ```
 crag core new acme/backend
-crag core share acme/backend
+crag core share acme/backend --server https://cores.example.com --admin-token <the token>
 crag core use acme/backend
 crag core invite acme/backend --label "Josh Miller"
 ```
 
-`share` puts the core on crag.sh, sealed, once you are signed in with `crag login`. With
-`--server` it goes to a server of your own. `use` has this repository save there from now
-on, and writes `.crag/core` for you to commit. `invite` prints one line for one person, who
-types `crag core join` and that line. The name after `--label` is what agents call that
-person. Whoever made the core is called after their computer.
+`share` puts the core on your server, sealed with a key the server never gets. Sharing
+through crag.sh, without a server of your own, is not open yet. `use` has this
+repository save there from now on, and writes `.crag/core` for you to commit. `invite`
+prints one line for one person, who types `crag core join` and that line. The name after
+`--label` is what agents call that person. Whoever made the core is called after their
+computer.
 
 A note you saved before that is only on your computer, and so is a mark on it. `crag
 ask-first` says so, and `crag core move acme/backend 12` puts note 12 in the core.

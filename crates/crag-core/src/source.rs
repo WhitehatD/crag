@@ -124,24 +124,6 @@ pub fn find_or_create_repo(conn: &Connection, project: &str, path: &str) -> Resu
     Ok(conn.last_insert_rowid())
 }
 
-/// Retire the live checks of `old`, which `new` replaces. A check asks about
-/// its own note's words, as of that note's date. The replacing note says what
-/// it says and earns its own checks; the old note's are retired with it,
-/// history kept, never moved across.
-pub(crate) fn retire_checks(conn: &Connection, new: i64, old: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE checks SET retired_at = ?1, updated_at = ?1, retired_reason = ?2
-          WHERE insight_id = ?3 AND retired_at IS NULL",
-        params![utcnow_iso(), replaced_reason(new), old],
-    )?;
-    Ok(())
-}
-
-/// What `checks.retired_reason` says of a check whose note was replaced.
-pub fn replaced_reason(new: i64) -> String {
-    format!("its note was replaced by #{new}")
-}
-
 /// Refuses to replace anything but a note: a `repo` source's text is the file,
 /// and the file is replaced by editing it. `save` asks this before anything is
 /// written, so a story that cannot replace its target is never stored as an
@@ -302,13 +284,6 @@ mod tests {
             },
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO checks (insight_id, label, asks, proposition_fp, reads_json, kind, spec_json,
-                                 trust, created_at, updated_at)
-             VALUES (?1, 'q', 'q', 'fp', '[]', 'path', '{\"path\":\"x\"}', 'trusted', '2026-01-01', '2026-01-01')",
-            [other],
-        )
-        .unwrap();
         let refs = [crate::refs::Ref {
             relation: crate::refs::Relation::Supersedes,
             id: other,
@@ -320,16 +295,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status, "superseded");
-        // The old note's checks stay its own, retired with it.
-        let (owner, reason): (i64, Option<String>) = conn
-            .query_row(
-                "SELECT insight_id, retired_reason FROM checks WHERE retired_at IS NOT NULL",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(owner, other);
-        assert_eq!(reason.as_deref(), Some(replaced_reason(note).as_str()));
     }
 
     #[test]

@@ -229,7 +229,14 @@ fn new_note(
         Err(why) => return turned_down(Attempt::BadFile, why),
     };
     let named = ask.project.as_deref().filter(|p| !p.trim().is_empty());
+    if named.is_some_and(|p| !crag_core::read::redact::hide(p).1.is_empty()) {
+        return refuse(
+            "the project looks like a key or a password: name the repository the note is about \
+             instead",
+        );
+    }
     let project = on.project(named, by);
+    let standing = project.clone();
     let project = match named {
         Some(_) => project,
         None => on.project_in_core(by, project),
@@ -270,6 +277,10 @@ fn new_note(
             named: core.as_ref(),
             session_follows,
         };
+        // Asked before the note is there: with it the project is one crag knows.
+        if let (Some(folder), Some(project)) = (folder, &standing) {
+            crate::standing::remember(std::path::Path::new(folder), project, conn, on.roots)?;
+        }
         let saved = record::save(conn, install, &note).map_err(its_own_fault)?;
         let id = saved.id;
         if let Some(folder) = folder {

@@ -158,9 +158,33 @@ fn recent_cwds(conn: &Connection, project: &str) -> Vec<String> {
     ) else {
         return Vec::new();
     };
-    stmt.query_map([project], |r| r.get::<_, String>(0))
+    let seen = stmt.query_map([project], |r| r.get::<_, String>(0));
+    let mut seen: Vec<String> = seen
+        .map(|rows| rows.filter_map(std::result::Result::ok).collect())
+        .unwrap_or_default();
+    let sql = "SELECT folder FROM project_folders WHERE project = ?1";
+    seen.extend(in_project_folders(conn, sql, &[&project]));
+    seen
+}
+
+/// What `sql` finds in `project_folders`; nothing in a ledger that has none yet.
+fn in_project_folders(conn: &Connection, sql: &str, with: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare_cached(sql) else {
+        return Vec::new();
+    };
+    stmt.query_map(with, |r| r.get::<_, String>(0))
         .map(|rows| rows.filter_map(std::result::Result::ok).collect())
         .unwrap_or_default()
+}
+
+/// Writes down that `project` is at `folder` on this device, for as long as no
+/// session says where it is.
+pub fn remember_folder(conn: &Connection, project: &str, folder: &Path) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO project_folders (project, folder) VALUES (?1, ?2)",
+        [project, spellings(folder)[0].as_str()],
+    )?;
+    Ok(())
 }
 
 /// Where one checkout last looked.
@@ -343,6 +367,8 @@ impl DeviceRoots {
         )?;
         let rows = stmt.query_map([&slash, &back], |r| r.get(0))?;
         named.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        let sql = "SELECT project FROM project_folders WHERE folder = ?1 COLLATE NOCASE";
+        named.extend(in_project_folders(conn, sql, &[&slash]));
         named.sort();
         named.dedup();
         Ok(named)
@@ -365,6 +391,9 @@ impl DeviceRoots {
             )?;
             let rows = stmt.query_map([&from, &to], |r| r.get(0))?;
             named.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            let sql = "SELECT project FROM project_folders
+                        WHERE folder COLLATE NOCASE > ?1 AND folder COLLATE NOCASE < ?2";
+            named.extend(in_project_folders(conn, sql, &[&from, &to]));
         }
         named.sort();
         named.dedup();

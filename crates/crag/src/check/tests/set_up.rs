@@ -71,9 +71,9 @@ What is left to do
 
 1. Keep the key on GitHub
    The key is one line. It reads your team's notes and can do nothing else.
-   acme/backend is only on this machine. Share it first, on crag.sh or on a server of your
-   own.
-       crag core share acme/backend
+   acme/backend is only on this machine. Share it first, on a server of your own.
+   deploy/serve/README.md in crag's repository says how to set one up.
+       crag core share acme/backend --server <address> --admin-token <token>
    These make a place for the key that only main can use. They need gh, the command line of
    GitHub.
        gh api -X PUT repos/acme/shop/environments/crag -F \"deployment_branch_policy[protected_branches]=false\" -F \"deployment_branch_policy[custom_branch_policies]=true\"
@@ -273,8 +273,9 @@ fn a_repository_that_names_no_core_is_asked_for_one() {
 fn the_step_about_the_key_is_for_whoever_reads_it() {
     let bed = Bed::new_here("setup-key");
     let alone = step(&bed.set_up(), 1);
-    let share = "acme/backend is only on this machine. Share it first, on crag.sh or on a server \
-                 of your own. crag core share acme/backend ";
+    let share = "acme/backend is only on this machine. Share it first, on a server of your own. \
+                 deploy/serve/README.md in crag's repository says how to set one up. \
+                 crag core share acme/backend --server <address> --admin-token <token> ";
     assert!(alone.contains(share), "{alone}");
     // Where nobody says that it is on GitHub, the way there is told in words.
     let there = "Open your repository on GitHub, and there Settings, Environments";

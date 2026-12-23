@@ -382,3 +382,89 @@ fn many_that_save_at_once_each_keep_their_notes_whole() {
     let found = bed.recall(json!({ "query": "how many spoons did agent 3 count" }));
     assert!(!ids(&found).is_empty(), "{found}");
 }
+
+/// A new memory loses the tables of older versions within minutes, and one that comes
+/// from crag 1.0 once it is packed.
+#[test]
+fn a_note_replaces_another_in_a_memory_without_the_old_tables() {
+    let bed = Bed::new("replaces-packed");
+    let there = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'checks'";
+    assert_eq!(bed.count(there), 0);
+    let [a, b] = ["the port is 4001", "the kettle is blue"].map(|story| bed.note(story));
+    let by = |id: i64| json!([{ "note": id, "rel": "replaces" }]);
+    let new = bed.save(json!({
+        "story": "the port is 4002", "headline": "port 4002", "subject": "port", "refs": by(a),
+    }));
+    assert_eq!(new["ok"], json!(true), "{new}");
+    assert_eq!(
+        standing(&bed, a),
+        (new["source_id"].as_i64(), "superseded".into())
+    );
+    // Said later of two notes that are there.
+    let c = bed.note("the kettle is red");
+    let said = bed.save(json!({ "note": c, "refs": by(b) }));
+    assert_eq!(said["ok"], json!(true), "{said}");
+    assert_eq!(standing(&bed, b), (Some(c), "superseded".into()));
+}
+
+#[test]
+fn a_key_in_the_project_of_a_note_is_refused_and_kept_nowhere() {
+    let bed = Bed::new("project-key");
+    let key = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+    let refused = bed.save(json!({
+        "story": "x", "headline": "x is so", "subject": "x", "project": key,
+    }));
+    let why = error(&refused);
+    assert!(
+        why.contains("the project looks like a key") && !why.contains("ghp_"),
+        "{why}"
+    );
+    assert_eq!(bed.count(NOTES), 0);
+    // The kind of a note goes out with it as well.
+    let kind = bed.save(json!({
+        "story": "x", "headline": "x is so", "subject": "x", "type": key,
+    }));
+    assert_eq!(kind["ok"], json!(true), "{kind}");
+    let with_key =
+        "SELECT COUNT(*) FROM insights WHERE type LIKE '%ghp_%' OR project LIKE '%ghp_%'";
+    assert_eq!(bed.count(with_key), 0);
+}
+
+/// Two repositories in folders of one name, and a tool whose hooks never ran there.
+#[test]
+fn repositories_in_folders_of_one_name_keep_their_notes_apart() {
+    let bed = Bed::new("same-name");
+    let there = ["a", "b"].map(|parent| {
+        let dir = bed.dir.join(parent).join("api");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        in_folder(&dir)
+    });
+    let port = |by: &Caller, story: &str| {
+        bed.save_by(
+            by,
+            json!({ "story": story, "headline": story, "subject": "api.port" }),
+        )
+    };
+    let a = port(&there[0], "the A port is 4001");
+    let b = port(&there[1], "the B port is 4002");
+    assert_eq!(
+        (&a["project"], &b["project"]),
+        (&json!("api"), &json!("b-api"))
+    );
+    let first = a["source_id"].as_i64().unwrap();
+    assert_eq!(standing(&bed, first), (None, "active".into()));
+    // Each stays what it is, and the one that is gone leaves its name to where it went.
+    assert_eq!(
+        port(&there[1], "the B port is 4003")["project"],
+        json!("b-api")
+    );
+    assert_eq!(
+        port(&there[0], "the A port is 4004")["project"],
+        json!("api")
+    );
+    std::fs::create_dir_all(bed.dir.join("c")).unwrap();
+    std::fs::rename(bed.dir.join("a/api"), bed.dir.join("c/api")).unwrap();
+    let moved = in_folder(bed.dir.join("c/api"));
+    assert_eq!(port(&moved, "the A port is 4005")["project"], json!("api"));
+}

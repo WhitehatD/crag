@@ -43,6 +43,7 @@ jobs:
               - 'agents.json'
               - '.github/e2e/small_machine.py'
               - '.github/e2e/clocks.py'
+              - '.github/e2e/replaces.py'
               - '.github/e2e/same_bytes.sh'
               - '.github/e2e/counts.py'
               - '.github/e2e/privacy.py'
@@ -143,6 +144,11 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq faketime
           python3 .github/e2e/clocks.py target/debug/crag
+
+      # A memory loses the tables of older versions while it is used.
+      - name: A note that replaces another
+        if: runner.os == 'Linux'
+        run: python3 .github/e2e/replaces.py target/debug/crag
 
       # The index has to come out the same wherever it is made.
       - name: crag-find gives the same bytes on every processor

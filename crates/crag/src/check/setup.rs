@@ -661,10 +661,12 @@ fn key_step(conn: &Connection, n: i64, core: &str, seats: &[WriterSeen]) -> Resu
         let says = vec![
             say(what),
             say(format!(
-                "{core} is only on this machine. Share it first, on crag.sh or on a server of \
-                 your own."
+                "{core} is only on this machine. Share it first, on a server of your own. \
+                 deploy/serve/README.md in crag's repository says how to set one up."
             )),
-            Line::Paste(format!("crag core share {core}")),
+            Line::Paste(format!(
+                "crag core share {core} --server <address> --admin-token <token>"
+            )),
         ];
         return Ok(Key { says, command });
     };

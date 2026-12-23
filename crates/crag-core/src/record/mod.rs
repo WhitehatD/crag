@@ -61,7 +61,7 @@ pub use asks::{own_asks, unclear, unheard};
 pub use asks::{AskDone, Asked, AskedAbout, Asker, Heard, NewAsk, OwnAsk, OwnAsks, Unheard};
 pub use decisions::{decisions, named_files, projects, topics};
 pub use decisions::{Decision, Decisions, NamedFile, Topic, Topics};
-pub use enter::{enter, put, put_wanted, saved_order, try_again, waits_for_a_session};
+pub use enter::{enter, put, put_wanted, saved_order, secret_in, try_again, waits_for_a_session};
 pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, export_some, import, Imported, Meant};
 pub use identity::is_owner;
