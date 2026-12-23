@@ -1304,3 +1304,48 @@ Five long sessions on LoCoMo's conversations, 60 questions about them each, with
   that `AGENTS.md` rules out.
 - In a ledger with little in it no word can be told to be rare, and nothing comes again.
 - A page can be kept the same way: `given::key("page", path)`.
+
+## What one program settled
+
+The signed record, shared cores, the server, the check, what is left alone and the first notes are in the same program since
+23 December 2026. Linux x64 on four shared processors unless it says otherwise.
+
+| Program, as a release makes it | bytes |
+|---|---|
+| Linux x64, everything | 20,208,432 |
+| Linux x64, `build.sh <target> small`: without the server and the network for pages | 14,243,168 |
+| Linux ARM64 | 17,665,232 |
+| Windows x64 | 23,263,744 |
+| crag 1.0.8, Linux x64, with a model of 128 MB beside it | 32,561,416 |
+
+No limit is set on it: the owner decided that the size does not matter at this scale. The network that finds pages (13.5 MB)
+is in none of these, because nothing in the program calls it yet and the linker leaves it out.
+
+**A memory of crag 1.0**, made up: 6,000 notes, 45,000 things seen, 24,911 passages, 704 MB. The service of 1.0.8 ran on it.
+
+| | |
+|---|---|
+| `crag init` over 1.0.8: its service ended, its settings in ten tools replaced | 1.5 s |
+| packed by the runs that hooks start, a prompt every 3 s meanwhile | 804 s |
+| a prompt in that time, whole process | 11 ms in the middle, 154 at most |
+| the file afterwards; with its log at the most | 189 MB; 794 MB |
+| `crag index` on the same file while another program kept the processors busy | 1,789 s |
+| `init` killed 4 times, `tidy` 60 times | every note, word and relation the same, all 6,003 entries verify |
+| `crag unpack`, which 1.0.8 then opened | 7.6 s, 591 MB, everything seen the same |
+
+The first try of this found that no ledger of 1.0.8 with a message in it opened: the index of what was seen asked for a table
+that a later migration made.
+
+| 200 prompts on it, one after another | time, median and p95 | peak memory |
+|---|---|---|
+| this program | 20.0 and 26.9 ms | 49 MB |
+| crag 1.0.8 | 187 and 247 ms | 23 MB, and 351 MB in its daemon |
+| after a tool: this program | 3.7 and 8.2 ms | 15 MB |
+| after a tool: crag 1.0.8 | 14.9 and 18.6 ms | 23 MB, and the daemon |
+
+A prompt is over the 40 MB and the 10 ms this design set itself, on a memory this large.
+
+**Public questions**, against 1.0.8: right note among the first three 70.3% to 74.0% (+0.5 to +7.0), in the recall reply 76.2% to
+82.1%, a quote of the turn that answers 29.6% to 39.5%, the recall reply on what was only said 17.8% to 79.6%. A right note
+anywhere in the block, which is not guarded, went from 82.2% to 79.0%: five notes are shown and not eight. Against the finding
+side alone nothing moved but 2 of 2,878 questions.

@@ -13,7 +13,10 @@ to forget, and say "ask me first" about a decision.
 
 Coming from 1.0: install this version and run `crag init`. It ends the old background
 program and its service, takes crag's settings in every agent over, and keeps every
-note. MOVING
+note. The memory is then packed a little at a time while crag goes on working. One of
+705 MB with 6,000 notes and 45,000 things seen took 13 minutes on four processors and
+had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
+`crag index` does it at once, and `crag unpack <file>` writes a copy crag 1.0 can open.
 
 ### Added
 
@@ -192,9 +195,8 @@ note. MOVING
   gone. A small encoder inside the program reads each note once, when it is saved.
   crag answers in full from the first second, offline.
 - An existing ledger moves over by itself, a little at a time, while crag goes on
-  working. Old text is packed and nothing is deleted. Only at the very start,
-  while the new tables are made, does a hook say nothing: some 20 seconds for a
-  ledger of 500 MB.
+  working. Old text is packed and nothing is deleted. While the new tables are made, at
+  the very start, a hook can say nothing for some seconds.
 - crag puts at most 300 tokens in front of an agent per session, down from 1,441. Run
   `crag init` once more to get the short instruction block.
 - A prompt gets up to five notes, a line each, and one quote from another session.

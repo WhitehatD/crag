@@ -11,7 +11,7 @@ test published, or what a script here measured.
 | [`replay`](./replay) | Does the note the agent needed come back? Your own prompts | Runs of November 2026 |
 | [`stale`](./stale) | Does the agent notice that a fact has changed? A public test | Run of December 1, 2026 |
 | [`perf`](./perf) | What does crag cost, and does a change make it find less? | Prints the result on your computer |
-| [`pages`](./pages) | Does the right page of a project come with a question? Our own questions | Runs of December 23, 2026. crag has the finder in it and does not use it yet |
+| [`pages`](./pages) | Does the right page of a project come with a question? Our own questions | Runs of December 23, 2026. The finder is in `crates/crag-find`, and the program does not call it yet |
 
 The folders named after other memories hold the scripts that put the same notes into
 them for `replay`. [`panel`](./panel) is a page that shows which tests are running.

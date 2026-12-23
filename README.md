@@ -14,9 +14,7 @@ The next day she opens Codex in the same project and asks about the checkout. Be
 Codex answers, crag hands it the note.
 
 ```text
-#1 shop, 2026-12-22: Prices include tax. Don't add it at checkout.
-  "Prices in the shop already include tax, so checkout must not add it again."
-  subject checkout.tax
+#1 22 Dec: Prices include tax. Don't add it at checkout.
 ```
 
 ## Install
