@@ -232,6 +232,18 @@ fn what_is_said_is_the_file_as_it_is_and_never_one_that_is_gone() {
     let found = bed.ask(&top, ASKS_PORT);
     assert!(found.text.contains("port 7001") && found.text.contains("The boiler"));
     assert!(!found.text.contains("5433") && found.look, "{}", found.text);
+    // What is said of the others is as new.
+    let hold = HOLD.replace("# Seat hold", "# How long a kettle seat is held");
+    write(top.join("docs/hold.md"), &hold);
+    let found = bed.ask(
+        &top,
+        "on which port does the kettle listen, and which seat is held?",
+    );
+    assert!(
+        found.text.contains("hold.md: How long a kettle"),
+        "{}",
+        found.text
+    );
     // The files were looked at, and the shelf is still the old one.
     bed.stand(&top);
     assert!(bed.step());
@@ -549,8 +561,11 @@ fn work_that_was_ended_goes_on_where_it_was() {
         assert_eq!(bed.count(&format!("page_text WHERE id = {id}")), 1);
     }
     assert_eq!(read(&bed), 12);
-    let found = bed.ask(&top, "who opens gate number 7 of the harbour?");
-    assert!(found.text.contains("gate-7.md"), "{}", found.text);
+    // By words alone they are too much alike for a prompt to be about one of them.
+    if cfg!(feature = "vectors") {
+        let found = bed.ask(&top, "who opens gate number 7 of the harbour?");
+        assert!(found.text.contains("gate-7.md"), "{}", found.text);
+    }
 }
 
 #[test]

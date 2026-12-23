@@ -1,6 +1,6 @@
 //! The pages a prompt is about, as an agent is handed them.
 
-use super::{key_of, read, trip, without_fault, Place};
+use super::{key_of, read, trip, which, without_fault, Place};
 use crate::keep::Rules;
 use crate::paths::slash;
 use crate::session::given;
@@ -73,20 +73,16 @@ pub fn find(conn: &Connection, ask: &Asks) -> Result<Found> {
             break;
         }
     }
-    let Some(best) = hits.first_mut() else {
+    let Some((best, others)) = hits.split_first_mut() else {
         return Ok(out);
     };
     // Of one that cannot be read now it is only said where it is.
-    let now = without_fault(|| read(&best.at)).flatten();
-    out.look |= now.is_none();
-    let text = now.unwrap_or_default();
-    if !text.is_empty() && key_of(&best.name, &text)[..] != best.key[..] {
-        // It says something else than when it was read.
-        out.look = true;
-        best.lines = None;
-        if let Some(now) = without_fault(|| Text::of(&text)) {
-            (best.title, best.description, best.status) = (now.title, now.description, now.status);
-        }
+    let text = best.read_again().unwrap_or_default();
+    out.look |= text.is_empty();
+    out.look |= best.is_other;
+    for hit in others.iter_mut().filter(|hit| hit.is_touched) {
+        hit.read_again();
+        out.look |= hit.is_other;
     }
     // One that changed since it was quoted is quoted again.
     let version = crate::identity::sha256_hex(text.as_bytes());
@@ -133,6 +129,10 @@ pub fn find(conn: &Connection, ask: &Asks) -> Result<Found> {
 /// One of the files a page was found in.
 struct Hit {
     at: PathBuf,
+    /// Whether it was written since somebody looked at it, as far as the disk says.
+    is_touched: bool,
+    /// Whether it says something else than when it was read.
+    is_other: bool,
     /// What its text went by when it was read, and the name it was read under.
     key: Vec<u8>,
     name: String,
@@ -140,6 +140,23 @@ struct Hit {
     description: String,
     status: String,
     lines: Option<(usize, usize)>,
+}
+
+impl Hit {
+    /// Its text as it is now, and what it says of itself with it. None when it cannot be
+    /// read.
+    fn read_again(&mut self) -> Option<String> {
+        let text = without_fault(|| read(&self.at)).flatten()?;
+        if key_of(&self.name, &text)[..] == self.key[..] {
+            return Some(text);
+        }
+        self.is_other = true;
+        self.lines = None;
+        if let Some(now) = without_fault(|| Text::of(&text)) {
+            (self.title, self.description, self.status) = (now.title, now.description, now.status);
+        }
+        Some(text)
+    }
 }
 
 /// Where the pages for a place come from.
@@ -197,6 +214,8 @@ impl Kept {
         let said = conn.prepare_cached(said)?.query_row([number], |r| {
             Ok(Hit {
                 at: PathBuf::new(),
+                is_touched: false,
+                is_other: false,
                 key: r.get(0)?,
                 name: r.get(1)?,
                 title: r.get(2)?,
@@ -209,10 +228,11 @@ impl Kept {
             return Ok(None);
         };
         for sql in [
-            "SELECT path FROM page_file WHERE place = ?1 AND text = ?2 ORDER BY path",
+            "SELECT path, size, written FROM page_file WHERE place = ?1 AND text = ?2
+              ORDER BY path",
             // A page that was looked at since the shelf was made is in the list with its
             // new text, and goes by its name.
-            "SELECT f.path FROM page_file f JOIN page_text t ON t.id = f.text
+            "SELECT f.path, 0, 0 FROM page_file f JOIN page_text t ON t.id = f.text
               WHERE f.place = ?1 AND t.name = (SELECT name FROM page_text WHERE id = ?2)
               ORDER BY f.path",
         ] {
@@ -220,7 +240,11 @@ impl Kept {
             let mut rows = stmt.query(params![self.place, number])?;
             while let Some(row) = rows.next()? {
                 hit.at = top.join(row.get_ref(0)?.as_str()?);
-                if std::fs::symlink_metadata(&hit.at).is_ok_and(|m| m.is_file()) {
+                let there = std::fs::symlink_metadata(&hit.at);
+                if let Some(meta) = there.ok().filter(|meta| meta.is_file()) {
+                    let as_it_was = (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?);
+                    let now = (meta.len() as i64, which::written(&meta) as i64);
+                    hit.is_touched = now != as_it_was;
                     return Ok(Some(hit));
                 }
             }
