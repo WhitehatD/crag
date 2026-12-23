@@ -1,6 +1,6 @@
 # The full run on LongMemEval_S: one setting, written down before it
 
-December 23, 2026, 02:40. Nothing of the 500 has been answered in this setting yet. Whatever the first official grading says is the figure.
+December 23, 2026, 02:40. Nothing of the 500 had been answered in this setting when this was written; what came out is at the end. Whatever the first official grading says is the figure.
 
 ## The setting
 
@@ -129,3 +129,16 @@ that were right before to be wrong by chance.
 - Three trials were stopped early, for speed or because a file had been replaced while it was being read. Their wrong answers were
   read, helped to word the prompt and went into the list of hard questions. No table above counts them. They are in `out/trial/old` and,
   for the contexts named `looked-40-60`, in `out/trial`.
+
+## What came out (December 23, 03:11 and 03:18)
+
+First and only official grading of each model:
+
+| | All 500 | The 379 never looked at | The 400 outside the 100 drawn by chance |
+|---|---|---|---|
+| Claude Opus 5.6 | **493 (98.6%)**, before 489 | 377, before 379 | 395, before 390 |
+| Claude Opus 5.5 | **480 (96.0%)**, before 478 | 371, before 375 | 384, before 383 |
+
+Neither gain is more than chance (won 9, lost 5; won 13, lost 11). Claude Code gave two questions of Opus 5.5 to Claude Opus 4.8 on all six
+tries; they have no valid answer and count as wrong. Of the wrong answers among the untouched questions only the number and the kind were
+looked at.
