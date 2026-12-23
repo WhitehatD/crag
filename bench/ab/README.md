@@ -96,6 +96,62 @@ Each adapter says at its top exactly how it calls the tool. Tools that call a
 model to read your history (Mem0, LangMem, Zep, claude-mem) cost money in
 proportion to it; `replay.py --budget` stops a run at a dollar cap.
 
+## Inside Claude Code
+
+[`cc/`](./cc) asks the same question in the normal, interactive Claude Code: each memory installed as
+its documentation says, the agent free to use its tools, the project's files as they were at that
+moment, and every token counted. The method is the second half of [`DESIGN.md`](./DESIGN.md). It has
+not been run yet, so it has no numbers here.
+
+```sh
+pip install pyte psutil pywinpty        # ptyprocess instead of pywinpty on Linux and macOS
+python -I cc/dry.py                     # checks the harness: no Claude, no memory, nobody's data (--light: a few seconds)
+python -I cc/world.py keep              # now: git forgets where you were after 90 days
+python -I cc/world.py choose            # draws the returns
+python -I cc/run.py --plan              # what is ready, what is missing, how much it is; starts nothing
+
+# for every memory in the run, before the first session:
+python -I cc/memories.py install crag   # into a private folder
+python -I cc/memories.py prove crag     # one invented session: does this wiring work at all?
+python -I cc/intake.py crag             # plays your history into it; hours, resumable
+
+python -I cc/judge.py needs             # which messages need memory, asked before any reply exists
+python -I cc/run.py --shakedown         # one return in every arm, never scored
+python -I cc/run.py                     # the run, resumable
+python -I cc/judge.py grade             # then control, guess, one-reply
+python -I cc/report.py
+```
+
+Leave a memory out with `--arms none,crag-handed,crag`, the same in every `run.py` command. The arms belong to the run: one more
+later means a new `out` folder, because arms run days apart are not a comparison.
+
+Your own choices go in `out-cc/local.toml`, over [`cc/bench.toml`](./cc/bench.toml): which crag program
+(`memory.crag.exe`), which ledger to start from (`memory.crag.ledger`, copied and never written; empty
+for a new one), where the events are, and the stand-in root (an empty folder: what is in it is rebuilt and
+deleted; on Windows a drive letter made with `subst`, over a folder that is not in the temporary folder of a Claude session: Claude Code
+reads no instructions from there). A ledger with anything later than your first event is refused, since it would hold the
+answers, and a run that used one cannot be published. For a crag without a background program, empty three settings:
+
+```toml
+[memory.crag]
+exe = "D:/builds/crag.exe"
+serve = []
+ready = ""
+idle = []
+```
+
+Leave `--url` in the two flag lists for as long as the program takes it. Without it crag looks for a daemon at
+its usual port, where your own may be listening. The ledger reaches it in `CRAG_DB` too. `memories.py prove crag` says
+whether the note it saved went into the copy.
+
+Another program or another setting is another run: give it its own `out` folder.
+
+It is heavy: playing 15,000 events into one memory starts 15,000 to 27,000 short programs, and grading through Claude
+Code opens about twice as many sessions as the test itself. Do it when nobody needs the machine. Everything uses your own
+Claude Code sign-in, read in place, and stops at `week_ceiling` percent of your weekly limit: the sessions, the judge, and
+the intake of a memory that calls a model. Installs, proofs and intakes of different memories may run side by side; the sessions and the
+judge run alone. `cores` in `[run]` caps the processors all of it may use: agentmemory's own model takes every one it sees.
+
 ## Variants
 
 `AB_REF=next` hides the real agent's reply from the judge and grades from your

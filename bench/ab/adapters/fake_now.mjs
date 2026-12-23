@@ -24,3 +24,17 @@ globalThis.Date = class extends Real {
   }
   static now() { const r = replayed(); return Number.isNaN(r) ? Real.now() : r; }
 };
+// A program that starts its server with a cleaned environment would leave the server on today's date. Whatever is started from here
+// gets the two settings that brought this file in, and nothing else.
+import child from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const clock = Object.fromEntries(["NODE_OPTIONS", "BUN_OPTIONS", "AB_NOW", "AB_NOW_FILE"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+for (const name of ["spawn", "spawnSync", "execFile", "execFileSync", "fork"]) {
+  const own = child[name];
+  child[name] = function (...a) {
+    const o = a.find((x) => x && typeof x === "object" && !Array.isArray(x) && x.env);
+    if (o) a[a.indexOf(o)] = { ...o, env: { ...clock, ...o.env } };
+    return own.apply(this, a);
+  };
+}
+syncBuiltinESMExports();

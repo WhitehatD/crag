@@ -1,0 +1,12 @@
+# The channel of the public tests, over ../../ab/cc/bench.toml.
+out = "../../standard/cc/out"
+
+[world]
+root = "V:/"                  # an empty folder with nothing above it: subst V: <out>/w
+
+[claude]
+path = []
+
+[channel]
+seconds = 900                 # the longest one answer may take
+system = "Answer the user's message."   # the published runs sent no system prompt; the program needs one, or it sends its own

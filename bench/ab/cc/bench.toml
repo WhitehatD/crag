@@ -1,0 +1,207 @@
+# Every choice of the Claude Code test, in one place. The method is in ../DESIGN.md.
+# Your own paths go in <out>/local.toml, which has the same keys and is never committed.
+
+out = "../out-cc"             # stores, sessions, replies: private, ignored by git
+data = ".."                   # where events.py wrote events.jsonl and cases.json
+
+[run]
+seed = "cc-1"
+returns = 30                  # how many returns to draw; 0 = every one that qualifies
+since = ""                    # only returns from this time on (ISO); the history before it is still taken in
+until = ""                    # only returns before this time; the intake stops at the last one drawn
+leave_out = ["crag"]          # returns in folders naming these are work on the memory under test
+sessions = 1                  # test sessions at once, 3 at most
+cores = 0                     # how many processors the harness and all it starts may use; 0 = all of them
+start_wait = 60               # seconds for the program to show its prompt box
+settle_wait = 10              # seconds given to every memory's servers before typing; what is late counts as missing
+minutes = 6                   # time limit of one turn
+still = 150                   # seconds without a new record or a changed screen: the session hangs
+calls = 40                    # tool calls after which the agent is told to answer with what it has
+week_ceiling = 85             # start nothing new above this share of the weekly usage limit: sessions, judge, and a memory that calls a model
+
+[world]
+root = "W:/"                  # stands in for the real drive and home folder; empty the first time, not inside a repository
+move = [["D:/", "{root}"], ["~/", "{root}home/"]]
+
+[claude]
+exe = "~/.local/bin/claude.exe"   # copied into <out>/bin once: the run uses that copy, so an update cannot change it halfway
+signin = "~/.claude"          # the program reads its own sign-in there, in place; nothing is copied
+model = "claude-opus-5-6"     # what a new user of Claude Code gets, and its default effort
+effort = "medium"
+path = []                     # folders to add to PATH in every arm (node, bun, uv), when a memory's hooks need them
+tools = ["Read", "Glob", "Grep", "Bash", "Skill", "ToolSearch"]
+line = "Today is {date}. This session is read-only: files and the git history can be read, and nothing can be changed or run."   # it does not say that nothing else can be opened: Claude Code's own memory is files elsewhere, and the agent then left them shut. gate.py refuses the rest
+
+[judge]
+via = "claude"                # "claude": interactive Claude Code sessions; "api": ANTHROPIC_API_KEY, as in ../grade.py
+model = "claude-sonnet-5-5"
+reference = "acts"            # the one that decides; "reply" and "next" are reported beside it
+batch = 1                     # replies in one question. More means fewer programs to start, and a judge that mixes them up: with two it gave a reply
+                              # the marks of the other one's reference, a 5 where the same reply alone gets a 1
+
+# ---- arms ------------------------------------------------------------------------------------
+
+[[arm]]
+name = "none"
+
+[[arm]]
+name = "crag-handed"          # diagnosis only: its hooks, without its tools and its instruction text
+memory = "crag"
+tools = false
+
+[[arm]]
+name = "crag"
+memory = "crag"
+tools = true
+
+[[arm]]
+name = "claude-mem"
+memory = "claude-mem"
+tools = true
+
+[[arm]]
+name = "agentmemory"
+memory = "agentmemory"
+tools = true
+
+[[arm]]
+name = "ai-memory"
+memory = "ai-memory"
+tools = true
+
+[[arm]]
+name = "basic-memory"
+memory = "basic-memory"
+tools = true
+
+[[arm]]
+name = "built-in"             # Claude Code's own memory, off in every other arm
+memory = "built-in"
+tools = true
+
+# ---- memories --------------------------------------------------------------------------------
+# {home} the memory's private home folder, {shared} one folder of its own that all copies of that home use (programs and downloads, never memories), {store} = {home}/store, {port} {port2} {port3} free ports, {cfg} its Claude Code
+# config folder, {now} a file holding the replayed time, {here} this folder, {claude} the program, {claude_dir} its folder,
+# {plugin} the folder its plugin was installed in.
+#   install   the documented commands, run once in the private home (memories.py install <name>)
+#   settings  what its documented setup step writes into settings.json, when that step is a talk with the agent
+#   warm      folders its first start fills with downloads (models, engines): fetched once at install, or every session would wait for them
+#   version   prints the version of its own program; kept in the seal
+#   path      folders its hooks and server need on PATH, its own launcher among them
+#   serve     the program that must be running, held by the harness; empty when there is none
+#   start     its own command that leaves one running in the background; stop: the one that ends it
+#   ready     an address that answers once it is up; needed with serve or start
+#   secret    the file its own server writes its password to, in the private home; sent to that server only
+#   idle      [address, key] pairs that must be 0 before a store is copied; idle_sql: the same for a database
+#   store     what is copied for each return, relative to {home}: each must be there. also: copied when it is there
+#   other     files it writes elsewhere that hold no memories. Anything else it writes elsewhere stops the intake
+#   save      its own tool for writing a memory, and how a saved note is passed to it; save_http: the same through its address.
+#             {text} the note, {full} the note with the files it names, {headline}, {subject}, {slug}, {files}, {refs}, {project}, {cwd}
+#   save_file the same as a file and a line of an index, for Claude Code's own memory
+#   link      its tool for relating two notes that are already there, if it has one
+#   find      its own search tool: the proof saves a note and must find it again with this
+#   dated     other tools of its own that say when something was, for the proof to read the day in, when `find` names none
+#   stamp     fields its hooks take for the time of an event, added to what they are given ({at} the replayed time)
+#   stopped   why it may not run at all: nothing of it is installed, proved, played to or scored
+#   servers   names of its MCP servers as Claude Code shows them
+#   clock     how it is told the replayed time: "crag", "node" (../adapters/fake_now.mjs), "bun", "python" (../adapters/fake_now_py), "none"
+#   signin    it calls Claude through Claude Code's own sign-in: its calls are counted, and the intake stops at week_ceiling
+
+[memory.crag]
+exe = "~/.crag/bin/crag"      # which crag program
+ledger = ""                   # which ledger to start from: copied with SQLite's backup, never written; empty = a new one.
+                              # Refused when anything in it is later than the first event of the history; a run that used one is never published
+ledger_ignore = ["jobs_done", "git_watermarks"]   # tables that say when the program did something, not when the work was
+connect = ["{exe}", "connect", "claude-code"]   # prints what `crag init` would write, and writes nothing
+hook_flags = ["--db", "{store}/engine.db", "--url", "http://127.0.0.1:{port}"]
+mcp_flags = ["--url", "http://127.0.0.1:{port}"]
+serve = ["{exe}", "daemon", "--db", "{store}/engine.db", "--port", "{port}"]   # empty for a build without a daemon
+ready = "http://127.0.0.1:{port}/health"
+idle = [["http://127.0.0.1:{port}/health", "passages_pending"], ["http://127.0.0.1:{port}/health", "notes_pending"]]
+store = ["store"]
+also = [".crag"]              # its own small files; a build that signs its record keeps the key there
+servers = ["crag"]
+clock = "crag"
+instructions = ["# Memory: crag", "tell the operator before doing anything else."]
+env = { CRAG_REPLAY = "1", CRAG_TELEMETRY = "off", CRAG_MODELS = "~/.crag/models", CRAG_DB = "{store}/engine.db" }
+save = { tool = "save", args = { story = "{text}", headline = "{headline}", subject = "{subject}", files = "{files}", refs = "{refs}" }, id = 'Saved #(\d+)' }
+link = { tool = "save", args = { note = "{note}", refs = "{refs}" } }
+find = { tool = "recall", args = { query = "{text}" } }
+
+# The rivals below follow their own public documentation, and were first installed and proved on 22 December 2026 (Windows 11).
+# `memories.py prove <name>` decides whether this wiring works; without it run.py does not score them. One that is `stopped` says why.
+
+[memory.claude-mem]           # 17.18.1
+stopped = "on 22 December 2026 its launcher step (scripts/ensure-launcher.cjs, which its SessionStart hook runs again in every session) added its folder to the user's own PATH in the registry"
+# It does that when it does not find that folder on the PATH it was given. This harness had put it there with forward slashes, and it compares
+# the text; PATH is now spelled as Windows spells it (common.py). Whoever owns the machine decides whether it gets a second try.
+install = ["claude plugin marketplace add thedotmack/claude-mem", "claude plugin install claude-mem", 'node "{plugin}/scripts/ensure-launcher.cjs"']
+path = ["{home}/AppData/Local/claude-mem/bin", "{home}/.local/bin", "~/.bun/bin", "{claude_dir}"]
+start = ["claude-mem", "start"]
+stop = ["claude-mem", "stop"]
+ready = "http://127.0.0.1:{port}/api/health"
+idle_sql = [".claude-mem/claude-mem.db", "SELECT count(*) FROM pending_messages WHERE status IN ('pending','processing')"]
+store = [".claude-mem"]
+other = [".claude/*", ".bun", ".npm", ".cache", ".local", "AppData"]
+servers = ["plugin_claude-mem_mcp-search"]
+clock = "bun"
+signin = true                 # its observer reads every tool call with Claude (its default, haiku)
+own_calls = { requests = 2194, input_tokens = 70900000, tool_calls = 3792, from = "December's run, up to where it was stopped for its cost, scaled by tool calls" }
+env = { CLAUDE_MEM_WORKER_PORT = "{port}", CLAUDE_MEM_DATA_DIR = "{home}/.claude-mem", CLAUDE_MEM_AUTO_UPDATE = "false", CLAUDE_MEM_TELEMETRY = "0", CLAUDE_MEM_TELEMETRY_ERRORS = "0", CLAUDE_CODE_PATH = "{claude}" }
+save_http = ["http://127.0.0.1:{port}/api/memory/save", { text = "{full}", title = "{headline}", project = "{project}" }]
+find = { tool = "search", args = { query = "{text}" } }
+
+[memory.agentmemory]          # 0.9.39; its model of its own takes every processor it sees: set [run] cores. On Windows it downloads its own engine on first start. Search by meaning and handing over at the start are documented and off by default: on
+install = ["npm install --prefix {shared}/app @agentmemory/agentmemory@0.9.39", "claude plugin marketplace add rohitg00/agentmemory", "claude plugin install agentmemory"]
+version = ["{shared}/app/node_modules/.bin/agentmemory", "--version"]
+serve = ["{shared}/app/node_modules/.bin/agentmemory"]
+ready = "http://127.0.0.1:{port}/agentmemory/health"
+secret = "{home}/.agentmemory/secret"
+store = [".agentmemory", "AppData/Roaming/agentmemory"]
+warm = [".agentmemory/bin", "AppData/Roaming/agentmemory/compose-state/packages"]
+other = [".cache", ".npm", ".iii/run", "AppData/Local", "shared/app/node_modules/@huggingface/transformers/.cache/*", "shared/npm/*"]
+servers = ["plugin_agentmemory_agentmemory"]
+clock = "node"
+env = { npm_config_cache = "{shared}/npm", AGENTMEMORY_URL = "http://127.0.0.1:{port}", III_REST_PORT = "{port}", III_VIEWER_PORT = "{port2}", III_ENGINE_PORT = "{port3}", III_TELEMETRY_ENABLED = "false", EMBEDDING_PROVIDER = "local", AGENTMEMORY_INJECT_CONTEXT = "true" }
+save_http = ["http://127.0.0.1:{port}/agentmemory/remember", { content = "{headline}\n{full}", project = "{project}" }]
+find = { tool = "memory_smart_search", args = { query = "{text}" } }
+
+[memory.ai-memory]            # 3.7.8, unpacked by hand as docs/windows.md says. Do not use `ai-memory setup`: it adds a user service and a PATH entry; what else it does, the plugin and the lines below do
+install = ["curl -fsSL -o {home}/release.zip https://github.com/akitaonrails/ai-memory/releases/download/v3.7.8/ai-memory-windows-x86_64.zip", 'powershell -NoProfile -Command "Expand-Archive release.zip -DestinationPath bin -Force"', "claude plugin marketplace add akitaonrails/ai-memory#v3.7.8", "claude plugin install ai-memory@ai-memory"]   # the release: on 22 December 2026 its main branch named a version that was not out, and installing from there failed
+path = ["{home}/bin"]
+version = ["{home}/bin/ai-memory", "--version"]
+serve = ["{home}/bin/ai-memory", "serve", "--transport", "http"]   # as its service and docs/windows.md start it; without the flag it speaks over stdio and ends at once
+ready = "http://127.0.0.1:{port}/healthz"
+store = [".ai-memory"]
+warm = [".ai-memory/models"]
+servers = ["plugin_ai-memory_ai-memory"]
+clock = "none"
+stamp = { occurred_at = "{at}" }   # documented (docs/ARCHITECTURE.md): an event says when it was. Its server dates everything else by itself
+stopped = "it cannot be told the replayed day: its server stamps today's date on every page and handoff it writes, and every session opens with the handoff's (tried on 22 December 2026 with 3.7.8; its events do take the day they are given)"
+env = { AI_MEMORY_HOME = "{home}", AI_MEMORY_DATA_DIR = "{home}/.ai-memory", AI_MEMORY_BIND = "127.0.0.1:{port}", AI_MEMORY_SERVER_URL = "http://127.0.0.1:{port}", AI_MEMORY_BACKFILL_ON_START = "false", AI_MEMORY_CAPTURE_ASSISTANT = "true" }   # the import of old transcripts is off: it could reach the owner's real ones, and the history is given anyway
+save = { tool = "memory_write_page", args = { path = "notes/{slug}.md", title = "{headline}", body = "{full}", cwd = "{cwd}" } }
+find = { tool = "memory_query", args = { query = "{text}" } }
+
+[memory.basic-memory]         # 1.1.0; hooks only at session start and before compaction. `settings` is what its setup talk writes for one project and its own capture style
+install = ["claude plugin marketplace add basicmachines-co/basic-memory --sparse .claude-plugin plugins/claude-code", "claude plugin install basic-memory@basicmachines-co"]
+settings = { basicMemory = { primaryProject = "main", captureFolder = "sessions", rememberFolder = "bm-remember", sessionProfile = "general", captureEvents = true }, outputStyle = "basic-memory" }
+version = ["uvx", "basic-memory@1.1.0", "--version"]
+serve = []                    # needs uv and uvx on PATH: its own `path`, or [claude] path
+store = ["basic-memory", ".config/basic-memory"]   # it follows XDG_CONFIG_HOME, which every private home here sets
+other = [".cache", ".local", "AppData", "shared/*"]
+servers = ["basic-memory"]
+clock = "python"
+env = { UV_CACHE_DIR = "{shared}/uv", UV_PYTHON_INSTALL_DIR = "{shared}/python", FASTEMBED_CACHE_PATH = "{shared}/models" }
+dated = [{ tool = "bm_recent", args = { project = "main", output_format = "json" } }]
+mcp = { basic-memory = { command = "uvx", args = ["basic-memory@1.1.0", "mcp"] } }   # the documented line, held at one version
+save = { tool = "bm_write", args = { title = "{headline}", content = "{full}", directory = "{project}", project = "main" } }
+find = { tool = "bm_search", args = { query = "{text}", project = "main" } }
+
+[memory.built-in]             # Claude Code's own auto memory: a folder of notes for each repository, and an index loaded at every start
+version = ["{claude}", "--version"]
+store = [".claude/projects"]
+other = [".claude/*", ".cache", ".local", "AppData"]
+servers = []
+clock = "none"                # nothing of it runs while the history goes in; its files are given the day of their notes
+# The form its own instructions ask the agent for. No agent of that time was asked to keep such notes: it gets the ones the agents did save.
+save_file = { line = "- [{subject}]({slug}.md) — {hook}", text = "---\nname: {slug}\ndescription: {quoted}\nmetadata:\n  type: project\n  modified: {at}\n---\n\n{full}\n" }
