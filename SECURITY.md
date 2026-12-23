@@ -41,6 +41,13 @@ Everything is in one file, `~/.crag/engine.db`. It holds the notes agents save,
 and what every session saw. That is each prompt, each reply and each tool call
 with its output, sorted by folder. crag throws none of it away with time.
 
+It also holds what crag read of the pages of your projects: Markdown files that git does not
+ignore, and the notes an agent keeps on the project in your home folder. For each there is
+its path, its title, its words in the order of the alphabet, and numbers a network made of its passages. That is
+enough to tell what a page is about, so treat it like the page. crag reads them only in a project
+where you asked an agent something. `crag pause pages` turns this off and erases it. Nothing of
+it is in a shared core.
+
 **The file is not encrypted.** If somebody could take the disk, use the disk
 encryption of your system.
 
@@ -83,7 +90,9 @@ a shared core erases them too, the next time it syncs. The sessions that quote t
 note stay.
 
 `crag forget` erases a session, or everything about a folder, from the tables,
-the search index and the file itself. It shows what it found and asks first.
+the search index and the file itself. With a folder goes what crag read of the pages in it.
+The pages are your files and stay. They are read again when somebody works in that project
+again, and those in a part of it that you erased only when they are written anew. It shows what it found and asks first.
 Notes stay unless you add `--notes`. A session goes with its subagents and records
 nothing more. The whole file is written anew, which took 28 seconds for one of 819 MB
 and needs up to three times its size on the disk for that time. When it is cut off,
@@ -93,7 +102,8 @@ written over, or what the agent sent to its AI company.
 
 **Leaving something out.** `crag keep-out add` keeps crag away from a folder, and
 `crag pause` stops it for a time. In such a folder crag records nothing, hands
-over no notes, and refuses to save or search. It holds through links, in any letter
+over no notes and no pages, and refuses to save or search. A page crag read there before is
+silent at once, and what was read of it is erased. It holds through links, in any letter
 case, for the worktrees of a repository, and after the folder was moved on the same
 disk. When a session elsewhere opens something in the folder, nothing of it is recorded
 until you type again. crag can miss a folder that a command reaches only through a

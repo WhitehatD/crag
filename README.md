@@ -52,6 +52,14 @@ on a subject counts, and the older one stays below it with its date. When a new 
 goes on with the work of the last one in the folder, it also hears where that one
 stopped.
 
+With a prompt your agent also gets the page of your project that it is about, if one is.
+A page is a Markdown file you or your agents wrote, like docs, rules and an agent's own
+notes on the project. crag quotes the part that fits, as the file is at that moment, and
+says where two others are. It reads the pages of a project once, after your first prompt
+there, and again when they change, at low priority. On a laptop 225 short pages took
+between 37 and 80 seconds. A small network inside crag does this on your computer. It knows English,
+German and Dutch. `crag pause pages` turns it off.
+
 At the start there are no notes. If you want some from the work you did before, say
 "Run crag first-notes and do what it says" to an agent. It says what it would read and
 how many tokens that takes, and reads nothing before you say yes.
@@ -73,7 +81,7 @@ how many tokens that takes, and reads nothing before you say yes.
 | Grok Build CLI | no | yes |
 
 Each of these agents can also save a note or search the memory at any time. Where
-the table says no, ask the agent to look in crag.
+the table says no, ask the agent to look in crag. It then gets the page as well.
 
 Cursor has been called Grok Build since November 30, 2026. Its desktop app, Devin and
 Kiro do not run without an account, so we have not watched a whole session in them.
@@ -109,7 +117,8 @@ each question. That is no result of a release, so it is measured again on this o
 
 crag is one program, and your memory is one file, `~/.crag/engine.db`. It holds the
 notes, and also what you type, what your agents answer and what their commands
-print. crag sends none of it anywhere, except the notes you choose to share.
+print. It also holds what crag read of your pages, to find them again. crag sends none of
+it anywhere, except the notes you choose to share.
 
 - crag blacks out passwords and keys it can tell by their form or by the word beside
   them, in what a session types and prints and in the notes. It misses others. Treat
@@ -127,6 +136,7 @@ You decide what crag leaves alone.
 ```bash
 crag keep-out add <folder>    # record nothing in this folder
 crag pause 2h                 # record nothing for two hours
+crag pause pages              # hand over no pages of your projects, only notes
 crag forget last              # erase the last session
 ```
 
