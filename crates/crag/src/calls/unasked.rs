@@ -8,14 +8,16 @@
 //! Either way a note the session has by itself gives up its place to the next one, and
 //! one the prompt names is always said.
 
+use super::reading::Reading;
 use super::recall::{historical_of, Recall};
 use super::Ledger;
 use crate::say;
 use anyhow::Result;
-use crag_core::index::meant::{self, Asked};
+use crag_core::index::meant::{self, Asked, Nearness};
 use crag_core::index::notes::{likely, Found};
 use crag_core::recall::{choose, hit_of};
 use crag_core::session::given::Seen;
+use crag_core::session::Meant;
 use crag_core::subject::{self, Slots};
 use crag_core::{Ask, Hit};
 use rusqlite::Connection;
@@ -24,8 +26,11 @@ use std::collections::HashSet;
 /// What the prompt hook knows beside the question.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Unasked {
-    /// The prompt and the reply before it, as the network read them.
-    pub(crate) asked: Option<Asked>,
+    /// The prompt, as the network reads it meanwhile. It is waited for once somebody else
+    /// looks for what was said, which takes longer.
+    pub(crate) prompt: Option<Reading>,
+    /// What the reply before it means, where that was read.
+    pub(crate) reply: Option<Meant>,
     /// When the context of the session was last folded
     /// ([`crag_core::session::State::folded`]).
     pub(crate) folded: u64,
@@ -42,9 +47,7 @@ pub(super) fn notes(
 ) -> Result<(Vec<Hit>, Vec<i64>)> {
     let conn = on.conn;
     let named = Named::of(conn, question.prompt)?;
-    let near = how.asked.as_ref();
-    let near = near.map(|asked| meant::nearness(conn, asked)).transpose()?;
-    let Some(near) = near.flatten() else {
+    let Some(near) = nearness(conn, how)? else {
         let found = as_searched(on, question, ask, &named, seen)?;
         return Ok((found, named.all()));
     };
@@ -73,6 +76,21 @@ pub(super) fn notes(
     let (places, away) = (say::MEMORY_NOTES, say::ELSEWHERE);
     let found = choose(named.found().chain(found), places, away, look)?;
     Ok((found, named.all()))
+}
+
+/// How near the notes are to the prompt and the reply. None until `crag tidy` has read
+/// them, and then nobody waits for the network either.
+fn nearness(conn: &Connection, how: &Unasked) -> Result<Option<Nearness>> {
+    let Some(prompt) = how.prompt.as_ref().filter(|_| cfg!(feature = "vectors")) else {
+        return Ok(None);
+    };
+    if !meant::are_listed(conn)? {
+        return Ok(None);
+    }
+    let reply = how.reply.as_ref().map(|meant| meant.vector.as_slice());
+    let asked = Asked::of(&prompt.get(), reply);
+    let near = asked.map(|asked| meant::nearness(conn, &asked));
+    Ok(near.transpose()?.flatten())
 }
 
 /// Of a subject with more than one answer, the newest the session has not seen: that one

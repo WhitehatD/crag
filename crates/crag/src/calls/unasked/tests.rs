@@ -28,7 +28,6 @@ fn shown(bed: &Bed, prompt: &str, folded: u64, is_read: bool) -> Vec<i64> {
     if is_read {
         while meant::read_some(&bed.conn, 50, 2).unwrap() > 0 {}
     }
-    let prompt_as_read = crag_core::pages::Read::of(prompt);
     let ask = Recall {
         query: Some(prompt.into()),
         projects: vec!["shop".into()],
@@ -37,7 +36,8 @@ fn shown(bed: &Bed, prompt: &str, folded: u64, is_read: bool) -> Vec<i64> {
         notes_only: true,
         reports_shown: true,
         unasked: Some(Unasked {
-            asked: Asked::of(&prompt_as_read, None).filter(|_| is_read),
+            prompt: Reading::begin(prompt).filter(|_| is_read),
+            reply: None,
             folded,
         }),
         ..Default::default()

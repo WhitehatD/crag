@@ -301,7 +301,7 @@ pub fn nearness(conn: &Connection, asked: &Asked) -> Result<Option<Nearness>> {
 
 #[cfg(feature = "vectors")]
 fn one(asked: &Asked, note: u32, bytes: &[u8]) -> Option<(u32, crag_find::Near)> {
-    Some((note, asked.question.near(&vector(bytes)?)))
+    Some((note, asked.question.near_kept(bytes)?))
 }
 
 #[cfg(not(feature = "vectors"))]

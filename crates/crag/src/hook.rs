@@ -52,7 +52,7 @@ use crate::standing::*;
 use anyhow::Result;
 use crag_core::forget::{self, Saved};
 use crag_core::harness::Reading;
-use crag_core::index::meant::{self, Asked};
+use crag_core::index::meant;
 use crag_core::keep::{self, Moment, Said as Words, Why};
 use crag_core::observe::Depth;
 use crag_core::read::tool_log::{Touch, Touched};
@@ -812,11 +812,9 @@ impl Run {
             "" => query.to_string(),
             reply => format!("{query}\n{reply}"),
         };
-        // What the notes mean is known once `crag tidy` has read them.
-        let ahead = ahead.filter(|_| meant::are_listed(conn).unwrap_or(false));
-        let reply = self.meant.as_ref().map(|meant| meant.vector.as_slice());
         let unasked = Unasked {
-            asked: ahead.and_then(|prompt| Asked::of(&prompt.get(), reply)),
+            prompt: ahead,
+            reply: self.meant.clone(),
             folded: self.now.folded,
         };
         let ask = Recall {

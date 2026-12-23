@@ -187,7 +187,7 @@ def older(crag, programs):
             c.run("tidy", "--db", str(c.db))
         c.typed("after", "app", "and on Sundays at ten")
         now = one(c, "PRAGMA user_version")[0][0]
-        check(f"a ledger of {version} (v{schema}) moves on to v{now} with the first prompt", now >= 83 > schema)
+        check(f"a ledger of {version} (v{schema}) moves on to v{now} with the first prompt", now >= 84 > schema)
         code, said = c.run("index", "--db", str(c.db))
         check("and its pages are read", code == 0, said)
         path = "docs/tide/radio.md"
@@ -199,7 +199,7 @@ def older(crag, programs):
             c.crag = before
             said = c.typed("back", "app", "when does the kiosk open?")
             code, status = c.run("status", "--db", str(c.db))
-            check(f"{version} opens it afterwards", code == 0 and "failed" not in said and "v83" in status, status)
+            check(f"{version} opens it afterwards", code == 0 and "failed" not in said and f"v{now}" in status, status)
 
 
 PARTS = (killed, every_agent, older)

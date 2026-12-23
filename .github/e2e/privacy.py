@@ -15,8 +15,8 @@ is open all along talks to it through MCP. Then:
 And on computers of their own, the ways around a rule that are easy to miss: what git
 shows of a folder, patterns, links and names with a space, an agent that saves a note
 itself, a subagent, a task in the background, a turn that is running when the rule is
-made, notes that stay, rules that are lost, hooks that come while the ledger is held, and
-what was read of the pages of a project.
+made, notes that stay, rules that are lost, hooks that come while the ledger is held,
+what was read of the pages of a project, and what a network made of a reply.
 
 A made-up word is said in everything that must leave no trace, and another one in
 everything that must stay.
@@ -660,7 +660,67 @@ def pages(crag):
     c.leaves_nothing("and no word of any page is left", KEPT)
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, pages)
+def what_it_meant(crag):
+    """What a network made of the last reply of a session, and of each note. A process of its own
+    reads them after the hook or the bridge has answered, so each is waited for."""
+    c = Folders(crag, "meant", "work", "private")
+    of = "SELECT meant FROM session_now WHERE session = ?"
+    notes = "SELECT COUNT(vector) FROM note_meant"
+
+    def comes(what, sql, *given):
+        until = time.time() + 60
+        while time.time() < until:
+            found = c.count(sql, *given)
+            if found:
+                return found
+            time.sleep(0.1)
+        check(what, False, "it never came")
+
+    def is_in_files(vector):
+        return [f.name for f in c.own.rglob("*") if f.is_file() and vector in f.read_bytes()]
+
+    agent = Agent(c, c.root / "work")
+    agent.save(KEPT)
+    read = comes("a note that was saved is read", notes)
+    check("a note that was saved is read by itself", read == 1, read)
+    c.typed("one", "work", "hello")
+    c.answers("one", "work", KEPT)
+    vector = comes("the last reply is read", of, "one") or b""
+    check("the last reply of a session is read by itself", len(vector) == 392, len(vector))
+    c.typed("one", "work", "and now?")
+    check("a prompt leaves that", c.count(of, "one") == vector)
+    made = comes("the note", "SELECT vector FROM note_meant") or b""
+    check("both are in the ledger", is_in_files(vector[8:]) and is_in_files(made))
+    file = c.root / "personal.jsonl"
+    code, said = c.run("core", "export", "personal", str(file))
+    check("neither is in what a core is given out as",
+          code == 0 and made not in file.read_bytes() and b"meant" not in file.read_bytes(), said)
+    older = c.root / "older.db"
+    code, said = c.run("unpack", str(older), "--db", str(c.db))
+    whole = older.read_bytes() if older.exists() else b""
+    check("nor in what an older crag is given", code == 0 and vector[8:] not in whole and made not in whole, said)
+
+    c.keeps_out("private")
+    c.typed("there", "private")
+    c.answers("there", "private")
+    c.typed("two", "work", "hello")
+    c.run("pause")
+    c.answers("two", "work")
+    time.sleep(2)
+    check("nothing is read where crag leaves a folder alone, nor in a pause",
+          c.count("SELECT COUNT(meant) FROM session_now") == 1)
+    c.run("resume")
+    code, said = c.run("forget", "session", "one", "--yes")
+    check("a session is forgotten", code == 0 and "in its files any more" in said, said)
+    check("and what its reply meant is in no byte crag keeps", not is_in_files(vector[8:]), is_in_files(vector[8:]))
+    code, said = c.run("core", "delete-note", "1")
+    c.run("tidy", "--db", str(c.db))
+    check("what a deleted note meant goes with it", c.count("SELECT COUNT(*) FROM note_meant") == 0, said)
+    agent.close()
+
+
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, pages,
+         what_it_meant)
 
 
 def main(crag, *names):

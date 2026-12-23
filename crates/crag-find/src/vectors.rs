@@ -87,6 +87,13 @@ impl Question {
         Question::of(net.of(prompt, PROMPT), reply.map(|t| net.of(t, NOTE)))
     }
 
+    /// [`Question::near`] of a note as it is kept, each number a byte. None of one of
+    /// another length.
+    pub fn near_kept(&self, note: &[u8]) -> Option<crate::Near> {
+        let note: &[u8; SIZE] = note.try_into().ok()?;
+        Some(self.near(&note.map(|x| x as i8)))
+    }
+
     /// How near `note` is, for [`rank_near`](crate::rank_near).
     pub fn near(&self, note: &Vector) -> crate::Near {
         let long = product(note, note);
