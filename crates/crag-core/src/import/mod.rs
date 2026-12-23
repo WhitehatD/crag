@@ -115,22 +115,35 @@ impl Entry {
         self
     }
 
+    /// The command of a call as it was given. Of a long one only the head is kept, and
+    /// the end can say how the rest is meant: where a here-document ends.
+    fn whole_command(&self) -> &str {
+        let kept = self.seen.subject.as_deref().unwrap_or_default();
+        let is_it = |a: &&String| a.len() > SUBJECT_CAP && scrub_lines(a, SUBJECT_CAP) == kept;
+        let whole = self.arguments.iter().find(is_it);
+        whole.map_or(kept, String::as_str)
+    }
+
     /// Whether crag may have this one, by the rules that hold now
     /// ([`crate::keep`]): not when it happened in a folder crag is kept out of, in a
     /// pause, or in what was forgotten, nor what a session did after something of that.
     /// The entries of a session are to come in the order they happened, those of its
     /// subagents among them.
     pub fn may(&self, past: &mut Past) -> bool {
+        self.kept_out(past).is_none()
+    }
+
+    /// The same, with the reason when crag may not have it.
+    pub fn kept_out(&self, past: &mut Past) -> Option<keep::Why> {
         let o = &self.seen;
         let places = [PathBuf::from(&o.folder)];
         let tool = o.tool.as_deref().unwrap_or_default();
         let is_command = !tool.is_empty() && !self.arguments.is_empty();
         let said = Said {
-            command: o
-                .subject
-                .as_deref()
-                .filter(|_| is_command)
-                .unwrap_or_default(),
+            command: match is_command {
+                true => self.whole_command(),
+                false => "",
+            },
             values: &self.arguments,
             text: &o.text,
         };
@@ -154,7 +167,7 @@ impl Entry {
             at: Some(at.unwrap_or(0)),
             ..Moment::default()
         })
-        .is_ok()
+        .err()
     }
 }
 
