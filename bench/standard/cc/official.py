@@ -4,6 +4,7 @@
   python -I official.py again lme                  every published Sonnet answer a second time: how steady is the judge itself?
   python -I official.py lme claude-opus-5-5        grade what is there and not graded yet; the same for beam and locomo
   python -I official.py blind claude-opus-5-6      the answers given without the memory (run.py --blind)
+  python -I official.py top claude-opus-5-6 --follow     the full run of PLAN.md; its first grading counts
   python -I official.py trial                      every answer of trial.py without a grade, to out/trial/grades.jsonl; --follow: again every 20 seconds, until out/busy.json is gone
   ... --follow                                     and go on until every question of the test has its grade
 
@@ -64,7 +65,7 @@ def spent():
 
 
 def grade(test, k, q, text):
-    if test in ("lme", "blind"):
+    if test in ("lme", "blind", "top"):
         x = R.lme_one({"question_id": k, "type": q["kind"], "question": q["question"], "omni": {"response": text}}, q["gold"], arms=("omni",))["omni"]
         return {"grade": int(x["correct"]), "said": x["judge_reply"], "judge": x["judge_model"]}
     if test == "locomo":
@@ -120,7 +121,7 @@ def trial(follow):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("test", choices=[*T.TESTS, "check", "again", "blind", "trial"])
+    p.add_argument("test", choices=[*T.TESTS, "top", "check", "again", "blind", "trial"])
     p.add_argument("model", nargs="?")
     p.add_argument("--follow", action="store_true")
     a = p.parse_args()

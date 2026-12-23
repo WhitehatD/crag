@@ -3,12 +3,13 @@
   python -I run.py --proof --tests lme           40 questions with Sonnet 5.5, which must come out like the published run
   python -I run.py                               both Opus models side by side: LongMemEval_S, then BEAM, then LoCoMo
   python -I run.py --tests lme --models claude-opus-5-6
+  python -I run.py --tests top --models claude-opus-5-6      the full run of PLAN.md: LongMemEval_S in the one setting named there
   python -I run.py --blind                       60 LongMemEval questions with the memory left out: does a model know the answers already?
 
 Every model answers at the effort the API gives it when nothing is said, as in the published runs: EFFORT. LongMemEval names a date in
 every question: the program is told the same one, or it would tell the model today's. A void session is run again, three times at most;
 each one is kept in out/void.jsonl. official.py grades. Stop: make the file out/stop."""
-import argparse, concurrent.futures as cf, json, os, sys, threading, time
+import argparse, atexit, concurrent.futures as cf, json, os, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
 sys.path.insert(0, HERE)
@@ -19,10 +20,17 @@ from common import say, yield_to_owner  # noqa: E402
 EFFORT = {"claude-sonnet-5-5": "high", "claude-opus-5-5": "medium", "claude-opus-5-6": "medium"}
 OPUS = ["claude-opus-5-5", "claude-opus-5-6"]
 SEED = 20261222
-STOP = T.OUT + "/stop"
+STOP, BUSY = T.OUT + "/stop", T.OUT + "/busy.json"
 stopped = lambda: os.path.exists(STOP)
 answers = lambda test, model: f"{T.OUT}/answers/{test}.{model}.jsonl"
 lock = threading.Lock()
+
+
+def beat():
+    while True:
+        with open(BUSY, "w") as f:
+            json.dump({"who": "bench/lme-top", "at": time.time()}, f)
+        time.sleep(20)
 
 
 def add(path, row):
@@ -38,7 +46,7 @@ def answer(test, model, key, q):
         if stopped():
             raise InterruptedError
         try:
-            r = C.ask(model, EFFORT[model], q["prompt"], day=q.get("day", ""), stop=stopped)
+            r = C.ask(model, q.get("effort") or EFFORT[model], q["prompt"], way=q.get("way", "user"), day=q.get("day", ""), stop=stopped, system=q.get("system", ""))
             why = r["void"]
         except C.Ended as e:
             r, why = {}, str(e)[:300]
@@ -78,10 +86,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--proof", action="store_true")
     p.add_argument("--blind", action="store_true")
-    p.add_argument("--tests", nargs="+", choices=T.TESTS, default=list(T.TESTS))
+    p.add_argument("--tests", nargs="+", choices=[*T.TESTS, "top"], default=list(T.TESTS))
     p.add_argument("--models", nargs="+", choices=list(EFFORT), default=OPUS)
     a = p.parse_args()
     yield_to_owner()
+    if a.tests == ["top"]:  # the others give way while it runs
+        threading.Thread(target=beat, daemon=True).start()
+        atexit.register(lambda: os.path.exists(BUSY) and os.remove(BUSY))
     if a.blind:
         qs = T.questions("lme", blind=True)
         for m in a.models:

@@ -2,6 +2,7 @@
 
   python -I report.py                  prints them
   python -I report.py --write          and writes results-opus.json: scores only
+  python -I report.py --top            the full run of PLAN.md, for all questions and for those nobody had looked at
   python -I report.py --md lme <file>  the table of one test as a page to read
 
 Right answers are counted, never the better of two models for one question. "Not set aside" leaves out the questions of
@@ -142,7 +143,26 @@ def channel(test):
             "Claude Code tells the model today's date, which the published runs did not.")
 
 
+def top(model="claude-opus-5-6"):
+    """The full run of PLAN.md. A question without an answer or a grade counts as wrong."""
+    qs, g = T.questions("lme"), {k: r["grade"] for k, r in last(f"{T.OUT}/grades/top.{model}.official.jsonl").items()}
+    a = last(f"{T.OUT}/answers/top.{model}.jsonl")
+    assert all(r["models"] == [model] and r["route"] == ["anthropic/login"] and r["effort"] == T.TOP["effort"] for r in a.values())
+    d = json.load(open(T.STANDARD + "/looked-at.json", encoding="utf-8"))
+    aside, seen = set(d["longmemeval_s"]), T.looked_at("lme")
+    line = lambda name, ks: print(f"{name}: {sum(g.get(k, 0) for k in ks)} of {len(ks)} ({100 * sum(g.get(k, 0) for k in ks) / len(ks):.1f}%), 95% range {' to '.join(map(str, interval([g.get(k, 0) for k in ks])))}")
+    line("all", list(qs))
+    line("never looked at (every earlier wrong answer had been taken out, so this flatters)", [k for k in qs if k not in seen[0] | seen[1]])
+    line("outside the first 100 (its earlier wrong answers had been read)", [k for k in qs if k not in aside])
+    before = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/lme.{model}.official.jsonl").items()}
+    if before:
+        print("beside the 489 of December 22:", beside(g, before))
+    print("wrong:", sorted(k for k in qs if not g.get(k)), "| without an answer:", sorted(set(qs) - set(a)), "| without a grade:", sorted(set(a) - set(g)))
+
+
 def main():
+    if "--top" in sys.argv:
+        return top()
     doc = whole()
     if "--md" in sys.argv:
         test, path = sys.argv[sys.argv.index("--md") + 1:][:2]

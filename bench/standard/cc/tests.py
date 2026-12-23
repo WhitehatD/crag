@@ -2,7 +2,7 @@
 prompts, and the published judges' own prompts. Nothing of crag runs here.
 
 A question's key: LongMemEval its id; BEAM conversation|dimension|number; LoCoMo chat|question|which time it was asked."""
-import ast, collections, json, os, random, re
+import ast, collections, hashlib, json, os, random, re
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
 STANDARD = os.path.dirname(HERE)
@@ -10,6 +10,7 @@ STUDY = os.getenv("CRAG_STUDY") or "D:/playground/crag/study/evals"   # the data
 RUNS, DATA = STUDY + "/runs", STUDY + "/data"
 OUT = HERE + "/out"
 TESTS = ("lme", "beam", "locomo")
+TOP = {"prompt": "final", "effort": "high", "contexts": "all-60", "sha256": "832603a230eed16c179293f03759220af722d98f521e886d98269353f5b75858"}   # the one setting of PLAN.md
 JUDGED = {"lme": "gpt-4o-2024-08-06", "beam": "gpt-4o-mini-2024-07-18", "locomo": "gpt-4o-mini-2024-07-18"}
 
 
@@ -47,6 +48,18 @@ def questions(test, run="", blind=False):
     """{key: {"prompt", "gold", "kind", "group", "published": the published run's answer, ...}} in the order of the published run's file.
     `run`: another published run's answers with the same questions ("haiku"). `blind`: LongMemEval without the memory, for the check whether a model knows the answers already."""
     out = {}
+    if test == "top":  # LongMemEval_S as PLAN.md settles it
+        m, first = meta(), questions("lme")
+        said = {n: open(f"{HERE}/prompts/{n}.txt", encoding="utf-8").read() for n in (TOP["prompt"], "question")}
+        path = f"{OUT}/contexts/{TOP['contexts']}.jsonl"
+        sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        assert sha == TOP["sha256"], f"{path} is not the file PLAN.md names: {sha}"
+        for r in rows(path):
+            k = r["question_id"]
+            out[k] = {**first[k], "effort": TOP["effort"], "way": "split", "system": said[TOP["prompt"]].replace("{context}", r["context"].strip()).strip(),
+                      "prompt": said["question"].replace("{question_date}", m[k]["date"]).replace("{question}", m[k]["question"]).strip()}
+        assert set(out) == set(first)
+        return out
     if test == "lme":
         m = meta()
         for r in rows(RUNS + ("/lme500.jsonl" if run else "/lme500_sonnet.jsonl")):

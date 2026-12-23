@@ -14,6 +14,22 @@ else:
     from ptyprocess import PtyProcessUnicode as Pty
 
 COLUMNS, ROWS = 140, 50
+SPAWN = threading.Lock()
+
+
+def consoles():
+    """The console hosts this process has started and that still live."""
+    if os.name != "nt":
+        return {}
+    import psutil
+    out = {}
+    for p in psutil.Process().children():
+        try:
+            if p.name().lower() == "conhost.exe":
+                out[p.pid] = p
+        except psutil.Error:
+            pass
+    return out
 
 
 class Ended(Exception):
@@ -25,7 +41,10 @@ class Terminal:
         self.screen = pyte.Screen(COLUMNS, ROWS)
         self.stream, self.lock = pyte.Stream(self.screen), threading.Lock()
         self.changed = self.started = time.time()
-        self.p = Pty.spawn(command, cwd=cwd, env={**env, "TERM": "xterm-256color"}, dimensions=(ROWS, COLUMNS))
+        with SPAWN:  # one at a time, so that the console host that is new belongs to this session
+            before = consoles()
+            self.p = Pty.spawn(command, cwd=cwd, env={**env, "TERM": "xterm-256color"}, dimensions=(ROWS, COLUMNS))
+            self.hosts = [p for pid, p in consoles().items() if pid not in before]
         self.pid, self.seen = self.p.pid, {}
         self.family()
         threading.Thread(target=self._read, daemon=True).start()
@@ -101,6 +120,8 @@ class Terminal:
         if self.p.isalive():
             how = "ended by the harness"
         left = end([p for p in self.seen.values() if p.is_running()])
+        # pywinpty never closes its pseudo-console: without this every session leaves a console host of 8 MB until the run ends.
+        left += end([p for p in self.hosts if p.is_running()])
         if left:
             raise RuntimeError(f"processes {left} of a test session could not be ended")
         return how

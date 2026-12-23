@@ -66,7 +66,7 @@ def hole(k, context):
 
 def asked(setting, k, q, context):
     """What goes to the program: {text, way, system}."""
-    name = setting.split("-")[0]
+    name = {"h": "final"}.get(setting.split("-")[0], setting.split("-")[0])   # "h" in the trials became the final one
     if name == "omni":
         text = T.OMNI["LME_ANSWER_PROMPT"].format(context=context, question_date=q["date"], question=q["question"])
         return {"text": text, "way": "user" if len(text) < 31000 else "system"}  # a longer one does not fit a command line
