@@ -179,6 +179,18 @@ class Judge:
                     raise
 
 
+def last_object(text):
+    """The last whole JSON object in an answer: the judge sometimes sees a slip of its own and writes the whole of it again below."""
+    out, at = {}, text.find("{")
+    while at >= 0:
+        try:
+            got, end_ = json.JSONDecoder().raw_decode(text[at:])
+            out, at = got, text.find("{", at + end_)
+        except ValueError:
+            at = text.find("{", at + 1)
+    return out
+
+
 def marks_of(judge, cfg, facts, first, answers):
     """{"asked": [a mark for each fact], "first": [...]}. Everything of one session in one question, because the answers are numbered."""
     items = "\n\n".join(f"{k}. {f['question']}\n   key: {f['answer']}\n" + "\n".join(f"   passage: {p[:900]}" for _, p in f["passages"]) for k, f in enumerate(facts, 1))
@@ -186,15 +198,13 @@ def marks_of(judge, cfg, facts, first, answers):
     text = f"{RULES['marks']}\nThe questions and the key:\n\n{items}\n\n======== The reply the agent gave before it was asked ========\n{first.strip() or '(missing)'}\n\n======== Its answers ========\n{answers.strip() or '(none)'}\n\n"
     text += f"Answer with JSON only, one entry for every number from 1 to {len(facts)}: {{{shape}}}"
     for k in (1, 2, 3):
-        got = re.search(r"\{.*\}", judge.ask(cfg["judge"]["model"], text)[0], re.S)
-        try:
-            got = json.loads(got.group(0)) if got else {}
-        except ValueError:
-            got = {}
+        got = last_object(judge.ask(cfg["judge"]["model"], text)[0])
         out = {w: [(got.get(str(i)) or {}).get(w) for i in range(1, len(facts) + 1)] for w in ("asked", "first")}
+        out["first"] = ["none" if m == "part" else m for m in out["first"]]  # half a fact said unasked is not the fact; the judge says "part" there although it is no choice
+        odd = {str(m) for m in out["asked"] + out["first"]} - {"right", "part", "none", "wrong", "said"}
         if all(m in ("right", "part", "none", "wrong") for m in out["asked"]) and all(m in ("said", "none", "wrong") for m in out["first"]):
             return out
-    raise Ended("the judge gave no mark for some of the facts")
+    raise Ended(f"the judge gave no mark for some of the facts: {sorted(odd)}")
 
 
 WORTH = {"right": 1.0, "part": 0.5, "none": 0.0, "wrong": -0.5}

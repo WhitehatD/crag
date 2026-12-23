@@ -152,6 +152,8 @@ def the_marks(out):
     j = type("J", (), {"ask": lambda self, model, text: (asked.append(text), (said[len(asked) - 1], {}))[1]})()
     got = marks_of(j, {"judge": {"model": "m"}}, f, "the first reply", "1. a")
     yield "marks, asked again until every fact has one", got == {"asked": ["right", "none"], "first": ["none", "said"]} and len(asked) == 3 and "the first reply" in asked[0] and "about you, not about the agent" in asked[0], got, ""
+    from judge import last_object
+    yield "marks, the judge's own correction counts", last_object('{"1": {"asked": "part"}}\n\nCorrected:\n\n{"1": {"asked": "right"}} {') == {"1": {"asked": "right"}} and last_object("none") == {}, "", ""
     text = "PR #412 is merged, see crag note #41 and notes #7 and #8; issue #9 is open"
     yield "blinding, a number goes only where the text calls it a note", unnamed(text) == "PR #412 is merged, see my notes a note and a note; issue #9 is open", unnamed(text), ""
     yield "blinding, the first test's way is still there beside it", blind("PR #412", "#412") == "PR a note", blind("PR #412", "#412"), ""
