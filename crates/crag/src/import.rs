@@ -946,7 +946,7 @@ fn trouble(t: &Tally) -> Vec<String> {
     }
     if t.left > 0 {
         out.push(format!(
-            "{} left out: crag was told to leave that alone, or it was forgotten",
+            "{} left out: crag was told to leave that alone, it was forgotten, or it came with a call that named more folders than crag can look at",
             many(t.left, "entry")
         ));
     }

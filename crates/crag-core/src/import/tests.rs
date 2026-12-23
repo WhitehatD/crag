@@ -1582,3 +1582,22 @@ fn a_tool_whose_file_cannot_show_it_shows_no_answer() {
         }
     }
 }
+
+/// Of a long command only the head is kept, and its end says what is handed on.
+#[test]
+fn a_long_command_is_judged_whole() {
+    let code = "/** A note. */\n".repeat(80);
+    let command = format!("cat > a.ts <<'EOF'\n{code}EOF\n");
+    let mut e: Entry = serde_json::from_value(serde_json::json!({
+        "key": "1", "at": "2026-03-01T10:00:00.000000+00:00", "folder": "/",
+        "harness": "codex", "session_id": "s", "seen": "tool", "tool": "Bash",
+        "text": "done",
+    }))
+    .unwrap();
+    e.seen.subject = Some(command.clone());
+    e.arguments = vec![command];
+    let e = e.trimmed();
+    assert!(e.seen.subject.as_deref().unwrap().ends_with(" chars)"));
+    let rules = crate::keep::load(Path::new("/none/.crag"));
+    assert_eq!(e.kept_out(&mut Past::new(&rules)), None);
+}

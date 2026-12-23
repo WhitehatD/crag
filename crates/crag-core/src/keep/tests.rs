@@ -710,6 +710,60 @@ fn a_moment_with_more_names_than_can_be_looked_at_is_left_alone() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// `/**` begins a comment in most languages, and to a shell it is every folder there is.
+#[test]
+fn code_that_a_command_hands_on_is_no_pattern_of_the_shell() {
+    let dir = scratch("handed-on");
+    for n in 0..1100 {
+        std::fs::create_dir_all(dir.join(format!("a{n:04}"))).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("zz-site/.crag")).unwrap();
+    std::fs::create_dir_all(dir.join("zz-site/docs")).unwrap();
+    std::fs::write(dir.join("zz-site").join(MARKER), "").unwrap();
+    let base = names::text_of(&dir);
+    let rules = listing("/home/emily", &[]);
+    let code = "/** Adds two. */\nimport * as x from 'y';\nlet z = a */ b;\n";
+    for command in [
+        format!("cat > a.ts <<'EOF'\n{code}EOF\nls a0001"),
+        format!("cat > a.ts << EOF && ls a0001\n{code}EOF\n"),
+        format!("cat > a.ts <<-\"END\"\n{code}\tEND\n"),
+        format!("git commit -m \"$(cat <<'EOF'\n{code}EOF\n)\""),
+        format!("@'\n{code}'@ | Set-Content a.ts"),
+        "python -c \"\nfrom lib import *\nprint(2 ** 3)\"".into(),
+        "rg -g '*' token".into(),
+        "python -c \"\nsys.path.insert(0, '../lib')\nfrom a0 import *\nprint({'a': 1, 'b': 2})\""
+            .into(),
+    ] {
+        assert!(!runs(&rules, &base, &command), "{command}");
+    }
+    // What the shell reads is looked at as before, also after such lines, and so is a
+    // path in them.
+    for command in [
+        format!("cat <<'EOF' > a.ts\n{code}EOF\ncat zz*/x.txt"),
+        format!("@'\n{code}'@ | Set-Content zz-site/a.ts"),
+        "python - <<'EOF'\nprint(open('zz-site/docs/x.txt').read())\nEOF".into(),
+        "echo $((1 << 2))\ncat zz*/x.txt".into(),
+        "cat <<< word\ncat zz*/x.txt".into(),
+        "python -c \"print(open('zz-site/x.txt').read())\"".into(),
+    ] {
+        assert!(runs(&rules, &base, &command), "{command}");
+    }
+    let pattern = ["zz*/docs/*.txt".to_string()];
+    let said = Said {
+        values: &pattern,
+        ..Said::default()
+    };
+    assert!(says(&rules, &base, said));
+}
+
+#[test]
+fn a_name_from_the_top_of_a_drive_is_no_other_computer() {
+    assert_eq!(names::joined("/", "word"), "/word");
+    assert_eq!(names::joined("/", "../word"), "/word");
+    assert_eq!(names::joined("d:/", "word"), "d:/word");
+    assert_eq!(names::joined("//host/share", "word"), "//host/share/word");
+}
+
 #[test]
 fn a_long_text_with_patterns_in_it_does_not_hold_a_hook_up() {
     let rules = listing("/home/emily", &["/clients/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);

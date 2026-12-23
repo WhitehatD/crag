@@ -120,6 +120,8 @@ fn root_of(path: &str) -> &str {
 /// Nothing on the disk is asked.
 pub(super) fn joined(base: &str, path: &str) -> String {
     let whole = match root_of(path) {
+        // `//name` would be another computer.
+        "" if base == "/" => format!("/{path}"),
         "" => format!("{base}/{path}"),
         _ => path.to_string(),
     };
@@ -413,6 +415,72 @@ fn shell_words(command: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// A command in two parts: what the shell reads, and the lines it only hands on, a
+/// here-document or a here-string of PowerShell. No shell puts names in the place of a
+/// pattern there, and in the lines of a program `/**` begins a comment. `is_cut` says
+/// that the end of the command is missing, so the end of the lines can be too.
+fn handed_on(command: &str, is_cut: bool) -> (String, String) {
+    let (mut read, mut handed) = (String::new(), String::new());
+    let mut lines = command.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        read += line;
+        for end in ends_after(line) {
+            let there = lines.clone().position(|line| end.is(line));
+            // `a << b` is no here-document, and has no such line.
+            let Some(n) = there.or(is_cut.then_some(usize::MAX)) else {
+                continue;
+            };
+            handed.extend(lines.by_ref().take(n));
+            read.extend(lines.next());
+        }
+    }
+    (read, handed)
+}
+
+/// The line that ends what a command hands on.
+enum End {
+    /// `EOF` alone, and after `<<-` with tabs before it.
+    Word { word: String, tabs: bool },
+    /// `'@` or `"@`, which more of the command can follow.
+    Mark(&'static str),
+}
+
+impl End {
+    fn is(&self, line: &str) -> bool {
+        match self {
+            End::Word { word, tabs } => {
+                let line = line.trim_end_matches(['\n', '\r']);
+                match tabs {
+                    true => line.trim_start_matches('\t') == word,
+                    false => line == word,
+                }
+            }
+            End::Mark(mark) => line.starts_with(mark),
+        }
+    }
+}
+
+/// How the lines end that begin after this one, in the order they come.
+fn ends_after(line: &str) -> Vec<End> {
+    let mut ends = Vec::new();
+    // `<<<` hands on a word of the same line.
+    let line = line.replace("<<<", " ");
+    for part in line.split("<<").skip(1) {
+        let tabs = part.starts_with('-');
+        let word = part[usize::from(tabs)..].trim_start_matches([' ', '\t']);
+        let word = word.trim_start_matches(['\'', '"', '\\']);
+        let in_it = |c: &char| c.is_alphanumeric() || "_-.".contains(*c);
+        let word: String = word.chars().take_while(in_it).collect();
+        if !word.is_empty() {
+            ends.push(End::Word { word, tabs });
+        }
+    }
+    let line = line.trim_end();
+    ends.extend(line.ends_with("@'").then_some(End::Mark("'@")));
+    ends.extend(line.ends_with("@\"").then_some(End::Mark("\"@")));
+    ends
+}
+
 /// Whether a word that is being read has a brace open.
 fn in_braces(word: &str) -> bool {
     word.matches('{').count() > word.matches('}').count()
@@ -615,6 +683,8 @@ enum Asked {
     Of,
     /// The same, by a shell that puts names in the place of its `**`.
     OfShell,
+    /// The same, in lines that a command only hands on to a program.
+    OfScript,
     /// It was printed, typed or answered.
     Said,
 }
@@ -800,6 +870,9 @@ impl<'r> Look<'r> {
     }
 
     fn is_folder(&self, path: &str) -> Result<bool, Why> {
+        if is_share(path) {
+            return Ok(false);
+        }
         if let Some(known) = self.folders.borrow().get(path) {
             return Ok(*known);
         }
@@ -862,7 +935,10 @@ impl<'r> Look<'r> {
         if self.reach == Reach::List && !self.can_name_one(&command, &values, &text) {
             return Ok(());
         }
-        let shell = shell_words(raw);
+        let (read, handed) = handed_on(raw, raw.len() < said.command.len());
+        let shell = shell_words(&read);
+        let plain = |text: &str| slashed(&readable(&text.replace("\\ ", " ")));
+        let (read, handed) = (plain(&read), plain(&handed));
 
         let bases = self.bases(places, &command, &values)?;
 
@@ -894,9 +970,11 @@ impl<'r> Look<'r> {
                 }
             }
         }
-        for word in words(&command).chain(quoted(&command)) {
-            if known.insert(word.to_string()) {
-                self.word(&bases, word, Asked::Of)?;
+        for (text, asked) in [(&read, Asked::Of), (&handed, Asked::OfScript)] {
+            for word in words(text).chain(quoted(text)) {
+                if known.insert(word.to_string()) {
+                    self.word(&bases, word, asked)?;
+                }
             }
         }
         for value in &values {
@@ -1069,7 +1147,17 @@ impl<'r> Look<'r> {
         }
         // For a pattern this asks about the folder before it.
         self.on_disk(&path)?;
-        match is_pattern {
+        // A tool that takes a pattern prints what it finds, and what is printed is
+        // looked at. One of stars alone, or without a slash, says nothing about where,
+        // and in a line of code it is no pattern at all: `import *`, `a */ b`.
+        let is_code = word.contains('\n') || !word.contains(char::is_alphanumeric);
+        let says_where = has_slash && !is_code;
+        let is_put_in = match asked {
+            Asked::OfShell => true,
+            Asked::Of => says_where,
+            Asked::OfScript | Asked::Said => false,
+        };
+        match is_pattern && is_put_in {
             true => self.each_that_fits(&path, asked),
             false => Ok(()),
         }
