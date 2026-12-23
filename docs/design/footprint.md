@@ -1258,3 +1258,49 @@ processors.
 
 **Not done.** Nothing ran on real ARM or RISC-V, on macOS, or on Windows on ARM. The workflows never ran on GitHub. Whether agents save
 as well with the shorter tool texts was not measured: that takes a paid model.
+
+## What joining the finding side settled
+
+The accuracy work (three more notes a line each, stories that open with when they are needed), the days and places in
+lists, and where the last session left its work, on one branch. Asked once against the lean crag without them, in one
+Daytona sandbox (Linux, 4 vCPU), public sets only:
+
+| | n | Before | Joined | 95% interval of the change |
+|---|---|---|---|---|
+| `locomo`, first 3 and 1/rank; `past`; `current`; `stranger` | 1,489 | | the same, no question moved | 0.0 to 0.0 |
+| `locomo-tool` | 630 | 79.0% | 82.1% | +1.7 to +4.4 |
+| `past-tool` | 759 | 53.9% | 79.6% | +22.4 to +29.0 |
+| tokens of a reply, `locomo-tool` / `past-tool` | | 556 / 302 | 657 / 630 | |
+| tokens of a new session's prompt, `past` / `current` | | 96 / 167 | 151 / 204 | |
+
+**Not run: `own`, `own-tool` and `seen`**, which need the owner's ledger.
+
+- **What was seen has one kind of number**, below zero. `recall(source_id=-N)` opens it whole and says how the few before
+  and after it in its session begin. `recall(session="@N")`, which one of the branches had for the same, is gone.
+- **What was seen is quoted as far as there is room** (`REPLY_CHARS` in `text.rs`). The one quoted at most now takes 600
+  characters and talk 400, which after five full notes would pass the limit of 1,700 tokens. The quotes give way, the notes
+  do not: a reply fuller than any real one is 1,690 tokens. Who asks for more than five has more room, and from
+  `limit=30` on none of this counts.
+- **What every session pays stays at 300 tokens.** Nothing was added to the tools' texts.
+
+**What a session was given does not come again** (`crag-core/src/session/given.rs`). A note never did. A quote of another
+session did, under any prompt that shared a common word with it: some twenty times in one real session. What was quoted
+is now kept with the notes shown, and comes again only to a prompt that is about it: it has more of the prompt's words, the
+rare ones counting for more, than any of all that was said would have by chance. How rare a word is, is asked of the index,
+so there is no list of words and no cutoff on likeness. A note comes again when the prompt has its number or its subject.
+Nothing takes the place of what is left out, and a block with nothing in it is not printed.
+
+Five long sessions on LoCoMo's conversations, 60 questions about them each, with 40 prompts about something else between:
+
+| | n | Before | Now |
+|---|---|---|---|
+| prompts about something else: given a quote | 200 | 200 | 126 |
+| of those, one the session had, word for word | | 52 | 2 |
+| questions: given a quote the session had | 300 | 38 | 17 |
+| questions whose evidence the session was given, then or before | 300 | 169 | 164 |
+
+- The five lost are other parts of a passage that was quoted before, which counts as the same thing said.
+- **A quote a session has not had still comes under a prompt about something else.** To be silent there would need the cutoff
+  that `AGENTS.md` rules out.
+- In a ledger with little in it no word can be told to be rare, and nothing comes again.
+- A page can be kept the same way: `given::key("page", path)`.
