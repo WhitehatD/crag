@@ -345,6 +345,7 @@ fn one_key_and_one_core_id_go_through_every_module() {
         &emilys.grant.policies,
         Did::MemberAdd {
             member: "josh-laptop".into(),
+            reads: false,
         },
     );
     // He may not let in anybody, and the server says so before any device.

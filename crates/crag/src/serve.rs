@@ -15,7 +15,9 @@
 //! the core's storage quota. `--open` (anyone may make a core) is refused on any
 //! address but loopback. The member that made a core is its owner: it invites
 //! members, lets them into the core's team and takes them off it, each time with a
-//! new key for the core ([`team`]), reads its audit log and deletes it.
+//! new key for the core ([`team`]), reads its audit log and deletes it. It can also let
+//! in a member that only reads, for a check that runs where nobody writes: that one has a
+//! token from the start, is never on the team, and nothing it sends is taken.
 //!
 //! Nobody registers what they do not hold. Core ids and public keys are no
 //! secret, so a core comes with a proof by the key that made it, and a key with
@@ -639,6 +641,7 @@ struct Member {
     /// Who it is and what it was granted, when it signed in with a proof. `None` for a
     /// member's own token.
     acting: Option<Arc<identity::Acting>>,
+    only_reads: bool,
     who: Who,
 }
 
@@ -658,6 +661,16 @@ impl Caller {
             ),
             _ => not_a_member(),
         }
+    }
+
+    /// [`Caller::someone`], when that may change what the core holds.
+    fn some_writer(&self) -> Answer<&Member> {
+        let member = self.someone()?;
+        if member.only_reads {
+            let why = "this key can read the core and nothing else";
+            return refuse(StatusCode::FORBIDDEN, why);
+        }
+        Ok(member)
     }
 
     /// [`Caller::someone`], when that is the owner of its core.
@@ -818,16 +831,18 @@ impl Server {
                             label: r.get(3)?,
                             is_owner: r.get(4)?,
                             acting: None,
+                            only_reads: r.get(5)?,
                             who: Who {
                                 token,
-                                account: r.get(5)?,
+                                account: r.get(6)?,
                             },
                         })
                     })
                     .optional()
             };
             let member = read(
-                "SELECT c.n, c.id, c.name, m.label, m.owner, COALESCE(c.account, hex(c.id))
+                "SELECT c.n, c.id, c.name, m.label, m.owner, m.reads,
+                        COALESCE(c.account, hex(c.id))
                    FROM members m JOIN cores c ON c.n = m.core
                   WHERE m.token_hash = ?1 AND m.revoked_at IS NULL",
             )?;
@@ -835,7 +850,7 @@ impl Server {
                 return Ok(Some(Caller::Member(member)));
             }
             let invited = read(
-                "SELECT c.n, c.id, c.name, i.label, 0, COALESCE(c.account, hex(c.id))
+                "SELECT c.n, c.id, c.name, i.label, 0, 0, COALESCE(c.account, hex(c.id))
                    FROM invites i JOIN cores c ON c.n = i.core WHERE i.token_hash = ?1",
             )?;
             match invited {
@@ -986,11 +1001,13 @@ CREATE TABLE cores (
     bytes       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_cores_account ON cores (account);
+-- `reads` is 1 for a member that can read and nothing else.
 CREATE TABLE members (
     token_hash BLOB PRIMARY KEY,
     core       INTEGER NOT NULL,
     label      TEXT NOT NULL,
     owner      INTEGER NOT NULL DEFAULT 0,
+    reads      INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     revoked_at TEXT
 );
@@ -1110,6 +1127,10 @@ fn open_db(path: &Path) -> Result<Connection> {
             path.display()
         ),
     }
+    let has_reads = "SELECT 1 FROM pragma_table_info('members') WHERE name = 'reads'";
+    if !tx.prepare(has_reads)?.exists([])? {
+        tx.execute_batch("ALTER TABLE members ADD COLUMN reads INTEGER NOT NULL DEFAULT 0")?;
+    }
     // Each makes what is not there yet, in a file from before it as well.
     for tables in [
         account::tables,
@@ -1209,6 +1230,10 @@ enum Did<'a> {
         grant: Option<&'a Grant>,
     },
     Invited {
+        label: &'a str,
+    },
+    /// Whoever has this label now can read the core and do nothing else.
+    ReadKey {
         label: &'a str,
     },
     /// Whoever takes the open invite with this label owns the core too.
@@ -1439,7 +1464,7 @@ async fn create(
             params![id.0, name, stamp::utcnow_iso(), account, quota],
         )?;
         let core = tx.last_insert_rowid();
-        add_member(&tx, core, &label, true, &b.token_hash)?;
+        add_member(&tx, core, &label, Role::Owner, &b.token_hash)?;
         let made = Did::Made {
             token: &b.token_hash,
             grant: grant.as_ref(),
@@ -1450,6 +1475,7 @@ async fn create(
             name,
             label,
             is_owner: true,
+            only_reads: false,
             acting: None,
             who: Who {
                 token: b.token_hash,
@@ -1473,17 +1499,27 @@ fn must_be_new(tx: &Connection, token: &[u8; 32]) -> Answer<()> {
     Ok(())
 }
 
-fn add_member(
-    tx: &Connection,
-    core: i64,
-    label: &str,
-    is_owner: bool,
-    token: &[u8; 32],
-) -> Answer<()> {
+/// What a member may do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Owner,
+    Writer,
+    Reader,
+}
+
+fn add_member(tx: &Connection, core: i64, label: &str, role: Role, token: &[u8; 32]) -> Answer<()> {
+    let (is_owner, only_reads) = (role == Role::Owner, role == Role::Reader);
     tx.execute(
-        "INSERT INTO members (token_hash, core, label, owner, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![token, core, label, is_owner, stamp::utcnow_iso()],
+        "INSERT INTO members (token_hash, core, label, owner, reads, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            token,
+            core,
+            label,
+            is_owner,
+            only_reads,
+            stamp::utcnow_iso()
+        ],
     )?;
     Ok(())
 }
@@ -1502,12 +1538,16 @@ async fn invite(
     s.on_db(move |db| {
         let tx = begin(db)?;
         let (core, now) = (owner.core, stamp::utcnow_iso());
-        let known: Option<String> = tx
+        let known: Option<Option<String>> = tx
             .query_row(
                 "SELECT expires_at FROM invites
                   WHERE token_hash = ?1 AND core = ?2 AND label = ?3 AND used_by IS NULL
-                    AND expires_at > ?4",
-                params![b.token_hash, core, label, now],
+                    AND expires_at > ?4 AND NOT ?5
+                 UNION ALL
+                 SELECT NULL FROM members
+                  WHERE token_hash = ?1 AND core = ?2 AND label = ?3 AND revoked_at IS NULL
+                    AND reads AND ?5",
+                params![b.token_hash, core, label, now, b.reads],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1534,24 +1574,13 @@ async fn invite(
                     );
                 }
                 take_back(&tx, core, &label)?;
-                let open = "SELECT COUNT(*) FROM invites
-                             WHERE core = ?1 AND used_by IS NULL AND expires_at > ?2";
-                let open: i64 = tx.query_row(open, params![core, now], |r| r.get(0))?;
-                if open >= INVITES_MAX {
-                    return refuse(
-                        StatusCode::CONFLICT,
-                        format!("{} has {open} invites that nobody used yet", owner.name),
-                    );
+                if b.reads {
+                    add_member(&tx, core, &label, Role::Reader, &b.token_hash)?;
+                    owner.did(&tx, Did::ReadKey { label: &label })?;
+                    None
+                } else {
+                    Some(open_invite(&tx, &owner, &label, &b.token_hash)?)
                 }
-                let until = stamp::now_micros() + INVITE.as_micros() as u64;
-                let expires_at = stamp::iso_of_micros(until);
-                tx.execute(
-                    "INSERT INTO invites (token_hash, core, label, expires_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![b.token_hash, core, label, expires_at],
-                )?;
-                owner.did(&tx, Did::Invited { label: &label })?;
-                expires_at
             }
         };
         let current = epoch(&tx, core)?;
@@ -1570,6 +1599,28 @@ async fn invite(
         Ok(Json(wire::Invited { expires_at }))
     })
     .await
+}
+
+/// Opens an invite with this token, and says until when it is good.
+fn open_invite(tx: &Transaction, owner: &Member, label: &str, token: &[u8; 32]) -> Answer<String> {
+    let (core, now) = (owner.core, stamp::utcnow_iso());
+    let open = "SELECT COUNT(*) FROM invites
+                 WHERE core = ?1 AND used_by IS NULL AND expires_at > ?2";
+    let open: i64 = tx.query_row(open, params![core, now], |r| r.get(0))?;
+    if open >= INVITES_MAX {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!("{} has {open} invites that nobody used yet", owner.name),
+        );
+    }
+    let until = stamp::now_micros() + INVITE.as_micros() as u64;
+    let expires_at = stamp::iso_of_micros(until);
+    tx.execute(
+        "INSERT INTO invites (token_hash, core, label, expires_at) VALUES (?1, ?2, ?3, ?4)",
+        params![token, core, label, expires_at],
+    )?;
+    owner.did(tx, Did::Invited { label })?;
+    Ok(expires_at)
 }
 
 /// Takes back every invite with this label, used or not, and the keys left for
@@ -1682,7 +1733,7 @@ async fn join(
         member.who.token = b.token_hash;
         if is_new {
             must_be_new(&tx, &b.token_hash)?;
-            add_member(&tx, member.core, &member.label, false, &b.token_hash)?;
+            add_member(&tx, member.core, &member.label, Role::Writer, &b.token_hash)?;
             tx.execute(
                 "UPDATE invites SET used_by = ?2 WHERE token_hash = ?1",
                 params![invited.who.token, b.token_hash],
@@ -1764,7 +1815,7 @@ async fn add_writer(
     Extension(caller): Extension<Caller>,
     req: Request,
 ) -> Answer<Json<Value>> {
-    let member = caller.someone()?.clone();
+    let member = caller.some_writer()?.clone();
     let (b, _held) = s.said::<wire::Register>(&member.who, req).await?;
     member.of(&b.core)?;
     prove(&b.core, &b.key, &b.proof, &member.who.token)?;
@@ -1885,7 +1936,7 @@ async fn push(
     Query(q): Query<Asked>,
     req: Request,
 ) -> Answer<Json<Pushed>> {
-    let member = caller.member(&q.core()?)?.clone();
+    let member = caller.some_writer()?.of(&q.core()?)?.clone();
     Ok(Json(take_in(&s, member, &q, req, false).await?))
 }
 
@@ -2213,7 +2264,7 @@ async fn forget(
     Extension(caller): Extension<Caller>,
     req: Request,
 ) -> Answer<Json<wire::Dropped>> {
-    let member = caller.someone()?.clone();
+    let member = caller.some_writer()?.clone();
     let (b, _held) = s.said::<wire::Forget>(&member.who, req).await?;
     member.of(&b.core)?;
     let ids = b.ids.into_iter().map(|id| Id(id.0));
@@ -2769,6 +2820,15 @@ mod tests {
         }
 
         pub(super) fn invite_with(&self, label: &str, token: &str, epochs: &[u32]) -> (u16, Value) {
+            self.opens(label, token, epochs, false)
+        }
+
+        /// Makes a key that only reads, whose token this is.
+        fn read_key(&self, label: &str, token: &str) -> (u16, Value) {
+            self.opens(label, token, &[0], true)
+        }
+
+        fn opens(&self, label: &str, token: &str, epochs: &[u32], reads: bool) -> (u16, Value) {
             let envelope = |epoch: &u32| Wrapped {
                 epoch: *epoch,
                 key: wrapped(label, *epoch),
@@ -2776,6 +2836,7 @@ mod tests {
             let body = wire::Invite {
                 core: self.ana.id.0,
                 label: label.into(),
+                reads,
                 token_hash: wire::token_hash(token),
                 envelopes: epochs.iter().map(envelope).collect(),
             };
@@ -3541,6 +3602,7 @@ mod tests {
             let body = wire::Invite {
                 core: bed.ana.id.0,
                 label: "cleo".into(),
+                reads: false,
                 token_hash: wire::token_hash("invite cleo"),
                 envelopes: vec![Wrapped {
                     epoch: 0,
@@ -3584,6 +3646,69 @@ mod tests {
         let refused = bed.invite("one more", "one more", 0);
         assert_eq!(refused.0, 409);
         assert!(why(&refused).contains("100 invites that nobody used yet"));
+    }
+
+    /// Whoever has it is a machine nobody watches, so it can take from the core and
+    /// do nothing to it.
+    #[test]
+    fn a_key_that_reads_can_do_nothing_else() {
+        let bed = Bed::new("reads");
+        let ana = bed.ana.sealer();
+        let sealed = bed.ana.sealed(0, 0);
+        assert_eq!(bed.push(OWNER, &ana, &sealed).0, 200);
+        let made = (200, json!({ "expires_at": null }));
+        assert_eq!(bed.read_key("github", "github"), made);
+        assert_eq!(bed.read_key("github", "github"), made, "a lost reply");
+        bed.assert_counted();
+        // The name is taken, and so is the token.
+        assert_eq!(bed.read_key("github", "another").0, 409);
+        assert_eq!(bed.invite("github", "github", 1).0, 409);
+        assert_eq!(bed.read_key("shop", "github").0, 409);
+        assert_eq!(bed.read_key("laptop", "another").0, 409);
+
+        let (status, keys) = bed.get("/v2/keys", "github", &[]);
+        let keys: wire::Keys = serde_json::from_value(keys).unwrap();
+        assert_eq!((status, keys.label.as_str()), (200, "github"));
+        assert_eq!(keys.envelopes[0].key, wrapped("github", 0));
+        assert_eq!(bed.page("github", 0).entries.len(), sealed.len());
+
+        // Refused by what it is, whatever it sends, before any of that is read.
+        let own = bed.key(5);
+        let refused = [
+            bed.register("github", &own, "github"),
+            bed.push("github", &own, &[]),
+            bed.push("github", &ana, &sealed),
+            bed.send("/v2/restore", "github", &ana, &[]),
+            bed.rotate("github", 1, &["github"]),
+            bed.get("/v2/events", "github", &[]),
+            bed.get("/v2/forgotten", "github", &[]),
+            bed.post("/v2/forget", "github", &json!({})),
+            bed.post("/v2/members", "github", &json!({})),
+            bed.post("/v2/cores/delete", "github", &json!({})),
+        ];
+        for reply in &refused {
+            assert_eq!(reply.0, 403, "{reply:?}");
+        }
+        let only = "this key can read the core and nothing else";
+        for at in [0, 1, 2, 7] {
+            assert_eq!(why(&refused[at]), only, "{at}");
+        }
+        assert_eq!(bed.join("github", "mine", &own).0, 401);
+        assert_eq!(bed.one("SELECT COUNT(*) FROM member_keys"), 1);
+        assert_eq!(bed.one("SELECT COUNT(*) FROM entries"), sealed.len() as i64);
+
+        // It is given the next key like anybody who stays, and ends like anybody.
+        assert_eq!(bed.rotate(OWNER, 1, &["github"]).1["removed"], json!([]));
+        let (_, keys) = bed.get("/v2/keys", "github", &[]);
+        assert_eq!(keys["epoch"], 1);
+        assert_eq!(keys["envelopes"].as_array().unwrap().len(), 2);
+        let removed = bed.rotate(OWNER, 2, &[]);
+        assert_eq!(removed.1["removed"], json!(["github"]));
+        assert_eq!(bed.get("/v2/keys", "github", &[]).0, 401);
+        assert_eq!(bed.read_key("github", "a new one"), made);
+        let log = bed.log();
+        assert!(log.contains(&"laptop: read key made github".to_string()));
+        assert!(log.contains(&"laptop: removed github".to_string()));
     }
 
     #[test]
@@ -3675,6 +3800,7 @@ mod tests {
         let body = wire::Invite {
             core: bed.ana.id.0,
             label: "dan".into(),
+            reads: false,
             token_hash: [9; 32],
             envelopes: vec![],
         };

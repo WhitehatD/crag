@@ -292,6 +292,8 @@ impl Core {
 }
 
 const NOTE: &str = r#"{"story":"a note","subject":"s","type":"decision"}"#;
+const ASK: &str = r#"{"ask":"first","how":"said"}"#;
+const ASK_NO_MORE: &str = r#"{"ask":"none","how":"typed"}"#;
 
 fn words(payload: &Payload) -> String {
     String::from_utf8(json::encode(&payload.to_object()).unwrap()).unwrap()
@@ -583,7 +585,7 @@ impl Reading {
 
     /// What the program prints for the same file, with states for its reasons.
     fn report(&self) -> String {
-        const KINDS: [&str; 7] = [
+        const KINDS: [&str; 8] = [
             "genesis",
             "writer",
             "writer_removed",
@@ -591,6 +593,7 @@ impl Reading {
             "relation",
             "deletion",
             "identity",
+            "ask",
         ];
         let uncounted = self.uncounted();
         let mut out = format!(
@@ -794,6 +797,21 @@ fn the_cores_of_read_json_are_read_as_it_says() {
     }
 }
 
+/// Asks to be asked first, made apart from this crate like the other vectors.
+#[test]
+fn the_asks_of_asks_json_are_read_as_it_says() {
+    let asks: serde_json::Value = serde_json::from_str(include_str!("vectors/asks.json")).unwrap();
+    let lines = asks["says"].as_array().unwrap().iter();
+    let says: String = lines
+        .map(|line| format!("{}\n", line.as_str().unwrap()))
+        .collect();
+    let file = asks["file"].as_str().unwrap().as_bytes().to_vec();
+    assert_eq!(Reading::of(&file).report(), with_states(&says));
+    if let Some(said) = program(&[file]) {
+        assert_eq!(said, [says]);
+    }
+}
+
 #[test]
 fn the_readme_says_what_the_program_prints() {
     let Some(said) = program(&[SAMPLE.to_vec()]) else {
@@ -837,11 +855,21 @@ fn every_kind_counts() {
     let see = core.relate(CLEO, two, Rel::See, one);
     let gone = core.delete(CLEO, one);
     core.delete(ANA, who);
+    let first = core.put(ANA, Kind::Ask, ASK, &[two], |_| ());
+    core.put(CLEO, Kind::Ask, ASK_NO_MORE, &[two, first], |_| ());
     core.expect(&[], &[two]);
     core.remove(ANA, seat, &[two]);
     // The removal does not name what Cleo wrote after that note, so the first
     // note is not deleted.
-    core.expect(&[(see, AfterRemoval), (gone, AfterRemoval)], &[one, two]);
+    let last = core.next[&CLEO].0;
+    core.expect(
+        &[
+            (see, AfterRemoval),
+            (gone, AfterRemoval),
+            (last, AfterRemoval),
+        ],
+        &[one, two],
+    );
 }
 
 #[test]
@@ -1146,6 +1174,7 @@ fn a_form_this_version_does_not_know_is_kept_and_not_used() {
     };
     let identity = r#"{"chain":[["person","ana"]]}"#;
     let who = core.put(ANA, Kind::Identity, identity, &[], |_| ());
+    let ask = core.put(ANA, Kind::Ask, ASK, &[a], |_| ());
     let head = core.note(BEN, &[a, b]);
     let let_in = words(&Payload::Writer(LetIn::Continues { key: public(DAN) }));
     let see = r#"{"rel":"see"}"#;
@@ -1158,7 +1187,7 @@ fn a_form_this_version_does_not_know_is_kept_and_not_used() {
         bad.push(id);
     };
     // A kind of a later version.
-    form(7, NOTE, &[]);
+    form(8, NOTE, &[]);
     // How many links, in what order, and to what.
     form(1, &let_in, &[a]);
     form(6, identity, &[a]);
@@ -1171,6 +1200,12 @@ fn a_form_this_version_does_not_know_is_kept_and_not_used() {
     form(5, "{}", &[]);
     form(5, "{}", &[a, b]);
     form(5, "{}", &[ben]);
+    form(7, ASK, &[]);
+    form(7, ASK, &[who]);
+    form(7, ASK, &[a, b]);
+    // One about another note.
+    form(7, ASK, &[b, ask]);
+    form(7, ASK, &[a, ask, ask]);
     form(2, &removal(ben), &[]);
     // A seat that is not one, one that another entry is of, and two seats.
     form(2, &removal(a), &[a]);
@@ -1187,6 +1222,8 @@ fn a_form_this_version_does_not_know_is_kept_and_not_used() {
     );
     form(4, r#"{"rel":"disputes"}"#, &[a, b]);
     form(6, "{}", &[]);
+    form(7, "{}", &[a]);
+    form(7, &ASK.replace("first", "second"), &[a]);
     form(2, &removal(ben).replace("epoch", "from_epoch"), &[ben]);
     let behind = core.raw(ANA, 5, "{}", &[a], |h| h.behind = 1);
     bad.push(behind);
@@ -1717,6 +1754,15 @@ fn random_core(seed: u64) -> Core {
                     }
                 }
             }
+            17 if dice.roll(2) == 0 => {
+                let was = core.header(&any).unwrap();
+                let parents = match was.parents.first() {
+                    // Mostly about the same note as the ask it corrects.
+                    Some(note) if was.kind == Kind::Ask as u8 && !seldom => vec![*note, any],
+                    _ => vec![one],
+                };
+                core.put(by, Kind::Ask, ASK, &parents, |_| ());
+            }
             17 if !relations.is_empty() => {
                 relations.push(core.correct(by, dice.pick(&relations), rel));
             }
@@ -1729,7 +1775,7 @@ fn random_core(seed: u64) -> Core {
                 }
             }
             _ => {
-                let kind = 1 + dice.roll(7) as u8;
+                let kind = 1 + dice.roll(8) as u8;
                 let what = dice.roll(8);
                 let bad = core.raw(by, kind, NOTE, &[any], |h| match what {
                     0 => h.height += 1,

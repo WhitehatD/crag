@@ -47,6 +47,8 @@ jobs:
               - '.github/e2e/counts.py'
               - '.github/e2e/privacy.py'
               - '.github/e2e/opencode.mjs'
+              - '.github/e2e/pull_request.py'
+              - 'check/**'
               - '.github/workflows/test.yml'
             ship:
               - 'install.sh'
@@ -56,6 +58,7 @@ jobs:
               - 'tests/devices/**'
               - 'tests/ship/**'
               - '.github/e2e/**'
+              - 'check/**'
               - '.github/workflows/**'
 
   rust:
@@ -160,6 +163,12 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 .github/e2e/counts.py target/debug/crag
 
+      # The scripts of the action, crag serve and git, with something that answers
+      # like GitHub. Nothing of it reaches GitHub.
+      - name: A pull request
+        if: runner.os == 'Linux'
+        run: python3 .github/e2e/pull_request.py target/debug/crag
+
   # Every program, made and tried the way a release makes and tries it.
   programs:
     name: Programs
@@ -180,6 +189,8 @@ jobs:
         run: python3 tests/ship/names.py
       - name: Shell scripts (shellcheck, POSIX sh)
         run: shellcheck -s sh install.sh tools/build/build.sh tests/devices/setup.sh .github/e2e/same_bytes.sh
+      - name: The scripts of the action (shellcheck, bash)
+        run: shellcheck check/get.sh check/run.sh
       - name: install.ps1 (parses)
         shell: pwsh
         run: |

@@ -150,6 +150,45 @@ Cursor CLI (`cursor-agent`), which runs no session before you sign in either, an
 Grok CLI 1.x. crag connects to both. When one of them has become the new CLI,
 run `crag init` again.
 
+## Ask me first
+
+Mark the decisions that matter. crag tells agents to ask you first, and the pull request
+waits for you.
+
+Say it to your agent. "Prices include tax. Ask me first before anyone changes this." From
+then on every agent on your team reads this beside the note, with the name you have in the
+core your team shares.
+
+> Emily Carter asked to be asked before this changes (2026-12-22).
+
+A pull request that changes a file the note is about says the same, and asks her for a
+review. It passes once she approves it or no longer asks.
+
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `src/checkout/total.ts`.
+>
+> Prices include tax. Don't add it at checkout.
+
+Every other note about those files is there too, folded away, and holds nothing up. An
+agent cannot mark anything by itself. You have to type "ask me first", and "stop asking me
+first" to end it. crag never says that a change is wrong, and no AI
+reads your pull request.
+
+The check is a GitHub Action and needs a core your team shares. The merge button waits once
+you require the check, and an administrator can still merge. A pull request opened under
+your own name does not wait for you, also when your agent opened it.
+
+```bash
+crag ask-first                          # what you want to be asked about
+crag check                              # what a pull request from here would wait for
+crag check setup --core acme/backend    # get this repository ready, and see what is left to do
+crag check --page                       # every note about these files, as a page to open
+```
+
+The guide is in [`check/`](./check/README.md).
+
 ## Results
 
 ### Real coding work, graded blind
@@ -260,6 +299,9 @@ crag login | logout | whoami   link this machine to a crag.sh account (optional)
 crag telemetry                 your answer on usage counts, and the next report
   on | off | show              change it, or print what a report holds
 crag connect <agent>           print the config for one agent
+crag core                      named memories, sharing them, and who wrote what
+crag ask-first                 what you want to be asked about before it changes
+crag check                     the notes about the files a change touches
 crag index                     read and pack everything now, instead of a little at a time
 crag unpack <file>             a copy of the ledger that crag 1.0 can open
 crag mcp | hook                what the agent attachments run

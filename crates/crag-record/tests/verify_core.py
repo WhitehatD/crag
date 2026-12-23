@@ -3,8 +3,8 @@ import hashlib, json, re, sys
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-KINDS = ["genesis", "writer", "writer_removed", "note", "relation", "deletion", "identity"]
-MAY_LOSE_WORDS = {"note", "identity", "unknown"}
+KINDS = ["genesis", "writer", "writer_removed", "note", "relation", "deletion", "identity", "ask"]
+MAY_LOSE_WORDS = {"note", "identity", "ask", "unknown"}
 P = 2**255 - 19
 SMALL = {0, 1, P - 1} | {int.from_bytes(bytes.fromhex(h), "little") for h in (
     "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
@@ -52,6 +52,7 @@ FORM = {
     "relation": (dict(rel=RELS), {}, False),
     "deletion": ({}, {}, False),
     "identity": (dict(chain=links), {}, False),
+    "ask": (dict(ask=one_of("first", "none"), how=text), dict(project=text, files=files, chain=links), False),
 }
 
 def own_links(e):
@@ -141,6 +142,7 @@ def judge(e, seen):
             "relation": kinds in (["note", "note"], ["note", "note", "relation"]) and ids[0] != ids[1]
                         and all(seen[i]["parents"][:2] == ids[:2] for i in ids[2:]),
             "deletion": kinds in (["note"], ["identity"]),
+            "ask": kinds in (["note"], ["note", "ask"]) and all(seen[i]["parents"][:1] == ids[:1] for i in ids[1:]),
             "writer_removed": ids != [] and ids == sorted(set(ids))}.get(e["kind"], not ids)
     need(form and (e["kind"] == "note" or not e["behind"]), "its links are not in the known form")
     need(e["says"] is None or understood(e), "its words are not in the known form")

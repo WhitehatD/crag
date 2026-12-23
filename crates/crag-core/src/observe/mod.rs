@@ -98,6 +98,112 @@ pub struct Observation {
 /// [`Observation::said_by`] for a message a person typed.
 pub const OPERATOR: &str = "operator";
 
+/// Whether the person wrote that they want to be asked first about a note, or no longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskedMeFirst {
+    /// In this message.
+    Yes(i64),
+    /// Somebody did, and the harness has not said yet who.
+    Unclear,
+    /// They wrote it, and it was for this other note.
+    Used(i64),
+    No,
+}
+
+/// How many of the last messages of a person are looked at.
+const LAST_TYPED: usize = 2;
+
+/// How many messages from before the last day are read before it is taken that no more of
+/// that day follow.
+const OLDER: usize = 100;
+
+/// Looks for the words of [`crate::words::ask_words`] in the last two messages a person
+/// typed: in `session` of `harness`, or in any of its sessions of the last day. Only what
+/// the harness says a person typed counts, whatever a message says of itself: a file the
+/// agent read, a notice and a message from another agent can all hold the words.
+///
+/// An agent says which note it is for, so a sentence is good for the notes it names, or
+/// for one when it names none. Otherwise what a person said about one thing would do for
+/// everything there is. What they said last about note `note` is what counts for it.
+pub fn asked_me_first(
+    conn: &Connection,
+    harness: &str,
+    session: Option<&str>,
+    note: i64,
+    first: bool,
+) -> Result<AskedMeFirst> {
+    let since = crate::store::stamp::utc_iso_days_ago(1);
+    let which = seen::Which {
+        session,
+        harness: Some(harness),
+        seen: Some(Seen::Message),
+        imported: Some(false),
+        ..Default::default()
+    };
+    let mut typed: std::collections::HashMap<String, usize> = Default::default();
+    let mut found = AskedMeFirst::No;
+    let mut older = 0;
+    seen::newest(conn, &which, |row| {
+        let Some(id) = row.session_id else {
+            return Ok(true);
+        };
+        if session.is_none() && row.seen_at < since {
+            // They come newest first, but for a clock that was set back.
+            older += 1;
+            return Ok(older < OLDER);
+        }
+        if row.said_by.as_deref().is_some_and(|by| by != OPERATOR) {
+            return Ok(true);
+        }
+        let count = typed.entry(id).or_default();
+        if *count == LAST_TYPED {
+            return Ok(session.is_none());
+        }
+        let is_typed = row.said_by.is_some();
+        *count += usize::from(is_typed);
+        let message = row.id;
+        let said = crate::words::asks_in(&row.text);
+        if said.is_empty() {
+            return Ok(true);
+        }
+        let served = served_by(conn, message)?;
+        if served.contains(&(note, !first)) {
+            // What was said before that about this note is over.
+            return Ok(false);
+        }
+        let said: Vec<_> = said
+            .into_iter()
+            .filter(|said| said.first == first)
+            .collect();
+        let is_named = |note: &i64| said.iter().any(|said| said.about.contains(note));
+        let open = said.iter().filter(|said| said.about.is_empty()).count();
+        let others = served
+            .iter()
+            .filter(|(other, of)| *of == first && *other != note && !is_named(other));
+        let others: Vec<i64> = others.map(|(other, _)| *other).collect();
+        let named = || said.iter().find_map(|said| said.about.first());
+        if is_named(&note) || others.len() < open {
+            if is_typed {
+                found = AskedMeFirst::Yes(message);
+                return Ok(false);
+            }
+            found = AskedMeFirst::Unclear;
+        } else if let (Some(other), AskedMeFirst::No) = (others.first().or_else(named), found) {
+            found = AskedMeFirst::Used(*other);
+        }
+        Ok(true)
+    })?;
+    Ok(found)
+}
+
+/// The notes a message was taken to be about, each with whether it set the mark.
+fn served_by(conn: &Connection, message: i64) -> Result<Vec<(i64, bool)>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT note_id, first FROM asks_said WHERE message = ?1")?;
+    let served = stmt.query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(served.collect::<rusqlite::Result<_>>()?)
+}
+
 impl Observation {
     /// Whether there is nothing to keep: no text and no subject.
     pub fn is_empty(&self) -> bool {
@@ -589,6 +695,104 @@ pub fn anchored(path: &str) -> Option<Anchored> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what a person typed, only lately, and only where they are asked about.
+    #[test]
+    fn ask_me_first_counts_in_the_last_two_messages_a_person_typed() {
+        use AskedMeFirst::*;
+        const ASK: &str = "Prices include tax. Ask me first before anyone changes this.";
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let says = |session: &str, text: &str, by: Option<&str>| {
+            let said = Observation {
+                folder: "D:/w".into(),
+                project: None,
+                harness: Some("codex".into()),
+                session_id: Some(session.into()),
+                seen: Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: by.map(str::to_string),
+            };
+            record(&conn, &said).unwrap();
+        };
+        let found = |session| asked_me_first(&conn, "codex", session, 1, true).unwrap();
+        let is_yes = |session| matches!(found(session), Yes(_));
+        assert_eq!(found(None), No);
+        // A notice, a file, and another agent can all hold the words.
+        says("s1", ASK, Some("task-notification"));
+        says("s1", ASK, Some("peer"));
+        assert_eq!((found(None), found(Some("s1"))), (No, No));
+        says("s2", ASK, None);
+        assert_eq!(found(None), Unclear);
+        says("s1", ASK, Some(OPERATOR));
+        assert!(is_yes(None) && is_yes(Some("s1")));
+        assert_eq!(found(Some("s2")), Unclear);
+        assert_eq!(found(Some("s3")), No);
+        let elsewhere = asked_me_first(&conn, "claude-code", None, 1, true).unwrap();
+        assert_eq!(elsewhere, No);
+        // One more message of theirs does not take it away, and two do.
+        says("s1", "and use whole cents", Some(OPERATOR));
+        says("s1", ASK, Some("task-notification"));
+        assert!(is_yes(Some("s1")));
+        says("s1", "thanks", Some(OPERATOR));
+        assert_eq!(found(Some("s1")), No);
+        // Somewhere it was said more than a day ago.
+        says("s4", ASK, Some(OPERATOR));
+        let old = "UPDATE observations SET seen_at = '2026-01-01T00:00:00.000000+00:00'
+                    WHERE session_id = 's4'";
+        conn.execute(old, []).unwrap();
+        assert!(found(None) == Unclear && is_yes(Some("s4")));
+    }
+
+    /// An agent says which note a sentence was for. So it is good for one, or for those it
+    /// names, and what was said last about a note is what counts for it.
+    #[test]
+    fn a_sentence_is_good_for_one_note_and_for_what_it_says() {
+        use AskedMeFirst::*;
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let says = |text: &str| {
+            let said = Observation {
+                folder: "D:/w".into(),
+                project: None,
+                harness: Some("codex".into()),
+                session_id: Some("s1".into()),
+                seen: Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: Some(OPERATOR.into()),
+            };
+            record(&conn, &said).unwrap();
+        };
+        let found = |note, first| asked_me_first(&conn, "codex", Some("s1"), note, first).unwrap();
+        // What the daemon does once it takes a sentence for a note.
+        let takes = |note: i64, first: bool| match found(note, first) {
+            Yes(message) => {
+                let sql = "INSERT OR REPLACE INTO asks_said VALUES (?1, ?2, ?3)";
+                conn.execute(sql, params![message, note, first]).unwrap();
+                true
+            }
+            _ => false,
+        };
+        says("Prices include tax. Ask me first before anyone changes this.");
+        assert_eq!(found(1, false), No, "it ends nothing");
+        assert!(takes(1, true) && takes(1, true), "one note, however often");
+        assert_eq!(found(2, true), Used(1));
+        // Another sentence is another note, and one that names some is good for those.
+        says("Ask me first about #2 and #3. Also ask me first about the cart.");
+        assert!(takes(2, true) && takes(3, true) && takes(4, true));
+        assert_eq!(found(5, true), Used(4));
+        // She takes one back. The sentence from before does not set it again.
+        says("OK, stop asking me first about #2");
+        assert!(takes(2, false));
+        assert_eq!((found(2, true), found(3, false)), (No, Used(2)));
+        says("No, do ask me first about #2");
+        assert!(takes(2, true));
+        assert_eq!(found(2, false), No);
+    }
 
     #[test]
     fn a_file_read_through_a_worktree_lasts_in_the_main_checkout() {

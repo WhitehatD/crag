@@ -62,8 +62,8 @@ pub fn printable(text: &str) -> String {
     untagged(&clip(&visible(text), 300))
 }
 
-/// `text` without what a terminal acts on and without what turns the direction of the
-/// text around it.
+/// `text` without what a terminal acts on or what turns the direction of the text
+/// around it. Its lines stay.
 pub fn visible(text: &str) -> String {
     let turns = |c: char| {
         matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -106,9 +106,161 @@ pub fn clip(text: &str, n: usize) -> String {
     format!("{}...", cut.trim_end())
 }
 
+/// A sentence in which somebody says whether they want to be asked first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskWords {
+    /// `true` for "ask me first", `false` for "stop asking me first".
+    pub first: bool,
+    /// The notes it names by their number, as in `#12`, `note 12` or `#12 and #13`.
+    pub about: Vec<i64>,
+}
+
+/// What a person says to be asked first, and what to end that. They are different words,
+/// or the sentence that set a mark would take it off as well.
+pub fn ask_words(first: bool) -> &'static str {
+    match first {
+        true => "ask me first",
+        false => "stop asking me first",
+    }
+}
+
+/// How many words before the phrase can turn it around, as in "you don't have to ask me
+/// first".
+const TURNED_BY: usize = 4;
+
+/// Every sentence of `text` that has the words of [`ask_words`], in any case and with any
+/// space between them. One that says not to is none.
+pub fn asks_in(text: &str) -> Vec<AskWords> {
+    /// One word without what is around it, and what ends after it.
+    struct Word {
+        word: String,
+        ends_clause: bool,
+        ends_sentence: bool,
+    }
+    let mut words: Vec<Word> = Vec::new();
+    for line in text.lines() {
+        for word in line.split_whitespace() {
+            let word = word.replace('\u{2019}', "'").to_lowercase();
+            let is_part = |c: char| c.is_alphanumeric() || c == '#';
+            let after = &word[word.trim_end_matches(|c: char| !is_part(c)).len()..];
+            let is_dash = !word.contains(is_part);
+            words.push(Word {
+                word: word.trim_matches(|c: char| !is_part(c)).into(),
+                ends_clause: is_dash || after.contains([',', ';', ':', '.', '!', '?']),
+                ends_sentence: after.contains(['.', '!', '?']),
+            });
+        }
+        // Nobody who types breaks a line inside of what belongs together.
+        if let Some(last) = words.last_mut() {
+            last.ends_clause = true;
+            last.ends_sentence |= line.trim().is_empty();
+        }
+    }
+    let is_turned = |start: usize| {
+        let before = words[..start].iter().rev().take(TURNED_BY);
+        let mut before = before.take_while(|before| !before.ends_clause);
+        before.any(|Word { word, .. }| {
+            let is_no = ["dont", "not", "never", "no", "nobody", "without"].contains(&&**word);
+            is_no || word.ends_with("n't")
+        })
+    };
+    let about = |start: usize, end: usize| {
+        let first = words[..start].iter().rposition(|word| word.ends_sentence);
+        let first = first.map_or(0, |at| at + 1);
+        let last = words[end - 1..].iter().position(|word| word.ends_sentence);
+        let last = last.map_or(words.len(), |at| end + at);
+        let mut found = Vec::new();
+        let mut is_list = false;
+        for Word { word, .. } in &words[first..last] {
+            let number = word.strip_prefix('#').unwrap_or(word).parse::<i64>().ok();
+            match number {
+                Some(number) if is_list || word.starts_with('#') => {
+                    found.push(number);
+                    is_list = true;
+                }
+                _ => is_list = matches!(&**word, "note" | "notes") || is_list && word == "and",
+            }
+        }
+        found
+    };
+    let mut found = Vec::new();
+    for first in [true, false] {
+        let phrase: Vec<&str> = ask_words(first).split(' ').collect();
+        for start in 0..words.len() {
+            let end = start + phrase.len();
+            let is_here = words.get(start..end).is_some_and(|here| {
+                let mut both = here.iter().zip(&phrase);
+                both.all(|(word, meant)| word.word == *meant)
+            });
+            if is_here && !is_turned(start) {
+                let about = about(start, end);
+                found.push(AskWords { first, about });
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is said, each with the notes it names.
+    fn says(text: &str) -> Vec<(bool, Vec<i64>)> {
+        let all = asks_in(text).into_iter();
+        all.map(|said| (said.first, said.about)).collect()
+    }
+
+    #[test]
+    fn asking_to_be_asked_and_ending_that_are_different_words() {
+        for text in [
+            "ask me first",
+            "Prices include tax. Ask  me\nFIRST before anyone changes this.",
+            "Don't add it at checkout, and \"ask me first\" before anyone does.",
+            "Don't touch the old one\nAsk me first about the new one",
+        ] {
+            assert_eq!(says(text), [(true, vec![])], "{text}");
+        }
+        for text in ["you can stop asking me first", "OK. Stop asking me first!"] {
+            assert_eq!(says(text), [(false, vec![])], "{text}");
+        }
+        let both = "Ask me first about the tax. And stop asking me first about the rounding.";
+        assert_eq!(says(both), [(true, vec![]), (false, vec![])]);
+        for not in [
+            "",
+            "ask me",
+            "task me first",
+            "ask me firstly",
+            "ask me about it first",
+            "you are asking me first every time",
+            "Don't ask me first, just save what you find.",
+            "you don\u{2019}t have to ask me first",
+            "There is no need to ask me first.",
+            "never ask me first",
+            "don't stop asking me first",
+        ] {
+            assert_eq!(says(not), [], "{not}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_is_about_the_notes_it_names() {
+        for (text, about) in [
+            ("Ask me first about #12.", vec![12]),
+            ("ask me first about notes 12 and 13", vec![12, 13]),
+            ("#12, #13 and #14: ask me first", vec![12, 13, 14]),
+            (
+                "Fixed in #9. Ask me first about note 12, please. See #7",
+                vec![12],
+            ),
+            (
+                "There are 3 rules. Ask me first about all 3 of them.",
+                vec![],
+            ),
+        ] {
+            assert_eq!(says(text), [(true, about)], "{text}");
+        }
+    }
 
     #[test]
     fn what_somebody_else_wrote_is_one_plain_line() {

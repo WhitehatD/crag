@@ -218,6 +218,11 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
         },
         Did::Invited { label: member } => Action::MemberAdd {
             member: label(member),
+            reads: false,
+        },
+        Did::ReadKey { label: member } => Action::MemberAdd {
+            member: label(member),
+            reads: true,
         },
         Did::Owns { label: member } => Action::MemberOwner {
             member: label(member),
@@ -574,7 +579,11 @@ fn line(id: i64, event: Event) -> wire::Event {
     };
     let (action, detail) = match event.what {
         Action::CoreCreate { account } => ("created".into(), account),
-        Action::MemberAdd { member } => ("invited".into(), Some(member)),
+        Action::MemberAdd {
+            member,
+            reads: true,
+        } => ("read key made".into(), Some(member)),
+        Action::MemberAdd { member, .. } => ("invited".into(), Some(member)),
         Action::MemberOwner { member } => ("made an owner".into(), Some(member)),
         Action::SignIn { .. } => ("joined".into(), None),
         Action::WriterAdd { key } => {

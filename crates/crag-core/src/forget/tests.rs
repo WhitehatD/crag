@@ -255,6 +255,7 @@ fn every_table_that_knows_a_session_or_a_folder_is_dealt_with() {
         // What a session or a folder is only named in.
         "session_meta.cwd",
         "note_origin.session_id",
+        "asks_waiting.session_id",
         "harness_sightings.last_cwd",
         "harness_sightings.last_session",
         "save_attempts.folder",

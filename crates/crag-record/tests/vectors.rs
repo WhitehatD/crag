@@ -1,8 +1,8 @@
 //! The format against fixed vectors, through the public API.
 //!
 //! The files in `vectors/` were made by a separate implementation in Python,
-//! before this one. `record.json` and `sample.jsonl` are one whole core, and
-//! `refused.json` holds exports with one thing wrong in each.
+//! before this one. `record.json` and `sample.jsonl` are one whole core, `asks.json`
+//! is a smaller one, and `refused.json` holds exports with one thing wrong in each.
 
 mod common;
 
@@ -20,6 +20,7 @@ use crag_record::{
 use serde_json::Value;
 
 const RECORD: &str = include_str!("vectors/record.json");
+const ASKS: &str = include_str!("vectors/asks.json");
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap()
@@ -46,16 +47,21 @@ fn kind(name: &str) -> Kind {
         "relation" => Kind::Relation,
         "deletion" => Kind::Deletion,
         "identity" => Kind::Identity,
+        "ask" => Kind::Ask,
         other => panic!("{other}"),
     }
 }
 
-/// Signs every entry of `record.json` from what it is made of, and compares
-/// each with what the other implementation made.
 fn made() -> Vec<(Id, Entry)> {
     let record: Value = serde_json::from_str(RECORD).unwrap();
+    made_of(&record, list(&record["entries"]))
+}
+
+/// Signs every one of these entries from what it is made of, and compares each
+/// with what the other implementation made.
+fn made_of(record: &Value, entries: &[Value]) -> Vec<(Id, Entry)> {
     let mut made: Vec<(Id, Entry)> = Vec::new();
-    for (i, e) in list(&record["entries"]).iter().enumerate() {
+    for (i, e) in entries.iter().enumerate() {
         let key = &record["keys"][text(e, "key")];
         let signer = SigningKey::from_seed(&bytes(key, "seed")).unwrap();
         assert_eq!(*signer.verifying_key().as_bytes(), bytes(key, "public"));
@@ -118,6 +124,26 @@ fn the_sample_core_is_made_byte_for_byte() {
     );
     assert!(file == SAMPLE);
     assert!(read(SAMPLE).unwrap() == entries);
+}
+
+#[test]
+fn the_asks_are_made_byte_for_byte() {
+    let asks: Value = serde_json::from_str(ASKS).unwrap();
+    let entries = list(&asks["entries"]);
+    // The last ones break a rule, and nothing here can make one that does.
+    let good = asks["not_understood"][0].as_u64().unwrap() as usize;
+    let made = made_of(&asks, &entries[..good]);
+    let kinds: Vec<&str> = entries.iter().map(|e| text(e, "kind")).collect();
+    assert_eq!(kinds[good - 3..good], ["ask"; 3]);
+    let file = read(text(&asks, "file").as_bytes()).unwrap();
+    assert_eq!(file.len(), entries.len());
+    let bare = list(&asks["without_words"]);
+    for (i, (id, mut entry)) in made.into_iter().enumerate() {
+        if bare.contains(&i.into()) {
+            entry.body = None;
+        }
+        assert!(file.iter().any(|(at, read)| at.id == id && *read == entry));
+    }
 }
 
 /// The README works out one entry by hand. It is the first of these.

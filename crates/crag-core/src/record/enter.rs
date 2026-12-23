@@ -11,6 +11,7 @@
 //! Nothing keeps a list of what is done. A note with an entry is done, so this
 //! can stop at any point and go on later.
 
+use super::asks;
 use super::place::{At, Placed, Places, SAVED_ORDER};
 use super::write::{attempt, is_failure, relate, Next, Writer};
 use super::{core_name, header_of, id_of, payload_of, place, rest_of, view, who, within};
@@ -91,6 +92,7 @@ pub fn enter(conn: &Connection, install: &Install, scope: Scope, limit: usize) -
             if conn.execute(sql, [tried, stamp::utcnow_iso()])? > 0 {
                 try_again(conn, None)?;
             }
+            asks::drop_old(conn)?;
         }
         let waiting = Waiting::of(scope);
         if crate::origin::awaits_sessions(conn)? {
@@ -118,6 +120,7 @@ pub fn enter(conn: &Connection, install: &Install, scope: Scope, limit: usize) -
         for (id, to, relation) in waiting.relations(conn, &closed, room)? {
             signing.relation(id, to, relation)?;
         }
+        signing.asks(scope)?;
         Ok(Entered {
             signed: signing.signed,
             left: waiting.left(conn, &closed)?,
@@ -177,7 +180,7 @@ pub fn waits_for_a_session(conn: &Connection) -> Result<bool> {
           WHERE o.entry IS NULL AND o.unsigned_why IS NULL AND {}",
         still_waits()
     );
-    Ok(conn.prepare_cached(&sql)?.exists([since])?)
+    Ok(conn.prepare_cached(&sql)?.exists([since])? || asks::waits_for_a_session(conn)?)
 }
 
 /// The part of a query that says which notes are in a scope, and what it is
@@ -521,6 +524,29 @@ impl<'c> Signing<'c> {
             Err(_) => Ok(()),
         }
     }
+
+    /// Signs what people asked to be asked first about, once its note is signed. One
+    /// that cannot be signed waits on.
+    fn asks(&mut self, scope: Scope) -> Result<()> {
+        let conn = self.conn;
+        let (only, core) = match scope {
+            Scope::Note(id) => (Some(id), None),
+            Scope::Core(core) | Scope::Ready(core) | Scope::Subject(core, ..) => (None, Some(core)),
+            Scope::All | Scope::Held => (None, None),
+        };
+        for ask in asks::ready(conn, only)? {
+            if core.is_some_and(|core| core != ask.core) {
+                continue;
+            }
+            if let Ok(writer) = self.writer(ask.core)? {
+                match writer.attempt(conn, |writer| ask.sign(conn, writer)) {
+                    Err(e) if is_failure(&e) => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The place a note is signed at.
@@ -677,7 +703,7 @@ fn sign(
         project,
         tags,
         chain: said.by.chain,
-        files: files_of(conn, id)?,
+        files: files_of(conn, id, said.entered == Some(Late::Migration))?,
         refs,
         entered: said.entered,
         saved_at: said.saved_at,
@@ -726,11 +752,16 @@ fn texts_of(conn: &Connection, id: i64) -> Result<[Option<String>; 6]> {
     Ok(texts)
 }
 
-/// The files a note declares, as far as they are in a repository: a path outside
-/// one means nothing on another machine.
-fn files_of(conn: &Connection, id: i64) -> Result<Vec<FileSeen>> {
+/// The files a note declares, as far as they are in its repository. What is signed is
+/// a path from the top of that one. A path outside means nothing on another machine,
+/// and one inside another repository would be taken for a file of this one that is
+/// called the same. A note from before the record does not say which its files are in.
+fn files_of(conn: &Connection, id: i64, is_old: bool) -> Result<Vec<FileSeen>> {
     let mut files: Vec<FileSeen> = Vec::new();
     for file in crate::files::of_note(conn, id)? {
+        if !is_old && file.is_elsewhere() {
+            continue;
+        }
         let Some(path) = file.rel else { continue };
         if files.iter().any(|seen| seen.path == path) {
             continue;
@@ -819,6 +850,9 @@ pub struct Moved {
     /// The notes it had replaced in the first one, and that stand again there for
     /// everybody who has that. This machine goes on treating them as replaced.
     pub stands_again: Vec<i64>,
+    /// Who asked to be asked first about it in the first one. That stays there: nobody
+    /// signs for somebody else. What this ledger asked goes with the note.
+    pub asks_left: Vec<String>,
 }
 
 /// Puts note `id` in core `core`, and takes it out of the one it is in. Its
@@ -925,6 +959,7 @@ fn move_to(
         }
         let (entry, _) = find()?;
 
+        let asks = asks::on_note(conn, from, id)?;
         let only_here = view::only_here(conn)?;
         let mut said = Said::of(conn, id)?;
         said.entered = Some(Late::Moved);
@@ -970,6 +1005,10 @@ fn move_to(
         signing.related(id)?;
         let above = signing.make_way(id)?;
         signing.sign(core, id, above, |_| Ok(said))?;
+        if let Some(how) = &asks.own {
+            asks::wait_again(conn, id, how, 0)?;
+        }
+        signing.asks(Scope::Note(id))?;
 
         let mut left = None;
         let mut stands_again = Vec::new();
@@ -1009,6 +1048,7 @@ fn move_to(
             to: core_name(conn, core)?,
             left,
             stands_again,
+            asks_left: asks.others,
         })
     })
 }

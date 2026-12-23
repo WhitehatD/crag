@@ -44,7 +44,7 @@ pub use entry::{leaf, sign, signed_by, Body, Draft, Entry};
 pub use header::{id_of, Header, Kind};
 pub use heads::{heads, replaced, stands_over, under, under_any, Links};
 pub use payload::{
-    FileSeen, Genesis, Late, LetIn, Link, Note, Payload, Rel, Removed, Role, Vouched,
+    Ask, Asks, FileSeen, Genesis, Late, LetIn, Link, Note, Payload, Rel, Removed, Role, Vouched,
 };
 pub use rules::{cuts, judge, Chains, Cuts, Judged, Leaving, Linked, Out, Removal, Seat, State};
 pub use seal::ENVELOPE_MAX;

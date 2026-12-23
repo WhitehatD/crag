@@ -1656,12 +1656,12 @@ mod tests {
             .unwrap()
             .map(|kept| {
                 let (epoch, wrapped) = kept.unwrap();
-                let key = open_epoch(&invite.member, &id, "desktop", epoch, &wrapped).unwrap();
+                let key = open_epoch(&invite.pass.member, &id, "desktop", epoch, &wrapped).unwrap();
                 (epoch, key.expose().as_slice().try_into().unwrap())
             })
             .collect();
-        assert_eq!(opened.keys().max(), Some(&invite.epoch));
-        assert!(laptop.newest() > invite.epoch);
+        assert_eq!(opened.keys().max(), Some(&invite.pass.epoch));
+        assert!(laptop.newest() > invite.pass.epoch);
 
         // With the server's help the thief takes the seat as well, by signing with the
         // key of the invite a second time. The owner sees that two did, and lets in

@@ -1045,6 +1045,10 @@ fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Res
             "UPDATE session_meta SET continues = NULL WHERE continues = ?1",
             "DELETE FROM session_parents WHERE parent_id = ?1",
             "UPDATE note_origin SET session_id = NULL WHERE session_id = ?1",
+            // A mark stays with its note. Whether a person asked for one that waits was
+            // in what they typed.
+            "DELETE FROM asks_waiting WHERE session_id = ?1 AND how IS NULL",
+            "UPDATE asks_waiting SET session_id = NULL WHERE session_id = ?1",
             "UPDATE harness_sightings SET last_session = NULL, last_cwd = NULL
               WHERE last_session = ?1",
             // The name of the file an import read it from has its own in it, and often

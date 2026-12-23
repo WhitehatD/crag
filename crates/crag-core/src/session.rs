@@ -79,11 +79,18 @@ pub struct State {
     /// turn's end the transcript says who wrote it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsigned: Option<String>,
+    /// The marks it was told of while it worked ([`crate::record::asks`]): the note and
+    /// who asked, the last ones last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<(i64, String)>,
 }
 
 /// How many files, and how many searches, the row keeps.
 const FILES: usize = 12;
 const ASKED: usize = 2;
+
+/// How many marks the row keeps. A session that was told of more hears of one again.
+const TOLD: usize = 100;
 
 /// The most characters of a prompt that are kept: its start, where a person says
 /// what it is about.
@@ -113,6 +120,8 @@ pub struct Did {
     pub given: u32,
     /// The turn whose prompt has no author yet; `Some(None)` once it has one.
     pub unsigned: Option<Option<String>>,
+    /// The marks it was told of: the note and who asked.
+    pub told: Vec<(i64, String)>,
 }
 
 impl State {
@@ -137,6 +146,12 @@ impl State {
         if let Some(turn) = &did.unsigned {
             self.unsigned.clone_from(turn);
         }
+        for told in &did.told {
+            if !self.told.contains(told) {
+                self.told.push(told.clone());
+            }
+        }
+        self.told.drain(..self.told.len().saturating_sub(TOLD));
     }
 
     /// What the session has been doing, as words to search with: its last files,

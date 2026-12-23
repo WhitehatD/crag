@@ -62,13 +62,17 @@ fn a_member_takes_no_key_that_is_wrapped_with_its_invite() {
     let noah = bed.member(&emily, "noah");
     settled(&[&emily, &josh, &noah]);
     let read = Invite::read(&line).unwrap();
-    assert_ne!(josh.remote().member, read.member, "it is of no more use");
+    assert_ne!(
+        josh.remote().member,
+        read.pass.member,
+        "it is of no more use"
+    );
 
     emily.remove("noah").unwrap();
     let next = emily.newest();
     assert!(josh.newest() < next);
-    plant(&bed, &josh.remote(), &read.member, "josh", next);
-    plant(&bed, &josh.remote(), &read.member, "josh", next + 1);
+    plant(&bed, &josh.remote(), &read.pass.member, "josh", next);
+    plant(&bed, &josh.remote(), &read.pass.member, "josh", next + 1);
     josh.synced();
     josh.save("bank", "Pay suppliers through First National.");
     josh.synced();
@@ -96,7 +100,7 @@ fn a_false_key_from_an_invite_gives_way_to_the_teams() {
     josh.join(&line).unwrap();
     // The key he is let in with has this number.
     let next = emily.newest() + 1;
-    plant(&bed, &josh.remote(), &read.member, "josh", next);
+    plant(&bed, &josh.remote(), &read.pass.member, "josh", next);
     let _ = josh.sync();
     assert_eq!(josh.keys()[&next], THEIRS);
     emily.synced();

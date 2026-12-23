@@ -1,7 +1,7 @@
 //! `recall`: what is known about a question, one note whole, or one session's
 //! record.
 
-use super::{past, refuse, Caller, Ledger};
+use super::{asks, past, refuse, Caller, Ledger};
 use anyhow::Result;
 use crag_core::store::open;
 use crag_core::subject::{Slot, Slots};
@@ -261,6 +261,7 @@ fn notes(
             tell(hit, conn, asked);
         }
     }
+    asks::say_who(conn, &mut hits);
     Ok(hits)
 }
 
@@ -363,6 +364,7 @@ fn whole(conn: &Connection, id: i64, until: Deadline) -> Result<Answer> {
     } else if crag_core::recall::retired_tool_named(&source.text).is_some() {
         reply["historical"] = json!(NAMES_RETIRED_TOOLS);
     }
+    asks::say_who(conn, [&mut reply]);
     Ok(Answer { reply, shown })
 }
 

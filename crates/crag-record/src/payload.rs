@@ -151,6 +151,31 @@ pub struct Note {
     pub written_by: Vec<(String, String)>,
 }
 
+words! {
+    /// What an ask says.
+    Asks {
+        /// Its writer wants to be asked before something is changed about the note.
+        First = "first",
+        /// Its writer no longer does.
+        Nobody = "none",
+    }
+}
+
+/// Somebody asks to be asked first about a note, or takes that back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub ask: Asks,
+    /// The project of the note and the files it was about, as they were when somebody
+    /// asked. Whoever deletes the note does not erase them here.
+    pub project: Option<String>,
+    pub files: Vec<FileSeen>,
+    /// The agent and the session it was said to, when it was.
+    pub chain: Vec<Link>,
+    /// How the person did it: `said` to an agent, or `typed` as a command. Any
+    /// other word is kept and shown as it is.
+    pub how: String,
+}
+
 /// The words of an entry, by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
@@ -162,6 +187,7 @@ pub enum Payload {
     Deletion,
     /// Who the key that signs it says it is.
     Identity(Vec<Link>),
+    Ask(Ask),
 }
 
 impl Payload {
@@ -174,6 +200,7 @@ impl Payload {
             Payload::Relation(_) => Kind::Relation,
             Payload::Deletion => Kind::Deletion,
             Payload::Identity(_) => Kind::Identity,
+            Payload::Ask(_) => Kind::Ask,
         }
     }
 
@@ -230,6 +257,20 @@ impl Payload {
                     put("chain", chain);
                 }
             }
+            Payload::Ask(ask) => {
+                put("ask", text(ask.ask.as_str()));
+                put("how", text(&ask.how));
+                let optional = [
+                    ("project", ask.project.as_deref().map(text)),
+                    ("files", list_of(&ask.files, file_value)),
+                    ("chain", list_of(&ask.chain, link_value)),
+                ];
+                for (key, value) in optional {
+                    if let Some(value) = value {
+                        put(key, value);
+                    }
+                }
+            }
         }
         o
     }
@@ -248,6 +289,7 @@ impl Payload {
             Kind::Relation => required(o, "rel", |v| Rel::parse(word(v)?)).map(Payload::Relation),
             Kind::Deletion => Some(Payload::Deletion),
             Kind::Identity => required(o, "chain", chain).map(Payload::Identity),
+            Kind::Ask => ask(o).map(Payload::Ask),
         }
         .ok_or(Error::Form("its words are not in the known form"))
     }
@@ -347,6 +389,16 @@ fn note(o: &Object, parents: usize) -> Option<Note> {
     let dated = note.saved_at.is_none() || note.entered.is_some();
     let authored = note.written_by.is_empty() || note.entered == Some(Late::Moved);
     (dated && authored).then_some(note)
+}
+
+fn ask(o: &Object) -> Option<Ask> {
+    Some(Ask {
+        ask: required(o, "ask", |v| Asks::parse(word(v)?))?,
+        project: optional(o, "project", string)?,
+        files: optional(o, "files", |v| list(v, file))?.unwrap_or_default(),
+        chain: optional(o, "chain", chain)?.unwrap_or_default(),
+        how: required(o, "how", string)?,
+    })
 }
 
 /// Nothing when the object has a key that is not one of these.
@@ -567,6 +619,22 @@ mod tests {
             epoch: u32::MAX,
         });
         let identity = Payload::Identity(vec![link("person", "ana"), link("machine", "laptop")]);
+        let asks = |ask, chain, how: &str| Ask {
+            ask,
+            project: None,
+            files: Vec::new(),
+            chain,
+            how: how.into(),
+        };
+        let about = Ask {
+            project: Some("shop".into()),
+            files: vec![FileSeen {
+                path: "a.rs".into(),
+                sha256: Some(HEX.into()),
+                commit: None,
+            }],
+            ..asks(Asks::First, vec![], "said")
+        };
         for (payload, text) in [
             (genesis, r#"{"label":"ana","name":"acme/backend"}"#),
             (
@@ -589,6 +657,18 @@ mod tests {
                 identity,
                 r#"{"chain":[["person","ana"],["machine","laptop"]]}"#,
             ),
+            (
+                Payload::Ask(asks(Asks::First, vec![link("agent", "codex")], "said")),
+                r#"{"ask":"first","chain":[["agent","codex"]],"how":"said"}"#,
+            ),
+            (
+                Payload::Ask(about),
+                r#"{"ask":"first","files":[["a.rs","HEX",""]],"how":"said","project":"shop"}"#,
+            ),
+            (
+                Payload::Ask(asks(Asks::Nobody, vec![], "typed")),
+                r#"{"ask":"none","how":"typed"}"#,
+            ),
         ] {
             let text = text.replace("HEX", HEX);
             assert_eq!(written(&payload), text);
@@ -610,6 +690,7 @@ mod tests {
             (Kind::Relation, r#"{"rel":"see"}"#),
             (Kind::Deletion, "{}"),
             (Kind::Identity, r#"{"chain":[["person","ana"]]}"#),
+            (Kind::Ask, r#"{"ask":"first","how":"by a nod"}"#),
         ] {
             let known = read(kind, payload, 0);
             assert!(known.is_some());
@@ -718,7 +799,7 @@ mod tests {
 
     #[test]
     fn another_kind_in_another_form_is_not_understood() {
-        use Kind::*;
+        use Kind::{Ask, Genesis, Identity, Relation, Writer, WriterRemoved};
         for (kind, bad) in [
             (Genesis, r#"{"label":"a"}"#),
             (Genesis, r#"{"name":"a"}"#),
@@ -746,6 +827,14 @@ mod tests {
             (Relation, r#"{"rel":1}"#),
             (Identity, "{}"),
             (Identity, r#"{"chain":[]}"#),
+            (Ask, "{}"),
+            (Ask, r#"{"ask":"first"}"#),
+            (Ask, r#"{"how":"said"}"#),
+            (Ask, r#"{"ask":"second","how":"said"}"#),
+            (Ask, r#"{"ask":"first","chain":[],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","files":[],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","files":["a.rs"],"how":"said"}"#),
+            (Ask, r#"{"ask":"first","how":"said","project":1}"#),
         ] {
             let bad = bad.replace("HEX", HEX);
             assert_eq!(read(kind, &bad, 2), None, "{kind:?} {bad}");

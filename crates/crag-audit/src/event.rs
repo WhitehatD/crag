@@ -142,7 +142,12 @@ pub enum Action {
     #[serde(rename = "core.delete")]
     CoreDelete,
     #[serde(rename = "core.member.add")]
-    MemberAdd { member: String },
+    MemberAdd {
+        member: String,
+        /// The member can read the core and do nothing else.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reads: bool,
+    },
     /// Whoever takes the open invite with this label owns the core too.
     #[serde(rename = "core.member.owner")]
     MemberOwner { member: String },
@@ -236,6 +241,7 @@ impl Event {
             },
             ("deleted the core", ..) => Action::CoreDelete,
             ("invited", Some(member), _) => Action::MemberAdd {
+                reads: false,
                 member: member.into(),
             },
             ("removed", Some(member), _) => Action::MemberRemove {
@@ -375,7 +381,10 @@ mod tests {
             (
                 "invited",
                 Some("desktop"),
-                Action::MemberAdd { member: desktop() },
+                Action::MemberAdd {
+                    member: desktop(),
+                    reads: false,
+                },
             ),
             (
                 "removed",

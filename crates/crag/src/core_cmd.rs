@@ -5,6 +5,8 @@
 //! Each command makes its text before it prints any of it, so the texts are
 //! tested as they are read.
 
+pub mod ask_first;
+
 use crate::sync::public_log::proof::{self, Moment};
 use crate::sync::{self, Grant, Joined, Synced};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -84,9 +86,10 @@ Sharing a core between machines and people, through a `crag serve` server:
                                    shown one public list. Without a line it prints
                                    yours, to send to them
     crag core remove-member <owner/name> <label> [--last <entry>]...
-                                   End a member's seat, and give the core a new
-                                   key. With --last, nothing it signed after that
-                                   entry counts (owner)
+                                   End a member's seat, or a key that `crag check
+                                   key` made, and give the core a new key. With
+                                   --last, nothing it signed after that entry
+                                   counts (owner)
     crag core restore <owner/name> Send again the words of notes the server dropped
                                    although nobody deleted them (owner)
     crag core log <owner/name>     Who made the core, invited, joined, removed,
@@ -159,6 +162,33 @@ fn run(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some(other) => bail!("unknown core command {other:?}\n\n{USAGE}"),
     };
     done.map(|text| shown(&text, 0))
+}
+
+/// `crag core use`: the repository of `folder` saves to core `name`. Returns what
+/// there is to say about it.
+pub fn use_core(name: &str, folder: &Path, db: &Path, install: &Install) -> Result<String> {
+    let here = Here {
+        folder: folder.to_path_buf(),
+        home: crate::home_dir(),
+        db,
+        install,
+    };
+    here.name_it(&[name.to_string()])
+}
+
+/// `crag check key`: a key called `label` that reads core `name`. The line alone
+/// goes to stdout, so that it can be handed on without anybody seeing it.
+pub fn read_key(name: &str, label: &str, db: &Path, install: &Install) -> Result<()> {
+    let here = Here {
+        folder: std::env::current_dir().context("reading the current folder")?,
+        home: crate::home_dir(),
+        db,
+        install,
+    };
+    let (line, what_to_do) = here.read_key(name, label)?;
+    eprint!("{what_to_do}");
+    print!("{line}");
+    Ok(())
 }
 
 fn shown(text: &str, code: i32) -> i32 {
@@ -493,6 +523,8 @@ impl Here<'_> {
             eprintln!("{line}");
         }
         let mut out = deleted_text(id, &deleted);
+        let askers = record::asked_first(&conn, &[id])?.remove(&id);
+        out.push_str(&still_asked(&askers.unwrap_or_default()));
         if record::has_erased_in_log(&conn)? {
             out.push_str(
                 "Another process was reading, so the files of this ledger can still hold the \
@@ -916,20 +948,62 @@ impl Here<'_> {
         let last = given.last.iter();
         let last = last.map(|word| record::entry_named(&conn, core, word));
         let last = last.collect::<Result<Vec<_>>>()?;
-        let others = sync::remove_member(&conn, self.install, core, label, &last)?;
-        let mut out = format!(
-            "{label} is out of {name}. What {label} signs from now on does not count, and the \
-             core has a new key that only the members who stay receive. What {label} has already \
-             stays there.\n"
-        );
-        if !others.is_empty() {
+        let asks = record::asks_of(&conn, core, label)?;
+        let removed = sync::remove_member(&conn, self.install, core, label, &last)?;
+        let mut out = if removed.could_write {
+            format!(
+                "{label} is out of {name}. What {label} signs from now on does not count, and \
+                 the core has a new key that only the members who stay receive. What {label} has \
+                 already stays there.\n"
+            )
+        } else {
+            format!(
+                "{label} is out of {name}. It could only read, and now it reads nothing more: \
+                 the core has a new key that only the members who stay receive.\n"
+            )
+        };
+        if asks > 0 {
+            writeln!(
+                out,
+                "{label} asked to be asked first about {}. No pull request waits for {label} any \
+                 more. If the same person writes from another computer now, put its name beside \
+                 {label} under writers in {}, and it does again. Otherwise somebody under stand_in \
+                 there can answer.",
+                many(asks, "note"),
+                crag_core::check::SETTINGS
+            )?;
+        }
+        if !removed.others.is_empty() {
             writeln!(
                 out,
                 "This ledger cannot pass the new key on to {}: remove them and invite them again.",
-                others.join(", ")
+                removed.others.join(", ")
             )?;
         }
         Ok(out)
+    }
+
+    /// The line of a key that reads a core, and what to do with it.
+    fn read_key(&self, name: &str, label: &str) -> Result<(String, String)> {
+        let conn = self.open()?;
+        let core = self.core(&conn, name)?;
+        let line = sync::read_key(&conn, core, label).map_err(|why| {
+            if !sync::is_taken(&why) {
+                return why;
+            }
+            anyhow!(
+                "{name} has a key or a member called {label} already, and a key is shown only \
+                 once. Give this one another name with --label, or take that one back first with \
+                 crag core remove-member {name} {label}"
+            )
+        })?;
+        let what_to_do = format!(
+            "This key reads {name} and can do nothing else. Save the line below as the secret \
+             CRAG_CHECK_KEY of your repository on GitHub, and nowhere else. Whoever has it can \
+             read every note in {name}.\n\
+             To take it back: crag core remove-member {name} {label}\n\n"
+        );
+        Ok((line + "\n", what_to_do))
     }
 
     fn restore(&self, args: &[String]) -> Result<String> {
@@ -1012,7 +1086,7 @@ impl Here<'_> {
 
 /// The name of a core without what this machine added to tell two of one name
 /// apart: what everybody else calls it.
-fn plain(name: &str) -> &str {
+pub(crate) fn plain(name: &str) -> &str {
     name.split('~').next().unwrap_or(name)
 }
 
@@ -1150,6 +1224,7 @@ fn imported_text(done: &record::Imported) -> String {
         (done.notes, "new note"),
         (done.relations, "relation"),
         (done.deletions, "deletion"),
+        (done.asks, "entry about who is asked first"),
         (done.others, "entry about who may write"),
     ];
     let parts: Vec<String> = parts
@@ -1658,6 +1733,22 @@ fn deleted_text(id: i64, deleted: &record::Deleted) -> String {
     out
 }
 
+/// What is said to somebody who deleted a note that others want to be asked about.
+fn still_asked(askers: &[record::Asker]) -> String {
+    let names: Vec<&str> = askers.iter().map(|asker| &*asker.name).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let (ask, they) = match names.len() {
+        1 => ("asks", "they"),
+        _ => ("ask", "each of them"),
+    };
+    format!(
+        "{} still {ask} to be asked first about its files. Only {they} can end that.\n",
+        crag_core::words::printable(&names.join(", "))
+    )
+}
+
 fn moved_text(moved: &[(i64, record::Moved)]) -> String {
     let Some((_, first)) = moved.first() else {
         return String::new();
@@ -1671,6 +1762,22 @@ fn moved_text(moved: &[(i64, record::Moved)]) -> String {
         are(&all),
         first.to
     );
+    for (id, one) in moved.iter().filter(|(_, one)| !one.asks_left.is_empty()) {
+        // Nobody signs for somebody else, and what this machine asked went with it.
+        let who = crag_core::words::printable(&one.asks_left.join(", "));
+        let (from, asks) = (
+            &one.from,
+            if one.asks_left.len() == 1 {
+                "asks"
+            } else {
+                "ask"
+            },
+        );
+        out.push_str(&format!(
+            "{who} {asks} to be asked first about #{id}. That stays in {from} and did not come \
+             along.\n"
+        ));
+    }
     // One line for the notes that left the same core with the same result.
     let mut told: Vec<(&str, Option<&str>)> = Vec::new();
     for (_, one) in moved {
@@ -2061,13 +2168,22 @@ mod tests {
         let moved = ana.here().move_notes(&args("acme/backend #2 1")).unwrap();
         assert_eq!(moved, "#1 #2 are now in acme/backend.\n");
         assert_eq!(ids, [1, 2]);
+        let ask = record::NewAsk {
+            note: 1,
+            first: true,
+            how: Some("typed"),
+            harness: None,
+            session: None,
+            message: None,
+        };
+        record::ask(&ana.conn(), ana.here().install, &ask).unwrap();
         let file = ana.dir.join("core.jsonl");
         let path = file.to_string_lossy().into_owned();
         let export = |name: &str| ana.here().export(&[name.into(), path.clone()]);
         let id = ana.id("acme/backend");
         let said = export("acme/backend").unwrap();
         assert!(
-            said.starts_with("4 entries of acme/backend written to "),
+            said.starts_with("5 entries of acme/backend written to "),
             "{said}"
         );
         assert!(said.contains(&id.to_string()));
@@ -2079,9 +2195,10 @@ mod tests {
         assert_eq!(
             said,
             format!(
-                "Merged into acme/backend: 2 new notes, 2 entries about who may write; 0 already \
-                 here.\nThis file's core is {id}.\nCompare that with the id from someone you \
-                 trust: the name in the file proves nothing.\n"
+                "Merged into acme/backend: 2 new notes, 1 entry about who is asked first, 2 \
+                 entries about who may write; 0 already here.\nThis file's core is {id}.\n\
+                 Compare that with the id from someone you trust: the name in the file proves \
+                 nothing.\n"
             )
         );
         // Its name is not enough for a repository to save to it.
@@ -2090,7 +2207,7 @@ mod tests {
         let said = ben.here().import(&with_id).unwrap();
         assert_eq!(
             said,
-            "Merged into acme/backend: nothing new; 4 already here.\n"
+            "Merged into acme/backend: nothing new; 5 already here.\n"
         );
         let core = ben.dir.join(cores::CORE_FILE);
         std::fs::create_dir_all(core.parent().unwrap()).unwrap();
@@ -2589,6 +2706,34 @@ mod tests {
         let tower = Bed::new("third", "tower");
         tower.here().join(&args(&line("tower"))).unwrap();
 
+        // A key for a check, which nobody can write with.
+        let key = |label: &str| ana.here().read_key("acme/backend", label);
+        let (line, what_to_do) = key("github").unwrap();
+        assert!(line.starts_with("crag-check-key:") && line.lines().count() == 1);
+        assert_eq!(
+            what_to_do,
+            "This key reads acme/backend and can do nothing else. Save the line below as the \
+             secret CRAG_CHECK_KEY of your repository on GitHub, and nowhere else. Whoever has it \
+             can read every note in acme/backend.\n\
+             To take it back: crag core remove-member acme/backend github\n\n"
+        );
+        assert!(why(tower.here().join(&args(&line))).contains("that is not a crag core invite"));
+        let taken = "acme/backend has a key or a member called github already, and a key is shown \
+                     only once. Give this one another name with --label, or take that one back \
+                     first with crag core remove-member acme/backend github";
+        assert_eq!(why(key("github")), taken);
+        assert!(why(key("tower")).contains("called tower already"));
+        assert!(key("shop").is_ok());
+        assert_eq!(
+            ana.here()
+                .remove_member(&args("acme/backend github"))
+                .unwrap(),
+            "github is out of acme/backend. It could only read, and now it reads nothing more: \
+             the core has a new key that only the members who stay receive.\n"
+        );
+        ben.here().sync(&[]).unwrap();
+        tower.here().sync(&[]).unwrap();
+
         // A removal, up to an entry that is named.
         let last = ben.here().note(&args("#1")).unwrap();
         let last = last
@@ -2600,11 +2745,43 @@ mod tests {
             ana.here().remove_member(&words)
         };
         assert!(why(end("--last zz")).contains("acme/backend has no entry zz"));
+        // What somebody asked for hangs on their seat, and deleting the note ends it only
+        // for whoever asked.
+        let three = tower.save("t", "the third");
+        tower
+            .here()
+            .move_notes(&args(&format!("acme/backend #{three}")))
+            .unwrap();
+        tower.here().sync(&[]).unwrap();
+        ben.here().sync(&[]).unwrap();
+        let there = "SELECT id FROM insights WHERE content = 'the third'";
+        let there: i64 = ben.conn().query_row(there, [], |r| r.get(0)).unwrap();
+        let ask = record::NewAsk {
+            note: there,
+            first: true,
+            how: Some("typed"),
+            harness: None,
+            session: None,
+            message: None,
+        };
+        record::ask(&ben.conn(), &ben.install, &ask).unwrap();
+        ben.here().sync(&[]).unwrap();
+        tower.here().sync(&[]).unwrap();
+        let deleted = tower.here().delete_note(&[three.to_string()]).unwrap();
+        let still =
+            "desktop still asks to be asked first about its files. Only they can end that.\n";
+        assert!(deleted.ends_with(still), "{deleted}");
+        tower.here().sync(&[]).unwrap();
+        ana.here().sync(&[]).unwrap();
+        ben.here().sync(&[]).unwrap();
         assert_eq!(
             end(&format!("--last {}", &last[..8])).unwrap(),
             "desktop is out of acme/backend. What desktop signs from now on does not count, and \
              the core has a new key that only the members who stay receive. What desktop has \
-             already stays there.\n"
+             already stays there.\ndesktop asked to be asked first about 1 note. No pull request \
+             waits for desktop any more. If the same person writes from another computer now, put \
+             its name beside desktop under writers in .crag/check.toml, and it does again. \
+             Otherwise somebody under stand_in there can answer.\n"
         );
         let (said, code) = ben.here().sync(&[]).unwrap();
         assert!(said.starts_with(&format!(
@@ -2614,7 +2791,9 @@ mod tests {
         assert_eq!(
             tower.here().sync(&[]).unwrap(),
             (
-                "acme/backend: 1 entry came, 0 sent. The core has a new key.\n".into(),
+                "acme/backend: 1 entry came, 0 sent. The core has a new key.\n  desktop is off \
+                 the team, and cannot open what is saved from now on.\n"
+                    .into(),
                 0
             )
         );
@@ -2627,7 +2806,9 @@ mod tests {
         let says: Vec<&str> = log.lines().map(|line| line[18..].trim_start()).collect();
         assert_eq!(says[0], "laptop               created");
         assert_eq!(says[2], "laptop               invited desktop");
-        assert_eq!(says.last(), Some(&"laptop               key changed 3"));
+        assert!(says.contains(&"laptop               read key made github"));
+        assert!(says.contains(&"laptop               removed github"));
+        assert_eq!(says.last(), Some(&"laptop               key changed 4"));
         assert!(why(tower.here().log(&args("acme/backend"))).contains("only an owner of"));
         assert_eq!(
             ana.here().delete(&args("acme/backend")).unwrap(),
@@ -2705,6 +2886,7 @@ mod tests {
             to: "acme/backend".into(),
             left: left.map(String::from),
             stands_again: Vec::new(),
+            asks_left: Vec::new(),
         };
         let replaced = |by: record::Moved, again: &[i64]| record::Moved {
             stands_again: again.to_vec(),
@@ -2724,6 +2906,16 @@ mod tests {
              #8 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
              #9 stands again in acme/old, for everyone but this machine: #2 had replaced it.\n\
              #3 stays in acme/theirs for everybody else: its key is not in it.\n"
+        );
+
+        let theirs = record::Moved {
+            asks_left: vec!["emily".into()],
+            ..moved("acme/old", None)
+        };
+        let says = moved_text(&[(12, theirs)]);
+        assert!(
+            says.contains("emily asks to be asked first about #12. That stays in acme/old"),
+            "{says}"
         );
 
         let twice = |is_elsewhere, is_invite, seq| Twice {

@@ -238,7 +238,7 @@ fn a_line_that_was_used_opens_nothing() {
     done(join(&desktop.conn, &desktop.install, &added.line).unwrap());
     let text = unbase64url(added.line.strip_prefix(PREFIX).unwrap()).unwrap();
     let line: Line = serde_json::from_slice(&text).unwrap();
-    let sent = Invite::read(&line.cores[0].invite).unwrap().member;
+    let sent = Invite::read(&line.cores[0].invite).unwrap().pass.member;
     let mut in_line = line.cores[0].members.values();
     let hers = hex(&laptop.remote().member);
     assert!(

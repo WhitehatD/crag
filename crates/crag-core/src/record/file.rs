@@ -70,6 +70,7 @@ pub struct Imported {
     pub notes: usize,
     pub relations: usize,
     pub deletions: usize,
+    pub asks: usize,
     pub others: usize,
     /// How many were here.
     pub known: usize,
@@ -125,6 +126,7 @@ pub(super) fn take_in(
         notes: 0,
         relations: 0,
         deletions: 0,
+        asks: 0,
         others: 0,
         known: 0,
         waiting: 0,
@@ -146,6 +148,7 @@ pub(super) fn take_in(
             (_, Some(Kind::Note)) => &mut done.notes,
             (_, Some(Kind::Relation)) => &mut done.relations,
             (_, Some(Kind::Deletion)) => &mut done.deletions,
+            (_, Some(Kind::Ask)) => &mut done.asks,
             _ => &mut done.others,
         };
         *count += 1;

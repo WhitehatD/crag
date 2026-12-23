@@ -40,6 +40,9 @@ pub enum Kind {
     Deletion,
     /// Says who the key that signs it is.
     Identity,
+    /// Says that its writer wants to be asked before something is changed about a
+    /// note, or no longer does.
+    Ask,
 }
 
 impl Kind {
@@ -53,6 +56,7 @@ impl Kind {
             Relation,
             Deletion,
             Identity,
+            Ask,
         ]
         .get(usize::from(byte))
         .copied()
@@ -61,8 +65,14 @@ impl Kind {
     /// Whether a payload of this kind can be erased: a note's, an identity's,
     /// and that of any kind this version does not know. The others say who may
     /// write and what notes say about each other, and every copy needs them.
+    ///
+    /// An ask's can as well. Versions from before it treat it as a kind they do not
+    /// know, and could not open an entry that was laid out otherwise.
     pub fn may_lose_words(kind: u8) -> bool {
-        matches!(Kind::of(kind), None | Some(Kind::Note | Kind::Identity))
+        matches!(
+            Kind::of(kind),
+            None | Some(Kind::Note | Kind::Identity | Kind::Ask)
+        )
     }
 }
 
@@ -219,6 +229,8 @@ impl Header {
                 matches!(parents, [note, to] | [note, to, _] if note != to)
             }
             Some(Kind::Deletion) => parents.len() == 1,
+            // The second is the ask this one corrects.
+            Some(Kind::Ask) => matches!(parents, [_] | [_, _]),
         };
         of_its_kind
             && parents.len() <= usize::from(u8::MAX)
@@ -283,7 +295,7 @@ mod tests {
         let all: Vec<u8> = (0..255).collect();
         for parents in [&all[..0], &all[..1], &all[..]] {
             // A kind no version has yet is kept as it is.
-            for kind in [0, 3, 6, 7, 255] {
+            for kind in [0, 3, 7, 8, 255] {
                 let header = header(kind, 9, parents);
                 assert_eq!(Header::from_bytes(&header.to_bytes()), Ok(header));
             }
@@ -371,7 +383,10 @@ mod tests {
         assert!(!fits(5, 0, &[]) && !fits(5, 0, &[1, 2]));
         // Only a note is behind another.
         assert!(!fits(4, 1, &[1, 2]) && !fits(5, 1, &[1]) && !fits(2, 1, &[1]));
-        assert!(!fits(7, 0, &[]));
+        // The note comes first, whichever id is the smaller.
+        assert!(fits(7, 0, &[1]) && fits(7, 0, &[1, 2]) && fits(7, 0, &[2, 1]));
+        assert!(!fits(7, 0, &[]) && !fits(7, 0, &[1, 2, 3]) && !fits(7, 1, &[1]));
+        assert!(!fits(8, 0, &[]));
     }
 
     #[test]

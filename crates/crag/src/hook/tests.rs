@@ -487,6 +487,82 @@ fn before_a_tool_acts_on_a_file_that_changed_since_a_note_about_it_that_is_said(
     );
 }
 
+/// The save saw that somebody said it, and only the hook knows that it was not here.
+#[test]
+fn a_mark_nobody_asked_for_here_is_taken_back_in_front_of_the_agent() {
+    let bed = crate::calls::bed::Bed::new("hook-ask");
+    let at = repository(&bed.dir.join("shop"));
+    let said = prompt_at(&at, "s1", "Ask me first about the tax");
+    // Gemini CLI hands a prompt hook only what a person typed.
+    let tool = "claude-code";
+    hook(Event::Prompt, tool, &bed.db, &said);
+    bed.conn
+        .execute(
+            "UPDATE observations SET said_by = 'operator' WHERE session_id = 's1'",
+            [],
+        )
+        .unwrap();
+    let marks = || bed.count("SELECT COUNT(*) FROM record_entries WHERE kind = 7");
+    let run = |session: &str| {
+        let by = Caller::new(Some(tool), None, None);
+        let ask = json!({ "story": "x", "headline": "h", "subject": "s", "ask_first": true });
+        let saved = crag_core::text::saved(&bed.save_by(&by, ask.clone()));
+        assert!(saved.contains(" ask me first."), "{saved}");
+        let mut p = tool_at(&at, session, "mcp__crag__save", ask, "");
+        p["tool_response"] = json!([{ "type": "text", "text": saved }]);
+        hook(Event::PostTool, tool, &bed.db, &p)
+    };
+    let told = run("s2");
+    assert!(told.contains("Not marked. Only a person can"), "{told}");
+    assert_eq!(marks(), 0);
+    // Where it was said it is still good.
+    assert_eq!(run("s1"), "");
+    assert_eq!(marks(), 1);
+}
+
+/// Before the call where the tool shows that to its agent, once a session, and kept in the
+/// session's own row.
+#[test]
+fn a_session_is_told_of_a_mark_once() {
+    let bed = crate::calls::bed::Bed::new("hook-told");
+    let at = repository(&bed.dir.join("shop"));
+    std::fs::write(at.join("total.ts"), "total").unwrap();
+    git(&at, &["add", "."]);
+    git(&at, &["commit", "-q", "-m", "total"]);
+    let by = Caller::new(None, None, Some(&at.to_string_lossy()));
+    let saved = bed.save_by(
+        &by,
+        json!({ "story": "x", "headline": "Prices include tax", "subject": "s", "files": ["total.ts"] }),
+    );
+    let note = saved["source_id"].as_i64().unwrap();
+    let ask = crag_core::record::NewAsk {
+        note,
+        first: true,
+        how: Some("typed"),
+        harness: None,
+        session: None,
+        message: None,
+    };
+    crag_core::record::ask(&bed.conn, &bed.install, &ask).unwrap();
+    let call = |event: Event, session: &str| {
+        let mut p = tool_at(&at, session, "Edit", json!({}), "");
+        p["tool_input"] = json!({ "file_path": at.join("total.ts").to_string_lossy() });
+        hook(event, "claude-code", &bed.db, &p)
+    };
+    let line = "The person you work for asked to be asked before this changes";
+    for (first, then) in [
+        (Event::PreTool, Event::PostTool),
+        (Event::PostTool, Event::PreTool),
+    ] {
+        let session = first.as_str();
+        let said = call(first, session);
+        assert!(said.contains(line), "{said}");
+        for event in [first, then] {
+            assert!(!call(event, session).contains(line), "{session}");
+        }
+    }
+}
+
 #[test]
 fn a_prompt_whose_author_is_written_later_gets_it_at_the_turns_end() {
     let (db, conn, w) = workspace("author");
@@ -556,7 +632,28 @@ fn a_save_call_names_the_note_it_saved() {
         saved("mcp__crag__save", "Saved #5973 in crag. Recorded: none."),
         Some(5973)
     );
+    // Marking a note that is there is a save as well.
+    for (reply, note) in [
+        (
+            "Saved #12 in acme. Replaces #7. Marked #12 ask me first.",
+            12,
+        ),
+        ("Marked #12 ask me first. #12 names no file.", 12),
+        (
+            "Marking #12 ask me first once crag sees who wrote that.",
+            12,
+        ),
+        ("Took ask me first off #12.", 12),
+        (
+            "Taking ask me first off #12 once crag sees who wrote that.",
+            12,
+        ),
+    ] {
+        assert_eq!(saved("mcp__crag__save", reply), Some(note), "{reply}");
+    }
     assert_eq!(saved("mcp__crag__recall", "Saved #5973 in crag."), None);
+    // Only a new note is erased again where crag keeps nothing.
+    assert_eq!(number_saved("Marked #12 ask me first."), None);
     assert_eq!(
         saved("mcp__crag__save", "save refused: headline is missing"),
         None

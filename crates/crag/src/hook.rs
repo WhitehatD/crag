@@ -39,6 +39,7 @@
 //! What every moment prints is a deliberate change of what every agent sees:
 //! the golden tests in [`crate::say`] pin the words.
 
+use crate::calls::asks;
 use crate::calls::moments::{self, Authors, Delivered, Sighting};
 use crate::calls::recall::{recall, Recall};
 use crate::calls::{Caller, Ledger, Refused};
@@ -585,7 +586,7 @@ impl Run {
         // It may ask git, so it keeps no view of the ledger open meanwhile; and
         // it needs to know nothing of where the call stands.
         if self.event == Event::PreTool {
-            let said = self.before_acting(conn);
+            let said = self.before_acting(conn, roots);
             return Ok(self.render(&said));
         }
         // Everything is read from one state of the ledger, and takes one lock.
@@ -600,11 +601,49 @@ impl Run {
             Event::Reply | Event::PreTool => String::new(),
         };
         drop(view);
+        // A save touches no file, so there is nothing else to say after it.
+        if let Some(says) = self.settle_ask(conn) {
+            return Ok(self.render(&says));
+        }
         if self.event == Event::Reply {
             self.did.replied.clone_from(&self.incoming.reply);
             return Ok(self.render(""));
         }
         Ok(self.render(&said))
+    }
+
+    /// What the agent has to hear of an ask it saved: that no person said it in this
+    /// session, which only the hook knows ([`asks::settle`]). It is written before the
+    /// answer, and is tried again with the rest of the moment.
+    fn settle_ask(&self, conn: &Connection) -> Option<String> {
+        let note = self.saved?;
+        let session = self.incoming.session_id.as_deref()?;
+        let is_open = crag_core::record::unheard(conn, note).ok()?.is_some();
+        let turns = match self.transcript().filter(|_| is_open) {
+            Some((authors, record)) => authors.read(&record),
+            None => Vec::new(),
+        };
+        let says = asks::settle(conn, note, session, &turns).unwrap_or_else(|e| {
+            eprintln!("crag: who asked about note {note} is not known: {e:#}");
+            None
+        });
+        says.filter(|_| self.speaks().dialect().tool_context)
+    }
+
+    /// Where the harness says who wrote each message of this session, for one whose
+    /// transcripts say it.
+    fn transcript(&self) -> Option<(Authors, crag_core::observe::author::Record)> {
+        let harness = self.speaks();
+        let harness::Author::Recorded(record) = harness.dialect().author else {
+            return None;
+        };
+        let path = harness::field(&self.payload, record.path_at).filter(|v| !v.is_empty())?;
+        let authors = Authors {
+            harness: harness.name().to_string(),
+            session_id: self.incoming.session_id.clone()?,
+            transcript_path: path,
+        };
+        Some((authors, record))
     }
 
     /// The session's id, when the harness named one and it stands somewhere.
@@ -769,7 +808,8 @@ impl Run {
     /// After a tool call: what the agent just touched is worked out, to be kept,
     /// and when another session edited one of those files and saved a note, that
     /// note is the answer, one at a time and a few a turn. Matched by path, never
-    /// searched for.
+    /// searched for. One that somebody asked to be asked first about comes before it, and
+    /// however many the turn was given.
     ///
     /// Paths are kept REPO-RELATIVE and forward-slash — git's own spelling — so
     /// an intersection is an exact match rather than a guess, and a working set
@@ -788,12 +828,23 @@ impl Run {
         let named = |t: &Touched| (t.project.clone().unwrap_or_default(), t.path.clone());
         self.did.touched = files.iter().map(named).collect();
         let tells = self.speaks().dialect().tool_context;
-        if !tells || files.is_empty() || self.now.given >= TURN_NOTES {
+        if !tells || files.is_empty() {
             return Ok(String::new());
         }
-        // A note's files are recorded under the main checkout.
-        let root = crag_core::identity::main_worktree(here.root());
-        let Some(hit) = moments::after(conn, &here.session_id, root.as_deref(), &files)? else {
+        let mut told = self.now.told.clone();
+        let known = told.len();
+        let asked = moments::asked_after(conn, roots, &paths_of(&self.incoming), &mut told)?;
+        self.did.told = told.split_off(known);
+        let hit = match asked {
+            Some(hit) => Some(hit),
+            None if self.now.given >= TURN_NOTES => None,
+            None => {
+                // A note's files are recorded under the main checkout.
+                let root = crag_core::identity::main_worktree(here.root());
+                moments::after(conn, &here.session_id, root.as_deref(), &files)?
+            }
+        };
+        let Some(hit) = hit else {
             return Ok(String::new());
         };
         let hit: say::Hit = serde_json::from_value(hit)
@@ -811,25 +862,46 @@ impl Run {
     }
 
     /// Before a tool runs: each note about a file it acts on, when git says the
-    /// file changed since. Quiet when nothing differs, when the call acts on no
+    /// file changed since, and each that somebody asked to be asked first about, once
+    /// a session. Quiet when nothing differs, when the call acts on no
     /// file (a command's words are not read for names), and when the ledger
     /// cannot say: a pre-tool hook never stands between the agent and its work.
-    fn before_acting(&mut self, conn: &Connection) -> String {
+    fn before_acting(&mut self, conn: &Connection, roots: &DeviceRoots) -> String {
         // A call to crag's own memory acts on nothing: a note's names in a save
         // or a recall are what it is about, not what it would change.
         let tool = self.incoming.tool.as_deref().unwrap_or_default();
         if tool.starts_with(CRAG_TOOL_PREFIX) {
             return String::new();
         }
-        // Nearly every file is one no note is about: git is not asked then.
-        let about = |p: &&PathBuf| crag_core::files::may_be_declared(conn, p).unwrap_or(false);
-        let touched = self.incoming.touched.iter();
-        let paths: Vec<String> = touched.filter(about).map(crag_core::paths::slash).collect();
+        let paths = paths_of(&self.incoming);
         if paths.is_empty() {
             return String::new();
         }
-        match moments::before(conn, &paths, self.until) {
-            Ok(changed) => say::before_tool(&changed),
+        // Where nobody is shown this, nobody was told.
+        let shows = self.speaks().dialect().tool_context;
+        let is_marked = crag_core::record::has_asks(conn).unwrap_or(false);
+        if is_marked && shows {
+            self.standing = try_standing(&self.incoming, conn, roots).unwrap_or_default();
+            let row = self.identity().map(|id| session::read(conn, id));
+            let row = row.and_then(|row| row.ok().flatten());
+            self.now = row.unwrap_or_default().state;
+        }
+        let mut told = self.now.told.clone();
+        let known = told.len();
+        match moments::before(conn, roots, &paths, &mut told, self.until) {
+            Ok(notes) => {
+                self.did.told = told.split_off(known);
+                let asked = notes.iter().filter(|n| !n.ask_first.is_null());
+                let asked: Vec<i64> = asked.map(|n| n.note).collect();
+                let session = self.identity().map(str::to_string);
+                // It has read what the note says, and is not given it again after.
+                self.delivered = session.filter(|_| !asked.is_empty()).map(|id| Delivered {
+                    session_id: id,
+                    notes: asked,
+                    ..Default::default()
+                });
+                say::before_tool(&notes)
+            }
             Err(e) => {
                 self.failed = Some(usage::fail_kind(&failure_reason(&e)));
                 String::new()
@@ -848,11 +920,20 @@ impl Run {
         crag_home: &Path,
         took: Duration,
     ) -> Result<bool> {
-        // Before a tool runs nothing has been seen yet, and nothing is written.
-        if self.event == Event::PreTool && self.failed.is_none() {
+        // Before a tool runs nothing has been seen yet, and nothing is written but which
+        // marks the session was told of.
+        let is_quiet = self.event == Event::PreTool && self.failed.is_none();
+        if is_quiet && self.did.told.is_empty() {
             return Ok(false);
         }
-        let turns = self.authors();
+        let turn = self.incoming.session_id.clone();
+        let turn = turn.filter(|_| self.event == Event::Reply);
+        let turn = turn.filter(|session| {
+            let asks = crag_core::record::unclear(conn, self.speaks().name(), session);
+            asks.is_ok_and(|asks| !asks.is_empty())
+        });
+        let turns = self.authors(turn.is_some());
+        let turn = turn.map(|session| (session, install(db)));
         let here = self.standing.as_ref();
         let project = here.and_then(|h| h.projects().first().map(|p| p.to_string()));
         let seen = observation_of(self.speaks(), self.event, &self.incoming, project);
@@ -909,15 +990,23 @@ impl Run {
             if let Some((authors, turns)) = &turns {
                 authors.keep(conn, turns)?;
             }
+            if let Some((session, install)) = &turn {
+                asks::settle_turn(conn, install, self.speaks().name(), session)?;
+            }
             if self.recalled {
                 usage::add(conn, &usage::today(), "recall\thook", 1)?;
+            }
+            if is_quiet {
+                return Ok(false);
             }
             moments::sighting(conn, &self.sighting(took))?;
             crate::tidy::due(conn)
         })?;
-        if let (Some(why), Some((note, _, install))) = (refused, &saved) {
+        // One that was only marked is another session's.
+        let new = self.incoming.response.as_deref().and_then(number_saved);
+        if let (Some(why), Some(note), Some((.., install))) = (refused, new, &saved) {
             if why.is_about_the_session() {
-                forget::take_back(conn, install, &Saved::Number(*note))?;
+                forget::take_back(conn, install, &Saved::Number(note))?;
             }
         }
         Ok(due)
@@ -925,8 +1014,12 @@ impl Run {
 
     /// Who wrote what was said, from the harness's own transcript. At a prompt it
     /// is the prompt, where the harness has written it by then. At a turn's end
-    /// every harness has: when the prompt had no author, the turns are returned.
-    fn authors(&mut self) -> Option<(Authors, Vec<crag_core::observe::author::Turn>)> {
+    /// every harness has: when the prompt had no author, or something else waits for one
+    /// (`is_asked`), the turns are returned.
+    fn authors(
+        &mut self,
+        is_asked: bool,
+    ) -> Option<(Authors, Vec<crag_core::observe::author::Turn>)> {
         let harness = self.speaks();
         let harness::Author::Recorded(record) = harness.dialect().author else {
             if self.event == Event::Prompt {
@@ -946,13 +1039,12 @@ impl Run {
                 None
             }
             Event::Reply => {
-                self.now.unsigned.as_ref()?;
-                self.did.unsigned = Some(None);
-                let authors = Authors {
-                    harness: harness.name().to_string(),
-                    session_id: self.incoming.session_id.clone()?,
-                    transcript_path: field(record.path_at)?,
-                };
+                if self.now.unsigned.is_some() {
+                    self.did.unsigned = Some(None);
+                } else if !is_asked {
+                    return None;
+                }
+                let (authors, record) = self.transcript()?;
                 let turns = authors.read(&record);
                 Some((authors, turns))
             }
@@ -1078,19 +1170,34 @@ fn failure_reason(e: &anyhow::Error) -> String {
     one_line.chars().take(REASON_MAX_CHARS).collect()
 }
 
-/// The note a crag `save` call saved, from its reply (`Saved #N in ...`).
+/// The files the tool acts on, exactly as the harness names them.
+fn paths_of(incoming: &Incoming) -> Vec<String> {
+    let touched = incoming.touched.iter();
+    touched.map(crag_core::paths::slash).collect()
+}
+
+/// The note a crag `save` call saved or marked, from its reply (`Saved #N in ...`,
+/// [`crag_core::text::ask_reply`]).
 fn saved_note(incoming: &Incoming) -> Option<i64> {
     incoming
         .tool
         .as_deref()
         .filter(|t| t.ends_with("crag__save"))?;
-    number_saved(incoming.response.as_deref()?)
+    let says = ["Saved #", "Marked #", "Marking #", "ask me first off #"];
+    number_after(incoming.response.as_deref()?, &says)
 }
 
-/// The number in what crag answers to a save.
+/// The number of a new note in what crag answers to a save.
 fn number_saved(reply: &str) -> Option<i64> {
-    let at = reply.find("Saved #")? + "Saved #".len();
-    reply[at..]
+    number_after(reply, &["Saved #"])
+}
+
+/// The number after whichever of these is said first.
+fn number_after(reply: &str, says: &[&str]) -> Option<i64> {
+    let ends = says
+        .iter()
+        .filter_map(|says| Some(reply.find(says)? + says.len()));
+    reply[ends.min()?..]
         .chars()
         .take_while(char::is_ascii_digit)
         .collect::<String>()
@@ -1098,7 +1205,6 @@ fn number_saved(reply: &str) -> Option<i64> {
         .ok()
 }
 
-/// The number in what crag answers to a save.
 /// The projects the prompt hook recalls from: the chain the agent stands in,
 /// innermost first, then every project this conversation touched in the last
 /// [`TOUCHED_RECENTLY_SECS`] ([`touched_projects`]).

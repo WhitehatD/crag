@@ -1517,6 +1517,15 @@ impl Harness {
         Self::of_client(client).is_some_and(|h| Event::PostTool.key_for(h).is_some())
     }
 
+    /// How a person asks here to be asked first: `say` it to the agent, or `confirm` what
+    /// the agent asked for with a command, where nothing shows crag who typed a message.
+    pub fn ask_first(self) -> &'static str {
+        match self.dialect().author {
+            Author::Unrecorded => "confirm",
+            Author::Typed(_) | Author::Recorded(_) => "say",
+        }
+    }
+
     /// The file crag's hooks go into.
     pub fn config_path(self, home: &Path) -> PathBuf {
         let files = self.hook_files(home);
@@ -1839,6 +1848,8 @@ pub fn catalog() -> Value {
                     "name": f.legacy.name,
                     "command": f.legacy.command,
                 })),
+                // How a person asks to be asked first about a note.
+                "ask_first": h.ask_first(),
             }))
         })
         .collect();

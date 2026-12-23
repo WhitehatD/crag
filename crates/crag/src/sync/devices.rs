@@ -6,8 +6,8 @@
 //! copy of the core can check it ([`crag_core::record::identity`]). In the cores this one
 //! owns the other is an owner too, so that losing one of them locks nobody out.
 
-use super::{identity as server, keys_of, random, remotes, secret};
-use super::{public_log, Invite, Joined, Remote};
+use super::{identity as server, keys_of, random, remotes, secret, to_line};
+use super::{public_log, Invite, Joined, Pass, Remote, INVITE_PREFIX};
 use crate::wire::as_hex;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::cores;
@@ -16,7 +16,7 @@ use crag_core::record::{self, identity, Install};
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{base64url, hex, unbase64url};
 use crag_record::Id;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -149,36 +149,27 @@ fn open(
 /// does, which then goes on with this one: its key has to have an owner's seat before
 /// anybody gives it a writer's.
 fn begun(conn: &Connection, r: &Remote, label: &str) -> Result<Invite> {
-    let line: Option<Option<String>> = conn
-        .query_row(
-            "SELECT invite FROM core_members WHERE core = ?1 AND label = ?2",
-            params![r.core, label],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(line) = line.flatten() {
+    if let Some(line) = super::begun(conn, r.core, label)? {
         return Invite::read(&line);
     }
     ensure!(
         !has_seat(conn, r.core, label)?,
         "{label} is in it already: give another name, or run `crag device remove {label}` first"
     );
-    let last = keys_of(conn, r.core)?.keys().last().copied();
     let invite = Invite {
-        url: r.url.clone(),
-        core: r.name.clone(),
-        id: r.id.0,
-        token: crate::wire::new_token()?,
-        label: label.into(),
-        member: random()?,
+        pass: Pass::new(r, label, &keys_of(conn, r.core)?)?,
         seed: random()?,
-        epoch: last.unwrap_or(0),
         list: public_log::about(conn, r)?,
     };
     conn.execute(
         "INSERT INTO core_members (core, label, secret, invite) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (core, label) DO UPDATE SET secret = excluded.secret, invite = excluded.invite",
-        params![r.core, label, hex(&invite.member), invite.to_line()?],
+        params![
+            r.core,
+            label,
+            hex(&invite.pass.member),
+            to_line(INVITE_PREFIX, &invite)?
+        ],
     )?;
     Ok(invite)
 }
@@ -186,17 +177,12 @@ fn begun(conn: &Connection, r: &Remote, label: &str) -> Result<Invite> {
 /// Refuses to go on with an invite that [`add`] began as one for somebody else. It has an
 /// owner's seat, which is for another computer of the owner alone.
 pub fn not_begun(conn: &Connection, core: i64, label: &str) -> Result<()> {
-    let line: Option<Option<String>> = conn
-        .query_row(
-            "SELECT invite FROM core_members WHERE core = ?1 AND label = ?2",
-            params![core, cores::label(label)?],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(line) = line.flatten() else {
+    // The line of a key that only reads has no seat at all.
+    let line = super::begun(conn, core, &cores::label(label)?)?;
+    let Some(Ok(invite)) = line.map(|line| Invite::read(&line)) else {
         return Ok(());
     };
-    let key = SigningKey::from_seed(&Invite::read(&line)?.seed)?;
+    let key = SigningKey::from_seed(&invite.seed)?;
     ensure!(
         !identity::is_owners(conn, core, key.verifying_key().as_bytes())?,
         "`crag device add {label}` was cut short, and {label} would own the core: run it again, \
@@ -220,7 +206,10 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Each<Joi
     let mut each = Vec::new();
     for core in &line.cores {
         let invite = Invite::read(&core.invite)?;
-        each.push((invite.core.clone(), join_one(conn, install, core, &invite)));
+        each.push((
+            invite.pass.core.clone(),
+            join_one(conn, install, core, &invite),
+        ));
     }
     Ok(each)
 }
@@ -231,7 +220,7 @@ fn join_one(
     core: &OneCore,
     invite: &Invite,
 ) -> Result<Joined> {
-    let id = Id(invite.id);
+    let id = Id(invite.pass.id);
     // Said before the seat is taken: it is in the first thing this computer signs there.
     identity::same_person(conn, &id, &core.key)?;
     let joined = super::join(conn, install, &core.invite)?;
@@ -290,7 +279,9 @@ pub fn remove(conn: &Connection, install: &Install, label: &str) -> Result<Each<
             continue;
         }
         let done = match r.is_owner {
-            true => super::remove_member(conn, install, r.core, &label, &[]),
+            true => {
+                super::remove_member(conn, install, r.core, &label, &[]).map(|done| done.others)
+            }
             false => Err(anyhow!("somebody else owns it: ask them to remove {label}")),
         };
         each.push((r.name, done));

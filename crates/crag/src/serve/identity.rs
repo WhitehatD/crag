@@ -169,6 +169,7 @@ pub(super) fn known(db: &Connection, token: &[u8; 32]) -> Answer<Option<Caller>>
                 name: r.get(2)?,
                 label: String::new(),
                 is_owner: false,
+                only_reads: false,
                 acting: None,
                 who,
             };
@@ -689,7 +690,7 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
             belongs_to(tx, core, token, (&grant.account, login), grant.iat)?;
         }
         // A new invite makes no owner until it is said again.
-        Did::Invited { label } => {
+        Did::Invited { label } | Did::ReadKey { label } => {
             no_owner(label)?;
         }
         Did::Joined { token, seat } => {

@@ -1,0 +1,247 @@
+{
+ "about": "Two people who asked to be asked first about one note, one of them with the files it was about. One of them took it back, and the other's words are gone. Then five asks that are not understood.",
+ "keys": {
+  "ana": {
+   "seed": "0101010101010101010101010101010101010101010101010101010101010101",
+   "public": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+  },
+  "ben": {
+   "seed": "0202020202020202020202020202020202020202020202020202020202020202",
+   "public": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+  }
+ },
+ "without_words": [
+  5
+ ],
+ "not_understood": [
+  7,
+  8,
+  9,
+  10,
+  11
+ ],
+ "entries": [
+  {
+   "key": "ana",
+   "kind": "genesis",
+   "seq": 0,
+   "height": 0,
+   "created_at": 1766400000000000,
+   "prev": null,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+   "payload": "{\"label\":\"laptop\",\"name\":\"acme/backend\"}",
+   "header": "020000000000000000000000000000000000000000000000000000000000000000008a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000000000000000646880c8800000000000000000000000000000000000000000000000000000000000000000000628933617fe49c39e9cac93aef4d4ef83ece8b85f58a09467910a52eeac6e81c0000",
+   "commitment": "628933617fe49c39e9cac93aef4d4ef83ece8b85f58a09467910a52eeac6e81c",
+   "id": "7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3",
+   "signature": "b5e490d831f41c1953b342f6fb17ed0ac10e3bf2a918a8f02ba47b02a09f6bc65858c875da1c389025ab5146158483cdfa29e245a90671102738fea284ebaa02"
+  },
+  {
+   "key": "ana",
+   "kind": "writer",
+   "seq": 1,
+   "height": 1,
+   "created_at": 1766400001000000,
+   "prev": 0,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "payload": "{\"how\":\"added\",\"key\":\"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\",\"label\":\"ben\",\"role\":\"writer\"}",
+   "header": "02017040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000100000001000646880c9742407040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38137b1b34d977034755138e59d1e463376b8ee6da0ab9d6b947f52c0e4ccc4330000",
+   "commitment": "8137b1b34d977034755138e59d1e463376b8ee6da0ab9d6b947f52c0e4ccc433",
+   "id": "08f47119c5c6f34dcb54a6e34eade2beb16cc5c35b3f223db7e86d2513f28442",
+   "signature": "fe9f0ce1070bd1c2867d1caf6aedb5977d7335768db08c0fbe5a05a29f7e2648a6a70a2b767057de3cdb66020b579a1aeb1c8240cf01c3c6d0b97aeb3fa1e100"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 2,
+   "height": 2,
+   "created_at": 1766400002000000,
+   "prev": 1,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "payload": "{\"story\":\"Prices include tax.\",\"subject\":\"checkout.tax\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000200000002000646880ca6848008f47119c5c6f34dcb54a6e34eade2beb16cc5c35b3f223db7e86d2513f28442dc0caaf85be32c7a735579efd2928eb6e7838600eee9ae87cafa2d3d31ecc3e10000",
+   "commitment": "dc0caaf85be32c7a735579efd2928eb6e7838600eee9ae87cafa2d3d31ecc3e1",
+   "id": "8b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481",
+   "signature": "84a209f3751b4970226ef7b98997db5f41ad5d05cd6c208fefd3b60e8fe7bec0be5f6982c686bac2edc41d0e7bc77a2e0721bd86a9e0f3647c31739a46b98e0d"
+  },
+  {
+   "key": "ana",
+   "kind": "note",
+   "seq": 3,
+   "height": 3,
+   "created_at": 1766400003000000,
+   "prev": 2,
+   "parents": [],
+   "behind": 0,
+   "blinder": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+   "payload": "{\"story\":\"Totals are whole cents.\",\"subject\":\"checkout.cents\",\"type\":\"decision\"}",
+   "header": "02037040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000300000003000646880cb5c6c08b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481698f0ba652147a52d61815efd595590684a8ab6057f17ff9b999a909dcdc89c40000",
+   "commitment": "698f0ba652147a52d61815efd595590684a8ab6057f17ff9b999a909dcdc89c4",
+   "id": "c1d750a454cf0bfca8f4c983ae58aa829cadbdd7bb9aaecea868d8ca64e6feb1",
+   "signature": "984e9e52445398c577b50d81a39d7a0e5193acf1da4abe97010771555fe732cbdfcd6d58447520415bb756bdc76642347380bff19cba2e400a59bad91debef0e"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 4,
+   "height": 4,
+   "created_at": 1766400004000000,
+   "prev": 3,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+   "payload": "{\"ask\":\"first\",\"chain\":[[\"agent\",\"codex\"],[\"session\",\"s1\"]],\"files\":[[\"src/total.ts\",\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\"],[\"src/cart.ts\",\"\",\"\"]],\"how\":\"said\",\"project\":\"backend\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000400000004000646880cc50900c1d750a454cf0bfca8f4c983ae58aa829cadbdd7bb9aaecea868d8ca64e6feb179cf09c70146c9302a064d653e77954d92ce6e344d0050c67d9002037e3ce5a201008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481",
+   "commitment": "79cf09c70146c9302a064d653e77954d92ce6e344d0050c67d9002037e3ce5a2",
+   "id": "f4f10db39b331a22fe96f584f541735bb784a19b75b5c24ad18b2612d9d22854",
+   "signature": "ac53a4e150384e9ee2303e7ad1256ee2410a5b3f80cf2d320f6363dc90eead6f1381b5e87406b333d9bef256fe7c29081acda96bd0e2585d9e14242e94753b01"
+  },
+  {
+   "key": "ben",
+   "kind": "ask",
+   "seq": 0,
+   "height": 3,
+   "created_at": 1766400005000000,
+   "prev": 1,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+   "payload": "{\"ask\":\"first\",\"how\":\"typed\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940000000000000003000646880cd44b4008f47119c5c6f34dcb54a6e34eade2beb16cc5c35b3f223db7e86d2513f28442da4c3310bd8e8f7cb596bd02cc54c8db7ef49fe2c01f132071e0b922bb9b48a201008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481",
+   "commitment": "da4c3310bd8e8f7cb596bd02cc54c8db7ef49fe2c01f132071e0b922bb9b48a2",
+   "id": "ce0e4dd9520fb48d8d58d2d2f9dee503fb750a9ddff24a283601e4cef93a14c5",
+   "signature": "298a7774aae1393bc4e1a25c90fccbfaafea1df165e2f7900ddf0157e1db582bd788536a1a072a3fee082d65b642efce015b99febb399837e2a9181420adad0a"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 5,
+   "height": 5,
+   "created_at": 1766400006000000,
+   "prev": 4,
+   "parents": [
+    2,
+    4
+   ],
+   "behind": 0,
+   "blinder": "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+   "payload": "{\"ask\":\"none\",\"how\":\"typed\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000500000005000646880ce38d80f4f10db39b331a22fe96f584f541735bb784a19b75b5c24ad18b2612d9d22854c0d0e24321e50ee69177ff09554b4d37450d75bc3131e723d4ff995c8576dccc02008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481f4f10db39b331a22fe96f584f541735bb784a19b75b5c24ad18b2612d9d22854",
+   "commitment": "c0d0e24321e50ee69177ff09554b4d37450d75bc3131e723d4ff995c8576dccc",
+   "id": "672dab038b2a2a4b730e3fc68aaeda76633018f8e33f41084289d8a49c68b25d",
+   "signature": "ccd10475b07b4aea6a6eed4e9c2fd5558d9e4c823af6326e5b2e9a8bdf144d8a41ce0090279be5c2de8869b1c3c58f39eae9b41905d5dac64cb84fc2d9e6fe0e"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 6,
+   "height": 6,
+   "created_at": 1766400007000000,
+   "prev": 6,
+   "parents": [
+    3,
+    4
+   ],
+   "behind": 0,
+   "blinder": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+   "payload": "{\"ask\":\"first\",\"how\":\"said\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000600000006000646880cf2cfc0672dab038b2a2a4b730e3fc68aaeda76633018f8e33f41084289d8a49c68b25d36c205b4bb456c3423f6ece214d4f2f8791d85a21c2e19dde00e8b219a58da800200c1d750a454cf0bfca8f4c983ae58aa829cadbdd7bb9aaecea868d8ca64e6feb1f4f10db39b331a22fe96f584f541735bb784a19b75b5c24ad18b2612d9d22854",
+   "commitment": "36c205b4bb456c3423f6ece214d4f2f8791d85a21c2e19dde00e8b219a58da80",
+   "id": "2e354d2795eb77e346f87e8e4330f831f37a02f8682c4551bd1f5cbe4832ad98",
+   "signature": "f68d6c382383512d66fa5671be1860215d8e276f11b853f76b13e64bfde3e3be637faf6bdf68065507f3f3c6ec089c4cc98324fe027f7add5d57a008a0aec801"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 7,
+   "height": 7,
+   "created_at": 1766400008000000,
+   "prev": 7,
+   "parents": [
+    4
+   ],
+   "behind": 0,
+   "blinder": "a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+   "payload": "{\"ask\":\"first\",\"how\":\"said\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000700000007000646880d0212002e354d2795eb77e346f87e8e4330f831f37a02f8682c4551bd1f5cbe4832ad98eddf7437023a63217b8bf28c6ecfb5663bf5a4a00cf4ad453ecc5d18d671e41d0100f4f10db39b331a22fe96f584f541735bb784a19b75b5c24ad18b2612d9d22854",
+   "commitment": "eddf7437023a63217b8bf28c6ecfb5663bf5a4a00cf4ad453ecc5d18d671e41d",
+   "id": "dde3584826d5c0242f0fd5f3df2bf457c9aaae8247ba6284b6a1125f0c66f17c",
+   "signature": "608b768f2bfa1e1cec7a85728438cc0067a98b91a3ab6573fcd6fbf6a2af3de7fa3ea827a1c696f26f5a65a4436819a46da7cb2407156d34b91c8d494f576209"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 8,
+   "height": 8,
+   "created_at": 1766400009000000,
+   "prev": 8,
+   "parents": [
+    2,
+    3
+   ],
+   "behind": 0,
+   "blinder": "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+   "payload": "{\"ask\":\"first\",\"how\":\"said\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000800000008000646880d115440dde3584826d5c0242f0fd5f3df2bf457c9aaae8247ba6284b6a1125f0c66f17c57bd5c080b5926e4820e7cf0aa3b93e6069a43987419f67a61fbd2136de0dbef02008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481c1d750a454cf0bfca8f4c983ae58aa829cadbdd7bb9aaecea868d8ca64e6feb1",
+   "commitment": "57bd5c080b5926e4820e7cf0aa3b93e6069a43987419f67a61fbd2136de0dbef",
+   "id": "7f6a6c9ed51425ed43c78d7af54111357bdcbc726996d0a6e50bddb806707b69",
+   "signature": "d5b6a8a1e41f9c2be922581c7fa46a634f15f7d06dd18429fba80c5c141b30ede480c0cb627f18aaf524c5b71eecfbae15086afa742a1f7112f3fb356c7a960f"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 9,
+   "height": 9,
+   "created_at": 1766400010000000,
+   "prev": 9,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "payload": "{\"ask\":\"maybe\",\"how\":\"said\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000900000009000646880d2096807f6a6c9ed51425ed43c78d7af54111357bdcbc726996d0a6e50bddb806707b69fcac18101c75f3ad418501b506055e9b9bd20445f9694ae7961759660bee252b01008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481",
+   "commitment": "fcac18101c75f3ad418501b506055e9b9bd20445f9694ae7961759660bee252b",
+   "id": "a8bcc82fc50b41283e39c69b9c11514e9eb891f3211a210e38a5965415b03762",
+   "signature": "4aed5b04e8e38df296874343b5ebfc40924692f8b0487caa6395c9a17b8519d1c30e7f9f0fa40ca387437588ae1cd4aaab74d48bd7256bad4eb91ec1b8740a08"
+  },
+  {
+   "key": "ana",
+   "kind": "ask",
+   "seq": 10,
+   "height": 10,
+   "created_at": 1766400011000000,
+   "prev": 10,
+   "parents": [
+    2
+   ],
+   "behind": 0,
+   "blinder": "abababababababababababababababababababababababababababababababab",
+   "payload": "{\"ask\":\"first\"}",
+   "header": "02077040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc38a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0000000a0000000a000646880d2fd8c0a8bcc82fc50b41283e39c69b9c11514e9eb891f3211a210e38a5965415b03762c34d7a0f17b67df542eea652ae9091fa39f9e8300cba486ce47f92eff923adbb01008b5e0c83a4ed6f3aa786fbd4517df0f1d457be14d394e35c2cbbf23839739481",
+   "commitment": "c34d7a0f17b67df542eea652ae9091fa39f9e8300cba486ce47f92eff923adbb",
+   "id": "5aff5ad25f2fb3bb9173402009afedb8662baad20012feaa2bddd64af27ae515",
+   "signature": "2de23b6ef8d74c75d4aec4a62d313d14f8b4ab4693ae2b3ece31321137f03c67feaaf4ec626dc001082d46196263fca0be35d3647b5f424dc4900d155ae72f03"
+  }
+ ],
+ "file": "{\"core\":\"7040a48beeffe7e0cf38118b6871c5c364d77888bb14e4e8c975da882797cbc3\",\"crag_core\":2}\n{\"b\":\"oKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKA\",\"h\":\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIqI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAAAAAAAABkaIDIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYokzYX_knDnpysk6701O-D7Oi4X1iglGeRClLurG6BwAAA\",\"p\":{\"label\":\"laptop\",\"name\":\"acme/backend\"},\"s\":\"teSQ2DH0HBlTs0L2-xftCsEOO_KpGKjwK6R7AqCfa8ZYWMh12hw4kCWrUUYVhIPN-iniRakGcRAnOP6ihOuqAg\"}\n{\"b\":\"oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaE\",\"h\":\"AgFwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAQAAAAEABkaIDJdCQHBApIvu_-fgzzgRi2hxxcNk13iIuxTk6Ml12ognl8vDgTexs02XcDR1UTjlnR5GM3a47m2gq51rlH9SwOTMxDMAAA\",\"p\":{\"how\":\"added\",\"key\":\"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\",\"label\":\"ben\",\"role\":\"writer\"},\"s\":\"_p8M4QcL0cKGfRyvau21l31zNXaNsIwPvloFop9-JkimpwordnBX3jzbZgILV5oa6xyCQM8Bw8bQuXrrP6HhAA\"}\n{\"b\":\"oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAgAAAAIABkaIDKaEgAj0cRnFxvNNy1Sm406t4r6xbMXDWz8iPbfobSUT8oRC3Ayq-FvjLHpzVXnv0pKOtueDhgDu6a6HyvotPTHsw-EAAA\",\"p\":{\"story\":\"Prices include tax.\",\"subject\":\"checkout.tax\",\"type\":\"decision\"},\"s\":\"hKIJ83UbSXAibve5iZfbX0GtXQXNbCCP79O2Do_nvsC-X2mCxoa6wu3EHQ57x3ouByG9hqng82R8MXOaRrmODQ\"}\n{\"b\":\"o6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6M\",\"h\":\"AgNwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAAAwAAAAMABkaIDLXGwIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SBaY8LplIUelLWGBXv1ZVZBoSoq2BX8X_5uZmpCdzcicQAAA\",\"p\":{\"story\":\"Totals are whole cents.\",\"subject\":\"checkout.cents\",\"type\":\"decision\"},\"s\":\"mE6eUkRTmMV3tQ2Bo516DlGTrPHaSr6XAQdxVV_nMsvfzW1YRHUgQVu3Vr3HZkI0c4C_8Zy6LkAKWbrZHevvDg\"}\n{\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4E5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUAAAAAAAAAAMABkaIDNRLQAj0cRnFxvNNy1Sm406t4r6xbMXDWz8iPbfobSUT8oRC2kwzEL2Oj3y1lr0CzFTI2370n-LAHxMgceC5IrubSKIBAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SB\",\"s\":\"KYp3dKrhOTvE4aJckPzL-q_qHfFl4veQDd8BV-HbWCvXiFNqGgcqP-4ILWW2Qu_OAVuZ_rs5mDfiqRgUIK2tCg\"}\n{\"b\":\"pKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKQ\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAABAAAAAQABkaIDMUJAMHXUKRUzwv8qPTJg65YqoKcrb3Xu5quzqho2Mpk5v6xec8JxwFGyTAqBk1lPneVTZLObjRNAFDGfZACA3485aIBAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SB\",\"p\":{\"ask\":\"first\",\"chain\":[[\"agent\",\"codex\"],[\"session\",\"s1\"]],\"files\":[[\"src/total.ts\",\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\"],[\"src/cart.ts\",\"\",\"\"]],\"how\":\"said\",\"project\":\"backend\"},\"s\":\"rFOk4VA4Tp7iMD560SVu4kEKWz-Azy0yD2Nj3JDurW8TgbXodAazM9m-8lb-fCkIGs2pa9DiWF2eFCQulHU7AQ\"}\n{\"b\":\"pqampqampqampqampqampqampqampqampqampqampqY\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAABQAAAAUABkaIDOONgPTxDbObMxoi_pb1hPVBc1u3hKGbdbXCStGLJhLZ0ihUwNDiQyHlDuaRd_8JVUtNN0UNdbwxMecj1P-ZXIV23MwCAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SB9PENs5szGiL-lvWE9UFzW7eEoZt1tcJK0YsmEtnSKFQ\",\"p\":{\"ask\":\"none\",\"how\":\"typed\"},\"s\":\"zNEEdbB7Supqbu1OnC_VVY2eTII69jJuWy6ai98UTYpBzgCQJ5vlwt6IabHDxY856um0GQXV2sZMuE_C2eb-Dg\"}\n{\"b\":\"p6enp6enp6enp6enp6enp6enp6enp6enp6enp6enp6c\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAABgAAAAYABkaIDPLPwGctqwOLKipLcw4_xoqu2nZjMBj44z9BCEKJ2KScaLJdNsIFtLtFbDQj9uziFNTy-HkdhaIcLhnd4A6LIZpY2oACAMHXUKRUzwv8qPTJg65YqoKcrb3Xu5quzqho2Mpk5v6x9PENs5szGiL-lvWE9UFzW7eEoZt1tcJK0YsmEtnSKFQ\",\"p\":{\"ask\":\"first\",\"how\":\"said\"},\"s\":\"9o1sOCODUS1m-lZxvhhgIV2OJ28RuFP3axPmS_3j475jf69r32gGVQfz88bsCJxMyYMk_gJ_et1dV6AIoK7IAQ\"}\n{\"b\":\"qKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKg\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAABwAAAAcABkaIDQISAC41TSeV63fjRvh-jkMw-DHzegL4aCxFUb0fXL5IMq2Y7d90NwI6YyF7i_KMbs-1Zjv1pKAM9K1FPsxdGNZx5B0BAPTxDbObMxoi_pb1hPVBc1u3hKGbdbXCStGLJhLZ0ihU\",\"p\":{\"ask\":\"first\",\"how\":\"said\"},\"s\":\"YIt2jyv6HhzseoVyhDjMAGepi5Gjq2Vz_Nb79qKvPef6PqgnocaW8m9aZaRDaBmkbafLJAcVbTS5HI1JT1diCQ\"}\n{\"b\":\"qampqampqampqampqampqampqampqampqampqampqak\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAACAAAAAgABkaIDRFUQN3jWEgm1cAkLw_V898r9FfJqq6CR7pihLahEl8MZvF8V71cCAtZJuSCDnzwqjuT5gaaQ5h0GfZ6YfvSE23g2-8CAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SBwddQpFTPC_yo9MmDrliqgpytvde7mq7OqGjYymTm_rE\",\"p\":{\"ask\":\"first\",\"how\":\"said\"},\"s\":\"1baooeQfnCvpIlgcf6RqY08V99Bt0YQp-6gMXBQbMO3kgMDLYn8YqvUkxbce7PuuFQhq-nQqH3ES8_s1bHqWDw\"}\n{\"b\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAACQAAAAkABkaIDSCWgH9qbJ7VFCXtQ8eNevVBETV73LxyaZbQpuUL3bgGcHtp_KwYEBx1861BhQG1BgVem5vSBEX5aUrnlhdZZgvuJSsBAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SB\",\"p\":{\"ask\":\"maybe\",\"how\":\"said\"},\"s\":\"Su1bBOjjjfKWh0NDtev8QJJGkviwSHyqY5XJoXuFGdHDDn-fD6QMo4dDdYiuHNSqq3TUi9cla61OuR7BuHQKCA\"}\n{\"b\":\"q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s\",\"h\":\"AgdwQKSL7v_n4M84EYtoccXDZNd4iLsU5OjJddqIJ5fLw4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29cAAAACgAAAAoABkaIDS_YwKi8yC_FC0EoPjnGm5wRUU6euJHzIRohDjilllQVsDdiw016Dxe2ffVC7qZSrpCR-jn56DAMukhs5H-S7_kjrbsBAIteDIOk7W86p4b71FF98PHUV74U05TjXCy78jg5c5SB\",\"p\":{\"ask\":\"first\"},\"s\":\"LeI7bvjXTHXUrsSmLTE9FPi0q0aTris-zjEyETfwPGf-qvTsYm3AAQgtRhliY_ygvjXTZHtfQk3EkA0VWucvAw\"}\n",
+ "says": [
+  "12 entries verify. Not counted: 5. Deleted: 0.",
+  "  2e354d27 (ask) does not count: its links are not in the known form",
+  "  dde35848 (ask) does not count: its links are not in the known form",
+  "  7f6a6c9e (ask) does not count: its links are not in the known form",
+  "  a8bcc82f (ask) does not count: its words are not in the known form",
+  "  5aff5ad2 (ask) does not count: its words are not in the known form",
+  "  checkout.cents: stands at c1d750a4",
+  "  checkout.tax: stands at 8b5e0c83"
+ ]
+}

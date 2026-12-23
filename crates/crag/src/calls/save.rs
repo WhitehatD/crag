@@ -1,6 +1,6 @@
 //! `save`: a new note, or what an agent declares about one that exists.
 
-use super::{refuse, Caller, Ledger, Refused};
+use super::{asks, refuse, Caller, Ledger, Refused};
 use anyhow::Result;
 use crag_core::files::{self, Declared};
 use crag_core::record::{self, Install, NewNote};
@@ -47,6 +47,10 @@ pub(crate) struct Save {
     /// An existing note to declare `refs` on, instead of writing a new one.
     #[serde(default)]
     pub(crate) note: Option<i64>,
+    /// The person wants to be asked before anybody changes what this is about, or does
+    /// no longer ([`asks::ask_first`]).
+    #[serde(default)]
+    pub(crate) ask_first: Option<bool>,
 }
 
 impl Save {
@@ -102,16 +106,28 @@ pub(crate) fn save(
     until: Deadline,
 ) -> Result<Value> {
     if let Some(id) = ask.note {
-        return declare(on.conn, install, id, ask);
+        let mut said = declare(on.conn, install, id, ask)?;
+        // Said last, when everything else is done.
+        if let Some(first) = ask.ask_first {
+            let says = asks::ask_first(on.conn, install, by, id, first);
+            said["ask_first"] = json!(says.map_err(its_own_fault)?);
+        }
+        return Ok(said);
     }
-    match (ask.source_id, ask.story.as_deref()) {
+    let mut said = match (ask.source_id, ask.story.as_deref()) {
         (Some(_), Some(_)) => {
             refuse("give a story for a new note or a source_id to name one that exists, not both")
         }
         (None, None) => refuse("a new note needs a story"),
         (Some(id), None) => existing(on.conn, id),
         (None, Some(story)) => new_note(on, install, by, ask, story, until),
+    }?;
+    if let (Some(first), Some(id)) = (ask.ask_first, said["source_id"].as_i64()) {
+        // The note is kept by now, whatever comes of this.
+        let says = asks::ask_first(on.conn, install, by, id, first);
+        said["ask_first"] = json!(says.unwrap_or_else(|e| format!("Not marked. {e:#}")));
     }
+    Ok(said)
 }
 
 /// What a save wrote, or the note it was told of.
@@ -401,7 +417,8 @@ fn files_of(
 fn declare(conn: &Connection, install: &Install, id: i64, ask: &Save) -> Result<Value> {
     if ask.story.is_some() || ask.source_id.is_some() || ask.files.is_some() {
         return refuse(
-            "note takes refs, headline and subject only: it declares them on a note that exists",
+            "note takes refs, headline, subject and ask_first only: it declares them on a note \
+             that exists",
         );
     }
     let hide = |text: &str| crag_core::read::redact::hide(text).0;
@@ -423,8 +440,14 @@ fn declare(conn: &Connection, install: &Install, id: i64, ask: &Save) -> Result<
     };
     let named = headline.is_some() || subject.is_some();
     if refs.is_none() && !named {
+        if ask.ask_first.is_some() {
+            return Ok(json!({
+                "ok": true, "source_id": id, "created": false, "only_ask_first": true,
+            }));
+        }
         return refuse(
-            "note needs refs, headline or subject: [{\"note\": N, \"rel\": \"replaces|builds_on|see|unrelated\"}]",
+            "note needs refs, headline, subject or ask_first: [{\"note\": N, \"rel\": \
+             \"replaces|builds_on|see|unrelated\"}]",
         );
     }
     let said = record::change(conn, |conn| {

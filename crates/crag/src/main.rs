@@ -8,6 +8,7 @@
 mod account;
 mod arrival;
 mod calls;
+mod check;
 mod core_cmd;
 mod edit;
 mod forget_cmd;
@@ -79,6 +80,12 @@ USAGE:
                                             adding one, taking out one that is lost,
                                             a new key for this one. `crag device -h`
                                             lists the commands
+    crag ask-first [<#id> | --stop <#id>]   What you want to be asked about before
+                                            anybody changes it
+    crag check     [--base <commit>] [--head <commit>]
+                                            The notes about the files a change
+                                            touches, and who asked to be asked first.
+                                            `crag check -h` lists the rest
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
@@ -172,6 +179,8 @@ fn run(args: &[String]) -> Result<i32> {
             match args[0].as_str() {
                 "core" => core_cmd::USAGE,
                 "device" => core_cmd::device::USAGE,
+                "ask-first" => core_cmd::ask_first::USAGE,
+                "check" => check::USAGE,
                 "import" => import::USAGE,
                 "keep-out" => keep_cmd::USAGE,
                 "forget" => forget_cmd::USAGE,
@@ -299,6 +308,18 @@ fn run(args: &[String]) -> Result<i32> {
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
             std::process::exit(core_cmd::device::command(&rest, &db, &install(&db))?)
         }
+        Some("ask-first") => {
+            let db = flag(&args[1..], "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_db);
+            let rest: Vec<String> = strip_flag(&args[1..], "--db");
+            return core_cmd::ask_first::command(&rest, &db, &install(&db));
+        }
+        Some("check") if args.get(1).is_some_and(|w| w == "key" || w == "setup") => {
+            let db = default_db();
+            return Ok(check::prepare(&args[1..], &db, &install(&db)));
+        }
+        Some("check") => return Ok(check::command(&args[1..])),
         #[cfg(not(any(feature = "server", test)))]
         Some("serve" | "serve-health") => {
             bail!("this crag was built without its server: build it with the feature `server`")

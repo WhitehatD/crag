@@ -223,7 +223,10 @@ fn entry(
         expected => state == expected,
     };
     ensure!(same, "it is kept as something else than the rules say");
-    let refers = matches!(header.known(), Some(Kind::Relation | Kind::Deletion));
+    let refers = matches!(
+        header.known(),
+        Some(Kind::Relation | Kind::Deletion | Kind::Ask)
+    );
     let to = match header.parents.first() {
         Some(first) if refers && state != State::Waits => number(conn, first)?,
         _ => None,

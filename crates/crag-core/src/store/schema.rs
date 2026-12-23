@@ -156,7 +156,7 @@ const MIGRATIONS: &[Migration] = &[
     (71, "identity", crate::record::identity::tables),
     (72, "team", crate::record::team::tables),
     (73, "outs", crate::record::identity::outs_table),
-    // 74 is kept for a concurrent change.
+    (74, "asks", asks),
     // From here on the ledger is in this crag's own format, which an older crag
     // gets out of `crag unpack` ([`older`]).
     (75, "note_index", note_index),
@@ -266,6 +266,34 @@ fn record(conn: &Connection) -> Result<()> {
         [crate::origin::SETTLED, &super::stamp::utcnow_iso()],
     )?;
     Ok(())
+}
+
+/// What a person asked to be asked first about, until it is signed: `first` is 0 when
+/// they took it back, and `how` is NULL while they have to say yes to what an agent
+/// asked for. An older crag kept such an entry of somebody else without understanding
+/// it.
+fn asks(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS asks_waiting (
+             note_id    INTEGER PRIMARY KEY,
+             first      INTEGER NOT NULL,
+             how        TEXT,
+             harness    TEXT,
+             session_id TEXT,
+             message    INTEGER,
+             created_at TEXT    NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS asks_said (
+             message INTEGER NOT NULL,
+             note_id INTEGER NOT NULL,
+             first   INTEGER NOT NULL,
+             PRIMARY KEY (message, note_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS record_entries_ask ON record_entries (core) WHERE kind = 7;",
+    )?;
+    // The first program that had it kept no message.
+    add_column_if_missing(conn, "asks_waiting", "message", "INTEGER")?;
+    crate::record::learn(conn)
 }
 
 /// What migration 63 creates.
@@ -2042,6 +2070,8 @@ mod tests {
         assert_eq!(
             tables(&conn),
             vec![
+                "asks_said",
+                "asks_waiting",
                 "attic",
                 "check_lanes",
                 "check_results",
@@ -2817,7 +2847,7 @@ mod tests {
         ensure(&fresh).unwrap();
         let fresh = shape(&fresh);
         type Before = fn(&Connection);
-        let before: [(&str, Before); 12] = [
+        let before: [(&str, Before); 14] = [
             ("crag 1.0.8", |_| {}),
             ("the record", |c| ran_without_names(c, &[62, 63])),
             // It kept names, and had none of the record's.
@@ -2897,6 +2927,17 @@ mod tests {
                     }
                 },
             ),
+            ("the check, which kept no names", |c| {
+                ran_without_names(c, &[62, 63, 74]);
+            }),
+            // Before it kept which message a mark came from.
+            ("the first check", |c| {
+                ran_without_names(c, &[62, 63, 74]);
+                c.execute_batch(
+                    "DROP TABLE asks_said; ALTER TABLE asks_waiting DROP COLUMN message;",
+                )
+                .unwrap();
+            }),
             // One whose own number is higher than any here.
             ("the program without a daemon", |c| {
                 c.execute_batch(DEVELOPMENT).unwrap();

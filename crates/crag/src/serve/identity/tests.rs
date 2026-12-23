@@ -638,6 +638,7 @@ fn acting(rights: &[Action]) -> Caller {
         name: "acme/backend".into(),
         label: "laptop".into(),
         is_owner: true,
+        only_reads: false,
         acting: Some(Arc::new(Acting {
             chain: PrincipalChain::new(vec![link]).unwrap(),
             rights: rights.to_vec(),

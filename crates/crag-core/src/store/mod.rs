@@ -59,6 +59,46 @@ impl Store {
         Ok(Self { conn, path })
     }
 
+    /// [`Store::open_readonly`], also where nothing can be written, such as a
+    /// read-only disk. To read a ledger with a write-ahead log SQLite keeps an
+    /// index beside it, and it cannot make one there. A ledger with nothing in
+    /// such a log is whole without it, and is then read as a file that does not
+    /// change.
+    pub fn open_anywhere(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let store = Self::open_readonly(path)?;
+        let Err(why) = schema::user_version(&store.conn) else {
+            return Ok(store);
+        };
+        let mut log = path.as_os_str().to_os_string();
+        log.push("-wal");
+        if std::fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+            return Err(why);
+        }
+        let name = crate::paths::slash(path)
+            .replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23");
+        // Without the slash a drive's letter would be read as part of a name.
+        let root = match name.as_bytes().get(1) {
+            Some(b':') => "/",
+            _ => "",
+        };
+        let conn = Connection::open_with_flags(
+            format!("file:{root}{name}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        schema::user_version(&conn).map_err(|_| why)?;
+        let path = path.to_path_buf();
+        Ok(Self { conn, path })
+    }
+
+    /// A ledger that is open already, such as one in memory.
+    pub fn over(conn: Connection) -> Self {
+        let path = PathBuf::new();
+        Self { conn, path }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

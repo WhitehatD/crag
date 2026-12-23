@@ -660,7 +660,8 @@ fn late_notes_under_one_head_leave_one_when_it_goes() {
                 from,
                 to,
                 left: None,
-                stands_again: vec![]
+                stands_again: vec![],
+                asks_left: vec![],
             }
         );
     }

@@ -133,6 +133,7 @@ fn add_row(
 /// understood, and what it was shown to replace with it.
 fn drop_row(conn: &Connection, id: i64) -> Result<()> {
     conn.execute("DELETE FROM note_origin WHERE note_id = ?1", [id])?;
+    conn.execute("DELETE FROM asks_waiting WHERE note_id = ?1", [id])?;
     unsay(conn, id)?;
     conn.execute("DELETE FROM note_refs WHERE ref_id = ?1", [id])?;
     conn.execute("DELETE FROM insights WHERE id = ?1", [id])?;
@@ -476,11 +477,29 @@ fn replacing(conn: &Connection, id: i64) -> Result<Vec<i64>> {
 
 /// Of those, the notes its own core knows of, or will once they are signed. An
 /// entry says it only of two notes of one core.
-fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+pub(super) fn replacing_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
     let known = "COALESCE(o.core, 1) =
                  COALESCE((SELECT core FROM note_origin WHERE note_id = ?1), 1)
              AND (o.entry IS NOT NULL OR o.unsigned_why IS NULL)";
     replacing_and(conn, id, known)
+}
+
+/// The other way round: the notes this one replaces directly and that have words.
+pub(super) fn replaced_in_its_core(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.ref_id FROM note_refs r JOIN insights i ON i.id = r.ref_id
+          WHERE r.note_id = ?1 AND r.ref_id != ?1 AND r.relation = 'supersedes'
+            AND i.origin = 'ledger' AND i.status IN ('active', 'superseded')
+          ORDER BY r.ref_id",
+    )?;
+    let lower = stmt.query_map([id], |r| r.get(0))?;
+    let mut found = Vec::new();
+    for lower in lower.collect::<rusqlite::Result<Vec<i64>>>()? {
+        if replacing_in_its_core(conn, lower)?.contains(&id) {
+            found.push(lower);
+        }
+    }
+    Ok(found)
 }
 
 fn replacing_and(conn: &Connection, id: i64, known: &str) -> Result<Vec<i64>> {
@@ -792,6 +811,7 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
         ("note_edits", "note_id"),
         ("note_sentences", "note_id"),
         ("source_embeddings", "source_id"),
+        ("asks_waiting", "note_id"),
     ] {
         if has_table(conn, table)? {
             conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])?;

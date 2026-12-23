@@ -1,0 +1,23 @@
+# Copy this file to .github/workflows/ on your default branch.
+#
+# It wakes the workflow "crag" when somebody reviewed a pull request, and when one is in
+# the merge queue. GitHub tells that only to workflows of the pull request itself.
+#
+# It has no permissions and no secret, and it runs nothing of the pull request. One that
+# changes this file can keep crag from hearing of a review. crag then finds it by itself
+# within two hours.
+name: crag asks
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  merge_group:
+
+permissions: {}
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "crag looks at this pull request next."

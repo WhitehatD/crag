@@ -57,6 +57,9 @@ pub mod cores;
 // view of them.
 pub mod record;
 
+// What a change to some files waits for: the rules of `crag check`.
+pub mod check;
+
 // The key a note's saving agent names what it is about by.
 pub mod subject;
 

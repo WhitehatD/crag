@@ -1,0 +1,55 @@
+name: crag check
+description: A pull request waits for whoever said "ask me first" about what it changes.
+
+# Runs in a workflow of the default branch: README.md here has it in full.
+# Everything the check does is in crag itself. This only fetches the crag of the
+# same version, makes sure that crag's own release workflow built it, and starts it.
+
+inputs:
+  key:
+    description: The line `crag check key` printed, from a secret. It reads your team's notes and can do nothing else.
+    required: false
+  record:
+    description: A file on the default branch that `crag core export` wrote, for a team without a server. Instead of a key.
+    required: false
+  show-words:
+    description: true to write what the notes say in a public repository too, where everybody can read it.
+    default: 'false'
+  token:
+    description: What the answer is written with, for a GitHub App of your own. Without it the crag app writes, where you installed it, or github-actions.
+    required: false
+
+outputs:
+  state:
+    description: passed, waiting, or unreadable when it could not look.
+    value: ${{ steps.check.outputs.state }}
+  asks:
+    description: How often somebody asked to be asked first about the files that changed.
+    value: ${{ steps.check.outputs.asks }}
+  notes:
+    description: How many other notes are about them. They hold nothing up.
+    value: ${{ steps.check.outputs.notes }}
+  waiting-for:
+    description: The GitHub names of whoever is waited for, with commas between them.
+    value: ${{ steps.check.outputs.waiting-for }}
+
+runs:
+  using: composite
+  steps:
+    # The key is not here yet: nothing that is downloaded can read it before it is
+    # known where it comes from.
+    - id: get
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/get.sh"
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - id: check
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
+      env:
+        CRAG: ${{ steps.get.outputs.crag }}
+        CRAG_CHECK_KEY: ${{ inputs.key }}
+        GITHUB_TOKEN: ${{ github.token }}
+        CRAG_TOKEN: ${{ inputs.token }}
+        RECORD: ${{ inputs.record }}
+        SHOW_WORDS: ${{ inputs.show-words }}

@@ -237,7 +237,14 @@ fn who_uses_a_name_again_reads_nothing_of_the_core_before() {
     };
     server.log("sarah", "acme/notes", place);
     let member = "sarah-laptop".into();
-    server.log("emily", "acme/notes", Action::MemberAdd { member });
+    server.log(
+        "emily",
+        "acme/notes",
+        Action::MemberAdd {
+            member,
+            reads: false,
+        },
+    );
     let page = server.owner("acme/notes", &start()).unwrap();
     assert_eq!(lines(&page).len(), 3);
     let emilys = page.next.to_string();

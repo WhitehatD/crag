@@ -55,7 +55,7 @@ fn a_declared_file_is_said_as_what_git_did_to_it_and_warned_before_it_is_edited(
 
     let before = |file: &str, until| {
         let paths = [crag_core::paths::slash(repo.join(file))];
-        moments::before(&bed.conn, &paths, until).unwrap()
+        moments::before(&bed.conn, bed.on().roots, &paths, &mut Vec::new(), until).unwrap()
     };
     let changed = before("src/hook.rs", Deadline::never());
     let say = crate::say::before_tool(&changed);

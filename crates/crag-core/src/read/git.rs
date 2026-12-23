@@ -21,8 +21,25 @@ const GIT_WAIT: Duration = Duration::from_secs(10);
 /// started at all — `ErrorKind::NotFound` when it is not installed here —
 /// and `ErrorKind::TimedOut` when it was ended for running past [`GIT_WAIT`].
 pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<Output> {
+    run_with(args, cwd, &[])
+}
+
+/// [`run`] with these variables in git's environment, or without one that has no
+/// value. What git must know and nobody else should see goes here: an argument is
+/// for everybody on the machine to read.
+pub fn run_with(
+    args: &[&str],
+    cwd: &Path,
+    env: &[(String, Option<String>)],
+) -> std::io::Result<Output> {
     let mut git = Command::new("git");
     git.args(args).current_dir(cwd);
+    for (name, value) in env {
+        match value {
+            Some(value) => git.env(name, value),
+            None => git.env_remove(name),
+        };
+    }
     output_within(git, GIT_WAIT)
 }
 

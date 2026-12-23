@@ -14,6 +14,7 @@
 //! * **An error is what the caller is told.** [`Refused`] is the agent's to put
 //!   right; anything else is crag's own trouble.
 
+pub(crate) mod asks;
 pub(crate) mod moments;
 pub(crate) mod past;
 pub(crate) mod recall;

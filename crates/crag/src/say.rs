@@ -8,8 +8,8 @@
 //! over everything that was found and prints what comes back. The tests count
 //! with the tokenizer bench/perf counts with.
 
-use crate::calls::moments::Changed;
-use crag_core::text::{cut, part};
+use crate::calls::moments::About;
+use crag_core::text::{ask_lines, cut, part};
 use crag_core::words::printable;
 use serde_json::{json, Value};
 
@@ -103,6 +103,8 @@ pub(crate) struct Prompt<'a> {
 /// </crag-memory>
 /// ```
 ///
+/// Who asked to be asked before one of them changes has a line under it.
+///
 /// A note this session was shown keeps its place and is not said again, and no
 /// lower one takes the place: what ranks sixth is right for 3 prompts in 100.
 pub(crate) fn prompt(p: &Prompt) -> Block {
@@ -113,6 +115,7 @@ pub(crate) fn prompt(p: &Prompt) -> Block {
         let home = p.names.first();
         let project = hit.project.as_ref().filter(|p| Some(*p) != home);
         lines.push(note_line(hit, project, p.query, p.checked, NOTE_CHARS));
+        lines.extend(ask_lines(&hit.ask_first));
         shown.push(hit.id);
     }
     lines.extend(quote_line(p));
@@ -265,24 +268,32 @@ fn block(lines: &[String]) -> String {
 }
 
 /// What a tool call that touched a file puts in front of the agent: the one note
-/// another session saved about it.
+/// another session saved about it, and who asked to be asked before that changes.
 pub(crate) fn after_tool(hit: &Hit, checked: &str) -> Block {
     let stands = hit.historical.is_none() && hit.superseded_by_newer.is_none();
     if !stands || hit.shown || hit.says_nothing() {
         return Block::default();
     }
-    let line = note_line(hit, None, "", checked, TOOL_NOTE_CHARS);
+    let mut lines = vec![note_line(hit, None, "", checked, TOOL_NOTE_CHARS)];
+    lines.extend(ask_lines(&hit.ask_first));
     Block {
-        text: block(&[line]),
+        text: block(&lines),
         shown: vec![hit.id],
     }
 }
 
-/// What is said before a tool acts on a file that notes are about and that
-/// changed since they were saved. Empty when there is none.
-pub(crate) fn before_tool(changed: &[Changed]) -> String {
-    let line = |c: &Changed| format!("crag: note #{} is about this file, and {}", c.note, c.since);
-    changed.iter().map(line).collect::<Vec<_>>().join("\n")
+/// What is said before a tool acts on a file that notes are about. Empty when there is
+/// none.
+pub(crate) fn before_tool(notes: &[About]) -> String {
+    let line = |a: &About| {
+        crag_core::text::before_line(
+            a.note,
+            a.headline.as_deref(),
+            &a.ask_first,
+            a.since.as_deref(),
+        )
+    };
+    notes.iter().filter_map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The last session's handoff, as a first prompt is handed it.
@@ -406,6 +417,9 @@ pub(crate) struct Hit {
     /// Every answer of its subject when that is open, this one among them.
     #[serde(default)]
     pub(crate) open_on_subject: Value,
+    /// Who asked to be asked before it changes ([`crag_core::text::ask_lines`]).
+    #[serde(default)]
+    pub(crate) ask_first: Value,
     /// Which agent wrote it, and in a shared core for whom.
     #[serde(default)]
     pub(crate) by: Option<String>,
@@ -490,17 +504,18 @@ pub(crate) fn tool_defs() -> Vec<Value> {
             "Keep one decision, result or preference, with dates and numbers.",
             json!({
                 "story": text(),
-                "headline": said("in 12 words"),
-                "subject": said("key, e.g. deploy.port"),
+                "headline": said("12 words"),
+                "subject": said("like deploy.port"),
                 "files": { "type": "array", "items": text() },
                 "refs": { "type": "array", "items": relation },
-                "note": numbered("only add refs to it"),
+                "note": numbered("an older one"),
+                "ask_first": { "type": "boolean" },
                 "project": text(),
             }),
         ),
         tool(
             "recall",
-            "Search all notes and what sessions saw. Use names.",
+            "Search notes and what sessions saw. Use names.",
             json!({
                 "query": text(),
                 "source_id": numbered("one note whole"),
@@ -768,15 +783,31 @@ mod tests {
         ] {
             assert_eq!(after_tool(&passed_over, NOW), Block::default());
         }
-        let changed = Changed {
+        let changed = About {
             note: 7,
-            since: "a.rs changed since".into(),
+            since: Some("a.rs changed since".into()),
+            ..Default::default()
         };
         assert_eq!(
             before_tool(&[changed]),
             "crag: note #7 is about this file, and a.rs changed since"
         );
         assert_eq!(before_tool(&[]), "");
+    }
+
+    #[test]
+    fn whoever_wants_to_be_asked_first_is_named_with_the_note() {
+        let marked = |id: i64| Hit {
+            ask_first: json!([{ "name": "Emily Carter", "own": false, "at": "2026-12-22T10:00:00Z" }]),
+            ..found(id, "crag")
+        };
+        let hits: Vec<Hit> = (1..=5).map(marked).collect();
+        let block = prompt(&asked(&hits, &[], &names())).text;
+        let line = "
+Emily Carter asked to be asked before this changes (2026-12-22).
+";
+        assert_eq!(block.matches(line).count(), MEMORY_NOTES, "{block}");
+        assert!(after_tool(&marked(1), NOW).text.contains(line));
     }
 
     #[test]

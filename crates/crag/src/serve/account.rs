@@ -1255,6 +1255,7 @@ mod tests {
             name: "sarah/notes".into(),
             label: "tablet".into(),
             is_owner: false,
+            only_reads: false,
             acting: None,
             who: Who::the_operator(),
         };

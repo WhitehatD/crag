@@ -202,7 +202,10 @@ fn kinds() -> Vec<(&'static str, Action, u32, &'static str)> {
         account: account(),
         cores: 3,
     };
-    let add = Action::MemberAdd { member: josh() };
+    let add = Action::MemberAdd {
+        member: josh(),
+        reads: false,
+    };
     let owner = Action::MemberOwner { member: josh() };
     let remove = Action::MemberRemove {
         member: josh(),
@@ -602,7 +605,13 @@ type Break = (fn(&mut Value), &'static str);
 fn the_checks_find_what_is_wrong() {
     let [_, newest] = schemas();
     let member = "josh".to_string();
-    let good = ocsf(&event(Action::MemberAdd { member }), Reader::Admin);
+    let good = ocsf(
+        &event(Action::MemberAdd {
+            member,
+            reads: false,
+        }),
+        Reader::Admin,
+    );
     let found = |change: fn(&mut Value)| {
         let mut event = good.clone();
         change(&mut event);

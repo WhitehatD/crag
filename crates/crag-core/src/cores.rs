@@ -106,6 +106,12 @@ impl Named {
     }
 }
 
+/// What the text of a `.crag/core` says that is in no folder here: one out of a
+/// commit.
+pub fn read_named(text: &str) -> Option<Named> {
+    Named::read(text, PathBuf::from(CORE_FILE))
+}
+
 /// The core `dir` works in: what the nearest `.crag/core` at `dir` or above
 /// says, looking no higher than the top of the repository holding `dir`, or than
 /// `dir` itself outside any repository. `None` when no file names one, or the

@@ -285,7 +285,7 @@ async fn fetch(
     Extension(caller): Extension<Caller>,
     req: Request,
 ) -> Answer<Json<Fetched>> {
-    let member = caller.someone()?.clone();
+    let member = caller.some_writer()?.clone();
     let (b, _held) = s.said::<said::Fetch>(&member.who, req).await?;
     member.of(&b.core)?;
     s.on_db(move |db| {
@@ -327,7 +327,7 @@ async fn publish(
     Extension(caller): Extension<Caller>,
     req: Request,
 ) -> Answer<Json<Value>> {
-    let member = caller.someone()?.clone();
+    let member = caller.some_writer()?.clone();
     let (body, _held) = s.read(&member.who, req, said::PUBLISH_MAX).await?;
     let b: said::Publish = serde_json::from_slice(&body).map_err(bad)?;
     member.of(&b.core)?;
@@ -801,7 +801,9 @@ pub(super) mod tests {
             return (ana.status.get(), json!({ "error": why.to_string() }));
         }
         assert_eq!(bed.one("SELECT epoch FROM cores"), i64::from(epoch));
-        let invites = "SELECT label FROM invites WHERE used_by IS NULL ORDER BY label";
+        let invites = "SELECT label FROM invites WHERE used_by IS NULL
+                       UNION SELECT label FROM members WHERE reads AND revoked_at IS NULL
+                       ORDER BY label";
         let mut stmt = bed.db.prepare(invites).unwrap();
         let invites = stmt.query_map([], |r| r.get(0)).unwrap();
         body.end = invites.map(Result::unwrap).filter(goes).collect();

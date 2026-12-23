@@ -1,11 +1,12 @@
 //! The moments of a session: what a hook reads and records at each.
 
+use super::asks::{self, Told};
 use super::Caller;
 use anyhow::Result;
 use crag_core::observe::author;
 use crag_core::read::tool_log::{Touch, Touched};
 use crag_core::record::{self, Install, Scope};
-use crag_core::store::{stamp, together};
+use crag_core::store::{stamp, together, DeviceRoots};
 use crag_core::Deadline;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -67,12 +68,16 @@ pub(crate) fn observe(
     crag_core::observe::record(conn, seen)
 }
 
-/// A note about a file that changed after the note was saved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Changed {
+/// A note about a file a tool is about to act on, with a reason to say so before it does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct About {
     pub(crate) note: i64,
-    /// What git did to the file since.
-    pub(crate) since: String,
+    /// What it says, where somebody asked to be asked first about it.
+    pub(crate) headline: Option<String>,
+    /// Who did ([`crag_core::text::ask_lines`]).
+    pub(crate) ask_first: Value,
+    /// What git did to the file since the note was saved.
+    pub(crate) since: Option<String>,
 }
 
 /// The most notes one pre-tool answer names.
@@ -82,30 +87,59 @@ const BEFORE_NOTES: usize = 2;
 const BEFORE_FILES: usize = 8;
 
 /// A tool is about to act on `paths`: each live note that declared one of those
-/// files, when git says the file changed since. Matched by path, exactly;
-/// nothing is read from any note's words. Reads, until `until`.
-pub(crate) fn before(conn: &Connection, paths: &[String], until: Deadline) -> Result<Vec<Changed>> {
+/// files, when git says the file changed since. One that somebody asked to be asked first
+/// about is said whatever git says, and before the others, unless `told` has it, which is
+/// given what is said now. Matched by path, exactly; nothing is read from any note's
+/// words. Reads, until `until`.
+pub(crate) fn before(
+    conn: &Connection,
+    roots: &DeviceRoots,
+    paths: &[String],
+    told: &mut Vec<Told>,
+    until: Deadline,
+) -> Result<Vec<About>> {
     use crag_core::paths::slash;
-    let mut out: Vec<Changed> = Vec::new();
+    let (mut asked, mut out): (Vec<About>, Vec<About>) = Default::default();
     for path in paths.iter().take(BEFORE_FILES) {
         let abs = std::path::Path::new(path);
+        for (note, ask_first) in asks::on_file(conn, roots, abs, told)? {
+            let headline = "SELECT headline FROM insights WHERE id = ?1";
+            let declared = crag_core::files::of_note(conn, note)?;
+            let mut declared = declared.iter().take_while(|_| !until.passed());
+            asked.push(About {
+                note,
+                headline: conn.query_row(headline, [note], |r| r.get(0))?,
+                ask_first,
+                since: declared.find_map(crag_core::files::since),
+            });
+        }
+        // Nearly every file is one no note is about: git is not asked then.
+        if !crag_core::files::may_be_declared(conn, abs)? {
+            continue;
+        }
         let named = crag_core::observe::anchored(&slash(abs));
         let named = slash(named.map(|a| a.path()).unwrap_or_default());
         for note in crag_core::files::notes_declaring(conn, abs, BEFORE_NOTES)? {
             if out.len() == BEFORE_NOTES || until.passed() {
-                return Ok(out);
+                break;
             }
             let declared = crag_core::files::of_note(conn, note)?;
             let same = declared.iter().filter(|f| {
                 let at = f.repo.as_ref().zip(f.rel.as_ref());
                 at.is_some_and(|(repo, rel)| slash(repo.join(rel)).eq_ignore_ascii_case(&named))
             });
-            if let Some(since) = same.filter_map(crag_core::files::since).next() {
-                out.push(Changed { note, since });
+            let since = same.filter_map(crag_core::files::since).next();
+            if since.is_some() && asked.iter().all(|a| a.note != note) {
+                out.push(About {
+                    note,
+                    since,
+                    ..Default::default()
+                });
             }
         }
     }
-    Ok(out)
+    asked.extend(out);
+    Ok(asked)
 }
 
 /// A tool call touched files: the newest note another session saved after
@@ -118,6 +152,7 @@ pub(crate) fn after(
     root: Option<&Path>,
     touched: &[Touched],
 ) -> Result<Option<Value>> {
+    let mut slots = crag_core::subject::Slots::new(conn)?;
     for t in touched {
         let Some(project) = t.project.as_deref() else {
             continue;
@@ -128,22 +163,53 @@ pub(crate) fn after(
         let Some(id) = crag_core::subject::current(conn, id)? else {
             continue;
         };
-        if let Some(h) = crag_core::recall::by_id(conn, id)? {
-            let mut slots = crag_core::subject::Slots::new(conn)?;
-            let mut hit = super::recall::hit_json(&h, conn, &mut slots);
-            drop(slots);
-            let until = Deadline::within(super::recall::RECALL_WAIT);
-            super::recall::detail_hit(&mut hit, conn, &t.path, until);
+        if let Some(hit) = whole(conn, id, &t.path, &mut slots)? {
             return Ok(Some(hit));
         }
     }
     Ok(None)
 }
 
+/// The same for a note that somebody asked to be asked first about, by the absolute
+/// `paths` of the files, whoever saved it. What is told by that is added to `told`. Reads.
+pub(crate) fn asked_after(
+    conn: &Connection,
+    roots: &DeviceRoots,
+    paths: &[String],
+    told: &mut Vec<Told>,
+) -> Result<Option<Value>> {
+    for path in paths.iter().take(BEFORE_FILES) {
+        for (id, _) in asks::on_file(conn, roots, Path::new(path), told)? {
+            let mut slots = crag_core::subject::Slots::new(conn)?;
+            if let Some(hit) = whole(conn, id, path, &mut slots)? {
+                return Ok(Some(hit));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn whole(
+    conn: &Connection,
+    id: i64,
+    asked: &str,
+    slots: &mut crag_core::subject::Slots,
+) -> Result<Option<Value>> {
+    let Some(h) = crag_core::recall::by_id(conn, id)? else {
+        return Ok(None);
+    };
+    let mut hit = super::recall::hit_json(&h, conn, slots);
+    let until = Deadline::within(super::recall::RECALL_WAIT);
+    super::recall::detail_hit(&mut hit, conn, asked, until);
+    asks::say_who(conn, [&mut hit]);
+    Ok(Some(hit))
+}
+
 /// `session` saved `note`. That is said in what is signed, so the note is signed
 /// now: the hook says which session it was, and the save, made through the
 /// bridge, does not know. A note that was signed before this keeps what it says.
-/// The files the session edited before are what the note is about. How many files.
+/// The files the session edited before are what the note is about. An ask on it is looked
+/// at with the session it was made in ([`asks::settle`]). How many files.
 /// Writes.
 pub(crate) fn edited(
     conn: &Connection,
@@ -152,6 +218,7 @@ pub(crate) fn edited(
     note: i64,
 ) -> Result<usize> {
     let files = record::change(conn, |conn| {
+        asks::settle(conn, note, session, &[])?;
         crag_core::origin::record_session(conn, note, session)?;
         // What cannot be signed now is signed later, and is no reason to forget
         // the session or the files.

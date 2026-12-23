@@ -276,7 +276,7 @@ fn settle_one(conn: &Connection, n: i64) -> Result<Id> {
         state => state,
     };
     let about = match header.known() {
-        Some(Kind::Relation | Kind::Deletion) => match header.parents.first() {
+        Some(Kind::Relation | Kind::Deletion | Kind::Ask) => match header.parents.first() {
             Some(first) => number(conn, first)?,
             None => None,
         },

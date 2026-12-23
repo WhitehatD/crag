@@ -97,7 +97,7 @@ text is UTF-8.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | format, always 2 |
-| 1 | 1 | kind: 0 genesis, 1 writer, 2 writer_removed, 3 note, 4 relation, 5 deletion, 6 identity |
+| 1 | 1 | kind: 0 genesis, 1 writer, 2 writer_removed, 3 note, 4 relation, 5 deletion, 6 identity, 7 ask |
 | 2 | 32 | core id; 32 zero bytes in a genesis entry |
 | 34 | 32 | writer: its Ed25519 public key |
 | 66 | 4 | seq: 0 for the writer's first entry in this core, then 1 more each time |
@@ -128,6 +128,7 @@ genesis entry it is 32 zero bytes.
 | note with `behind` | the note it is behind, and at most one other, which it stands over (4), ascending |
 | relation | the note that relates, then the note it relates to, which is another. Then, when it corrects an earlier relation between the same two, that one. |
 | deletion | exactly one: a note or an identity |
+| ask | the note it is about. Then, when it corrects an earlier ask about that note, that one. |
 
 `created_at` is the writer's own claim. No rule uses it.
 
@@ -145,8 +146,8 @@ A strict part of RFC 8785:
   characters use `\b \t \n \f \r`, and otherwise `\u00xx` with lower-case hex.
   Every other character is written as itself in UTF-8. Strings are kept as
   given: no Unicode normalisation.
-- At most 1,048,576 bytes for a note, an identity or a kind this version does
-  not know, and 4,096 for every other kind.
+- At most 1,048,576 bytes for a note, an identity, an ask or a kind this version
+  does not know, and 4,096 for every other kind.
 
 A reader refuses anything that is not written this way.
 `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` in
@@ -254,6 +255,22 @@ that server's word then, and no more: a server can lie about whose a key is.
 
 **deletion**: no keys. Its payload is `{}`.
 
+**ask**: its writer wants to be asked before something is changed about the note.
+
+| Key | Type | |
+|---|---|---|
+| `ask` | string | `first`: ask me first. `none`: no longer. Required. |
+| `how` | string | `said` to an agent, or `typed` as a command. Any other word is kept and shown as it is. Required. |
+| `project`, `files` | as in a note | with `first`: the project of the note, and the files it was about when its writer asked. A note that names none is about those of the note it stands over. |
+| `chain` | links | the agent and the session it was said to |
+
+It says nothing about what the note says and has no part in section 4. Its files stay
+when the note is deleted, or anybody could end what somebody else asked for by deleting
+the note. For one
+note and one seat, the ask with the highest place is the current one. One whose
+words are gone counts as `first`. It shows what that writer's machine signed, not
+who sat in front of it.
+
 An entry's payload is **not understood** when a required key is missing, a
 known key has the wrong form, an index is not one of its parents, or a
 genesis, writer or writer_removed payload has a key not listed here. An empty
@@ -266,7 +283,7 @@ The writer's part is said once. The chain of a moved note says who moved it.
 `written_by` is the mover's word for who wrote it before that: it holds names
 only, no proof is copied into it, and nothing in it ever counts as vouched for.
 
-An `identity` payload can be erased like a note's (3.6). A label and a core's
+An `identity` or `ask` payload can be missing like a note's (3.6). A label and a core's
 name cannot: they are part of who may write. An owner who must be able to
 erase a person's name gives a label that is not one.
 
@@ -348,8 +365,8 @@ of these fails:
 - the height is 0 in a genesis entry, and above 0 in every other
 - the payload, when it is there, is canonical JSON within its limit (2.3) and
   matches the commitment
-- the payload is there, unless the entry is a note, an identity or of a kind
-  this version does not know: only those may have lost their words
+- the payload is there, unless the entry is a note, an identity, an ask or of a
+  kind this version does not know: only those may have lost their words
 
 Nobody can say who wrote an entry that fails, or what it says. Everything
 else is stored, so two implementations hold the same set of entries.
@@ -390,7 +407,8 @@ links to. The rules are applied in this order, and the first that fails decides:
    `writer` entry that says `continues`, unless that one is itself not
    understood (state 5). The seat is prev's. Else unadmitted.
 6. The kind is known; the parents have the number, order and kinds of 2.2,
-   and the relation a relation corrects starts with the same two parents;
+   the relation a relation corrects starts with the same two parents, and the ask
+   an ask corrects with the same note;
    `behind` is 0 in every kind but a note; every parent of a `writer_removed`
    entry is an entry of the seat it names, or the entry that made that seat;
    and the payload, when it is there, is understood (2.4). Else not
@@ -581,6 +599,11 @@ from the first in state 5 on, in order of place. Entries further on have to be
 included, because a `writer` entry that was not understood left every entry of
 the key it lets in unadmitted.
 
+`ask` is a kind that came later. A copy from before it keeps an ask, passes it on
+and shows it as not understood. That is also why an ask may be without its words
+and why they are sealed in the payload part (5.1): such a copy treats it as a
+kind it does not know, and an entry laid out otherwise would not open there.
+
 ## 4. Which note answers a subject
 
 A subject is a (core, project, subject) triple. `project` and `subject` are
@@ -662,7 +685,7 @@ payload part = 01 ‖ salt (32) ‖ nonce (12) ‖ AES-256-GCM(blinder ‖ paylo
            or 02 ‖ length (2) ‖ wrapped data key ‖ nonce (12) ‖ AES-256-GCM(blinder ‖ payload) with tag (16)
 ```
 
-For a note, an identity and a kind this version does not know, `words` is
+For a note, an identity, an ask and a kind this version does not know, `words` is
 empty and the payload part holds them. For every other kind `words` is
 blinder ‖ payload and the payload part has length 0. An entry whose words are
 gone has a payload part of length 0 as well. The header says where it ends, so
@@ -1035,6 +1058,7 @@ written. The crate has to make the same bytes, and read them back.
 |---|---|
 | `record.json` | 17 entries of one core, of every kind, with the seeds of the keys, the blinders, and every header, commitment, id and signature. Then three envelopes, one of them with algorithm 02, a wrapped epoch key, the proofs a server asks for and the leaf of a log. |
 | `sample.jsonl` | the export of those 17 entries, with entry 10 without its words. Its SHA-256 is `56eb54cf8ad899bca93836cb31584906efaf151a6cd5fc04d36dc26a64edd141`. |
+| `asks.json` | 12 entries of another core in the same form, made like the others when asks were added. Two people ask to be asked first about one note, one takes it back, and the last five break a rule. With its export and what verify_core.py prints of it. |
 | `refused.json` | 54 exports with one thing wrong in each, the line at fault and the reason verify_core.py gives. An `@` in a file stands for the byte in `at`, repeated as often as it says. |
 | `read.json` | 6 exports that are read, each on a point where this page can be misread, with what verify_core.py prints of them. |
 

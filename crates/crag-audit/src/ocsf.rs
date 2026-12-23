@@ -222,7 +222,7 @@ impl Event {
                 let core = json!({ "type_id": OTHER, "type": "Core", "uid": core, "name": core });
                 entity(activity, core)
             }
-            Action::MemberAdd { member: label } => member(CREATE, label),
+            Action::MemberAdd { member: label, .. } => member(CREATE, label),
             Action::MemberOwner { member: label } => member(UPDATE, label),
             Action::MemberRemove { member: label, .. } => member(DELETE, label),
             Action::WriterAdd { key } => {

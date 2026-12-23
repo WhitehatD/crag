@@ -12,8 +12,9 @@
 //! read, and paid for, by the agent that asked.
 
 use crate::recall::sentences::answering;
+use crate::record::AskDone;
 use crate::subject::NAMED;
-use crate::words::{one_line, printable, quote, untagged};
+use crate::words::{clip, one_line, printable, quote, untagged};
 use serde_json::Value;
 
 /// The most characters of a found note's own words, around what was asked.
@@ -209,6 +210,8 @@ fn found_note(hit: &Value, query: &str) -> Vec<String> {
         Some(line) => vec![format!("{head}: {line}"), format!("  {part}")],
         None => vec![format!("{head}: {part}")],
     };
+    let asks = ask_lines(&hit["ask_first"]);
+    out.extend(asks.iter().map(|l| format!("  {l}")));
     out.extend(around(hit, FILES).into_iter().map(|l| format!("  {l}")));
     out
 }
@@ -390,6 +393,157 @@ fn around(v: &Value, files: usize) -> Vec<String> {
     out
 }
 
+/// `Emily Carter asked to be asked before this changes (2026-12-22).` for everybody who
+/// wants to be asked first about a note, from what its `ask_first` holds. Every surface
+/// says it by this, so all of them say the same.
+pub fn ask_lines(askers: &Value) -> Vec<String> {
+    let line = |who: &Value| {
+        let (name, at) = (asker(who), crate::clock::date(s(who, "at")));
+        let mut letters = name.chars();
+        let first = letters.next().map(|c| c.to_uppercase().to_string());
+        let first = first.unwrap_or_default();
+        format!(
+            "{first}{} asked to be asked before this changes ({at}).",
+            letters.as_str()
+        )
+    };
+    askers.as_array().into_iter().flatten().map(line).collect()
+}
+
+/// What somebody in `ask_first` is called. The person an agent works for is not called
+/// by a name it may not know them by.
+fn asker(who: &Value) -> String {
+    let own = who["own"].as_bool() == Some(true);
+    let name = name(who, "name").filter(|_| !own);
+    match name {
+        Some(name) => clip(&name, 60),
+        None => "the person you work for".into(),
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
+/// What a tool is told before it runs of a note about the file it is about to change:
+/// who wants to be asked first, and what git did to the file since. Nothing when there
+/// is neither.
+pub fn before_line(
+    id: i64,
+    headline: Option<&str>,
+    askers: &Value,
+    since: Option<&str>,
+) -> Option<String> {
+    let about = format!("crag: note #{id} is about this file");
+    let asks = ask_lines(askers).join(" ");
+    if asks.is_empty() {
+        return since.map(|since| format!("{about}, and {since}"));
+    }
+    let says = headline.map(|headline| {
+        // A headline that ends its own sentence ends this one.
+        let end = if headline.ends_with(['.', '!', '?']) {
+            ""
+        } else {
+            "."
+        };
+        format!(". It says {}{end}", quote(&printable(headline)))
+    });
+    let since = since.map(|since| format!(" Since then {since}"));
+    Some(format!(
+        "{about}{} {asks}{}",
+        says.unwrap_or_else(|| ".".into()),
+        since.unwrap_or_default()
+    ))
+}
+
+/// What became of `ask_first` on a save, or of `crag ask-first`.
+#[derive(Debug, Clone, Copy)]
+pub enum AskReply<'a> {
+    Done(&'a AskDone),
+    /// Nobody typed it.
+    NotSaid,
+    /// They did, about this other note.
+    Used(i64),
+    /// It is in a message whose writer the tool has not said yet.
+    Unclear,
+    /// This tool does not say who typed.
+    Unseen(&'a str),
+}
+
+/// The answer to somebody who marks note `id`, or takes that back.
+pub fn ask_reply(id: i64, first: bool, reply: AskReply) -> String {
+    let command = match first {
+        true => format!("crag ask-first {id}"),
+        false => format!("crag ask-first --stop {id}"),
+    };
+    let words = crate::words::ask_words(first);
+    let not = if first {
+        "Not marked"
+    } else {
+        "Not taken back"
+    };
+    match (reply, first) {
+        (AskReply::NotSaid, _) => format!(
+            "{not}. Only a person can, and nobody wrote \"{words}\" here. They can say it, or run \
+             {command}"
+        ),
+        (AskReply::Used(other), _) => format!(
+            "{not}. What they wrote was for #{other}. For this one they can write \
+             \"{words} about #{id}\", or run {command}"
+        ),
+        (AskReply::Unseen(tool), _) => format!(
+            "{not} yet. crag cannot see who typed in {tool}. Ask the person to run crag ask-first"
+        ),
+        (AskReply::Unclear, true) => {
+            format!("Marking #{id} ask me first once crag sees who wrote that.")
+        }
+        (AskReply::Unclear, false) => {
+            format!("Taking ask me first off #{id} once crag sees who wrote that.")
+        }
+        (AskReply::Done(done), _) => ask_done(id, first, done),
+    }
+}
+
+fn ask_done(id: i64, first: bool, done: &AskDone) -> String {
+    let marked = format!("Marked #{id} ask me first");
+    let took = format!("Took ask me first off #{id}");
+    match done {
+        AskDone::Marked {
+            has_files: false, ..
+        } => format!("{marked}. #{id} names no file, so no pull request will wait for it."),
+        AskDone::Marked {
+            is_shared: false, ..
+        } => format!(
+            "{marked}. #{id} is only on this computer, so no pull request will wait for it. This \
+             puts it in the core your team shares: crag core move <owner/name> {id}"
+        ),
+        AskDone::Marked { .. } => format!("{marked}."),
+        AskDone::TakenBack(others) if others.is_empty() => format!("{took}."),
+        AskDone::TakenBack(others) => {
+            let still = if others.len() == 1 { "asks" } else { "ask" };
+            format!("{took}. {} still {still}.", people(others))
+        }
+        AskDone::Theirs(who) => format!("Only {} can take that back.", people(who)),
+        AskDone::Nobody => format!("Nobody asked to be asked first about #{id}."),
+        AskDone::Waits => "Not marked yet. Run crag ask-first".into(),
+        AskDone::Unsigned(why) => format!(
+            "{} here. Nobody else sees that yet: {}",
+            if first { marked } else { took },
+            sentence(why)
+        ),
+    }
+}
+
+fn people(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| clip(&printable(n), 60)).collect();
+    and(&names)
+}
+
 /// What a note's refs line says of a note it names, from its own side:
 /// `replaces`, `builds on` or `points to`.
 fn names(relation: &str) -> &'static str {
@@ -558,7 +712,11 @@ pub fn whole_note(v: &Value) -> String {
     // A note that does not count is read by its number like any other, so this
     // comes before its words.
     out.extend(said(v, "outside"));
-    if out.len() == 1 || !story.is_empty() {
+    // Whoever reads a whole note is about to act on it.
+    let ask = ask_lines(&v["ask_first"]);
+    let is_open = out.len() == 1;
+    out.extend(ask);
+    if is_open || !story.is_empty() {
         out.extend([fence.clone(), story.trim_end().to_string(), fence]);
     }
     out.extend(around(v, usize::MAX));
@@ -571,6 +729,10 @@ pub fn whole_note(v: &Value) -> String {
 ///
 /// `Saved #5310 in crag. Not there now: src/b.rs. Subjects here: deploy.port, user.editor.`
 pub fn saved(v: &Value) -> String {
+    let ask = v["ask_first"].as_str();
+    if let (Some(ask), Some(true)) = (ask, v["only_ask_first"].as_bool()) {
+        return ask.into();
+    }
     let id = n(v, "source_id").unwrap_or_default();
     let project = name(v, "project").unwrap_or_else(|| "no project".into());
     // A note in a shared core says so: it reaches every copy of that core.
@@ -634,6 +796,7 @@ pub fn saved(v: &Value) -> String {
     if !subjects.is_empty() {
         parts.push(format!("Subjects here: {}.", subjects.join(", ")));
     }
+    parts.extend(ask.map(String::from));
     parts.join(" ")
 }
 
@@ -676,6 +839,108 @@ mod tests {
         assert_eq!(said("message", Some("sdk")), "a prompt from sdk: x");
     }
     use serde_json::json;
+
+    /// Everywhere a note is delivered says who wants to be asked by these two.
+    #[test]
+    fn whoever_wants_to_be_asked_first_is_named_with_the_day() {
+        let emily =
+            json!({ "name": "Emily Carter", "own": false, "at": "2026-12-22T10:00:00+00:00" });
+        let own = json!({ "name": "josh", "own": true, "at": "2026-12-20T10:00:00+00:00" });
+        let both = json!({ "id": 12, "project": "acme", "story": "Prices include tax.",
+                           "ask_first": [emily, own] });
+        let lines = [
+            "Emily Carter asked to be asked before this changes (2026-12-22).",
+            "The person you work for asked to be asked before this changes (2026-12-20).",
+        ];
+        assert_eq!(ask_lines(&both["ask_first"]), lines);
+        for nobody in [json!([]), Value::Null] {
+            assert_eq!(ask_lines(&nobody), [] as [&str; 0]);
+        }
+        let hits = recall_hits(&json!({ "query": "tax", "hits": [both] }));
+        assert!(
+            hits.contains(&format!("  {}\n  {}", lines[0], lines[1])),
+            "{hits}"
+        );
+        let whole = whole_note(&both);
+        assert!(
+            whole.starts_with(&format!("#12 acme\n{}\n", lines[0])),
+            "{whole}"
+        );
+    }
+
+    #[test]
+    fn before_a_tool_runs_a_note_says_who_to_ask_and_what_changed() {
+        let emily =
+            json!([{ "name": "Emily Carter", "own": false, "at": "2026-12-22T10:00:00+00:00" }]);
+        let changed = "a.rs changed in 1 commit.";
+        let line = |askers, since| before_line(12, Some("Prices include tax"), askers, since);
+        assert_eq!(line(&Value::Null, None), None);
+        assert_eq!(
+            line(&Value::Null, Some(changed)).unwrap(),
+            "crag: note #12 is about this file, and a.rs changed in 1 commit."
+        );
+        let asks = "crag: note #12 is about this file. It says \"Prices \
+                    include tax\". Emily Carter asked to be asked before this changes (2026-12-22).";
+        assert_eq!(line(&emily, None).unwrap(), asks);
+        let both = format!("{asks} Since then {changed}");
+        assert_eq!(line(&emily, Some(changed)).unwrap(), both);
+    }
+
+    #[test]
+    fn what_became_of_a_mark_is_said_in_a_sentence() {
+        let says = |first, done: AskDone| ask_reply(12, first, AskReply::Done(&done));
+        let marked = |has_files, is_shared| AskDone::Marked {
+            has_files,
+            is_shared,
+        };
+        assert_eq!(says(true, marked(true, true)), "Marked #12 ask me first.");
+        assert_eq!(
+            says(true, marked(false, true)),
+            "Marked #12 ask me first. #12 names no file, so no pull request will wait for it."
+        );
+        assert!(says(true, marked(true, false)).ends_with("crag core move <owner/name> 12"));
+        let emily = || vec!["Emily Carter".to_string()];
+        assert_eq!(
+            says(false, AskDone::Theirs(emily())),
+            "Only Emily Carter can take that back."
+        );
+        assert_eq!(
+            says(false, AskDone::TakenBack(emily())),
+            "Took ask me first off #12. Emily Carter still asks."
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::NotSaid),
+            "Not marked. Only a person can, and nobody wrote \"ask me first\" here. They can say \
+             it, or run crag ask-first 12"
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::Unseen("Cursor")),
+            "Not marked yet. crag cannot see who typed in Cursor. Ask the person to run crag \
+             ask-first"
+        );
+        assert_eq!(
+            ask_reply(12, false, AskReply::NotSaid),
+            "Not taken back. Only a person can, and nobody wrote \"stop asking me first\" here. \
+             They can say it, or run crag ask-first --stop 12"
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::Used(9)),
+            "Not marked. What they wrote was for #9. For this one they can write \"ask \
+             me first about #12\", or run crag ask-first 12"
+        );
+
+        let saved_with = |only: bool| {
+            saved(
+                &json!({ "source_id": 12, "project": "acme", "only_ask_first": only,
+                           "ask_first": "Marked #12 ask me first." }),
+            )
+        };
+        assert_eq!(saved_with(true), "Marked #12 ask me first.");
+        assert_eq!(
+            saved_with(false),
+            "Saved #12 in acme. Marked #12 ask me first."
+        );
+    }
 
     #[test]
     fn a_text_is_cut_after_a_word() {
