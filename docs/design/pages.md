@@ -61,6 +61,10 @@ mean log-likelihood of the right page is what decides. No floor here, so that th
 - other cuts of the long passages: 150 to 1,500 bytes, under the title alone, with the path. Every sentence alone finds a little
   more than 300 bytes of them together, within chance, for four times the room
 - vectors taken around the middle of their project, or less what a page is near to on average
+- teaching the network further, on 238,000 public pairs of texts, how two large ones order them (snowflake-arctic-embed-m-v2.0 and
+  bge-m3, 2.5 hours on 4 vCPU). It finds more of such pairs then, and no more of these pages: 201 as before, and 195 when it learns from the first one
+  alone. Nearness also tells less well whether any page is meant: 20 and 19 of 60 prompts stay quiet instead of 34. The two large
+  ones themselves, in its place and before the vectors of sentences were there, found 205 where it found 193
 - a page's age, its links, its folder, what the session asked before
 - text in quotation marks left out when it is decided whether to be quiet: 42 instead of 34 of 60 stay quiet, but a prompt that quotes an
   error message would be silenced too, and the set has none
