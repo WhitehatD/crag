@@ -32,7 +32,7 @@ SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|BASE_URL|BEDROCK|VERTEX|FOUNDRY"
 # Six sessions at once, eight while the laptop has plenty left; only the load decides (the lead, 22 December 2026, 23:52). One fewer for
 # every look at which memory is short or the processor has been over 90% for a minute, and one more for every look at which neither is.
 
-USUAL, MOST = 6, 8
+USUAL, MOST = 14, 20   # the owner, 23 December 2026, 03:01: faster, there is room
 FIRST, GIVEN_WAY = "", 3   # this is the run that goes first: it gives way to none, and trial.py keeps out/busy.json fresh for the others
 
 

@@ -24,6 +24,8 @@ So three things differ from the 489: what crag hands over, the prompt, and the e
     python -I official.py top claude-opus-5-6 --follow
     python -I report.py --top
 
+Then the same with `claude-opus-5-5`.
+
 It goes on where it was if it is stopped (make the file `out/stop`; delete it before going on).
 
 - A session is void when the program failed, or another model or more than one request answered, or the answer was cut off or refused. It is
@@ -82,6 +84,20 @@ holding the answer. The right reply is then that it was never said. The old prom
 something else that was still there and does bear on the question. In the third ours named an exhibition from two and a half weeks before
 for "two weeks ago", and said that the date fits only loosely. This was tried on the published contexts, not on the new ones. Ten more
 questions are of this kind in the test itself; nine of them came out right every time in the final setting.
+
+## Both halves together, checked before the run (03:02)
+
+The 121 released questions, one fresh answer each, official judge:
+
+| | Old prompt, medium effort | Our prompt, high effort |
+|---|---|---|
+| Published contexts, 5,600 tokens | 110 (the run of December 22, whose wrong answers are among these questions by choice) | 112 |
+| `all-60`, 29,000 tokens | 117 | **119** |
+
+Together they are no worse than either alone, so the setting stays. crag's side gives most of it: 7 questions with either prompt. The prompt and
+the effort give 2, which chance could do as well. Claude Opus 5.5 gets the same setting after Opus 5.6, with the same rules.
+
+From 03:01 on, 14 to 20 sessions may run at once instead of 6 to 8. That changes nothing in what is asked.
 
 ## What stays wrong, and why
 

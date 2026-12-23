@@ -143,26 +143,38 @@ def channel(test):
             "Claude Code tells the model today's date, which the published runs did not.")
 
 
-def top(model="claude-opus-5-6"):
-    """The full run of PLAN.md. A question without an answer or a grade counts as wrong."""
-    qs, g = T.questions("lme"), {k: r["grade"] for k, r in last(f"{T.OUT}/grades/top.{model}.official.jsonl").items()}
-    a = last(f"{T.OUT}/answers/top.{model}.jsonl")
+def top(model):
+    """The full run of PLAN.md. A question without an answer or a grade counts as wrong. Of the wrong answers among the questions nobody
+    had looked at, only the number and the kind are shown, never which ones: they stay untouched."""
+    qs, full = T.questions("lme"), last(f"{T.OUT}/grades/top.{model}.official.jsonl")
+    a, before = last(f"{T.OUT}/answers/top.{model}.jsonl"), {k: r["grade"] for k, r in last(f"{T.OUT}/grades/lme.{model}.official.jsonl").items()}
     assert all(r["models"] == [model] and r["route"] == ["anthropic/login"] and r["effort"] == T.TOP["effort"] for r in a.values())
-    d = json.load(open(T.STANDARD + "/looked-at.json", encoding="utf-8"))
-    aside, seen = set(d["longmemeval_s"]), T.looked_at("lme")
-    line = lambda name, ks: print(f"{name}: {sum(g.get(k, 0) for k in ks)} of {len(ks)} ({100 * sum(g.get(k, 0) for k in ks) / len(ks):.1f}%), 95% range {' to '.join(map(str, interval([g.get(k, 0) for k in ks])))}")
-    line("all", list(qs))
-    line("never looked at (every earlier wrong answer had been taken out, so this flatters)", [k for k in qs if k not in seen[0] | seen[1]])
-    line("outside the first 100 (its earlier wrong answers had been read)", [k for k in qs if k not in aside])
-    before = {k: r["grade"] for k, r in last(f"{T.OUT}/grades/lme.{model}.official.jsonl").items()}
-    if before:
-        print("beside the 489 of December 22:", beside(g, before))
-    print("wrong:", sorted(k for k in qs if not g.get(k)), "| without an answer:", sorted(set(qs) - set(a)), "| without a grade:", sorted(set(a) - set(g)))
+    assert {r["judge"] for r in full.values()} == {T.JUDGED["lme"]} and len(before) == len(qs)
+    g = {k: full[k]["grade"] if k in full else 0 for k in qs}
+    aside, seen = T.looked_at("lme")
+    free = [k for k in qs if k not in aside | seen]
+    print(f"== {NAMES[model]}: {len(a)} answers, {len(full)} grades; before: the run of December 22 on the published contexts")
+    for name, ks in (("all", list(qs)), ("never looked at (every earlier wrong answer of Sonnet 5.5 and Opus 5.6 had been taken out, so this flatters)", free),
+                     ("outside the 100 set aside by chance (earlier wrong answers among them had been read)", [k for k in qs if k not in aside]), ("looked at", [k for k in qs if k in aside | seen])):
+        x, y = score([g[k] for k in ks]), beside({k: g[k] for k in ks}, before)
+        print(f"{name}: {x['right']} of {x['n']} ({x['score']}%), 95% range {x['interval'][0]} to {x['interval'][1]} | before {sum(before[k] for k in ks)} | won {y['better']}, lost {y['worse']}, {chance(y['p'])}")
+    count = lambda ks: dict(sorted((n, sum(("never said" if "_abs" in k else qs[k]["kind"]) == n for k in ks)) for n in {"never said" if "_abs" in k else qs[k]["kind"] for k in ks}))
+    may, wrong = aside | seen, [k for k in qs if not g[k]]
+    print("wrong, looked at:", sorted(k for k in wrong if k in may), "| untouched:", count([k for k in wrong if k not in may]))
+    print("won, looked at:", sorted(k for k in qs if g[k] > before[k] and k in may), "| untouched:", count([k for k in free if g[k] > before[k]]))
+    print("lost, looked at:", sorted(k for k in qs if g[k] < before[k] and k in may), "| untouched:", count([k for k in free if g[k] < before[k]]))
+    print("by kind:", {k: f"{sum(g[x] for x in qs if qs[x]['kind'] == k)}/{sum(q['kind'] == k for q in qs.values())}" for k in sorted({q["kind"] for q in qs.values()})})
+    mean = lambda f: round(sum(map(f, a.values())) / len(a))
+    print("a question: tokens in", mean(lambda r: r["in"]), "out", mean(lambda r: r["out"]), "of them thinking", mean(lambda r: r["thinking"]), "| thought first", f"{mean(lambda r: 100 * (r['thinking'] > 0))}%", "| seconds", mean(lambda r: r["seconds"]),
+          "| second or third try", sum(r["attempt"] > 1 for r in a.values()), "| without an answer", len(set(qs) - set(a)), "| without a grade", len(set(a) - set(full)))
+    other = {k: r["grade"] for m in NAMES if m != model for k, r in last(f"{T.OUT}/grades/top.{m}.official.jsonl").items()}
+    if len(other) == len(qs):
+        print("beside the other model in the same setting:", beside(g, other), "| wrong with both", sum(not g[k] and not other[k] for k in qs))
 
 
 def main():
     if "--top" in sys.argv:
-        return top()
+        return [top(m) for m in NAMES if os.path.exists(f"{T.OUT}/grades/top.{m}.official.jsonl")]
     doc = whole()
     if "--md" in sys.argv:
         test, path = sys.argv[sys.argv.index("--md") + 1:][:2]
