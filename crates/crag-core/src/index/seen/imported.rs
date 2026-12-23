@@ -11,13 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// The table of the runs. A ledger that said it in a column of each row, as one
 /// under development did, has them worked out from that.
 pub fn imported_rows(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS import_rows (
-             first     INTEGER PRIMARY KEY,
-             last      INTEGER NOT NULL,
-             import_id INTEGER NOT NULL
-         );",
-    )?;
+    table(conn)?;
     let in_a_column = conn
         .prepare("SELECT 1 FROM pragma_table_info('observations') WHERE name = 'import_id'")?
         .exists([])?;
@@ -31,6 +25,18 @@ pub fn imported_rows(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The table alone. The index of what was seen asks it while it is made, which is
+/// before [`imported_rows`].
+pub(super) fn table(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS import_rows (
+             first     INTEGER PRIMARY KEY,
+             last      INTEGER NOT NULL,
+             import_id INTEGER NOT NULL
+         );",
+    )?)
 }
 
 /// Row `id`, the newest there is, came with `import`.

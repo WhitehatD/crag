@@ -2512,7 +2512,15 @@ mod tests {
              INSERT INTO note_edits (note_id, session_id, project, path)
              VALUES (1, 's2', 'p', 'a.rs'), (1, 's1', 'p', 'b.rs'), (2, 's3', 'p', 'a.rs');
              INSERT INTO note_refs (note_id, ref_id, relation, declared_at)
-             VALUES (2, 1, 'supersedes', '2026-06-03T10:00:00Z');",
+             VALUES (2, 1, 'supersedes', '2026-06-03T10:00:00Z');
+             INSERT INTO observations (seen_at, folder, project, harness, session_id, seen, tool,
+                                       subject, text)
+             VALUES ('2026-06-03T10:00:00Z', '/w', 'p', 'codex', 's3', 'message', NULL, NULL,
+                     'where is the deploy key'),
+                    ('2026-06-03T10:00:01Z', '/w', 'p', 'codex', 's3', 'tool', 'Read', 'a.rs',
+                     'fn a() {}'),
+                    ('2026-06-03T10:00:02Z', '/w', 'p', 'codex', 's3', 'reply', NULL, NULL,
+                     'It is in the vault.');",
         )
         .unwrap();
     }

@@ -71,6 +71,7 @@ pub fn ensure(conn: &Connection) -> Result<()> {
              UNIQUE (name, project, harness)
          );",
     )?;
+    imported::table(conn)?;
     talk::watch(conn)
 }
 

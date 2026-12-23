@@ -71,7 +71,7 @@ how many tokens that takes, and reads nothing before you say yes.
 | Qwen Code | yes | yes |
 | Factory Droid | yes | yes |
 | OpenCode | yes | yes |
-| Grok Build desktop app | no | yes |
+| Grok Build desktop app (formerly Cursor) | no | yes |
 | Grok Build CLI | no | yes |
 
 Each of these agents can also save a note or search the memory at any time. Where
