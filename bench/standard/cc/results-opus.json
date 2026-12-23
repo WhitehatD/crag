@@ -1,11 +1,11 @@
 {
- "written": "2026-12-23 02:37",
+ "written": "2026-12-23 03:09",
  "contexts": "handed over by crag d9e3487 in the published runs of December 21, 2026, given again word for word in the same answer prompts",
  "answers": "one fresh session of the interactive Claude Code a question, on the owner's own sign-in: no tools, no memory, the model's default effort. The program adds about 1,000 tokens of its own to each question",
  "judging_cost_usd": {
   "lme": 1.0436,
   "beam": 0.459,
-  "locomo": 0.2321,
+  "locomo": 0.3251,
   "blind": 0.0749
  },
  "void_sessions": 42,
@@ -370,6 +370,42 @@
     }
    },
    "models": {
+    "claude-opus-5-5": {
+     "n": 1540,
+     "right": 1457,
+     "score": 94.6,
+     "interval": [
+      93.4,
+      95.6
+     ],
+     "not_set_aside": {
+      "n": 1238,
+      "right": 1174,
+      "score": 94.8,
+      "interval": [
+       93.5,
+       95.9
+      ]
+     },
+     "by_kind": {
+      "multi-hop": 94.0,
+      "open-domain": 83.3,
+      "single-hop": 96.3,
+      "temporal": 94.1
+     },
+     "beside_sonnet": {
+      "questions": 1540,
+      "better": 24,
+      "worse": 26,
+      "p": 0.888
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 10305,
+     "tokens_out": 114,
+     "seconds": 9.6
+    },
     "claude-opus-5-6": {
      "n": 1540,
      "right": 1482,
@@ -420,8 +456,11 @@
     "worse": 5,
     "p": 0.219
    },
-   "unfinished": {
-    "claude-opus-5-5": 207
+   "opus_5_6_beside_5_5": {
+    "questions": 1540,
+    "better": 35,
+    "worse": 10,
+    "p": 0.0
    }
   }
  }

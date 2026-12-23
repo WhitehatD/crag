@@ -8,7 +8,7 @@ How the text gets in ("way"):
   user     as the program's own prompt argument: it is the user's message, word for word, as the published runs sent it
   system   as the system prompt, with "Answer now." typed: for a text too long for a Windows command line (32,767 characters)
 
-Six sessions at once, fewer while the laptop is short of memory or busy, eight when it has plenty left: place()."""
+Fourteen sessions at once, fewer while the laptop is short of memory or busy, twenty when it has plenty left: place()."""
 import contextlib, json, os, re, shutil, sys, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
@@ -28,11 +28,11 @@ SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|BASE_URL|BEDROCK|VERTEX|FOUNDRY"
 
 
 # ---- places ------------------------------------------------------------------------------------
-# Six sessions at once, eight while the laptop has plenty left; only the load decides (the lead, 22 December 2026, 23:52). One fewer for
+# USUAL sessions at once, MOST while the laptop has plenty left; only the load decides. One fewer for
 # every look at which memory is short or the processor has been over 90% for a minute, and one more for every look at which neither is.
 
-USUAL, MOST = 6, 8
-FIRST, GIVEN_WAY = "D:/playground/crag-wt/lme-top/bench/standard/cc/out/busy.json", 3   # a run that goes first: while its file is fresh, three places at most
+USUAL, MOST = 14, 20   # the owner, 23 December 2026, 03:01: faster, there is room
+FIRST, GIVEN_WAY = "D:/playground/crag-wt/lme-top/bench/standard/cc/out/busy.json", 8   # a run that goes first: while its file is fresh, eight places at most
 
 
 def gives_way():
