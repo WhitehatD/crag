@@ -31,7 +31,10 @@ pkg-fmt = "zip"
 pkg-fmt = "zip"
 
 [features]
-default = ["server"]
+default = ["server", "vectors"]
+# Pages found by what they mean, in three languages: a network of 13 MB in the
+# program. In every program but the one for very small devices.
+vectors = ["crag-app/vectors"]
 # `crag serve` is in the program everybody gets, so a company runs what everybody
 # else does. Without this feature it is a program for a device alone.
 server = ["crag-app/server"]

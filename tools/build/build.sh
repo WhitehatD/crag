@@ -2,6 +2,8 @@
 # One crag program for one target, made the way a release makes it.
 #
 #   tools/build/build.sh x86_64-unknown-linux-musl
+#   tools/build/build.sh x86_64-unknown-linux-musl small    for a very small device: without the
+#                                                           server and the network that reads pages
 #   tools/build/build.sh x86_64-unknown-linux-musl probe    what tests/devices uses crag with
 #
 # The last line it prints is the program's path. What it makes needs nothing
@@ -17,7 +19,7 @@
 # and Microsoft's headers and libraries, which cargo-xwin fetches.
 set -eu
 
-target=${1:?usage: tools/build/build.sh <target> [probe]}
+target=${1:?usage: tools/build/build.sh <target> [small | probe]}
 what=${2:-crag}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -77,12 +79,11 @@ esac
 rustup target add "$target" >&2
 case "$what" in
 # One program for everybody, with the server in it: a company runs what everybody
-# else does. With CRAG_FOR_A_DEVICE=1 it is made without, for a very small one.
-crag)
-    alone=
-    [ -z "${CRAG_FOR_A_DEVICE:-}" ] || alone=--no-default-features
-    # shellcheck disable=SC2086 # empty it is no argument
-    $build --release --locked -p crag $alone --target "$target" >&2
+# else does.
+crag) $build --release --locked -p crag --target "$target" >&2 ;;
+small)
+    $build --release --locked -p crag --no-default-features --target "$target" >&2
+    what=crag
     ;;
 probe) $build --release --locked --manifest-path tests/devices/probe/Cargo.toml --target-dir target --target "$target" >&2 ;;
 *)

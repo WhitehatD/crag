@@ -36,12 +36,18 @@
 //! the environment, or starts a thread, so the crate runs wherever Rust does,
 //! `wasm32-unknown-unknown` included.
 
+pub mod bridge;
 mod encoder;
 pub mod lists;
 pub mod maths;
 mod note;
+pub mod pages;
+pub mod passages;
 mod rank;
+mod replaced;
 pub mod sentences;
+#[cfg(feature = "vectors")]
+pub mod vectors;
 pub mod when;
 pub mod wordpiece;
 pub mod words;

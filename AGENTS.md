@@ -12,13 +12,13 @@ folder, never edited. The agent has two tools, `recall` and `save`.
 
 No process of crag stays alive. A hook opens the ledger, answers, keeps what it saw and
 ends; `crag mcp` lives as long as its agent session; `crag tidy` is started by either when
-enough has gathered, and ends. No model runs when something is asked: an encoder in the
-program reads a note once, after it is saved. `docs/design/footprint.md` says why, and what it costs.
+enough has gathered, and ends. No model runs when a note is looked for: an encoder in the
+program reads it once, after it is saved. `docs/design/footprint.md` says why, and what it costs.
 
 ## Layout
 
 - One Cargo workspace, twelve crates, one binary named `crag`. `crates/program` is only its `main`, a crate of its own so that the last pass over the whole program is made at the highest level.
-- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), the ranking (`rank.rs`), and what a question says of days and of places in a list (`when.rs`). Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` holds it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V.
+- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), the ranking (`rank.rs`), and what a question says of days and of places in a list (`when.rs`). It can also find the pages of a project (`pages.rs`, `docs/design/pages.md`): by words and pieces after the spelling is put right (`bridge.rs`), by a second network that also reads the prompt (`vectors.rs`, behind the feature `vectors`, which is on), and by which page replaced which (`replaced.rs`); `passages.rs` quotes the best one. No hook and no command calls that yet: only `examples/pages.rs` and `bench/pages` do. Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` and `tests/golden_pages.rs` hold it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V.
 - `tools/encoder/`: trains, exports and judges that encoder. Its README lists every text it was trained on with the licence, and `sources.json` pins them; nothing else may be trained on. LoCoMo judges and is never fitted to.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
   - `store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch. `store/open.rs`: how a hook and a bridge open the ledger, wait for it and empty its log. `store/pack.rs`: bytes packed and unpacked.
@@ -98,9 +98,9 @@ program reads a note once, after it is saved. `docs/design/footprint.md` says wh
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
-  - `cargo test --workspace --no-default-features`
+  - `cargo test --workspace --no-default-features` (as a very small device has it, without the server and without the network for pages)
 - A change to the server or to sync also passes clippy for `crates/crag` without default features: a crag without the server.
-- What people download is made by `tools/build/build.sh <target>`, never by a bare `cargo build`: it leaves out what crag does not use of the libraries. It is one program for everybody, with the server in it.
+- What people download is made by `tools/build/build.sh <target>`, never by a bare `cargo build`: it leaves out what crag does not use of the libraries. It is one program for everybody, with the server in it. `build.sh <target> small` makes one for a very small device, with neither.
 - CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` and `crag-find` build for wasm, and runs `.github/e2e/same_bytes.sh`; `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and sign a ledger from before the record beside more transcripts than that; and `.github/e2e/clocks.py`: a shared core whose computers have the wrong date, with real programs under `faketime`; and `.github/e2e/counts.py`: no usage report leaves without a yes, and never two in a day. On all three systems it runs `.github/e2e/privacy.py`: for every agent, a folder that is kept out, a pause and a session that was forgotten leave no word in any file of crag's. It takes the names of parts to run only those, and drives OpenCode's plugin with `opencode.mjs` where `node` is there. `.github/workflows/programs.yml` builds every target and runs `tests/devices` and `tests/ship` on them; a release is made from the programs that passed it. `.github/e2e/pull_request.py` follows "ask me first" from one person's agent to another's in three tools and to a pull request, with the real program, server and git, as `github-actions` and as the crag app, and looks for the key in every argument and file.
 
 ## Rules

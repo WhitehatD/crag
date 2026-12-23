@@ -103,6 +103,11 @@ const COMMON: &[&str] = &[
     "thanks", "thank", "hey", "hi", "hello",
 ];
 
+/// Whether `word`, in small letters, says nothing of what a question is about.
+pub(crate) fn is_common(word: &str) -> bool {
+    COMMON.contains(&word)
+}
+
 /// The distinct terms a question is asked with, first spelling kept. A hyphen
 /// or an underscore holds a term together, as in `gate_v2`. A term of one byte
 /// or with no letter or digit is dropped, and so are the common words, unless

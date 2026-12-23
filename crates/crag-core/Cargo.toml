@@ -14,9 +14,15 @@ repository.workspace = true
 # same reasoning as ops/.gitignore's exclusion of the private overlay repo.
 publish = false
 
+[features]
+default = ["vectors"]
+# Pages found by what they mean, in three languages: a network of 13 MB in the
+# program. In every program but the one for very small devices.
+vectors = ["crag-find/vectors"]
+
 [dependencies]
 crag-crypto = { path = "../crag-crypto" }
-crag-find = { path = "../crag-find" }
+crag-find = { path = "../crag-find", default-features = false }
 crag-record = { path = "../crag-record" }
 anyhow.workspace = true
 rusqlite.workspace = true

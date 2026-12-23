@@ -15,6 +15,9 @@ The search in this program (crates/crag-find/model) is made from:
   network was trained further, and its numbers were rounded;
 - the query weights of opensearch-neural-sparse-encoding-doc-v3-distill,
   Copyright OpenSearch Contributors, Apache License, Version 2.0, rounded to a
-  byte each; the network above was trained to imitate this one.
+  byte each; the network above was trained to imitate this one;
+- in every program but the one for very small devices: granite-embedding-107m-multilingual,
+  Copyright IBM, Apache License, Version 2.0; most of its vocabulary was left out
+  and its numbers were rounded.
 
 tools/encoder/README.md lists the texts it was trained on.

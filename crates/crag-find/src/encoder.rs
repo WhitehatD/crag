@@ -19,20 +19,20 @@ pub const LONGEST: usize = 192;
 pub const HEAVIEST: f32 = 1.6;
 
 /// The file, read from the front.
-struct Reader(&'static [u8]);
+pub(crate) struct Reader(pub(crate) &'static [u8]);
 
 impl Reader {
-    fn take(&mut self, n: usize) -> &'static [u8] {
+    pub(crate) fn take(&mut self, n: usize) -> &'static [u8] {
         let (a, b) = self.0.split_at(n);
         self.0 = b;
         a
     }
 
-    fn number(&mut self) -> usize {
+    pub(crate) fn number(&mut self) -> usize {
         u32::from_le_bytes(self.take(4).try_into().unwrap()) as usize
     }
 
-    fn floats(&mut self, n: usize) -> Vec<f32> {
+    pub(crate) fn floats(&mut self, n: usize) -> Vec<f32> {
         let (all, _) = self.take(n * 4).as_chunks();
         all.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
@@ -94,13 +94,13 @@ impl Dense {
     }
 }
 
-struct Norm {
+pub(crate) struct Norm {
     scale: Vec<f32>,
     bias: Vec<f32>,
 }
 
 impl Norm {
-    fn read(r: &mut Reader, n: usize) -> Norm {
+    pub(crate) fn read(r: &mut Reader, n: usize) -> Norm {
         Norm {
             scale: r.floats(n),
             bias: r.floats(n),
@@ -109,7 +109,7 @@ impl Norm {
 
     /// Each vector of `x` around its mean, at one spread.
     #[inline(always)]
-    fn apply(&self, x: &mut [f32]) {
+    pub(crate) fn apply(&self, x: &mut [f32]) {
         let n = self.scale.len();
         for x in x.chunks_exact_mut(n) {
             let mean = x.iter().fold(0.0, |a, b| a + b) / n as f32;
@@ -368,7 +368,7 @@ impl Encoder {
             l.query.apply(&x, &mut query);
             l.key.apply(&x, &mut key);
             l.value.apply(&x, &mut value);
-            let seen = self.attend(&query, &key, &value);
+            let seen = attend(&query, &key, &value, self.size, self.heads);
             l.out.apply(&seen, &mut y);
             add(&mut x, &y);
             l.norm.apply(&mut x);
@@ -384,38 +384,44 @@ impl Encoder {
         self.last_norm.apply(&mut y);
         y
     }
+}
 
-    /// For each piece, what it takes of every other's `value`: by how well its
-    /// `query` fits their `key`, a part of the vector at a time.
-    #[inline(always)]
-    fn attend(&self, query: &[f32], key: &[f32], value: &[f32]) -> Vec<f32> {
-        let (n, part) = (self.size, self.size / self.heads);
-        let by = 1.0 / (part as f32).sqrt();
-        let mut out = vec![0f32; query.len()];
-        let mut share = vec![0f32; query.len() / n];
-        for at in (0..n).step_by(part) {
-            for (q, out) in query.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-                let mut top = f32::MIN;
-                for (s, k) in share.iter_mut().zip(key.chunks_exact(n)) {
-                    *s = product(&q[at..at + part], &k[at..at + part]) * by;
-                    top = top.max(*s);
-                }
-                share.iter_mut().for_each(|s| *s = exp(*s - top));
-                let all = share.iter().fold(0.0, |a, b| a + b);
-                for (s, v) in share.iter().zip(value.chunks_exact(n)) {
-                    let s = s / all;
-                    for (o, v) in out[at..at + part].iter_mut().zip(&v[at..at + part]) {
-                        *o += s * v;
-                    }
+/// For each piece, what it takes of every other's `value`: by how well its
+/// `query` fits their `key`, a part of the vector at a time.
+#[inline(always)]
+pub(crate) fn attend(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    n: usize,
+    heads: usize,
+) -> Vec<f32> {
+    let part = n / heads;
+    let by = 1.0 / (part as f32).sqrt();
+    let mut out = vec![0f32; query.len()];
+    let mut share = vec![0f32; key.len() / n];
+    for at in (0..n).step_by(part) {
+        for (q, out) in query.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            let mut top = f32::MIN;
+            for (s, k) in share.iter_mut().zip(key.chunks_exact(n)) {
+                *s = product(&q[at..at + part], &k[at..at + part]) * by;
+                top = top.max(*s);
+            }
+            share.iter_mut().for_each(|s| *s = exp(*s - top));
+            let all = share.iter().fold(0.0, |a, b| a + b);
+            for (s, v) in share.iter().zip(value.chunks_exact(n)) {
+                let s = s / all;
+                for (o, v) in out[at..at + part].iter_mut().zip(&v[at..at + part]) {
+                    *o += s * v;
                 }
             }
         }
-        out
     }
+    out
 }
 
 #[inline(always)]
-fn add(x: &mut [f32], y: &[f32]) {
+pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 }
 

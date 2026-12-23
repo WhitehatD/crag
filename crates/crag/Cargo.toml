@@ -17,7 +17,10 @@ name = "crag_app"
 path = "src/main.rs"
 
 [features]
-default = ["server"]
+default = ["server", "vectors"]
+# Pages found by what they mean, in three languages: a network of 13 MB in the
+# program. In every program but the one for very small devices.
+vectors = ["crag-core/vectors"]
 # `crag serve`, the server shared cores sync through, and what a server alone needs:
 # keeping the public list, checking who signs in and by which rules, passing a team's
 # messages on, a company's own key, the audit feed. A program that is only for a device
@@ -37,7 +40,7 @@ server = [
 ]
 
 [dependencies]
-crag-core = { path = "../crag-core" }
+crag-core = { path = "../crag-core", default-features = false }
 crag-crypto = { path = "../crag-crypto" }
 crag-record = { path = "../crag-record" }
 # A device's side of the team's keys, of signing in and of the public list.

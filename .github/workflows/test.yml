@@ -90,8 +90,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy, what a device gets
-        run: cargo clippy -p crag-app -p crag --no-default-features --all-targets --locked -- -D warnings
+      - name: Clippy, what a very small device gets
+        run: cargo clippy --workspace --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy, the server
         if: runner.os == 'Linux'
@@ -114,6 +114,11 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      # Without the server and the network that reads pages, as a very small device has it.
+      - name: Test, the small program
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --no-default-features --locked
 
       # A browser or an edge function can sign and check entries with it. ring
       # is partly C, which clang builds for wasm; the runner has it.

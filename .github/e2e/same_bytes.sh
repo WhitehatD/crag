@@ -14,7 +14,7 @@ golden() { # target, cross prefix, emulator
     echo "== $1, $3"
     rustup target add "$1" >/dev/null 2>&1
     env "CARGO_TARGET_${name}_LINKER=$2gcc" "CARGO_TARGET_${name}_RUNNER=$3" \
-        cargo test -p crag-find --release --locked --test golden --target "$1"
+        cargo test -p crag-find --release --locked --test golden --test golden_pages --target "$1"
 }
 
 golden x86_64-unknown-linux-gnu "" env
