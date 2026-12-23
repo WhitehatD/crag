@@ -26,15 +26,16 @@ pub const PROMPT: usize = 32;
 /// A vector of length one, each number in 127 steps.
 pub type Vector = [i8; SIZE];
 
+/// The sum of the products of two vectors.
+pub fn product(a: &Vector, b: &Vector) -> i32 {
+    let both = a.iter().zip(b);
+    both.map(|(a, b)| i32::from(*a) * i32::from(*b)).sum()
+}
+
 /// How near two are: 1 for the same.
 pub fn near(a: &Vector, b: &Vector) -> f32 {
-    let s: i32 = a
-        .iter()
-        .zip(b)
-        .map(|(a, b)| i32::from(*a) * i32::from(*b))
-        .sum();
-    let long = |v: &Vector| v.iter().map(|x| i32::from(*x) * i32::from(*x)).sum::<i32>() as f32;
-    s as f32 / (long(a) * long(b)).sqrt().max(1e-9)
+    let long = product(a, a) as f32 * product(b, b) as f32;
+    product(a, b) as f32 / long.sqrt().max(1e-9)
 }
 
 /// A passage of a page, as it is read.
@@ -88,6 +89,49 @@ pub fn passages(headline: &str, body: &str) -> Vec<Passage> {
     }
     if !now.is_empty() || out.is_empty() {
         out.push(whole(&now));
+    }
+    out
+}
+
+/// The same text in pieces of a few sentences, up to about 300 bytes and under
+/// nothing: what a page says in passing is near in these and not in a passage
+/// that says other things too. Of a line shorter than a sentence nothing is
+/// made, and where that leaves nothing, `headline` stands for the page.
+pub fn sentences(headline: &str, body: &str) -> Vec<Passage> {
+    const LONG: usize = 300;
+    const SHORT: usize = 20;
+    let mut out: Vec<Passage> = Vec::new();
+    for (n, line) in body.lines().enumerate() {
+        let mut rest = line;
+        while !rest.is_empty() {
+            let mut ends = rest.match_indices(['.', '!', '?']).map(|(i, _)| i + 1);
+            let end = ends.find(|i| rest[*i..].starts_with(' '));
+            let (one, after) = rest.split_at(end.unwrap_or(rest.len()));
+            rest = after.strip_prefix(' ').unwrap_or(after);
+            let rule = one.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+            if one.len() <= SHORT || rule {
+                continue;
+            }
+            match out.last_mut() {
+                Some(p) if p.text.len() + one.len() <= LONG => {
+                    p.text.push(' ');
+                    p.text.push_str(one);
+                    p.last = n;
+                }
+                _ => out.push(Passage {
+                    first: n,
+                    last: n,
+                    text: one.to_string(),
+                }),
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Passage {
+            first: 0,
+            last: 0,
+            text: headline.to_string(),
+        });
     }
     out
 }
@@ -638,6 +682,26 @@ mod tests {
         assert_eq!(p[2].text, "Title\nlast");
         let none = passages("Title", "");
         assert_eq!((none.len(), none[0].text.as_str()), (1, "Title\n"));
+    }
+
+    #[test]
+    fn a_few_sentences_stand_alone_and_know_their_lines() {
+        let body = "The pump stands still. It was red once! Why?\n\n|---|---|\n- short\n- the valve is closed by hand\n";
+        let p = sentences("Pump", body);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].first, p[0].last), (0, 4));
+        assert_eq!(
+            p[0].text,
+            "The pump stands still. - the valve is closed by hand"
+        );
+        let long = "One sentence of forty letters or so, it is. ".repeat(10);
+        let p = sentences("T", &format!("{long}\n{long}"));
+        assert!(
+            p.iter().all(|p| p.text.len() <= 300) && p.len() == 4,
+            "{p:?}"
+        );
+        assert_eq!((p[1].first, p[1].last), (0, 1));
+        assert_eq!(sentences("Pump", "no\n")[0].text, "Pump");
     }
 
     #[test]

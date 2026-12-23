@@ -10,7 +10,7 @@
 // A program around the crate, not a part of it: it has files, threads and a clock.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crag_find::pages::{shelf, Page, Reader, Shelf, Text};
+use crag_find::pages::{shelf, Page, Reader, Shelf, Signs, Text};
 use crag_find::passages::{hand_over, Handed};
 use crag_find::Encoder;
 use serde_json::{json, Value};
@@ -119,8 +119,8 @@ fn main() {
         let bytes = std::fs::read(&kept).unwrap();
         let shelf = Shelf::open(&bytes).unwrap();
         if has("--signs") {
-            let row = |(i, (s, passage)): (usize, &([f32; 4], usize))| {
-                json!([pages[i].path, s, pages[shelf.now(i)].path, passage])
+            let row = |(i, (s, lines)): (usize, &Signs)| {
+                json!([pages[i].path, s, pages[shelf.now(i)].path, lines])
             };
             let signs = shelf.signs(prompt);
             let all: Vec<Value> = signs.iter().enumerate().map(row).collect();

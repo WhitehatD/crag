@@ -1,19 +1,19 @@
-page 1: 1968 bytes, fb826f5cc5487639
-page 2: 1620 bytes, 69329d48c5d746ae
-page 3: 2182 bytes, 64e3353085c9f087
-page 4: 1311 bytes, 0f4a1c73f16460df
-page 5: 1401 bytes, 7eabe15294c12797
-page 6: 1049 bytes, 0ddf882c2c13bbba
-page 7: 1554 bytes, 9086210467dcdb90
-page 8: 1455 bytes, b3fc716b270cd56a
-page 9: 1440 bytes, 4ddf324a7272acad
-page 10: 1131 bytes, 3ad1e04acd11b064
-page 11: 1738 bytes, bea608e3d1418a63
-page 12: 1488 bytes, 2ae15f068b53324c
-shelf: 27370 bytes, 50cb313633352232
-what does the white rabbit take out of its pocket? | 1 3f7f5d4e | 11 3a8ef7f3 | 5 39d26633
-who may make laws in the United States | 2 3f7f9880 | 4 3a7b34dd | 5 39f8f4b9
-which port is the kettel database on now? | 8 3f7ffffe | 7 33a542c7 | 9 328b2d0a
+page 1: 2772 bytes, 9233cb6b52aa4a1c
+page 2: 2424 bytes, d81221dbfa82fbd0
+page 3: 2986 bytes, 1641dba1a22a0e95
+page 4: 1719 bytes, c5f4b927d915d808
+page 5: 1809 bytes, 645e6636ca3248da
+page 6: 1457 bytes, 7f9a769ad119db14
+page 7: 1962 bytes, 63c32e671c0a1994
+page 8: 1863 bytes, 1e149ee4449b9917
+page 9: 1848 bytes, f10defbe8246250a
+page 10: 1539 bytes, 2e5394d9b844858b
+page 11: 2146 bytes, 6e7e45e43433bee7
+page 12: 1896 bytes, b869ef88f36f912b
+shelf: 33422 bytes, 76338fdd55efdbe4
+what does the white rabbit take out of its pocket? | 1 3f7fc2fd | 11 39ff676a | 5 3920f789
+who may make laws in the United States | 2 3f7fe24d | 4 39a3126d | 5 38d9ac9b
+which port is the kettel database on now? | 8 3f800000 | 7 3200d412 | 12 30cd29ce
 Wo wohnt der Detektiv, und wer ist sein Freund?
-Welche rechten hebben alle mensen? | 4 3f7efdb8 | 5 3b4e693b | 2 3a3f1a24
+Welche rechten hebben alle mensen? | 4 3f7f5dc7 | 5 3b03ce7b | 2 39ecefa1
 the of and

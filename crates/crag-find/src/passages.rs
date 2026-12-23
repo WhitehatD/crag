@@ -22,7 +22,7 @@ const MOST: usize = 512;
 
 /// What a passage is worth more where the page was found near, as a share of the
 /// best one's worth.
-const NEAR: f32 = 0.5;
+const NEAR: f32 = 0.25;
 
 /// Less room than this holds no passage worth quoting.
 const LEAST: usize = 12;

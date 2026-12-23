@@ -30,8 +30,10 @@ cargo test --workspace --no-default-features
 ```
 
 CI runs the first three on Linux, Windows and macOS, then builds the program for
-all nine targets, refuses one over 8 MB and tries each where it has to run
-(`tests/devices`). `tools/build/build.sh <target>` makes one the same way.
+all nine targets, refuses one over 22 MB and tries each where it has to run
+(`tests/devices`). `tools/build/build.sh <target>` makes one the same way, and
+`tools/build/build.sh <target> small` one for a very small device, without the
+network that reads a project's pages.
 
 A change to what crag finds or costs is judged by [`bench/perf`](./bench/perf)
 against the program before it.

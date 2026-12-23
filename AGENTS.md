@@ -10,13 +10,14 @@ folder, never edited. The agent has two tools, `recall` and `save`.
 
 No process of crag stays alive. A hook opens the ledger, answers, keeps what it saw and
 ends; `crag mcp` lives as long as its agent session; `crag tidy` is started by either when
-enough has gathered, and ends. No model runs when something is asked: an encoder in the
-program reads a note once, after it is saved. `docs/design/footprint.md` says why, and what it costs.
+enough has gathered, and ends. No model runs when a note is looked for: an encoder in the
+program reads it once, after it is saved. Only for a project's pages does a small network in the
+program read the prompt too, in 9 ms (`docs/design/pages.md`). `docs/design/footprint.md` says why, and what it costs.
 
 ## Layout
 
 - One Cargo workspace, one binary named `crag`. `crates/program` is only its `main`, a crate of its own so that the last pass over the whole program is made at the highest level.
-- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), and the ranking (`rank.rs`). Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` holds it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V.
+- `crates/crag-find/`: how a note is found: its stemmed words (`words.rs`), word pieces (`wordpiece.rs`), the encoder that says at save which pieces a question about it would use (`encoder.rs`, `model/`), the byte format of a note and of the lists of many (`lists.rs`), and the ranking (`rank.rs`). The pages of a project (`pages.rs`, `docs/design/pages.md`) are found by words and pieces after the spelling is put right (`bridge.rs`), by a second network that also reads the prompt (`vectors.rs`, behind the feature `vectors`, which is on), and by which page replaced which (`replaced.rs`); `passages.rs` quotes the best one. Bytes in, bytes out: no SQLite, files, clock, threads or environment, and it builds for `wasm32-unknown-unknown`. The same input gives the same bytes on every processor: no `exp`, `ln` or the like from the system (`maths.rs`), no fused multiply-add, sums in one fixed order. `tests/golden.rs` and `tests/golden_pages.rs` hold it to that; `.github/e2e/same_bytes.sh` runs it on x86-64 without AVX2, ARM64, ARMv7 and RISC-V.
 - `tools/encoder/`: trains, exports and judges that encoder. Its README lists every text it was trained on with the licence, and `sources.json` pins them; nothing else may be trained on. LoCoMo judges and is never fitted to.
 - `crates/crag-core/`: the library (the ledger, recall, refs, files, observations).
   - `store/schema.rs`: every table and column crag reads, and the numbered migrations above the base batch. `store/open.rs`: how a hook and a bridge open the ledger, wait for it and empty its log. `store/pack.rs`: bytes packed and unpacked.
@@ -53,9 +54,9 @@ program reads a note once, after it is saved. `docs/design/footprint.md` says wh
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
-  - `cargo test --workspace --no-default-features`
+  - `cargo test --workspace --no-default-features` (as a very small device has it, without the network for pages)
 - What a device downloads is made by `tools/build/build.sh <target>`, never by a bare `cargo build`: it leaves out what crag does not use of the libraries.
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and on Linux `.github/e2e/same_bytes.sh`. `.github/workflows/programs.yml` builds every target, refuses a program over 8 MB, and runs `tests/devices` and `tests/ship` on them; a release is made from the programs that passed it.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS, and on Linux `.github/e2e/same_bytes.sh`. `.github/workflows/programs.yml` builds every target, refuses a program over 22 MB and one made with `small` over 8, and runs `tests/devices` and `tests/ship` on them; a release is made from the programs that passed it.
 
 ## Rules
 

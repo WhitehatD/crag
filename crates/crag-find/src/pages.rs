@@ -8,11 +8,12 @@
 //! 3. A prompt is held against the shelf ([`Shelf::find`]): at most a few
 //!    pages, each with how sure it is, or none.
 //!
-//! A page gets four signs. Its **words** and its **word pieces** are those of
+//! A page gets five signs. Its **words** and its **word pieces** are those of
 //! [`bridge`](crate::bridge), of a prompt whose spelling was put right by the
 //! project's own words. How **near** its nearest passage is comes from the
-//! network of [`vectors`](crate::vectors). And in **how many passages** it was
-//! read counts against it: each is one more chance to be near by accident.
+//! network of [`vectors`](crate::vectors), once of long passages under the page's
+//! title, and once of a few sentences alone. And in **how many** long ones it
+//! was read counts against it: each is one more chance to be near by accident.
 //! Then a page that another one replaced ([`replaced`]) gives its place to it.
 //!
 //! The age of a page says nothing here, unlike that of a note. Built without
@@ -26,16 +27,21 @@ use crate::vectors::{self, Vectors};
 use crate::{replaced, Encoder, Index, Note};
 use std::convert::Infallible;
 
-/// What the signs are worth: words, pieces, nearness, and the logarithm of how
-/// many passages there are. Fitted on the open questions of `bench/pages` so
+/// How many signs a page is judged by.
+pub const SIGNS: usize = 5;
+
+/// What the signs are worth: words, pieces, how near the nearest long passage
+/// is and the nearest few sentences, and the logarithm of how many long ones
+/// there are. Fitted on the open questions of `bench/pages` (`fit.py` there) so
 /// that the right page is as likely as can be, which is what makes
 /// [`Found::sure`] a chance.
 #[cfg(feature = "vectors")]
-const WEIGHTS: [f32; 4] = [0.122, 11.491, 32.839, -0.664];
+const WEIGHTS: [f32; SIGNS] = [0.12, 10.132, 21.34, 20.593, -0.824];
 #[cfg(not(feature = "vectors"))]
-const WEIGHTS: [f32; 4] = [0.284, 11.233, 0.0, 0.0];
+const WEIGHTS: [f32; SIGNS] = [0.284, 11.233, 0.0, 0.0, 0.0];
 
-/// How near the nearest passage is at least when any page is about the prompt.
+/// How near the nearest long passage is at least when any page is about the
+/// prompt.
 #[cfg(feature = "vectors")]
 const FLOOR: f32 = 0.688;
 /// Without the network: what the words of the best page are worth, as a share of
@@ -45,7 +51,7 @@ const FLOOR: f32 = 1.35;
 
 /// Said at the front of an entry and of a shelf. Those of another version, or
 /// of a program with another network, are not read: the page is read again.
-pub const VERSION: u32 = 1 << 8 | cfg!(feature = "vectors") as u32;
+pub const VERSION: u32 = 2 << 8 | cfg!(feature = "vectors") as u32;
 
 /// Bytes of a vector as it is kept.
 #[cfg(feature = "vectors")]
@@ -198,8 +204,8 @@ impl Reader {
         }
     }
 
-    /// What is kept of `page`: about 5 KB, and 400 bytes for each 700 of text.
-    /// Two tenths of a second of a processor.
+    /// What is kept of `page`: about 5 KB, and as much again for each 2,000 bytes
+    /// of its text. Three tenths of a second of a processor.
     pub fn entry(&self, page: &Page) -> Vec<u8> {
         let t = page.text;
         let head = match (t.title.as_str(), t.description.as_str()) {
@@ -227,14 +233,32 @@ impl Reader {
         }
         let own = [&t.title, &t.description, name, t.body].join("\n");
         put(&mut out, Speller::words_of(&own).join("\n").as_bytes());
-        #[cfg(feature = "vectors")]
-        for p in vectors::passages(&head, t.body) {
-            for n in [p.first, p.last] {
-                out.extend_from_slice(&((t.line + n) as u32).to_le_bytes());
-            }
-            out.extend(self.vectors.of(&p.text, 256).map(|x| x as u8));
+        for read in self.passages(&head, t) {
+            put(&mut out, &read);
         }
         out
+    }
+
+    #[cfg(feature = "vectors")]
+    fn passages(&self, head: &str, t: &Text) -> [Vec<u8>; KINDS] {
+        let both = [vectors::passages, vectors::sentences].map(|cut| cut(head, t.body));
+        both.map(|all| {
+            let mut out = Vec::new();
+            for p in all {
+                let v = self.vectors.of(&p.text, 256);
+                let long = vectors::product(&v, &v) as usize;
+                for n in [t.line + p.first, t.line + p.last, long] {
+                    out.extend_from_slice(&(n as u32).to_le_bytes());
+                }
+                out.extend(v.map(|x| x as u8));
+            }
+            out
+        })
+    }
+
+    #[cfg(not(feature = "vectors"))]
+    fn passages(&self, _: &str, _: &Text) -> [Vec<u8>; KINDS] {
+        Default::default()
     }
 }
 
@@ -246,11 +270,15 @@ struct Entry<'a> {
     title: &'a str,
     links: &'a str,
     words: &'a str,
-    /// Each passage: its lines, then its vector.
-    passages: &'a [u8],
+    passages: [&'a [u8]; KINDS],
 }
 
-const LINES: usize = 8;
+/// Long passages, and sentences alone. Without the network there are none.
+const KINDS: usize = 2;
+
+/// What is kept of a passage: its first and last line, the product of its
+/// vector with itself, and its vector.
+const PASSAGE: usize = 12 + SIZE;
 
 impl<'a> Entry<'a> {
     /// None when it was cut short, or made by another version.
@@ -259,16 +287,26 @@ impl<'a> Entry<'a> {
         if number(b)? != VERSION {
             return None;
         }
-        Some(Entry {
+        let out = Entry {
             changed: u64::from_le_bytes(take(b, 8)?.try_into().ok()?),
             doc: Doc::from_bytes(bytes(b)?).filter(|d| d.number != 0)?,
             path: text(b)?,
             title: text(b)?,
             links: text(b)?,
             words: text(b)?,
-            passages: b.len().is_multiple_of(LINES + SIZE).then_some(*b)?,
-        })
+            passages: passages(b)?,
+        };
+        b.is_empty().then_some(out)
     }
+}
+
+/// The passages of each kind, whole ones only.
+fn passages<'a>(from: &mut &'a [u8]) -> Option<[&'a [u8]; KINDS]> {
+    let mut out = [&[][..]; KINDS];
+    for p in &mut out {
+        *p = bytes(from).filter(|p| p.len().is_multiple_of(PASSAGE))?;
+    }
+    Some(out)
 }
 
 /// Whether `entry` can go on a shelf of this program. If not, its page has to
@@ -277,10 +315,18 @@ pub fn is_current(entry: &[u8]) -> bool {
     Entry::open(entry).is_some()
 }
 
+/// A project of more pages than this is searched by its long passages alone. All
+/// that is on a shelf is read for each prompt, and that would take too long.
+const MANY: usize = 1_500;
+
 /// The shelf of a project out of the entries of its pages. One that is not
 /// [current](is_current) is left out, and of more than [`MOST`] those that
 /// changed longest ago.
 pub fn shelf<'a>(entries: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    shelf_of(entries, MANY)
+}
+
+fn shelf_of<'a>(entries: impl IntoIterator<Item = &'a [u8]>, many: usize) -> Vec<u8> {
     let mut all: Vec<Entry> = entries.into_iter().filter_map(Entry::open).collect();
     all.sort_by_key(|e| (std::cmp::Reverse(e.changed), e.doc.number));
     all.truncate(MOST);
@@ -301,16 +347,12 @@ pub fn shelf<'a>(entries: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let part = part(&docs);
     let mut out = VERSION.to_le_bytes().to_vec();
     put(&mut out, &part.facts);
-    // For each page the one that stands for it now, and its first passage.
-    let (mut now, mut first, mut many) = (Vec::new(), Vec::new(), 0u32);
-    for (i, e) in all.iter().enumerate() {
-        now.extend_from_slice(&(replaced::newest(&pairs, i) as u32).to_le_bytes());
-        first.extend_from_slice(&many.to_le_bytes());
-        many += (e.passages.len() / (LINES + SIZE)) as u32;
-    }
-    first.extend_from_slice(&many.to_le_bytes());
-    put(&mut out, &now);
-    put(&mut out, &first);
+    // For each page the one that stands for it now.
+    let now = (0..all.len()).map(|i| replaced::newest(&pairs, i) as u32);
+    put(
+        &mut out,
+        &now.flat_map(u32::to_le_bytes).collect::<Vec<u8>>(),
+    );
     let words = all.iter().map(|e| e.words.lines());
     put(&mut out, Speller::text_of(words).as_bytes());
     let (mut terms, mut lists) = (Vec::new(), Vec::new());
@@ -321,8 +363,18 @@ pub fn shelf<'a>(entries: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     }
     put(&mut out, &terms);
     put(&mut out, &lists);
-    for e in &all {
-        out.extend_from_slice(e.passages);
+    for kind in 0..KINDS {
+        // Where those of each page begin, then all of them.
+        let mut first = vec![0; 4];
+        let mut kept = Vec::new();
+        for e in &all {
+            if kind == 0 || all.len() <= many {
+                kept.extend_from_slice(e.passages[kind]);
+            }
+            first.extend_from_slice(&((kept.len() / PASSAGE) as u32).to_le_bytes());
+        }
+        put(&mut out, &first);
+        put(&mut out, &kept);
     }
     out
 }
@@ -332,13 +384,27 @@ pub fn shelf<'a>(entries: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 pub struct Shelf<'a> {
     facts: &'a [u8],
     now: &'a [[u8; 4]],
-    first: &'a [[u8; 4]],
     words: &'a str,
     /// Each term, and where its list ends.
     terms: &'a [[u8; 8]],
     lists: &'a [u8],
-    passages: &'a [u8],
+    passages: [Passages<'a>; KINDS],
 }
+
+/// The passages of one kind of all pages.
+#[derive(Debug, Clone, Copy, Default)]
+struct Passages<'a> {
+    /// Where those of each page begin, and where the last ones end.
+    first: &'a [[u8; 4]],
+    all: &'a [[u8; PASSAGE]],
+}
+
+/// The first and the last line of a passage in its file, counted from 1.
+pub type Lines = (usize, usize);
+
+/// What the signs say of a page before they are weighed, and the lines of its
+/// nearest few sentences.
+pub type Signs = ([f32; SIGNS], Option<Lines>);
 
 /// A page to hand over.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,9 +413,9 @@ pub struct Found {
     /// How likely it is the one that is meant, of all pages there are, if one
     /// is: from 0 to 1. Of the pages it said 0.5 of, about half were.
     pub sure: f32,
-    /// The lines of its nearest passage when it was read. Not in a program
+    /// The lines of its nearest few sentences when it was read. Not in a program
     /// without the network.
-    pub lines: Option<(usize, usize)>,
+    pub lines: Option<Lines>,
     /// The page it was found by, when that is an older one it replaced.
     pub stands_for: Option<u32>,
 }
@@ -365,21 +431,23 @@ impl<'a> Shelf<'a> {
         if number(b)? != VERSION {
             return None;
         }
-        let out = Shelf {
+        let mut out = Shelf {
             facts: bytes(b)?,
             now: bytes(b)?.as_chunks().0,
-            first: bytes(b)?.as_chunks().0,
             words: text(b)?,
             terms: bytes(b)?.as_chunks().0,
             lists: bytes(b)?,
-            passages: b,
+            passages: [Passages::default(); KINDS],
         };
         let n = out.facts.len() / FACTS;
-        let whole = out.now.len() == n
-            && out.first.len() == n + 1
-            && out.now.iter().all(|p| low(p) < n)
-            && out.first.is_sorted_by_key(|p| low(p))
-            && low(&out.first[n]) * (LINES + SIZE) == out.passages.len();
+        let mut whole = out.now.len() == n && out.now.iter().all(|p| low(p) < n);
+        for p in &mut out.passages {
+            p.first = bytes(b)?.as_chunks().0;
+            p.all = bytes(b)?.as_chunks().0;
+            whole &= p.first.len() == n + 1
+                && p.first.is_sorted_by_key(|p| low(p))
+                && low(&p.first[n]) == p.all.len();
+        }
         whole.then_some(out)
     }
 
@@ -398,27 +466,8 @@ impl<'a> Shelf<'a> {
         self.lists.get(from..low(&self.terms[at][4..]))
     }
 
-    /// The nearest passage of each page to `asked`: how near, and which.
-    #[cfg(feature = "vectors")]
-    fn nearest(&self, asked: &vectors::Vector) -> Vec<(f32, usize)> {
-        let near = |p: usize| {
-            let at = p * (LINES + SIZE) + LINES;
-            let v: &[u8; SIZE] = self.passages[at..].first_chunk().unwrap();
-            vectors::near(asked, &v.map(|x| x as i8))
-        };
-        let of = |w: &[[u8; 4]]| {
-            let all = (low(&w[0])..low(&w[1])).map(|p| (near(p), p));
-            all.fold(
-                (0.0, usize::MAX),
-                |best, x| if x.0 > best.0 { x } else { best },
-            )
-        };
-        self.first.windows(2).map(of).collect()
-    }
-
-    /// What the signs say of each page, before they are weighed: for fitting
-    /// [`WEIGHTS`]. With each, its nearest passage.
-    pub fn signs(&self, prompt: &str) -> Vec<([f32; 4], usize)> {
+    /// What the signs say of each page: for fitting [`WEIGHTS`].
+    pub fn signs(&self, prompt: &str) -> Vec<Signs> {
         let right = Speller::open(self.words).text(prompt);
         let index = Index {
             parts: &[self.facts],
@@ -430,17 +479,25 @@ impl<'a> Shelf<'a> {
             }
             Ok::<_, Infallible>(())
         });
+        #[cfg_attr(not(feature = "vectors"), allow(unused_mut))]
+        let mut out: Vec<_> = signs
+            .iter()
+            .map(|s| ([s[0], s[1], 0.0, 0.0, 0.0], None))
+            .collect();
         #[cfg(feature = "vectors")]
-        let near = self.nearest(&Vectors::open().of(&right, vectors::PROMPT));
-        #[cfg(not(feature = "vectors"))]
-        let near = vec![(0.0, usize::MAX); signs.len()];
-        let all = signs.iter().zip(near).enumerate();
-        all.map(|(i, (s, (near, passage)))| {
-            let many = low(&self.first[i + 1]) - low(&self.first[i]);
-            let long = ln_1p(many.saturating_sub(1) as f32);
-            ([s[0], s[1], near, long], passage)
-        })
-        .collect()
+        {
+            let asked = Vectors::open().of(&right, vectors::PROMPT);
+            for (i, (s, lines)) in out.iter_mut().enumerate() {
+                let [long, mut few] = self.passages.map(|p| p.nearest(i, &asked));
+                if self.passages[1].all.is_empty() {
+                    few = long;
+                }
+                (s[2], s[3]) = (long.0, few.0);
+                s[4] = ln_1p(self.passages[0].of(i).len().saturating_sub(1) as f32);
+                *lines = few.1;
+            }
+        }
+        out
     }
 
     /// The page that stands for the one at `place` now.
@@ -482,13 +539,33 @@ impl<'a> Shelf<'a> {
         let found = order.iter().map(|&(i, s, by)| Found {
             number: named(i),
             sure: chance(s) / all,
-            lines: self
-                .passages
-                .get(signs[i].1.saturating_mul(LINES + SIZE)..)
-                .map(|p| (low(p), low(&p[4..]))),
+            lines: signs[i].1,
             stands_for: (by != i).then(|| named(by)),
         });
         found.collect()
+    }
+}
+
+#[cfg(feature = "vectors")]
+impl<'a> Passages<'a> {
+    /// Those of the page at `place`.
+    fn of(&self, place: usize) -> &'a [[u8; PASSAGE]] {
+        &self.all[low(&self.first[place])..low(&self.first[place + 1])]
+    }
+
+    /// How near the nearest of them is to `asked`, and which lines it was.
+    fn nearest(&self, place: usize, asked: &vectors::Vector) -> (f32, Option<Lines>) {
+        let own = vectors::product(asked, asked) as f32;
+        let mut best = (0.0, None);
+        for p in self.of(place) {
+            let v: &[u8; SIZE] = p[PASSAGE - SIZE..].first_chunk().unwrap();
+            let both = vectors::product(asked, &v.map(|x| x as i8)) as f32;
+            let near = both / (own * low(&p[8..]) as f32).sqrt().max(1e-9);
+            if near > best.0 {
+                best = (near, Some((low(p), low(&p[4..]))));
+            }
+        }
+        best
     }
 }
 
@@ -551,7 +628,7 @@ mod tests {
 
     const DAY: u64 = 86_400;
 
-    fn shelf_of(files: &[(&str, &str)]) -> Vec<u8> {
+    fn entries_of(files: &[(&str, &str)]) -> Vec<Vec<u8>> {
         let reader = Reader::new(Encoder::open());
         let entries: Vec<Vec<u8>> = files
             .iter()
@@ -569,7 +646,11 @@ mod tests {
             })
             .collect();
         assert!(entries.iter().all(|e| is_current(e)));
-        shelf(entries.iter().map(Vec::as_slice))
+        entries
+    }
+
+    fn shelf_with(files: &[(&str, &str)]) -> Vec<u8> {
+        shelf(entries_of(files).iter().map(Vec::as_slice))
     }
 
     const FILES: [(&str, &str); 5] = [
@@ -582,7 +663,7 @@ mod tests {
 
     #[test]
     fn a_prompt_finds_its_page_says_how_sure_and_where() {
-        let bytes = shelf_of(&FILES);
+        let bytes = shelf_with(&FILES);
         let shelf = Shelf::open(&bytes).unwrap();
         assert_eq!(shelf.pages(), 5);
         let found = shelf.find("on which port does the ketle listen, is it 5433?", 3);
@@ -602,7 +683,7 @@ mod tests {
 
     #[test]
     fn the_page_that_took_anothers_place_is_shown_for_it() {
-        let bytes = shelf_of(&FILES);
+        let bytes = shelf_with(&FILES);
         let shelf = Shelf::open(&bytes).unwrap();
         let found = shelf.find(
             "for ten minutes is a seat on the ferry held while the passenger pays?",
@@ -617,8 +698,21 @@ mod tests {
     }
 
     #[test]
+    fn a_very_large_project_is_searched_by_its_long_passages() {
+        let entries = entries_of(&FILES);
+        let of = |many| shelf_of(entries.iter().map(Vec::as_slice), many);
+        let (small, large) = (of(5), of(4));
+        assert_eq!(small, shelf(entries.iter().map(Vec::as_slice)));
+        assert!(large.len() < small.len() || !cfg!(feature = "vectors"));
+        let shelf = Shelf::open(&large).unwrap();
+        let found = shelf.find("how many days do we keep a copy of the database?", 3);
+        assert_eq!(found[0].number, 2);
+        assert_eq!(found[0].lines.is_some(), cfg!(feature = "vectors"));
+    }
+
+    #[test]
     fn a_prompt_about_no_page_gets_none() {
-        let bytes = shelf_of(&FILES);
+        let bytes = shelf_with(&FILES);
         let shelf = Shelf::open(&bytes).unwrap();
         for none in ["", " \n", "try again but shorter", "xqzzvw"] {
             assert_eq!(shelf.find(none, 3), [], "{none:?}");
@@ -633,7 +727,7 @@ mod tests {
 
     #[test]
     fn bytes_that_are_not_whole_are_no_shelf_and_no_panic() {
-        let bytes = shelf_of(&FILES[..2]);
+        let bytes = shelf_with(&FILES[..2]);
         for cut in 0..bytes.len() {
             assert!(Shelf::open(&bytes[..cut]).is_none(), "{cut}");
         }

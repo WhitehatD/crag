@@ -15,6 +15,7 @@ python -I run.py --arm words="python -I /abs/words.py"           # the open ques
 python -I run.py --layout all --arm mine="/abs/finder --batch"   # the same pages in all four layouts
 python -I run.py --set sealed --why "final, run 1" --arm mine=...
 python -I run.py --compare runs/x/mine.jsonl runs/x/words.jsonl  # paired bootstrap, 95%
+python -I fit.py /abs/pages                                      # the weights of crag_find::pages
 ```
 
 `python -I run.py --help` says how an arm is called and what each figure means. `worlds.py` lays the projects out on disk by itself
@@ -48,6 +49,7 @@ What the layouts keep and lose, and which files are no pages, is at the top of `
 | plain word search (`words.py`) | 30.7% | 46.3% | 32.8% | 58.5% | 2.52 | 20.4% | 0 of 60 | 100 |
 | the outside tester's hook, tuned here as they did | 37.4% | 52.2% | 36.7% | 66.2% | 2.23 | 16.7% | 30 of 60 | 106 |
 | the same with no floor | 40.0% | 56.7% | 40.6% | 71.1% | 2.41 | 17.8% | 0 of 60 | 125 |
+| `crag_find::pages` (crag-find's example `pages`), the best page quoted | 50.7% | 73.7% | 59.4% | 86.6% | 2.13 | 5.9% | 34 of 60 | 337 |
 
 - On their own notes that hook named the right page on 76% (82 of 108). This set is harder, so a share reached here is not one reached there: compare arms on the same questions.
 - A model that read every page named the writer's page, and no other, on 638 of 694 candidates (92%). That is about the most a finder can do.
