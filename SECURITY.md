@@ -48,6 +48,12 @@ enough to tell what a page is about, so treat it like the page. crag reads them 
 where you asked an agent something. `crag pause pages` turns this off and erases it. Nothing of
 it is in a shared core.
 
+And it holds what a small network inside crag made of each note and of the last answer of each
+session: 384 numbers, which crag holds your next prompt against. Nobody can read the words in them, but
+they tell what a text was about. They stay in this file, are in no shared core and are not sent
+anywhere. Those of an answer go when you forget the session or the folder, and three
+days after the session.
+
 **The file is not encrypted.** If somebody could take the disk, use the disk
 encryption of your system.
 
