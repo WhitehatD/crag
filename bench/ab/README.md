@@ -106,6 +106,35 @@ Claude Code sign-in, read in place, and stops at `week_ceiling` percent of your 
 the intake of a memory that calls a model. Installs, proofs and intakes of different memories may run side by side; the sessions and the
 judge run alone. `cores` in `[run]` caps the processors all of it may use: agentmemory's own model takes every one it sees.
 
+## The repaired test
+
+The first runs of `cc/` showed that the test, not the memories, set the score: the project's state was missing and the future was asked.
+[`REPAIRED.md`](./REPAIRED.md) says what was wrong and what is done about it. It is switched on by naming three folders in `out-cc/local.toml`, all
+on one drive, none inside a repository, and none a drive letter made with `subst`:
+
+```toml
+[world]
+root = "D:/t/w/"              # the stand-in root the sessions see
+homes = "D:/t/s"              # their private folders
+kept = "D:/t/k"               # the rebuilt worlds of the returns
+past = "D:/t/p"               # the past of each return as text, for the models that make the facts
+```
+
+```sh
+python -I cc/world.py choose            # then install, prove and intake of each memory, as above
+python -I cc/recorded.py                # the file versions your transcripts hold
+python -I cc/rebuilt.py                 # the world of every return
+python -I cc/rebuilt.py compare         # against the files the real agents opened: who leaves the test
+python -I cc/facts.py past              # then make, check, weigh, seal: before any memory is run
+python -I cc/run.py --shakedown --arms blank,none,sources,crag
+python -I cc/run.py --arms blank,none,sources,crag
+python -I cc/judge.py marks             # the score; then grade and regrade, the 1 to 5 scale beside it
+python -I cc/scores.py                  # the table, and whether the lists hold
+```
+
+`cc/draw.py` draws and seals other returns for a figure that counts. `cc/snapshot.py` keeps what git does not, so that a return of
+today can be rebuilt whole.
+
 ## Variants
 
 `AB_REF=next` hides the real agent's reply from the judge and grades from your

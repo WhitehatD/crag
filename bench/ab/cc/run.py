@@ -4,6 +4,8 @@
   python -I cc/run.py --shakedown       one return through every arm: proves the whole chain, kept apart, never scored
   python -I cc/run.py                   the run; resumable
   options: --arms none,crag  --returns 10   (the arms are part of the seal: a run has one set of them)
+           --mixed          take the returns in an order drawn by the seed: what is there when a run is paused is then not the first weeks only
+           --amend "why"    go on after the harness's own code was changed, and nothing else: the reason goes into the seal, for the report
 
 All arms of one return run together, in an order shuffled by the seed, from stores of the same moment. If a return was cut short, all
 its arms run again when the run goes on, because arms run days apart are not a comparison. A void session is run once more; void
@@ -15,7 +17,7 @@ shakedown of the same seal has gone through every arm.
 
 A memory that stamps the days of the replay instead of the days of the work is stopped and never scored. The run stops at the weekly
 ceiling and at a usage limit: arms not yet started are not started. The owner's own setup is fingerprinted before and after."""
-import argparse, concurrent.futures as cf, glob, hashlib, json, os, random, subprocess, sys
+import argparse, concurrent.futures as cf, glob, hashlib, json, os, random, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import HERE, claude, digest, homes, lines, only_one, read_json, say, settings, strays, user_path, write, yield_to_owner
@@ -86,13 +88,25 @@ def seal_of(cfg, returns, arms):
 
 def name_of(seal):
     """The commit may move without the code moving; everything else is in the name."""
-    return hashlib.sha256(json.dumps({k: v for k, v in seal.items() if k != "commit"}, sort_keys=True).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps({k: v for k, v in seal.items() if k not in ("commit", "amended")}, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def changed(old, new):
     out = [k for k in new if k not in ("commit", "memories", "settings") and old.get(k) != new[k]]
     out += [f"settings.{k}" for k in new["settings"] if old["settings"].get(k) != new["settings"][k]]
     return out + [f"memory {m}: {k}" for m in new["memories"] for k in ("versions", "settings") if (old["memories"].get(m) or {}).get(k) != new["memories"][m][k]]
+
+
+def amend(cfg, place, old, seal, why):
+    """The seal of a run that goes on with repaired harness code: the reason and both names are kept in it, and the rows made before carry the
+    new name. Only the code may differ: a memory, a setting, a return or a list that changed makes another run."""
+    a, b = name_of(old), name_of(seal)
+    seal["amended"] = [*old.get("amended", []), {"at": time.strftime("%Y-%m-%d %H:%M"), "from": a, "to": b, "why": why}]
+    for p in (place + "/rows.jsonl", cfg["out"] + "/shakedown/rows.jsonl"):
+        rows = list(lines(p))
+        if rows:
+            write(p, "".join(json.dumps({**r, "seal": b if r["seal"] == a else r["seal"]}) + "\n" for r in rows))
+    write(place + "/seal.json", json.dumps(seal, indent=1))
 
 
 def ready(cfg, arm, returns):
@@ -183,7 +197,7 @@ def sessions(cfg, returns, arms, place, seal, planned):
             continue
         random.Random(f"{run['seed']}-{case['case']}").shuffle(now)
         lay_out(cfg, case)
-        with cf.ThreadPoolExecutor(max(1, min(run["sessions"], 3))) as ex:
+        with cf.ThreadPoolExecutor(max(1, min(run["sessions"], len(now)))) as ex:
             for f in [ex.submit(one, case, a, k + 1, 2) for a in now]:
                 f.result()
     return stop[0] if stop else None
@@ -217,6 +231,8 @@ def main():
     ap.add_argument("--shakedown", action="store_true")
     ap.add_argument("--arms", default="")
     ap.add_argument("--returns", type=int, default=0)
+    ap.add_argument("--mixed", action="store_true")
+    ap.add_argument("--amend", default="")
     a = ap.parse_args()
     cfg = settings()
     every = with_facts(cfg, choose(cfg))
@@ -236,6 +252,9 @@ def main():
     seal = seal_of(cfg, every, arms)
     place = cfg["out"] + ("/shakedown" if a.shakedown else "")
     old = read_json(place + "/seal.json")
+    if old and not a.shakedown and a.amend and changed(old, seal) == ["harness"]:
+        amend(cfg, place, old, seal, a.amend)
+        old = seal
     if old and not a.shakedown and changed(old, seal):
         sys.exit(f"changed since the seal: {changed(old, seal)}. A run is one set of programs and choices: start a new `out` folder.")
     if not a.shakedown:
@@ -248,7 +267,10 @@ def main():
         write(place + "/seal.json", json.dumps(seal, indent=1))
     cfg["claude"]["version"] = subprocess.run([claude(cfg), "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split(" ")[0].strip()
     before, signed = owner(cfg), signed_in_at()
-    stop = sessions(cfg, returns, arms, place, name_of(seal), named_before(cfg, returns))
+    planned = named_before(cfg, returns)
+    if a.mixed:
+        returns = random.Random(cfg["run"]["seed"]).sample(returns, len(returns))
+    stop = sessions(cfg, returns, arms, place, name_of(seal), planned)
     if cfg["world"].get("kept") and not stop:
         from rebuilt import put_back
         put_back(cfg)

@@ -274,7 +274,7 @@ def sessions_needed(cfg, returns, arms):
 def pool(cfg, judge, path, todo, work):
     """Do every group not done yet, a few at once, each result a line of `path`. What is missing is asked again at the next start."""
     lock, n, asked = threading.Lock(), 0, sum(map(len, todo))
-    with cf.ThreadPoolExecutor(max(1, min(cfg["run"]["sessions"], 3)) if cfg["judge"]["via"] == "claude" else 6) as ex:
+    with cf.ThreadPoolExecutor(max(1, min(cfg["run"]["sessions"], 8)) if cfg["judge"]["via"] == "claude" else 6) as ex:
         waiting = [ex.submit(work, b) for b in todo]
         for f in waiting:
             try:

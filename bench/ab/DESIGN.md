@@ -74,6 +74,9 @@ it scored 2.11 of 5, barely above no memory (2.00). Its number is reported from 
 
 # The same test inside Claude Code
 
+**Changed since:** the pilot showed that this test hid the project's state and graded guesses about the future. [`REPAIRED.md`](./REPAIRED.md) says
+what is done about it. Where the two disagree, that file wins.
+
 Written on 22 December 2026, before any session of it was run. The code is in [`cc/`](./cc), every
 choice is in [`cc/bench.toml`](./cc/bench.toml), and nothing below may change once `run.py` has written its
 seal. Results are published whichever way they fall.

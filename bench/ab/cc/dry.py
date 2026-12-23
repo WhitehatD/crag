@@ -525,6 +525,11 @@ def a_run(out):
     old = {"claude": "1", "settings": {"run": {"calls": 40}}, "memories": {"a": {"settings": {"ledger": ""}, "versions": 1}}, "arms": arms}
     new = {**old, "commit": "z", "memories": {"a": {"settings": {"ledger": "x"}, "versions": 1}}, "arms": arms[:2]}
     yield "run, the seal sees a changed memory and a changed arm", run.changed(old, new) == ["arms", "memory a: settings"] and run.changed(old, {**old, "commit": "y"}) == [], run.changed(old, new), ""
+    before = {"harness": "1", "settings": {}, "memories": {}}
+    after = {**before, "harness": "2"}
+    write(place + "/rows.jsonl", json.dumps({"case": 1, "seal": run.name_of(before)}) + "\n" + json.dumps({"case": 2, "seal": "other"}) + "\n")
+    run.amend(cfg, place, before, after, "a leak")
+    yield "run, a seal amended for the harness's own code says why", [r["seal"] for r in lines(place + "/rows.jsonl")] == [run.name_of(after), "other"] and read_json(place + "/seal.json")["amended"][0]["why"] == "a leak" and run.name_of(read_json(place + "/seal.json")) == run.name_of(after), read_json(place + "/seal.json"), ""
     yield from questions(judge, cfg)
 
 

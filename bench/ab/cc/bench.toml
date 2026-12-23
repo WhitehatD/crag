@@ -10,7 +10,7 @@ returns = 30                  # how many returns to draw; 0 = every one that qua
 since = ""                    # only returns from this time on (ISO); the history before it is still taken in
 until = ""                    # only returns before this time; the intake stops at the last one drawn
 leave_out = ["crag"]          # returns in folders naming these are work on the memory under test
-sessions = 1                  # test sessions of this run at once, 3 at most
+sessions = 1                  # test sessions of this run at once; slots.py goes down to one while the machine is short
 at_once = 0                   # over every run on this machine, whoever started it (slots.py); 0 = only this run's own are counted
 apart = []                    # beginnings of the private folders of a run that has places of its own and is not counted here ("V:/")
 cores = 0                     # how many processors the harness and all it starts may use; 0 = all of them
