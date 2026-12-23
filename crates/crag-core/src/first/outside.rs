@@ -18,6 +18,9 @@
 //! search can run no hook, and a hook can be lost. Where there is no such file, no
 //! answer is shown.
 //!
+//! A session has a project when it began in a repository on this disk. One that began
+//! in a folder with many of them could have read anybody's files.
+//!
 //! A person pastes as well. What is marked as pasted, stands in a fence, or is
 //! long or of many lines is left out and only said to have been there
 //! ([`own_words`]).
@@ -452,6 +455,15 @@ fn is_project(folder: &str) -> bool {
             [] | ["root"] | ["home" | "users"] | ["home" | "users", _]
         )
         || parts.last().is_some_and(|p| passing.contains(p)))
+}
+
+/// Whether `folder` is in a repository on this disk. A folder that only holds many
+/// projects is none: what is read below it can be anybody's.
+pub fn in_a_repository(folder: &str) -> bool {
+    std::path::Path::new(folder)
+        .ancestors()
+        .filter(|dir| dir.is_absolute() && is_project(&crate::paths::slash(dir)))
+        .any(|dir| dir.join(".git").exists())
 }
 
 fn is_below(start: &str, path: &str) -> bool {
@@ -1188,6 +1200,17 @@ mod tests {
         };
         assert_eq!(own(&rows, Some(&file), &|_| true), [true, true]);
         assert_eq!(own(&rows, Some(&file), &no_pay), [true, false]);
+    }
+
+    #[test]
+    fn a_folder_of_many_projects_is_none() {
+        let dir = std::env::temp_dir().join(format!("crag-in-repo-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("code/shop/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("code/shop/src")).unwrap();
+        let is = |path: &str| in_a_repository(&crate::paths::slash(dir.join(path)));
+        assert!(is("code/shop") && is("code/shop/src"));
+        assert!(!is("code") && !is("code/gone"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

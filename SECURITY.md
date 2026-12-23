@@ -55,7 +55,8 @@ crag runs on a developer's machine, as the user who installed it.
   become a note. crag knows a short list of harmless tools and commands and takes
   everything else for outside. What it cannot see: a short passage you pasted
   without a mark looks typed, and a hostile file inside your own project is read as
-  yours. A note that gives an order you did not type is refused, but crag judges
+  yours. A session that did not begin in a git repository shows no answers at all.
+  A note that gives an order you did not type is refused, but crag judges
   words here, not meaning. Look the notes through; `crag first-notes undo` takes
   all of them back.
 - **An agent's yes is the agent's word.** crag writes down which agent passed it

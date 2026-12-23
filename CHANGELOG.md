@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - What the first notes are written from is what you typed. Answers of the agent
   and commands it ran are shown only of a session whose own file shows that
   nothing from outside had come into it by then: no web page, no other server, no
-  file from outside the project, no command crag does not know. Only the files of
+  file from outside the repository, no command crag does not know. Only the files of
   Claude Code and Codex can show that so far, so in the other nine agents it is
   your own words alone. Pasted and long texts are left out.
 - A first note that tells later agents to do something is refused unless you typed

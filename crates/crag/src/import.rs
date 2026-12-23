@@ -12,7 +12,7 @@
 use crate::harness::Harness;
 use anyhow::{bail, Context, Result};
 use crag_core::asked::{self, Answer};
-use crag_core::first::outside::Files;
+use crag_core::first::outside::{in_a_repository, Files};
 use crag_core::import::ledger::{Added, Done, Import};
 use crag_core::import::{Entry, Found, Places, Reader, Source, Stores, READERS};
 use crag_core::observe::Row;
@@ -598,6 +598,10 @@ pub fn recent(
         }
         let may = crag_core::first::may_read;
         let judged = reader.judged(places, &stores, source, &may);
+        // Where it began decides what is of the project.
+        let began = rows.last().and_then(|r: &Vec<Row>| r.first());
+        let began = began.filter(|r| Some(&r.session) == source.session.as_ref());
+        let judged = judged.filter(|_| began.is_some_and(|r| in_a_repository(&r.folder)));
         let session = source.session.clone().unwrap_or_default();
         // Two files of one session: both have to show it.
         let judged = judged.unwrap_or_default();
@@ -1026,11 +1030,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crag-import-recent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let at = dir.join(".claude/projects/-w-shop");
+        // One of them began in a repository, the others in a folder that is gone.
+        std::fs::create_dir_all(dir.join("shop/.git")).unwrap();
         std::fs::create_dir_all(&at).unwrap();
         for i in 0..8 {
+            let shop = match i {
+                0 => crag_core::paths::slash(dir.join("shop")),
+                _ => "/w/shop".into(),
+            };
             let line = json!({
                 "type": "user", "uuid": format!("u{i}"), "sessionId": format!("s{i}"),
-                "cwd": "/w/shop", "timestamp": format!("2026-12-0{}T10:00:00.000Z", i + 1),
+                "cwd": shop, "timestamp": format!("2026-12-0{}T10:00:00.000Z", i + 1),
                 "promptSource": "typed",
                 "message": { "role": "user", "content": format!("we decided on plan {i}") },
             });
@@ -1043,7 +1053,9 @@ mod tests {
         let got = recent(Instant::now() + Duration::from_secs(60));
         let all = got.sessions;
         assert_eq!((all.len(), got.of), (8, 1.0));
-        assert!(got.files.len() == 8 && got.files.values().all(|j| j.own_until > 0));
+        let own = got.files.iter().filter(|(_, j)| j.own_until > 0);
+        assert_eq!(own.count(), 1, "{:?}", got.files);
+        assert_eq!(got.files.len(), 8);
         let ids: HashSet<i64> = all.iter().flatten().map(|r| r.id).collect();
         assert_eq!(ids.len(), 8, "no two rows have one number");
         assert!(all
