@@ -2,7 +2,9 @@
 facts of the same five conversations, each a note.
 
     cargo build --release -p crag-find --example judge
-    python judge.py <the judge program> locomo10.json new.rows.json [old.rows.json]
+    python judge.py <the judge program> locomo10.json new.rows.json [old.rows.json] [--near together|ahead]
+
+With `--near` the notes are ranked by what they mean as well; none of these questions has a reply before it.
 
 The rows are those of bench/perf's quality guard, and so are the measures and the verdicts. A prompt is shown
 five notes, and so is a search. LoCoMo is CC BY-NC 4.0: it judges, and nothing is trained on it or fitted to it.
@@ -58,13 +60,14 @@ def tell(compared):
                   f"[{100 * c['low']:+.1f} {100 * c['high']:+.1f}]  {c['moved']} moved  {c['verdict']}")
 
 
-def main(program, path, out, old=None):
+def main(program, path, out, old=None, near=None):
     notes, questions = locomo(path, range(quality.SAVED))
-    docs = out + ".docs"
-    if os.path.exists(docs):
-        os.remove(docs)
+    docs, meant = out + ".docs", out + ".vectors"
+    for kept in (docs, meant):
+        if os.path.exists(kept):
+            os.remove(kept)
     rows = []
-    for q, got in zip(questions, ask(program, notes, docs, questions)):
+    for q, got in zip(questions, ask(program, notes, docs, questions, *(["--near", meant, near] if near else []))):
         rows += [row("locomo", q, got["ids"]), row("locomo-tool", q, got["ids"])]
     json.dump({"rows": rows}, open(out, "w"))
     print(len(notes), "facts,", len(questions), "questions")
@@ -76,4 +79,6 @@ def main(program, path, out, old=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    argv = sys.argv[1:]
+    near = argv.index("--near") if "--near" in argv else len(argv)
+    main(*argv[:near], near=argv[near + 1] if argv[near:] else None)
