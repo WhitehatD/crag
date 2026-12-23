@@ -57,6 +57,11 @@ fn lookup(piece: &[u8]) -> Option<u16> {
     None
 }
 
+/// Whether the vocabulary has `word` in one piece.
+pub(crate) fn is_whole(word: &str) -> bool {
+    lookup(word.as_bytes()).is_some()
+}
+
 /// A character that is a word by itself.
 fn stands_alone(c: char) -> bool {
     c.is_ascii_punctuation()

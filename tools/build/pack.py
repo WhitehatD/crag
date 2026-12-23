@@ -3,6 +3,7 @@
 
     python3 tools/build/pack.py v1.1.0 made dist     every archive, and checksums.txt
     python3 tools/build/pack.py --size made          only whether every program is small enough
+    python3 tools/build/pack.py --size small --most 8    the same of those made without the network
 
 `made` holds a folder a target with the program in it (`made/x86_64-unknown-linux-musl/crag`). All
 of TARGETS has to be there: a release never leaves one out by accident. The same programs and the
@@ -36,8 +37,8 @@ TARGETS = (
 # Installers that are out there ask for the Linux program by the name it had when it needed glibc.
 # They get the same static program, under that name.
 ALSO = {"x86_64-unknown-linux-musl": "x86_64-unknown-linux-gnu"}
-# All a device needs, model and all.
-MOST_BYTES = 8 * 1024 * 1024
+# All a device needs, both networks and all. Without the one that reads pages it is 8.
+MOST_MB = 22
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WITH_IT = ("README.md", "LICENSE", "NOTICE")
@@ -92,26 +93,27 @@ def pack(tag, target, made, out):
     return done
 
 
-def sizes(made, targets):
+def sizes(made, targets, most_mb):
     """One line a program, and whether every one is small enough."""
-    well = True
+    well, most = True, int(most_mb * 2**20)
     for t in targets:
         n = os.path.getsize(os.path.join(made, t, program(t)))
-        well &= n <= MOST_BYTES
-        print(f"{t:<32} {n:>10,} bytes {n / 2**20:6.2f} MB{'' if n <= MOST_BYTES else f'   over the {MOST_BYTES:,} it may have'}")
+        well &= n <= most
+        print(f"{t:<32} {n:>10,} bytes {n / 2**20:6.2f} MB{'' if n <= most else f'   over the {most:,} it may have'}")
     return well
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--size", action="store_true", help="only say how large each program in the folder is, and fail when one is too large")
+    p.add_argument("--most", type=float, default=MOST_MB, metavar="MB", help="how large that is (%(default)s)")
     p.add_argument("--some", action="store_true", help="pack the targets that are there, for a test of the installers; never for a release")
     p.add_argument("words", nargs="+", metavar="[tag] made [out]")
     a = p.parse_args()
     made = a.words[0] if a.size else a.words[1] if len(a.words) == 3 else p.error("a tag, the folder of programs and the folder to write to")
     there = [t for t in TARGETS if os.path.exists(os.path.join(made, t, program(t)))]
     if a.size:
-        sys.exit(0 if there and sizes(made, there) else 1)
+        sys.exit(0 if there and sizes(made, there, a.most) else 1)
     missing = [t for t in TARGETS if t not in there]
     if missing and not a.some:
         sys.exit("not built: " + ", ".join(missing))

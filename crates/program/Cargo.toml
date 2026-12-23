@@ -31,10 +31,14 @@ pkg-fmt = "zip"
 pkg-fmt = "zip"
 
 [features]
+default = ["vectors"]
+# Pages found by what they mean, in three languages: a network of 13 MB in the
+# program. In every program but the one for very small devices.
+vectors = ["crag-app/vectors"]
 # `crag serve`, the server shared cores sync through: its own image
 # (deploy/serve), not part of a device's program.
 server = ["crag-app/server"]
 
 [dependencies]
 anyhow.workspace = true
-crag-app = { path = "../crag" }
+crag-app = { path = "../crag", default-features = false }

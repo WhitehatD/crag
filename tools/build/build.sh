@@ -2,6 +2,8 @@
 # One crag program for one target, made the way a release makes it.
 #
 #   tools/build/build.sh x86_64-unknown-linux-musl
+#   tools/build/build.sh x86_64-unknown-linux-musl small    for a very small device: without the
+#                                                           network that reads pages, 13 MB less
 #   tools/build/build.sh x86_64-unknown-linux-musl probe    what tests/devices uses crag with
 #
 # The last line it prints is the program's path. What it makes needs nothing
@@ -17,7 +19,7 @@
 # and Microsoft's headers and libraries, which cargo-xwin fetches.
 set -eu
 
-target=${1:?usage: tools/build/build.sh <target> [probe]}
+target=${1:?usage: tools/build/build.sh <target> [small | probe]}
 what=${2:-crag}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -76,8 +78,12 @@ esac
 
 rustup target add "$target" >&2
 case "$what" in
-# No optional feature is part of a device's program.
-crag) $build --release --locked -p crag --no-default-features --target "$target" >&2 ;;
+# `server` is never part of a device's program.
+crag) $build --release --locked -p crag --no-default-features --features vectors --target "$target" >&2 ;;
+small)
+    $build --release --locked -p crag --no-default-features --target "$target" >&2
+    what=crag
+    ;;
 probe) $build --release --locked --manifest-path tests/devices/probe/Cargo.toml --target-dir target --target "$target" >&2 ;;
 *)
     echo "nothing here is called $what" >&2

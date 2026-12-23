@@ -101,3 +101,16 @@ On the owner's 351 real prompts and 204 searches the agent then made, asked on t
 among the first 3, 28.9% 1/rank, 61.3% in the recall reply, each prompt by weights that had not seen its
 fifth of the time line. The weights in `rank.rs` are those `fit.py` gives on all of them, as this encoder
 reads the notes. With the prototype's encoder it was 36.5, 28.4 and 61.8%.
+
+## The network for pages
+
+`vectors.py` writes `model/vectors.bin`, read only with the feature `vectors` of crag-find. It trains nothing: it
+cuts down IBM's `granite-embedding-107m-multilingual` (Apache-2.0, pinned in the script), and counts words in
+Wikipedia and in the question files above to choose its vocabulary. `docs/design/pages-bridge.md` has what it
+finds and costs. `vectors.bin` has the SHA-256 `51276e93…a7ba634c`.
+
+```sh
+pip install torch transformers tokenizers pyarrow huggingface_hub
+python vectors.py ../../crates/crag-find/model/vectors.bin ../../crates/crag-find/tests/vectors.jsonl
+cargo test -p crag-find --features vectors
+```

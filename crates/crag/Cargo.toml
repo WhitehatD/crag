@@ -17,12 +17,16 @@ name = "crag_app"
 path = "src/main.rs"
 
 [features]
+default = ["vectors"]
+# Pages found by what they mean, in three languages: a network of 13 MB in the
+# program. In every program but the one for very small devices.
+vectors = ["crag-core/vectors"]
 # `crag serve`, the server shared cores sync through: its own image
 # (deploy/serve), not part of a device's program.
 server = ["dep:axum", "dep:tokio"]
 
 [dependencies]
-crag-core = { path = "../crag-core" }
+crag-core = { path = "../crag-core", default-features = false }
 anyhow.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

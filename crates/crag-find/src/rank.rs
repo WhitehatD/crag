@@ -108,7 +108,7 @@ fn terms(asked: [Option<&str>; 3], of: impl Fn(&str) -> Vec<(u32, f32)>) -> Vec<
 
 /// What the notes in no part weigh for the terms asked for: the term, the note's
 /// place among them, and the weight, in that order.
-fn waiting(new: &[&[u8]], asked: impl Iterator<Item = u32>) -> Vec<(u32, u32, u8)> {
+pub(crate) fn waiting(new: &[&[u8]], asked: impl Iterator<Item = u32>) -> Vec<(u32, u32, u8)> {
     let mut asked: Vec<u32> = asked.collect();
     asked.sort_unstable();
     let mut out = Vec::new();
@@ -123,7 +123,7 @@ fn waiting(new: &[&[u8]], asked: impl Iterator<Item = u32>) -> Vec<(u32, u32, u8
 /// The notes of `index` that `term` is in, each with what it weighs there.
 /// `empty` are the places that hold no note, and `waiting` is what the notes in no
 /// part have ([`waiting`]).
-fn holders<E>(
+pub(crate) fn holders<E>(
     index: &Index,
     empty: &[bool],
     waiting: &[(u32, u32, u8)],

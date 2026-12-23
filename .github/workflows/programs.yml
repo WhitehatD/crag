@@ -81,6 +81,10 @@ jobs:
           set -euo pipefail
           to="made/${{ matrix.target }}"
           mkdir -p "$to"
+          # For very small devices, without the network that reads pages. Made first:
+          # it is written to where the other one goes.
+          mkdir -p "small/${{ matrix.target }}"
+          cp "$(tools/build/build.sh "${{ matrix.target }}" small | tail -n 1)" "small/${{ matrix.target }}/"
           for what in crag probe; do
             made="$(tools/build/build.sh "${{ matrix.target }}" "$what" | tail -n 1)"
             cp "$made" "$to/"
@@ -93,8 +97,14 @@ jobs:
           path: made
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: small-${{ matrix.target }}
+          path: small
+          if-no-files-found: error
+
   size:
-    name: No program over 8 MB
+    name: No program over 22 MB, no small one over 8
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -106,7 +116,14 @@ jobs:
           pattern: made-*
           merge-multiple: true
           path: made
-      - run: python3 tools/build/pack.py --size made | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: small-*
+          merge-multiple: true
+          path: small
+      - run: |
+          python3 tools/build/pack.py --size made | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/build/pack.py --size small --most 8 | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
 
   # Every kind of place: empty and old images, 64 and 32 MB, a tenth of a core,
