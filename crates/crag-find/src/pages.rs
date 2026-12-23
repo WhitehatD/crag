@@ -315,6 +315,20 @@ pub fn is_current(entry: &[u8]) -> bool {
     Entry::open(entry).is_some()
 }
 
+/// Gives an entry the number and the day its page has where it lies: neither is looked at
+/// when a page is read, so one that lies in many places is read once. False when the
+/// bytes are not whole or of another version.
+pub fn placed(entry: &mut [u8], number: u32, changed: u64) -> bool {
+    if number == 0 || !is_current(entry) {
+        return false;
+    }
+    // After the version stands the day, and after the length of the page's terms its
+    // number ([`crate::lists`]).
+    entry[4..12].copy_from_slice(&changed.to_le_bytes());
+    entry[16..20].copy_from_slice(&number.to_le_bytes());
+    true
+}
+
 /// A project of more pages than this is searched by its long passages alone. All
 /// that is on a shelf is read for each prompt, and that would take too long.
 const MANY: usize = 1_500;
@@ -377,6 +391,65 @@ fn shelf_of<'a>(entries: impl IntoIterator<Item = &'a [u8]>, many: usize) -> Vec
         put(&mut out, &kept);
     }
     out
+}
+
+/// A prompt as the network read it: that takes longer than all the rest, so a caller
+/// may have it done ahead, and by several threads ([`Readers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    text: String,
+    #[cfg(feature = "vectors")]
+    vector: vectors::Vector,
+}
+
+impl Read {
+    /// Has the network read `prompt` here and now. Without one there is nothing to do.
+    pub fn of(prompt: &str) -> Read {
+        Read {
+            #[cfg(feature = "vectors")]
+            vector: Vectors::open().of(prompt, vectors::PROMPT),
+            text: prompt.to_string(),
+        }
+    }
+}
+
+/// Threads that read one prompt together. They are the caller's: each calls
+/// [`Readers::read`] once, with a number of its own from 0 on.
+pub struct Readers {
+    text: String,
+    #[cfg(feature = "vectors")]
+    network: Vectors,
+    #[cfg(feature = "vectors")]
+    team: vectors::Team,
+}
+
+impl Readers {
+    #[cfg_attr(not(feature = "vectors"), allow(unused_variables))]
+    pub fn new(prompt: &str, hands: usize) -> Readers {
+        #[cfg(feature = "vectors")]
+        let network = Vectors::open();
+        Readers {
+            text: prompt.to_string(),
+            #[cfg(feature = "vectors")]
+            team: network.team(hands, vectors::PROMPT),
+            #[cfg(feature = "vectors")]
+            network,
+        }
+    }
+
+    /// The same as [`Read::of`]. `idle` is what a thread does while it waits for the
+    /// others, told how often it did so without a pause; when it says no the thread gives
+    /// up on them, and gets none.
+    #[cfg_attr(not(feature = "vectors"), allow(unused_variables))]
+    pub fn read(&self, me: usize, idle: &dyn Fn(u32) -> bool) -> Option<Read> {
+        #[cfg(feature = "vectors")]
+        let hand = self.team.hand(me, idle);
+        Some(Read {
+            #[cfg(feature = "vectors")]
+            vector: self.network.of_part(&self.text, vectors::PROMPT, &hand)?,
+            text: self.text.clone(),
+        })
+    }
 }
 
 /// What a prompt is held against. Opening one only looks at where things are.
@@ -468,6 +541,11 @@ impl<'a> Shelf<'a> {
 
     /// What the signs say of each page: for fitting [`WEIGHTS`].
     pub fn signs(&self, prompt: &str) -> Vec<Signs> {
+        self.signs_of(prompt, &|_| None)
+    }
+
+    #[cfg_attr(not(feature = "vectors"), allow(unused_variables))]
+    fn signs_of(&self, prompt: &str, read: &dyn Fn(&str) -> Option<Read>) -> Vec<Signs> {
         let right = Speller::open(self.words).text(prompt);
         let index = Index {
             parts: &[self.facts],
@@ -486,7 +564,8 @@ impl<'a> Shelf<'a> {
             .collect();
         #[cfg(feature = "vectors")]
         {
-            let asked = Vectors::open().of(&right, vectors::PROMPT);
+            let there = read(&right).filter(|there| there.text == right);
+            let asked = there.unwrap_or_else(|| Read::of(&right)).vector;
             for (i, (s, lines)) in out.iter_mut().enumerate() {
                 let [long, mut few] = self.passages.map(|p| p.nearest(i, &asked));
                 if self.passages[1].all.is_empty() {
@@ -508,7 +587,19 @@ impl<'a> Shelf<'a> {
     /// The pages `prompt` is about, the likeliest first and at most `most`.
     /// None when it seems to be about no page.
     pub fn find(&self, prompt: &str, most: usize) -> Vec<Found> {
-        let signs = self.signs(prompt);
+        self.find_with(prompt, most, &|_| None)
+    }
+
+    /// The same, where the caller has a faster way to have the network read the prompt.
+    /// `read` is given it with its spelling put right, once. What it gives back for
+    /// another text, or none, is not used.
+    pub fn find_with(
+        &self,
+        prompt: &str,
+        most: usize,
+        read: &dyn Fn(&str) -> Option<Read>,
+    ) -> Vec<Found> {
+        let signs = self.signs_of(prompt, read);
         let (sign, least) = if cfg!(feature = "vectors") {
             (2, FLOOR)
         } else {
@@ -708,6 +799,42 @@ mod tests {
         let found = shelf.find("how many days do we keep a copy of the database?", 3);
         assert_eq!(found[0].number, 2);
         assert_eq!(found[0].lines.is_some(), cfg!(feature = "vectors"));
+    }
+
+    #[test]
+    fn a_prompt_that_somebody_else_read_finds_the_same() {
+        let bytes = shelf_with(&FILES);
+        let shelf = Shelf::open(&bytes).unwrap();
+        for prompt in [
+            "on which port does the kettle listen, is it 5433?",
+            // Its spelling is put right first.
+            "on which port does the ketle listen, is it 5433?",
+            "",
+        ] {
+            let found = shelf.find(prompt, 9);
+            let same = |text: &str| Readers::new(text, 1).read(0, &|_| false);
+            let other = |_: &str| Some(Read::of("how many days do we keep a copy?"));
+            assert_eq!(shelf.find_with(prompt, 9, &same), found, "{prompt}");
+            assert_eq!(shelf.find_with(prompt, 9, &other), found, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_once_for_every_place_it_lies_in() {
+        let reader = Reader::new(Encoder::open());
+        let text = &Text::of(KETTLE);
+        let read = |number, changed| {
+            reader.entry(&Page {
+                number,
+                path: "ops/kettle.md",
+                text,
+                changed,
+            })
+        };
+        let mut entry = read(1, 0);
+        assert!(placed(&mut entry, 70_000, 5 * DAY));
+        assert_eq!(entry, read(70_000, 5 * DAY));
+        assert!(!placed(&mut entry, 0, 0) && !placed(&mut entry[..40], 1, 0));
     }
 
     #[test]

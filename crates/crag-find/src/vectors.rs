@@ -10,6 +10,9 @@
 
 use crate::encoder::{add, attend, Norm, Reader};
 use crate::maths::{gelu, round};
+use std::cell::Cell;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
 static MODEL: &[u8] = include_bytes!("../model/vectors.bin");
@@ -476,6 +479,27 @@ impl Vectors {
 
     /// The vector of `text`, of which at most `most` entries are read.
     pub fn of(&self, text: &str, most: usize) -> Vector {
+        let alone = Team::default();
+        let read = self.of_part(text, most, &alone.hand(0, &|_| false));
+        read.expect("nobody is waited for")
+    }
+
+    /// Those who read a text of at most `most` entries together, `hands` of them.
+    pub fn team(&self, hands: usize, most: usize) -> Team {
+        let rows = self.layers.iter().map(|l| l.wide.bias.len());
+        let room = rows.max().unwrap_or(0).max(SIZE) * most;
+        let shared = || (0..room).map(|_| AtomicU32::new(0)).collect();
+        Team {
+            hands: hands.max(1),
+            shared: [shared(), shared()],
+            ..Team::default()
+        }
+    }
+
+    /// [`Vectors::of`] by one of a team. Each of them calls this with the same text, and
+    /// each gets the same vector: the one that [`Vectors::of`] gives. None when the
+    /// others did not come.
+    pub fn of_part(&self, text: &str, most: usize, hand: &Hand) -> Option<Vector> {
         let longest = self.places.1.len() / SIZE;
         let mut ids = vec![self.entries.many];
         ids.extend(self.entries.cut(text, most.min(longest) - 2));
@@ -483,26 +507,28 @@ impl Vectors {
         #[cfg(target_arch = "x86_64")]
         if self.avx2 {
             // SAFETY: `avx2` is only set when the processor has it.
-            return unsafe { self.read_avx2(&ids) };
+            return unsafe { self.read_avx2(&ids, hand) };
         }
         #[cfg(target_arch = "x86_64")]
-        return self.read(&ids, x86::against_sse2);
+        return self.read(&ids, hand, x86::against_sse2);
         #[cfg(not(target_arch = "x86_64"))]
-        self.read(&ids, against)
+        self.read(&ids, hand, against)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn read_avx2(&self, ids: &[usize]) -> Vector {
-        self.read(ids, |r, x, s, o| x86::against_avx2(r, x, s, o))
+    fn read_avx2(&self, ids: &[usize], hand: &Hand) -> Option<Vector> {
+        self.read(ids, hand, |r, x, s, o| x86::against_avx2(r, x, s, o))
     }
 
     #[inline(always)]
     fn read(
         &self,
         ids: &[usize],
+        hand: &Hand,
         against: impl Fn(&[i16], &[i16], &[f32], &mut Vec<f32>) + Copy,
-    ) -> Vector {
+    ) -> Option<Vector> {
+        let as_it_is = |v: f32| v;
         let mut x = vec![0f32; ids.len() * SIZE];
         let (mut row, mut by) = ([0i16; SIZE], [0f32]);
         for (place, (id, x)) in ids.iter().zip(x.as_chunks_mut::<SIZE>().0).enumerate() {
@@ -523,8 +549,10 @@ impl Vectors {
         let mut wide = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
             let fine = in_steps(&x, &mut whole);
-            l.key.apply(&whole, fine, &mut key, against);
-            l.value.apply(&whole, fine, &mut value, against);
+            l.key
+                .apply(&whole, fine, &mut key, hand, against, as_it_is)?;
+            l.value
+                .apply(&whole, fine, &mut value, hand, against, as_it_is)?;
             // Of the last layer only what stands at the beginning is used.
             if i + 1 == self.layers.len() {
                 for v in [&mut x, &mut y, &mut query] {
@@ -532,24 +560,91 @@ impl Vectors {
                 }
                 whole.truncate(SIZE);
             }
-            l.query.apply(&whole, fine, &mut query, against);
+            l.query
+                .apply(&whole, fine, &mut query, hand, against, as_it_is)?;
             let seen = attend(&query, &key, &value, SIZE, self.heads);
             let fine = in_steps(&seen, &mut whole);
-            l.out.apply(&whole, fine, &mut y, against);
+            l.out.apply(&whole, fine, &mut y, hand, against, as_it_is)?;
             add(&mut x, &y);
             l.norm.apply(&mut x);
             wide.resize(x.len() / SIZE * l.wide.bias.len(), 0.0);
             let fine = in_steps(&x, &mut whole);
-            l.wide.apply(&whole, fine, &mut wide, against);
-            wide.iter_mut().for_each(|v| *v = gelu(*v));
+            l.wide.apply(&whole, fine, &mut wide, hand, against, gelu)?;
             let fine = in_steps(&wide, &mut whole);
-            l.narrow.apply(&whole, fine, &mut y, against);
+            l.narrow
+                .apply(&whole, fine, &mut y, hand, against, as_it_is)?;
             add(&mut x, &y);
             l.last_norm.apply(&mut x);
         }
         // What stands at the beginning is what the text means.
         let top = x[..SIZE].iter().fold(1e-9, |a: f32, b| a.max(b.abs()));
-        std::array::from_fn(|i| round(x[i] * (127.0 / top)) as i8)
+        Some(std::array::from_fn(|i| round(x[i] * (127.0 / top)) as i8))
+    }
+}
+
+/// Several that read one text at the same time. Each goes through the whole network and
+/// works out its share of the rows of every table; those of the others it takes from
+/// them. A row is the same whoever works it out, so the vector is too, bit for bit.
+/// Their threads are the caller's.
+#[derive(Debug, Default)]
+pub struct Team {
+    /// 0 for one alone.
+    hands: usize,
+    /// How many are through with the table all are at, and how many tables are done.
+    there: AtomicUsize,
+    done: AtomicUsize,
+    /// What they worked out of that table and of the one before, which some may still
+    /// be reading.
+    shared: [Vec<AtomicU32>; 2],
+}
+
+/// One of a [`Team`].
+pub struct Hand<'a> {
+    team: &'a Team,
+    me: usize,
+    /// What it does while the others are not done, told how often it did so for this
+    /// table. When that says no it gives up on them.
+    idle: &'a dyn Fn(u32) -> bool,
+    done: Cell<usize>,
+}
+
+impl Team {
+    pub fn hand<'a>(&'a self, me: usize, idle: &'a dyn Fn(u32) -> bool) -> Hand<'a> {
+        Hand {
+            team: self,
+            me,
+            idle,
+            done: Cell::new(0),
+        }
+    }
+}
+
+impl Hand<'_> {
+    fn is_alone(&self) -> bool {
+        self.team.hands < 2
+    }
+
+    /// The rows of a table that are this one's.
+    fn share(&self, rows: usize) -> Range<usize> {
+        let hands = self.team.hands.max(1);
+        rows * self.me / hands..rows * (self.me + 1) / hands
+    }
+
+    /// Waits until all are through with this table. None when they are not coming.
+    fn wait(&self) -> Option<()> {
+        let (team, done) = (self.team, self.done.get());
+        if team.there.fetch_add(1, Ordering::AcqRel) + 1 == team.hands {
+            team.there.store(0, Ordering::Relaxed);
+            team.done.store(done + 1, Ordering::Release);
+        } else {
+            let mut times = 0u32;
+            while team.done.load(Ordering::Acquire) <= done {
+                (self.idle)(times).then_some(())?;
+                times = times.saturating_add(1);
+            }
+        }
+        self.done.set(done + 1);
+        Some(())
     }
 }
 
@@ -565,28 +660,47 @@ fn in_steps(x: &[f32], into: &mut Vec<i16>) -> f32 {
 }
 
 impl Dense {
-    /// For each vector of `x`, in steps of `fine`, one of `out`.
+    /// For each vector of `x`, in steps of `fine`, one of `out`, each number of it put
+    /// through `then`. None when `hand` waited for others in vain.
     #[inline(always)]
     fn apply(
         &self,
         x: &[i16],
         fine: f32,
         out: &mut [f32],
+        hand: &Hand,
         against: impl Fn(&[i16], &[i16], &[f32], &mut Vec<f32>),
-    ) {
+        then: impl Fn(f32) -> f32,
+    ) -> Option<()> {
         let (rows, columns) = (self.bias.len(), self.table.columns);
+        let many = x.len() / columns;
         let mut row = vec![0i16; columns];
         let mut steps = vec![0f32; columns / GROUP];
-        let mut got = Vec::with_capacity(x.len() / columns);
-        for (i, bias) in self.bias.iter().enumerate() {
+        let mut got = Vec::with_capacity(many);
+        let shared = &hand.team.shared[hand.done.get() % 2];
+        let mine = hand.share(rows);
+        for i in mine.clone() {
             self.table.row(i, &mut row);
             self.table.steps_of(i, &mut steps);
             got.clear();
             against(&row, x, &steps, &mut got);
-            for (got, out) in got.iter().zip(out.chunks_exact_mut(rows)) {
-                out[i] = got * fine + bias;
+            for (k, (got, out)) in got.iter().zip(out.chunks_exact_mut(rows)).enumerate() {
+                out[i] = then(got * fine + self.bias[i]);
+                if !hand.is_alone() {
+                    shared[i * many + k].store(out[i].to_bits(), Ordering::Relaxed);
+                }
             }
         }
+        if hand.is_alone() {
+            return Some(());
+        }
+        hand.wait()?;
+        for i in (0..mine.start).chain(mine.end..rows) {
+            for (k, out) in out.chunks_exact_mut(rows).enumerate() {
+                out[i] = f32::from_bits(shared[i * many + k].load(Ordering::Relaxed));
+            }
+        }
+        Some(())
     }
 }
 
@@ -617,6 +731,33 @@ mod tests {
             assert!((long - 1.0).abs() < 1e-5);
             assert!(dot / all.sqrt() > 0.999, "{text}: {}", dot / all.sqrt());
         }
+    }
+
+    /// Whoever comes late is waited for, and whoever does not come is not.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn many_hands_say_what_one_says() {
+        let v = Vectors::open();
+        let wait = |_| {
+            std::thread::yield_now();
+            true
+        };
+        for (n, x) in told().iter().enumerate() {
+            let text = x["text"].as_str().unwrap();
+            let one = v.of(text, PROMPT);
+            let hands = 2 + n % 4;
+            let team = v.team(hands, PROMPT);
+            let read = |me| v.of_part(text, PROMPT, &team.hand(me, &wait));
+            let read = &read;
+            let all: Vec<_> = std::thread::scope(|s| {
+                let hands: Vec<_> = (0..hands).map(|me| s.spawn(move || read(me))).collect();
+                hands.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(all.iter().all(|got| *got == Some(one)), "{hands}: {text}");
+        }
+        let team = v.team(2, PROMPT);
+        let gives_up = team.hand(0, &|times| times < 100);
+        assert_eq!(v.of_part("nobody else is here", PROMPT, &gives_up), None);
     }
 
     #[test]
