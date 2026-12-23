@@ -1,9 +1,7 @@
-//! Reading the ledger.
-//!
-//! Every query here runs on a read-only connection. Writes go through the
-//! connection the caller owns (the daemon's single writer, or a CLI's own),
-//! which keeps the single-writer discipline visible at each call site.
+//! Reading the ledger, and writing to it whole or not at all ([`together`]).
 
+pub mod open;
+pub mod pack;
 pub mod schema;
 pub mod stamp;
 
@@ -22,25 +20,26 @@ pub fn empty_log(conn: &Connection, wait: Duration) -> Result<bool> {
     let was: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
     conn.busy_timeout(wait)?;
     let is_blocked = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
-    conn.busy_timeout(Duration::from_millis(was))?;
+    match was {
+        // It has no time but a way of its own to wait ([`open::open`]).
+        0 => open::wait_as_before(conn)?,
+        was => conn.busy_timeout(Duration::from_millis(was))?,
+    }
     let is_blocked: bool = is_blocked?;
     Ok(!is_blocked)
 }
 
-/// Run `f` as one transaction, kept when it is `Ok` and undone when it is
-/// not. Inside a transaction the caller already has open, `f` is part of
-/// that one, and the caller keeps or undoes the whole.
-///
-/// The write lock is taken first: a transaction that began by reading fails,
-/// not waits, when another program has written since.
-pub fn atomically<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+/// Do `f` whole or not at all: in the transaction the caller has open, or in
+/// one that takes the writer's place at once, so it cannot fail half way for
+/// want of it.
+pub fn together<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     if !conn.is_autocommit() {
         return f(conn);
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let done = f(&tx)?;
+    let out = f(&tx)?;
     tx.commit()?;
-    Ok(done)
+    Ok(out)
 }
 
 pub struct Store {
@@ -74,14 +73,38 @@ impl Store {
 
     /// Every project slug the ledger has seen.
     pub fn projects(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT project FROM insights WHERE project IS NOT NULL AND project != ''
-             UNION
-             SELECT DISTINCT project FROM session_meta WHERE project IS NOT NULL AND project != ''",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        projects(&self.conn)
     }
+}
+
+/// Every project slug the ledger has seen.
+pub fn projects(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT project FROM insights WHERE project IS NOT NULL AND project != ''
+         UNION
+         SELECT DISTINCT project FROM session_meta WHERE project IS NOT NULL AND project != ''",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Whether the ledger has seen project `name`.
+pub fn is_known(conn: &Connection, name: &str) -> Result<bool> {
+    let known = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM insights WHERE project = ?1)
+                 OR EXISTS (SELECT 1 FROM session_meta WHERE project = ?1)",
+        )?
+        .query_row([name], |r| r.get(0))?;
+    Ok(known)
+}
+
+/// The two ways a folder is spelled in the ledger, with no slash at its end.
+fn spellings(dir: &Path) -> [String; 2] {
+    let slash = crate::paths::slash(dir);
+    let slash = slash.trim_end_matches('/').to_string();
+    let back = slash.replace('/', "\\");
+    [slash, back]
 }
 
 /// The most recently seen working directories for a project, newest first.
@@ -268,6 +291,56 @@ impl DeviceRoots {
         self.resolve_on(store.conn(), project)
     }
 
+    /// The projects this device, or a session that stood there, says are at
+    /// `dir`, in order of name. Whether one still is, is for
+    /// [`DeviceRoots::resolve_on`] to say: this only spares it the others.
+    pub fn said_to_be_at(&self, conn: &Connection, dir: &Path) -> Result<Vec<String>> {
+        let [slash, back] = spellings(dir);
+        let mut named = self.overridden(|root| root.eq_ignore_ascii_case(&slash));
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT project FROM session_meta
+              WHERE cwd COLLATE NOCASE IN (?1, ?2) AND project != ''",
+        )?;
+        let rows = stmt.query_map([&slash, &back], |r| r.get(0))?;
+        named.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        named.sort();
+        named.dedup();
+        Ok(named)
+    }
+
+    /// The same for the folders below `dir`.
+    pub fn said_to_be_below(&self, conn: &Connection, dir: &Path) -> Result<Vec<String>> {
+        let mut named = Vec::new();
+        for (above, end) in spellings(dir).into_iter().zip([('/', '0'), ('\\', ']')]) {
+            // All that is below sorts between the slash and the next character.
+            let (from, to) = (format!("{above}{}", end.0), format!("{above}{}", end.1));
+            let below = |root: &str| {
+                root.get(..from.len())
+                    .map(|r| r.eq_ignore_ascii_case(&from))
+            };
+            named.extend(self.overridden(|root| below(root) == Some(true)));
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT project FROM session_meta
+                  WHERE cwd COLLATE NOCASE > ?1 AND cwd COLLATE NOCASE < ?2 AND project != ''",
+            )?;
+            let rows = stmt.query_map([&from, &to], |r| r.get(0))?;
+            named.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        named.sort();
+        named.dedup();
+        Ok(named)
+    }
+
+    /// The projects the override file or a pin puts at a root that is `it`.
+    fn overridden(&self, it: impl Fn(&str) -> bool) -> Vec<String> {
+        let said = self.overrides.iter().map(|(p, r)| (p, PathBuf::from(r)));
+        let pinned = self.pins.iter().map(|(p, r)| (p, r.clone()));
+        said.chain(pinned)
+            .filter(|(_, root)| it(&spellings(root)[0]))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     /// [`DeviceRoots::resolve`] over any connection to the ledger, for a
     /// caller holding no [`Store`] (a migration).
     pub fn resolve_on(&self, conn: &Connection, project: &str) -> Option<PathBuf> {
@@ -284,5 +357,57 @@ impl DeviceRoots {
         recent_cwds(conn, project)
             .iter()
             .find_map(|c| normalize_root(c))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_is_looked_up_by_its_folder_and_not_by_asking_every_project() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::ensure(&conn).unwrap();
+        for (i, (project, cwd)) in [
+            ("shop", "D:/work/Shop"),
+            ("shop", "D:/work/shop"),
+            ("api", "D:\\work\\shop\\api"),
+            ("other", "D:/work/shop-old"),
+            ("", "D:/work/shop"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![i.to_string(), project, cwd],
+            )
+            .unwrap();
+        }
+        let mut roots = DeviceRoots::load(None);
+        let named = |r: &DeviceRoots, dir: &str| r.said_to_be_at(&conn, Path::new(dir)).unwrap();
+        assert_eq!(named(&roots, "d:/work/shop/"), ["shop"]);
+        assert_eq!(named(&roots, "D:/work"), Vec::<String>::new());
+        let below = |r: &DeviceRoots, dir: &str| r.said_to_be_below(&conn, Path::new(dir)).unwrap();
+        assert_eq!(below(&roots, "D:/work"), ["api", "other", "shop"]);
+        assert_eq!(below(&roots, "D:/work/shop"), ["api"]);
+        roots
+            .overrides
+            .insert("mapped".into(), "D:\\work\\shop".into());
+        assert_eq!(named(&roots, "D:/work/shop"), ["mapped", "shop"]);
+        assert_eq!(below(&roots, "D:/work"), ["api", "mapped", "other", "shop"]);
+        assert!(is_known(&conn, "shop").unwrap() && !is_known(&conn, "mapped").unwrap());
+
+        for sql in [
+            "SELECT DISTINCT project FROM session_meta WHERE cwd COLLATE NOCASE IN ('a', 'b')",
+            "SELECT DISTINCT project FROM session_meta
+              WHERE cwd COLLATE NOCASE > 'a' AND cwd COLLATE NOCASE < 'b'",
+        ] {
+            let plan: String = conn
+                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+                .unwrap();
+            assert!(plan.contains("idx_session_meta_cwd"), "{plan}");
+        }
     }
 }

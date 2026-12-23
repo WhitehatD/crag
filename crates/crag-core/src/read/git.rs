@@ -4,7 +4,7 @@
 //! directory it is asked about, with stdin closed so it can never wait on a
 //! prompt, and ended with every process it started after [`GIT_WAIT`]: a
 //! repository on a drive that has gone, or a lock another program holds, must
-//! not keep the daemon's thread that asked for good. Output is bytes;
+//! not keep whoever asked for good. Output is bytes;
 //! [`stdout`] decodes it as UTF-8, lossily, so a path git prints in another
 //! encoding still comes back as text.
 

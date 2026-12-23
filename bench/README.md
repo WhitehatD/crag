@@ -24,9 +24,12 @@ same prompt.
 ```sh
 export CRAG_DB=~/.crag/engine.db          # read only; the replay works on a copy
 python replay/dataset.py                  # prompts from your Claude Code transcripts
-crag daemon --db out/ledger.db --port 8799 &
-python replay/hook_rows.py http://127.0.0.1:8799
+# in a folder with dataset.json and ledger.db, a copy of the ledger made with SQLite's backup:
+python path/to/bench/replay/hook_rows.py
 ```
+
+[`crag.py`](./crag.py) is how these scripts reach crag: they run the program itself, as an agent does.
+`CRAG_EXE` names another than this checkout's release build.
 
 `mem0/run_mem0.py` and `zep/run_zep.py` feed the same notes, in save order, into Mem0 and into
 Graphiti (Zep's open-source engine) and score them on the same prompts.
@@ -51,6 +54,13 @@ python load/daemon.py --crag target/release/crag --ledger copy.db --models ~/.cr
 `stale/crag_arms.py` runs [STALE](https://github.com/icedreamc/STALE) (implicit conflicts,
 false premises) with crag as the memory: plain search over crag's notes against crag's delivery,
 same notes, same model.
+
+## perf: what crag costs, and a guard on what it finds
+
+[`perf/`](./perf) measures any crag binary against any copy of a ledger with one command: speed, weight,
+tokens, the size of what it leaves on disk, the same in a container with 64 MB and a tenth of a core,
+and a quality guard that compares two binaries question by question. Every change to crag's cost is
+judged by it.
 
 ## Results, 2026-11
 

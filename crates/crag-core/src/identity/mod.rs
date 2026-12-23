@@ -245,12 +245,8 @@ pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
 pub fn fresh_token() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = crate::store::stamp::system().as_nanos();
     // RandomState is seeded per-process from the OS, so two processes starting
     // in the same nanosecond still diverge.
     let mut h = RandomState::new().build_hasher();
@@ -269,7 +265,7 @@ const DEVICE_ID_FILE: &str = "device_id";
 /// use.
 ///
 /// Beside the ledger, not in a home directory: a ledger copied into a scratch
-/// directory gets its OWN device id, so two throwaway daemons on two copies are
+/// directory gets its OWN device id, so two copies are
 /// genuinely distinct devices — which is exactly what a two-device simulation
 /// needs, and exactly what keeps a test from writing into the live device's
 /// lanes. A random token hashed, never hardware-derived: nothing about the

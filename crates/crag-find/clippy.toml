@@ -1,0 +1,30 @@
+# What this crate may not use, so that it gives the same bytes wherever it runs
+# and runs wherever Rust does. The clippy gate refuses these.
+disallowed-methods = [
+    { path = "f32::exp", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::exp2", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::ln", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::ln_1p", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::log2", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::log10", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::powf", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::powi", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::tanh", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f64::exp", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f64::ln", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f64::ln_1p", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f64::powf", reason = "the system's differs in the last bit; use maths.rs" },
+    { path = "f32::mul_add", reason = "it rounds once where others round twice" },
+    { path = "f64::mul_add", reason = "it rounds once where others round twice" },
+    { path = "std::fs::read", reason = "bytes come from the caller" },
+    { path = "std::fs::write", reason = "bytes go to the caller" },
+    { path = "std::env::var", reason = "nothing here depends on the environment" },
+    { path = "std::time::Instant::now", reason = "the caller says what time it is" },
+    { path = "std::time::SystemTime::now", reason = "the caller says what time it is" },
+    { path = "std::thread::spawn", reason = "the caller decides about threads" },
+    { path = "std::thread::scope", reason = "the caller decides about threads" },
+]
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "its order differs from run to run" },
+    { path = "std::collections::HashSet", reason = "its order differs from run to run" },
+]

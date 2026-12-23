@@ -16,15 +16,15 @@
 //! window, or dropped) before the harness kept it ([`super::author::DRAFT`]).
 //! The later turn is what proves the transcript was written past it. Anything
 //! else (no transcript, no later turn, turns that cannot be paired, a turn
-//! that records none) is left without an author and counted. Imported
-//! messages were given their author as they were read ([`crate::import`]).
+//! that records none) is left without an author and counted.
 
 use super::author::Turn;
 use super::author::DRAFT;
-use super::{scrub_lines, OPERATOR, TEXT_CAP};
+use super::{scrub_lines, Seen, OPERATOR, TEXT_CAP};
+use crate::index::seen::{self, newest, Row, Which};
 use crate::store::stamp::parse_iso_micros;
 use anyhow::Result;
-use rusqlite::{params, Connection, ToSql};
+use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What a backfill found, message by message.
@@ -45,66 +45,38 @@ pub struct Backfilled {
     /// Of those given one, how far the message's recorded time was from the
     /// nearest matching turn's: within 10 s, within 10 min, further, unknown.
     pub gap: [usize; 4],
-    /// Sessions in which a message was given an author other than the
-    /// operator: their passages are rebuilt to mark those turns.
-    pub sessions_changed: Vec<String>,
 }
 
-/// The authors [`find`] found, still to be written.
-#[derive(Debug, Default)]
-pub struct Found {
-    pub counts: Backfilled,
-    /// A message's id and its author.
-    authors: Vec<(i64, String)>,
+/// Give the unattributed messages of `harness` the author their transcript
+/// turns record. With `write` false, nothing is changed and the same counts
+/// come back.
+pub fn authors(
+    conn: &Connection,
+    harness: &str,
+    turns: &[Turn],
+    write: bool,
+) -> Result<Backfilled> {
+    of_sessions(conn, harness, None, turns, write)
 }
 
-impl Found {
-    /// Whether no message is given an author: there is nothing to write.
-    pub fn is_empty(&self) -> bool {
-        self.authors.is_empty()
-    }
-
-    /// Give each message its author, unless it was given one since, and
-    /// rebuild the passages that name another than the operator.
-    pub fn write(&self, conn: &Connection) -> Result<()> {
-        crate::store::atomically(conn, |tx| {
-            let mut give = tx.prepare(
-                "UPDATE observations SET said_by = ?1 WHERE id = ?2 AND said_by IS NULL",
-            )?;
-            for (id, by) in &self.authors {
-                give.execute(params![by, id])?;
-            }
-            super::passages::rebuild_sessions(tx, &self.counts.sessions_changed)?;
-            Ok(())
-        })
-    }
+/// [`authors`], for the messages of one session only: what a turn's end
+/// settles once its harness has written the turn.
+pub fn of_session(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    turns: &[Turn],
+) -> Result<Backfilled> {
+    of_sessions(conn, harness, Some(session), turns, true)
 }
 
-/// Every message crag recorded of a harness (`?1`), or of one session of it
-/// (`?2`), oldest first. One session's are found through the index on it: a
-/// turn's end asks for them, and must not read what every other session ever
-/// said. An imported one has the author it was read with.
-fn messages_sql(one_session: bool) -> String {
-    let only = if one_session {
-        "session_id = ?2 AND"
-    } else {
-        ""
-    };
-    format!(
-        "SELECT id, session_id, text, seen_at, said_by IS NULL FROM observations
-          WHERE {only} seen = 'message' AND harness = ?1 AND import_id IS NULL
-          ORDER BY id"
-    )
-}
-
-/// The author the transcript `turns` record for each message of `harness`
-/// that has none: for every session, or for `only` one, which is what a
-/// turn's end settles once its harness has written the turn.
-///
-/// Reads alone, so it runs on a connection that cannot write and the
-/// ledger's writer is asked for only when there is something to write
-/// ([`Found::write`]).
-pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]) -> Result<Found> {
+fn of_sessions(
+    conn: &Connection,
+    harness: &str,
+    only: Option<&str>,
+    turns: &[Turn],
+    write: bool,
+) -> Result<Backfilled> {
     let mut by_key: HashMap<(&str, String), Vec<&Turn>> = HashMap::new();
     let mut sessions: HashSet<&str> = HashSet::new();
     for t in turns {
@@ -114,27 +86,25 @@ pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]
             .or_default()
             .push(t);
     }
-    let mut args: Vec<&dyn ToSql> = vec![&harness];
-    args.extend(only.as_ref().map(|s| s as &dyn ToSql));
-    // The messages with no author, and, attributed or not, every message of
-    // each session and text, oldest first: the position of one among them
-    // pairs it with a turn.
-    let mut rows: Vec<(i64, Option<String>, String, String)> = Vec::new();
-    let mut same_text: HashMap<(String, String), Vec<i64>> = HashMap::new();
-    let mut messages = conn.prepare(&messages_sql(only.is_some()))?;
-    let mut messages = messages.query(args.as_slice())?;
-    while let Some(r) = messages.next()? {
-        let (id, session, text): (i64, Option<String>, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        if let Some(s) = &session {
-            same_text
-                .entry((s.clone(), text.clone()))
-                .or_default()
-                .push(id);
-        }
-        if r.get(4)? {
-            rows.push((id, session, text, r.get(3)?));
-        }
-    }
+    let which = Which {
+        harness: Some(harness),
+        session: only,
+        seen: Some(Seen::Message),
+        ..Default::default()
+    };
+    let every = |which: &Which| -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        newest(conn, which, |r| {
+            rows.push(r);
+            Ok(true)
+        })?;
+        rows.reverse();
+        Ok(rows)
+    };
+    let rows = every(&Which {
+        unsigned: true,
+        ..which
+    })?;
     // The operator's recorded prompts of each session, oldest first.
     let mut spoken: HashMap<&str, Vec<(u64, String)>> = HashMap::new();
     for t in turns
@@ -152,11 +122,17 @@ pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]
         list.sort();
     }
     let mut out = Backfilled::default();
-    let mut changed: HashSet<String> = HashSet::new();
-    let mut given: Vec<(i64, String)> = Vec::new();
-    for (id, session, text, seen_at) in rows {
+    let mut signed: Vec<(i64, String)> = Vec::new();
+    for Row {
+        id,
+        session_id,
+        text,
+        seen_at,
+        ..
+    } in rows
+    {
         out.messages += 1;
-        let Some(session) = session.filter(|s| sessions.contains(s.as_str())) else {
+        let Some(session) = session_id.filter(|s| sessions.contains(s.as_str())) else {
             out.no_transcript += 1;
             continue;
         };
@@ -173,8 +149,7 @@ pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]
             match next {
                 Some(_) => {
                     *out.given.entry(DRAFT.to_string()).or_default() += 1;
-                    changed.insert(session.clone());
-                    given.push((id, DRAFT.to_string()));
+                    signed.push((id, DRAFT.to_string()));
                 }
                 _ => out.no_turn += 1,
             }
@@ -185,11 +160,16 @@ pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]
             authors.into_iter().next().cloned().flatten()
         } else {
             // Turns of one text that disagree: paired in order with the
-            // session's messages of that text, when there are as many.
+            // session's messages of that text, signed or not, when there are as
+            // many.
             let mut ordered: Vec<&&Turn> = found.iter().collect();
             ordered.sort_by_key(|t| t.at.as_deref().and_then(parse_iso_micros));
-            let ids = &same_text[&(session.clone(), text.clone())];
-            match ids.iter().position(|i| *i == id) {
+            let mut ids = every(&Which {
+                session: Some(&session),
+                ..which
+            })?;
+            ids.retain(|r| r.text == text);
+            match ids.iter().position(|r| r.id == id) {
                 Some(n) if ids.len() == ordered.len() => ordered[n].said_by.clone(),
                 _ => {
                     out.ambiguous += 1;
@@ -212,17 +192,12 @@ pub fn find(conn: &Connection, harness: &str, only: Option<&str>, turns: &[Turn]
             Some(_) => 2,
             None => 3,
         }] += 1;
-        if by != OPERATOR {
-            changed.insert(session.clone());
-        }
-        given.push((id, by));
+        signed.push((id, by));
     }
-    out.sessions_changed = changed.into_iter().collect();
-    out.sessions_changed.sort();
-    Ok(Found {
-        counts: out,
-        authors: given,
-    })
+    if write && !signed.is_empty() {
+        seen::sign(conn, &signed)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -258,61 +233,6 @@ mod tests {
             at: None,
             said_by: by.map(str::to_string),
         }
-    }
-
-    /// Find the authors of every session's messages and, with `write`, give
-    /// them.
-    fn authors(
-        conn: &Connection,
-        harness: &str,
-        turns: &[Turn],
-        write: bool,
-    ) -> Result<Backfilled> {
-        let found = find(conn, harness, None, turns)?;
-        if write {
-            found.write(conn)?;
-        }
-        Ok(found.counts)
-    }
-
-    #[test]
-    fn a_turns_end_reads_its_own_session_through_the_index_and_writes_nothing_to_do_it() {
-        let conn = ledger();
-        for (s, t) in [("s1", "keep going"), ("s2", "keep going"), ("s1", "and")] {
-            record(&conn, &message(s, t)).unwrap();
-        }
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", messages_sql(true)))
-            .unwrap()
-            .query_map(["claude-code", "s1"], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(plan.len(), 1, "{plan:?}");
-        assert!(
-            plan[0].contains("USING INDEX idx_observations_session (session_id=?)"),
-            "{plan:?}"
-        );
-        let turns = [
-            turn("s1", "keep going", Some(OPERATOR)),
-            turn("s2", "keep going", Some(OPERATOR)),
-        ];
-        conn.pragma_update(None, "query_only", true).unwrap();
-        let found = find(&conn, "claude-code", Some("s1"), &turns).unwrap();
-        conn.pragma_update(None, "query_only", false).unwrap();
-        assert_eq!(found.counts.messages, 2, "the messages of s1 alone");
-        assert!(!found.is_empty());
-        found.write(&conn).unwrap();
-        let by: Vec<Option<String>> = conn
-            .prepare("SELECT said_by FROM observations ORDER BY id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(by, vec![Some(OPERATOR.to_string()), None, None]);
-        let again = find(&conn, "claude-code", Some("s1"), &turns).unwrap();
-        assert!(again.is_empty(), "nothing is left to give, so to write");
     }
 
     #[test]
@@ -356,7 +276,6 @@ mod tests {
             ),
             (1, 1, 1, 1)
         );
-        assert_eq!(got.sessions_changed, vec!["s1"]);
         let by: Vec<Option<String>> = conn
             .prepare("SELECT said_by FROM observations ORDER BY id")
             .unwrap()
@@ -367,15 +286,6 @@ mod tests {
         assert_eq!(by[0].as_deref(), Some(OPERATOR));
         assert_eq!(by[1].as_deref(), Some("task-notification"));
         assert!(by[2..].iter().all(Option::is_none));
-        let passage: String = conn
-            .query_row("SELECT group_concat(text, '|') FROM passages", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert!(
-            passage.contains("task-notification: <task-notification>"),
-            "{passage}"
-        );
         // A second run finds nothing left to give.
         assert_eq!(
             authors(&conn, "claude-code", &turns, true)
@@ -383,43 +293,6 @@ mod tests {
                 .given
                 .len(),
             0
-        );
-    }
-
-    #[test]
-    fn a_rebuilt_sessions_passages_keep_their_vectors_unless_their_words_changed() {
-        let conn = ledger();
-        let long = "word ".repeat(115);
-        record(&conn, &message("s", &long)).unwrap();
-        record(
-            &conn,
-            &message("s", "<task-notification>done</task-notification>"),
-        )
-        .unwrap();
-        conn.execute("UPDATE passages SET vector = x'01'", [])
-            .unwrap();
-        let turns = [
-            turn("s", long.trim(), Some(OPERATOR)),
-            turn(
-                "s",
-                "<task-notification>done</task-notification>",
-                Some("task-notification"),
-            ),
-        ];
-        authors(&conn, "claude-code", &turns, true).unwrap();
-        let got: Vec<(String, bool)> = conn
-            .prepare("SELECT text, vector IS NOT NULL FROM passages ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got[0].1, "the long turn's passage did not change: {got:?}");
-        assert!(got[1].0.starts_with("task-notification: "), "{got:?}");
-        assert!(
-            !got[1].1,
-            "the marked turn's passage is embedded again: {got:?}"
         );
     }
 
@@ -432,23 +305,36 @@ mod tests {
 
     #[test]
     fn a_text_pulled_back_then_sent_is_paired_turn_by_turn_in_order() {
-        let conn = ledger();
-        record(&conn, &message("s", "fix it")).unwrap();
-        record(&conn, &message("s", "fix it")).unwrap();
-        let turns = [
-            at("s", "fix it", Some(DRAFT), "2026-12-01T10:00:00Z"),
-            at("s", "fix it", Some(OPERATOR), "2026-12-01T10:00:05Z"),
-        ];
-        let got = authors(&conn, "claude-code", &turns, true).unwrap();
-        assert_eq!(got.ambiguous, 0);
-        let by: Vec<String> = conn
-            .prepare("SELECT said_by FROM observations ORDER BY id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
+        // The same whether the messages wait as they were written, are packed, or
+        // only the first is.
+        for packed in 0..3 {
+            let conn = ledger();
+            let pack = || while seen::fold(&conn, 1).unwrap() {};
+            record(&conn, &message("s", "fix it")).unwrap();
+            if packed == 2 {
+                pack();
+            }
+            record(&conn, &message("s", "fix it")).unwrap();
+            if packed == 1 {
+                pack();
+            }
+            let turns = [
+                at("s", "fix it", Some(DRAFT), "2026-12-01T10:00:00Z"),
+                at("s", "fix it", Some(OPERATOR), "2026-12-01T10:00:05Z"),
+            ];
+            let got = of_session(&conn, "claude-code", "s", &turns).unwrap();
+            assert_eq!((got.messages, got.ambiguous), (2, 0));
+            let mut by = Vec::new();
+            seen::each(&conn, 0, |r| {
+                by.push(r.said_by.unwrap());
+                Ok(())
+            })
             .unwrap();
-        assert_eq!(by, vec![DRAFT, OPERATOR]);
+            assert_eq!(by, vec![DRAFT, OPERATOR]);
+            // Signed, they are not asked about again.
+            let again = authors(&conn, "claude-code", &turns, true).unwrap();
+            assert_eq!(again, Backfilled::default());
+        }
     }
 
     #[test]

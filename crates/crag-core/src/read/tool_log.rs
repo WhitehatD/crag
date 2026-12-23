@@ -63,8 +63,7 @@ pub fn record_call(
 
 /// What one tool call left behind: the call itself, for the session's tool
 /// log, and what it touched, for the working set. The post-tool hook builds
-/// it; the daemon (or the hook itself, when no daemon answers) records it
-/// with [`record_touch`].
+/// it and records it with [`record_touch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Touch {
     pub session_id: String,
@@ -110,31 +109,33 @@ impl Touch {
 /// its project, all stamped now. A touched path with no project is dropped:
 /// no check and no recall can ever key on it.
 pub fn record_touch(conn: &Connection, touch: &Touch) -> Result<()> {
-    crate::store::atomically(conn, |tx| {
-        if let Some(call) = &touch.call {
-            record_call(
-                tx,
-                &touch.session_id,
-                call.project.as_deref(),
-                &call.tool,
-                call.subject.as_deref(),
-                call.ok,
-            )?;
-        }
-        let now = utcnow_iso();
-        for t in touch
-            .touched
-            .iter()
-            .filter(|t| t.project.as_deref().is_some_and(|p| !p.is_empty()))
-        {
-            tx.execute(
-                "INSERT INTO working_set (session_id, project, path, tool, touched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![touch.session_id, t.project, t.path, t.tool, now],
-            )?;
-        }
-        Ok(())
-    })
+    crate::store::together(conn, |conn| put_touch(conn, touch))
+}
+
+fn put_touch(conn: &Connection, touch: &Touch) -> Result<()> {
+    if let Some(call) = &touch.call {
+        record_call(
+            conn,
+            &touch.session_id,
+            call.project.as_deref(),
+            &call.tool,
+            call.subject.as_deref(),
+            call.ok,
+        )?;
+    }
+    let now = utcnow_iso();
+    for t in touch
+        .touched
+        .iter()
+        .filter(|t| t.project.as_deref().is_some_and(|p| !p.is_empty()))
+    {
+        conn.execute(
+            "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![touch.session_id, t.project, t.path, t.tool, now],
+        )?;
+    }
+    Ok(())
 }
 
 /// The most ids one conversation is followed through.

@@ -14,6 +14,11 @@
 //! Every token is made here and stored before its hash is sent. A command that
 //! was cut short, or whose reply was lost, goes on when it is run again.
 //!
+//! A session's bridge keeps the shared cores of its machine in step ([`InStep`]):
+//! when it starts, every few minutes, and shortly after a save to one. `crag tidy`
+//! does it when no session has for a while ([`if_behind`]). Nothing is sent anywhere
+//! from a machine that shares no core.
+//!
 //! What reaches past passing entries on is in a module of its own, called from here at
 //! fixed places: who this machine is to the server ([`identity`]), the keys of a core
 //! from its team ([`team`]), and the public list ([`public_log`]).
@@ -23,13 +28,13 @@ pub mod identity;
 pub mod public_log;
 pub mod team;
 
-use crate::auth::new_token;
+use crate::wire::new_token;
 use crate::wire::public_log::About;
 use crate::wire::{self, address, as_hex, token_hash, Page, Wrapped};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::cores;
 use crag_core::record::{self, server, Install, Scope, Sealer, Taken};
-use crag_core::store::stamp;
+use crag_core::store::{open, stamp};
 use crag_core::words::printable;
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{base64url, hex, unbase64url, unhex};
@@ -41,8 +46,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The most entries sent in one push.
 const PUSH_BATCH: usize = 500;
@@ -479,6 +485,192 @@ pub fn has_news(conn: &Connection) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether note `id` is in a core this machine shares.
+pub(crate) fn is_shared(conn: &Connection, id: i64) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM note_origin o JOIN core_remotes r ON r.core = o.core
+                         WHERE o.note_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// How long after their last sync the shared cores are behind: they sync this often
+/// when nothing is written to them here.
+const BEHIND: Duration = Duration::from_secs(300);
+
+/// Whether some core was last synced [`BEHIND`] ago or longer, or by a clock that was
+/// ahead.
+fn is_behind(conn: &Connection) -> Result<bool> {
+    let now = stamp::now();
+    let (before, now) = (stamp::iso(now.saturating_sub(BEHIND)), stamp::iso(now));
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM core_remotes WHERE COALESCE(synced_at, '') < ?1 OR synced_at > ?2",
+        )?
+        .exists([before, now])?)
+}
+
+/// The right to sync the cores of the ledger at a path, which one process has at a
+/// time: several sessions run at once. Let go of when it is dropped, or when the
+/// process ends in any way. `None` while another has it.
+fn turn_to_sync(db: &Path) -> Option<std::fs::File> {
+    let mut name = db.as_os_str().to_owned();
+    name.push("-sync");
+    let mut how = std::fs::File::options();
+    let file = how.write(true).create(true).truncate(false);
+    let file = file.open(PathBuf::from(name)).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Sync every shared core of a ledger, unless another process is at it, and say in
+/// the log what a person should know of it. How many notes came; `None` when it was
+/// not done.
+fn sync_once(conn: &Connection, db: &Path, install: &Install) -> Result<Option<usize>> {
+    let Some(_turn) = turn_to_sync(db) else {
+        return Ok(None);
+    };
+    let mut came = 0;
+    for (core, done) in sync_all(conn, install)? {
+        let trouble = match &done {
+            Ok(done) => crate::core_cmd::trouble(done) + &done.team.trouble(),
+            Err(e) => format!("  {e:#}\n"),
+        };
+        if !trouble.is_empty() {
+            eprint!("crag: syncing {core}:\n{trouble}");
+        }
+        came += done.map_or(0, |done| done.notes);
+    }
+    Ok(Some(came))
+}
+
+/// Sync the shared cores when no session has for a while. `crag tidy` calls it.
+pub(crate) fn if_behind(conn: &Connection, db: &Path, install: &Install) -> Result<()> {
+    if is_behind(conn)? || has_news(conn)? {
+        sync_once(conn, db, install)?;
+    }
+    Ok(())
+}
+
+/// The shared cores of this machine, kept in step beside a session's calls: on a
+/// thread and a connection of their own, so that a slow or absent server never
+/// holds up an answer.
+pub(crate) struct InStep {
+    db: PathBuf,
+    install: Arc<Install>,
+    /// When this session last asked for a sync. One that failed is not tried
+    /// again at every search.
+    asked: Option<Instant>,
+    /// The thread, while there is one, and how it is told to sync.
+    at_work: Option<(mpsc::Sender<Duration>, std::thread::JoinHandle<()>)>,
+}
+
+impl InStep {
+    pub(crate) fn new(db: &Path, install: Arc<Install>) -> Self {
+        InStep {
+            db: db.to_path_buf(),
+            install,
+            asked: None,
+            at_work: None,
+        }
+    }
+
+    /// Whether some core was last synced [`BEHIND`] ago or longer.
+    pub(crate) fn is_behind(&self, conn: &Connection) -> bool {
+        self.asked.is_none_or(|at| at.elapsed() >= BEHIND) && is_behind(conn).unwrap_or(false)
+    }
+
+    /// Sync every shared core, `wait` from now, and return at once. Asked again
+    /// before then, it is done once.
+    pub(crate) fn catch_up(&mut self, wait: Duration) {
+        self.asked = Some(Instant::now());
+        if let Some((to, _)) = &self.at_work {
+            if to.send(wait).is_ok() {
+                return;
+            }
+        }
+        let (to, asked) = mpsc::channel();
+        let (db, install) = (self.db.clone(), self.install.clone());
+        let named = std::thread::Builder::new().name("crag-cores".into());
+        let thread = named.spawn(move || keep_in_step(&db, &install, &asked));
+        if let Ok(thread) = thread {
+            let _ = to.send(wait);
+            self.at_work = Some((to, thread));
+        }
+    }
+
+    /// The session is over: what was saved to a shared core still goes out, if it
+    /// can within `most`. What does not is sent by the next session.
+    pub(crate) fn finish(self, most: Duration) {
+        let Some((to, thread)) = self.at_work else {
+            return;
+        };
+        drop(to);
+        let until = Instant::now() + most;
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Sync whenever `asked` says so, and when the cores are [`BEHIND`], until it is
+/// closed, or until this machine turns out to share nothing.
+fn keep_in_step(db: &Path, install: &Install, asked: &mpsc::Receiver<Duration>) {
+    let mut over = false;
+    while !over {
+        let wait = match asked.recv_timeout(BEHIND) {
+            Ok(wait) => Some(wait),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let due = Instant::now() + wait.unwrap_or_default();
+        // Another call only means the same sync carries more. A session that
+        // ends does not wait for the burst to be over.
+        while wait.is_some() {
+            match asked.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    over = true;
+                    break;
+                }
+            }
+        }
+        match sync_here(db, install, wait.is_none()) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => eprintln!("crag: syncing cores: {e:#}"),
+        }
+    }
+}
+
+/// Sync every shared core of the ledger at `db` once, or `only_behind`: when no
+/// other session has done it lately. `false` when it shares none, or is not there
+/// yet: then nothing was sent anywhere.
+fn sync_here(db: &Path, install: &Install, only_behind: bool) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    // An older ledger is not brought up to date for this: its first call is.
+    let ledger = open::open(db, open::Who::Hook)?;
+    if !ledger.ready || !ledger.keeps || remotes(&ledger.conn)?.is_empty() {
+        return Ok(false);
+    }
+    let conn = &ledger.conn;
+    if only_behind && !is_behind(conn)? {
+        return Ok(true);
+    }
+    let came = sync_once(conn, db, install)?;
+    open::empty_log(conn, db, open::Who::Hook);
+    if came.is_some_and(|came| came > 0) {
+        // Notes from other machines are read by the encoder next.
+        let _ = crate::tidy::start(db);
+    }
+    Ok(true)
 }
 
 fn run<'a>(
@@ -1644,7 +1836,7 @@ mod tests {
             std::fs::copy(other.folder.join(cores::CORE_FILE), file).unwrap();
         }
 
-        /// Saves a note the way the daemon does for an agent in this clone.
+        /// Saves a note the way it is done for an agent in this clone.
         pub(super) fn save(&self, subject: &str, story: &str) -> i64 {
             let folder = Some(self.folder.as_path());
             let standing = self.folder.file_name().unwrap().to_str().map(String::from);
@@ -2110,7 +2302,7 @@ mod tests {
         assert!(!laptop.remote().is_ready());
         assert!(why(laptop.sync()).contains("was not shared to the end: run that command again"));
         assert!(sync_all(&laptop.conn, &laptop.install).unwrap().is_empty());
-        // Once it is there, the daemon goes on with what is left.
+        // Once it is there, the next sync goes on with what is left.
         between.lose("/v2/push");
         lost(why(laptop.share(&between.url)));
         assert!(laptop.remote().is_ready());
@@ -2414,7 +2606,7 @@ mod tests {
         same(&laptop, &tower);
     }
 
-    /// A command removes a member while the daemon is sending.
+    /// A command removes a member while another process is sending.
     #[test]
     fn nothing_goes_out_under_the_old_key_once_a_removal_is_signed() {
         let bed = Bed::new("race");

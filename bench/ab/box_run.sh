@@ -11,7 +11,7 @@ export ANTHROPIC_BASE_URL=http://127.0.0.1:9500
 export ANTHROPIC_API_KEY=relay-adds-the-key
 PY=/root/venv/bin/python
 run() { name=$1; shift; nohup env "$@" $PY -u replay.py "$name" > "logs/$name.log" 2>&1 & echo "started $name"; }
-run crag-auto  CRAG_AB_PORT=8893
-run crag-used  CRAG_AB_PORT=8894
+run crag-auto
+run crag-used
 run mem0-turns       AB_AFTER_USE=1 AB_WORKERS=16
 run langmem-turns    AB_AFTER_USE=1 AB_WORKERS=12

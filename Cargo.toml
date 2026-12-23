@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crag-core", "crates/crag", "crates/crag-crypto", "crates/crag-record", "crates/crag-aws", "crates/crag-tlog", "crates/crag-principal", "crates/crag-mls", "crates/crag-keys", "crates/crag-audit"]
+members = ["crates/crag-core", "crates/crag-find", "crates/crag", "crates/program", "crates/crag-crypto", "crates/crag-record", "crates/crag-aws", "crates/crag-tlog", "crates/crag-principal", "crates/crag-mls", "crates/crag-keys", "crates/crag-audit"]
 
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
@@ -14,8 +14,7 @@ repository = "https://github.com/WhitehatD/crag"
 [workspace.dependencies]
 anyhow = "1"
 thiserror = "2"
-# `hooks` for the progress handler a read is ended through.
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
@@ -32,46 +31,31 @@ url = "2"
 zeroize = "1.8"
 # Codex compresses the transcripts it keeps (zstd); pure Rust, decoding only.
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+# What was seen, and what retired tables held, is kept packed (`store::pack`).
+zstd = { version = "0.13", default-features = false }
 # Local time for the minute a hook or recall says it checked, and the clock
 # time a session rule names a call at.
 time = { version = "0.3", features = ["local-offset"] }
 axum = "0.7"
-# Both already built for axum: named for the daemon and for `crag serve` to
-# accept connections with. `axum::serve` puts no end to how long a request's head
-# may take, how large it may be, or how many connections are open.
+# Both already built for axum: named for `crag serve` to accept connections with.
+# `axum::serve` puts no end to how long a request's head may take, how large it may
+# be, or how many connections are open.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-# Local sentence embeddings for recall (crag-core's `embed` feature). ONNX
-# Runtime is linked from the prebuilt binaries `ort` downloads at build time,
-# so nothing has to be installed on the machine; the model itself is fetched
-# from Hugging Face on first use and cached under `<crag home>/models`.
-#
-# Pinned to 5.7.0, the newest fastembed on ONNX Runtime 1.22 (`ort` rc.10).
-# From fastembed 5.8 the prebuilt Windows runtime is built with an MSVC
-# standard library newer than 14.43 (VS 2022 17.13) and fails to link there
-# with an unresolved `__std_find_first_of_trivial_pos_1`; raise this pin only
-# together with the toolchain the Windows release job builds on.
-fastembed = { version = "=5.7.0", default-features = false, features = [
-    "hf-hub-rustls-tls",
-    "ort-download-binaries",
-] }
-# The ONNX Runtime fastembed runs on, named only to size its thread pool
-# (`recall::embed::Bge::load`); the version fastembed pins.
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std"] }
 
 [profile.release]
-# A device-resident binary is downloaded once and started thousands of times:
-# spend the build time, ship the smaller/faster artifact.
-opt-level = 3
+# Every device downloads it, and it is started thousands of times a day: small
+# comes first. A prompt takes as long as it did at the highest level.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 # Unwind, not abort. A hook catches a panic (`hook::guarded`) and prints
-# `crag: <event> hook failed — panicked` instead of dying with nothing on
-# stdout, and the daemon answers a panicking handler with a 500 and keeps
-# serving (`daemon::catch_panic`). Under `abort` both catches are inert and
-# the panic ends the process.
+# `crag: <event> hook failed: panicked.` instead of dying with nothing on
+# stdout, and the bridge answers a call that panicked and goes on
+# (`mcp::Bridge::guarded_call`). Under `abort` both catches are inert and the
+# panic ends the process.
 panic = "unwind"
 
 # Signatures are ring's C and Rust. Without optimisation one takes half a
@@ -89,6 +73,39 @@ opt-level = 3
 opt-level = "z"
 [profile.release.package.crag-mls]
 opt-level = "z"
+
+# All that is arithmetic, or moves bytes: the encoder and the ranking, and what
+# was seen as it is packed and unpacked.
+[profile.release.package.crag-find]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+# It has only `main`, but its level is that of the last pass over the whole
+# program (`crates/program`).
+[profile.release.package.crag]
+opt-level = 3
+
+# What runs once in a while or waits for the network: smaller still.
+[profile.release.package.crag-app]
+opt-level = "z"
+[profile.release.package.rustls]
+opt-level = "z"
+[profile.release.package.rustls-webpki]
+opt-level = "z"
+[profile.release.package.ring]
+opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.toml_edit]
+opt-level = "z"
+[profile.release.package.winnow]
+opt-level = "z"
+
+# The encoder is all arithmetic: without this its tests take minutes, not a second.
+[profile.dev.package.crag-find]
+opt-level = 3
 
 # The app optimised without the release profile's fat LTO, so a look can be
 # judged at real speed in a minute rather than a full release build.

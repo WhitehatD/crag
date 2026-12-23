@@ -1,0 +1,248 @@
+{
+ "models": {
+  "teacher": {
+   "what": "The large encoder the small one learns from; its vocabulary and its weight for each word piece of a question are shipped as they are",
+   "licence": "Apache-2.0",
+   "home": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill",
+   "files": [
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/config.json",
+     "sha256": "ee97780493e7d0a3b7b788ea98f3391e6be6b0b379921b465ca55bfdd0d9cbe3"
+    },
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/idf.json",
+     "sha256": "da23a1c0b9252776cc8c6d70fd14723e218f484d489cd9027ac6e4065d5b9edd"
+    },
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/tokenizer.json",
+     "sha256": "91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854"
+    },
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/tokenizer_config.json",
+     "sha256": "77128cb6e818fc57e5d75f305bdc6b7ebf8c7e91228ec9d7f33f4fcb493bc0a7"
+    },
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/special_tokens_map.json",
+     "sha256": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3"
+    },
+    {
+     "url": "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/babf71f3c48695e2e53a978208e8aba48335e3c0/model.safetensors",
+     "sha256": "83a3cc9757876b8590aac53f4f6685012f89d7fb4bbeb540815a54d325f7f70a"
+    }
+   ]
+  },
+  "base": {
+   "what": "The small network training starts from",
+   "licence": "Apache-2.0",
+   "home": "https://huggingface.co/google/bert_uncased_L-2_H-128_A-2",
+   "files": [
+    {
+     "url": "https://huggingface.co/google/bert_uncased_L-2_H-128_A-2/resolve/30b0a37ccaaa32f332884b96992754e246e48c5f/config.json",
+     "sha256": "508e1f01aae55d73355cbdd82609be2f43ba5a0d3428837adbe56cf8391f8b39"
+    },
+    {
+     "url": "https://huggingface.co/google/bert_uncased_L-2_H-128_A-2/resolve/30b0a37ccaaa32f332884b96992754e246e48c5f/pytorch_model.bin",
+     "sha256": "dd152f8450c0579bd271ac0ccb4a88fa4f6a67d8035b7799dbf3a0fb7156d9d0"
+    }
+   ]
+  }
+ },
+ "texts": {
+  "nq": {
+   "what": "Natural Questions: questions people asked, and the Wikipedia passage that answers each",
+   "licence": "CC BY-SA 3.0",
+   "home": "https://github.com/google-research-datasets/natural-questions",
+   "most": 100000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/NQ-train_pairs.jsonl.gz",
+     "sha256": "661780e929a6236ffaf00ef68c40730bcfc0a3a39a1f952d43f8d9fec832768b"
+    }
+   ]
+  },
+  "squad": {
+   "what": "SQuAD: Wikipedia paragraphs, one question of each",
+   "licence": "CC BY-SA 4.0",
+   "home": "https://rajpurkar.github.io/SQuAD-explorer/",
+   "most": 20000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/squad_pairs.jsonl.gz",
+     "sha256": "9c47097431bea5e420c2bc32eb05c6ced3691b59f3437c8294aa7e14ccf5c2d0"
+    }
+   ]
+  },
+  "questions": {
+   "what": "Stack Exchange: titles and bodies of questions, mostly technical",
+   "licence": "CC BY-SA 2.5, 3.0 or 4.0, by the date of each post",
+   "home": "https://stackoverflow.com/help/licensing",
+   "most": 130000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/stackexchange_duplicate_questions_title-body_title-body.jsonl.gz",
+     "sha256": "1db9b1a6b64186e20fbc12ec8994e75488a16727a6a3d2937ad014a3032b1764"
+    }
+   ]
+  },
+  "answers": {
+   "what": "Stack Exchange: questions and their best answers on twenty everyday sites, from cooking to law",
+   "licence": "CC BY-SA 2.5, 3.0 or 4.0, by the date of each post",
+   "home": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences",
+   "most": 130000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/cooking.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "92f037fb6ff4c75c216540959179b4680cfb719baeabd24108acbe469ee3308a",
+     "as": "cooking-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/travel.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "a71ac453d0f0b64de2c59864f8943957ab1a84ab502328230766b4bf075428ba",
+     "as": "travel-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/parenting.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "d2578155daf8ce02fadfbed82b9facd5e6f745b13463e4b0296d628131bd57a6",
+     "as": "parenting-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/workplace.stackexchange.com/train-00000-of-00002.parquet",
+     "sha256": "f27fba6a9d9b023486d7f31fc8a752e47f66086694224f4b7908db4d3ae22d08",
+     "as": "workplace-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/workplace.stackexchange.com/train-00001-of-00002.parquet",
+     "sha256": "8c9f14d2126c3a3a65609cadde3aeaf54dbf95555a62d55b2c38e7a0ed2073c6",
+     "as": "workplace-1.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/money.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "3da6f52cac1b08173f04cf66b65bc83209070a9c3fad476ccc9ce0b2d27bd9e9",
+     "as": "money-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/pets.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "2cca1756b4e60875a8f5d4635863342dbf88c02fe72a1058efbb4b19db0a53e6",
+     "as": "pets-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/diy.stackexchange.com/train-00000-of-00002.parquet",
+     "sha256": "9081cd85df3e2b0af7d33084e27477fd6e4688159806a63776dfc9a60ad38791",
+     "as": "diy-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/diy.stackexchange.com/train-00001-of-00002.parquet",
+     "sha256": "add528dc67ead8fc080e33aa5a6f29107e206ea674e84d68d2d211038a3d6fd9",
+     "as": "diy-1.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/gardening.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "4418b1ec61bd412637334b25142cf90f453834b7fe36d8df6c76490ac83d581c",
+     "as": "gardening-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/fitness.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "3d457225de5a52030f285d10a62a23cf34d66f07cedafc55dc4fc952f6a36daf",
+     "as": "fitness-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/outdoors.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "6dcbf78baa3dbb90f9088b1b24de03e2e8c2ebdb87ff4a8934ea536c7c786a7d",
+     "as": "outdoors-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/movies.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "3b8e329fde9a44554d57597163e05cc656450ef3b455d9229102a43df99388d7",
+     "as": "movies-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/law.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "59dd48f9c5815673abc48c1ffe93cb6fc63c2ef93267d47e1577840492e15f03",
+     "as": "law-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/history.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "e825c013f6c0e038b6303e1938bea7baf9e7c103c30d9ff7c136ad760c35cf89",
+     "as": "history-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/health.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "274a35fcc7640a73bc13ebd7248194236e9e0927039873134fc328497d509de9",
+     "as": "health-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/interpersonal.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "890466703d2a46c1f9b372b8440d9c8dc6b944a3afa0ab8e4224e69055f83b95",
+     "as": "interpersonal-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/bicycles.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "b4fae09172fd337c8ed24a3463d83945ad2af147b6e701b75c6daa401d2e4134",
+     "as": "bicycles-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/music.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "4d8d7d5fafc2c7eb394faf2a59023cb305e20f0ae86af8d68de74936131696c0",
+     "as": "music-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/lifehacks.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "e7177f1022d4073e894d79e59fefa08262ad24a633fcabde220a3b7c7a7429e6",
+     "as": "lifehacks-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/genealogy.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "b3b7e19f0ec89673a391fbdb6c964cfeaafcb109cb2d7c5097db1e3add68674e",
+     "as": "genealogy-0.parquet"
+    },
+    {
+     "url": "https://huggingface.co/datasets/HuggingFaceH4/stack-exchange-preferences/resolve/c7bda74048748f55749cd663c3d8d1025a841fd9/data/sports.stackexchange.com/train-00000-of-00001.parquet",
+     "sha256": "80a3ae195a18d31de00204ec7fc05aef48ed39bbbb603b1b964e5ee6b1aa18b2",
+     "as": "sports-0.parquet"
+    }
+   ]
+  },
+  "code": {
+   "what": "CodeSearchNet: functions of open-source libraries and the comment above each",
+   "licence": "that of each library; the dataset lists them and holds only code its authors allow to be passed on",
+   "home": "https://github.com/github/CodeSearchNet",
+   "most": 70000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/codesearchnet.jsonl.gz",
+     "sha256": "3b3921ab00a568aeac3698b5cc57970d40850261cf22ada291cfd1b1e61c4718"
+    }
+   ]
+  },
+  "nli": {
+   "what": "SNLI and MultiNLI: a sentence and one that follows from it",
+   "licence": "SNLI CC BY-SA 4.0; MultiNLI the Open American National Corpus licence, CC BY 3.0 and CC BY-SA 3.0 by section",
+   "home": "https://nlp.stanford.edu/projects/snli/ and https://cims.nyu.edu/~sbowman/multinli/",
+   "most": 40000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/AllNLI.jsonl.gz",
+     "sha256": "f67394007a8a45f43bb559ae91511e87c2a431a08ea34261c4314c50a7a576d0"
+    }
+   ]
+  },
+  "wiki": {
+   "what": "Simple English Wikipedia: a sentence and its plainer form",
+   "licence": "CC BY-SA 3.0 and GFDL",
+   "home": "https://simple.wikipedia.org/wiki/Wikipedia:Copyrights",
+   "most": 60000,
+   "files": [
+    {
+     "url": "https://huggingface.co/datasets/sentence-transformers/embedding-training-data/resolve/f7c6c85826d6c54494e0810e394bd592ca57cb05/SimpleWiki.jsonl.gz",
+     "sha256": "8cbfe5a7ba8cf5f61c07e3c33bcbc4a11bdb3e4596b09ad9ad08a46e2d2e35c2"
+    }
+   ]
+  }
+ },
+ "left_out": {
+  "ELI5": "Reddit posts, with no licence from those who wrote them",
+  "GooAQ": "Its authors write that it \"should not be used for any commercial purposes\" (https://github.com/allenai/gooaq), although its licence file is Apache-2.0",
+  "sentence-compression": "Sentences of news articles. Google's repository states no licence; a copy elsewhere says MIT without saying why",
+  "LoCoMo": "CC BY-NC 4.0. It judges the encoder and trains nothing"
+ }
+}

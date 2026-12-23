@@ -1,6 +1,6 @@
 [package]
-name = "crag"
-description = "The memory layer for AI agents: one long-term memory every agent shares, checked against the real world before every use."
+name = "crag-app"
+description = "All that the program `crag` does: the hooks, the MCP bridge and the commands."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,45 +8,36 @@ license-file = "../../LICENSE"
 authors.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "crag"
+# An internal library: `crates/program` is the program.
+publish = false
+autobins = false
+
+[lib]
+name = "crag_app"
 path = "src/main.rs"
 
-# `cargo binstall crag` without needing crates.io publication:
-# `cargo binstall --git https://github.com/WhitehatD/crag crag` reads this
-# metadata straight from the checkout. NOT YET END-TO-END TESTED — no tag has
-# been pushed through .github/workflows/release.yml yet, so this is written
-# to match that workflow's asset naming but unverified against a real
-# release. Confirm pkg-fmt = "tgz" actually maps to the ".tar.gz" suffix our
-# release produces (not ".tgz") the first time a real tag exists.
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/crag-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "crag-v{ version }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "tgz"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
-
 [features]
-default = ["embed", "server"]
-# Passed through to crag-core: `--no-default-features` builds a crag whose
-# recall is full-text only.
-embed = ["crag-core/embed"]
+default = ["server"]
 # `crag serve`, the server shared cores sync through, and what a server alone needs:
 # keeping the public list, checking who signs in and by which rules, passing a team's
 # messages on, a company's own key, the audit feed. A program that is only for a device
 # is built without it, and has none of that in it.
 server = [
+    "dep:axum",
     "dep:crag-audit",
     "dep:crag-aws",
     "dep:crag-keys",
+    "dep:futures-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio",
     "crag-mls/server",
     "crag-principal/server",
     "crag-tlog/log",
 ]
 
 [dependencies]
-crag-core = { path = "../crag-core", default-features = false }
+crag-core = { path = "../crag-core" }
 crag-crypto = { path = "../crag-crypto" }
 crag-record = { path = "../crag-record" }
 # A device's side of the team's keys, of signing in and of the public list.
@@ -60,19 +51,19 @@ crag-keys = { path = "../crag-keys", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# Asked for by `ureq`, for host names outside ASCII. This version holds no table of
+# Unicode, a tenth of a megabyte: such a name is written the way DNS has it (`xn--...`).
+idna_adapter = "=1.0.0"
 rusqlite.workspace = true
-axum.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-# Already built for axum; named here for `FutureExt::catch_unwind`, which the
-# daemon's panic-catching layer awaits a request through.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio.workspace = true
+axum = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 serde.workspace = true
 toml.workspace = true
 time.workspace = true
 toml_edit.workspace = true
-regex.workspace = true
 
 # The tests have the server whatever is built: sync is tried against it.
 [dev-dependencies]
@@ -82,9 +73,16 @@ crag-keys = { path = "../crag-keys" }
 crag-mls = { path = "../crag-mls", features = ["server"] }
 crag-principal = { path = "../crag-principal", features = ["server"] }
 crag-tlog = { path = "../crag-tlog", features = ["log"] }
+axum.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hyper.workspace = true
+hyper-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["io-util"] }
+# The tokenizer bench/perf counts with: `say` holds its words to a number of
+# tokens. For tests only, it is no part of the program.
+tiktoken-rs = { version = "0.12", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -56,9 +56,21 @@ pub mod subject;
 // The files a note declares, and what git says of each since its save.
 pub mod files;
 
-// Notes, recall by words and by meaning, and the leaked tool-call markup a
+// Notes, what a question finds among them, and the leaked tool-call markup a
 // story is refused for.
 pub mod recall;
+
+// What notes, and what was seen and said, are found by, kept beside them.
+pub mod index;
+
+// What a session is doing now, in one row.
+pub mod session;
+
+// A ledger of an older crag, moved to this one and back.
+pub mod moving;
+
+// When an answer is due.
+pub mod deadline;
 
 // The instruction-file loop: find, split, propose, corroborate, explain,
 // the status block, and the manifest CI reads.
@@ -81,5 +93,18 @@ pub mod clock;
 // Counts per day, what an opt-in usage report is made of.
 pub mod usage;
 
+pub use deadline::Deadline;
+pub use index::notes::Ask;
 pub use recall::{recall, save_note, Hit, Scope};
 pub use source::{Origin, Source};
+
+/// A note that says `story` and nothing else, for the tests that need one.
+#[cfg(test)]
+pub(crate) fn a_note(conn: &rusqlite::Connection, story: &str) -> anyhow::Result<i64> {
+    let note = record::NewNote {
+        story,
+        note_type: "decision",
+        ..Default::default()
+    };
+    save_note(conn, &note)
+}

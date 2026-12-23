@@ -6,7 +6,7 @@ arm is answered (the whole-conversation reference is in locomo_said.jsonl).
 What changes is how much crag hands the answerer: --notes notes and --said
 passages per question (the passages run used 20 and 10).
 
-Run:  python -I locomo_deep.py --daemon http://127.0.0.1:8835 --notes 40 --said 30
+Run:  python -I locomo_deep.py --notes 40 --said 30
 """
 import argparse
 import collections
@@ -22,9 +22,10 @@ import locomo as L  # noqa: E402
 OUT = os.path.join(L.HERE, "runs", os.getenv("LOCOMO_OUT", "locomo_deep.jsonl"))
 
 
-def saved_of(db):
+def saved_of(lg):
     """Every note by id, with the date of the conversation it was written from:
     the session whose turns were observed last before the note was saved."""
+    db = lg.unpacked(lg.db + "-unpacked")  # every row that was seen, as a row
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     obs = collections.defaultdict(list)
     for project, sid, at in c.execute("SELECT project, session_id, seen_at FROM observations ORDER BY seen_at"):
@@ -39,7 +40,6 @@ def saved_of(db):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--daemon", default="http://127.0.0.1:8835")
     ap.add_argument("--db", default=os.path.join(L.HERE, "runs", "locomo_deep.db"))
     ap.add_argument("--notes", type=int, default=40)
     ap.add_argument("--said", type=int, default=30)
@@ -47,8 +47,9 @@ def main():
     ap.add_argument("--budget", type=float, default=15.0)
     a = ap.parse_args()
     L.budget[0] = a.budget
+    lg = L.Ledger(a.db)
     data = json.load(open(L.DATA, encoding="utf-8"))
-    saved_by = saved_of(a.db)
+    saved_by = saved_of(lg)
     done = set()
     if os.path.exists(OUT):
         done = {(r["sample_id"], r["question"]) for r in map(json.loads, open(OUT, encoding="utf-8"))}
@@ -62,7 +63,7 @@ def main():
         conv = x["conversation"]
         q, gold = qa["question"], str(qa["answer"])
         body = {"query": q[:2000], "projects": [project], "limit": a.notes * 2, "said": a.said}
-        r = L.post(a.daemon, "/recall", body)
+        r = lg.recall(body)
         found = [h for h in (r.get("hits") or []) if h["id"] in saved][: a.notes]
         said = [p for p in (r.get("said") or []) if p.get("project") == project]
         memory = "Memories, most relevant first:\n" + "\n".join(
@@ -73,7 +74,7 @@ def main():
         verdict = L.llm(L.JUDGE.format(q=q, a=gold, r=resp), 120)
         return {"sample_id": x["sample_id"], "question": q, "answer": gold,
                 "category": L.CATEGORY[qa["category"]], "found": len(found), "said": len(said),
-                "ranking": r.get("ranking"), "memory_chars": len(memory),
+                "memory_chars": len(memory),
                 "crag": {"response": resp,
                          "correct": "CORRECT" in verdict.upper() and "WRONG" not in verdict.upper()}}
 

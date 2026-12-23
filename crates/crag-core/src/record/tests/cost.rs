@@ -94,14 +94,20 @@ fn a_save_and_a_quiet_sync_read_as_much_of_a_large_core_as_of_a_small_one() {
     }
 }
 
-/// The first 50 notes a recall finds, each with its place on its subject.
+/// The first 50 notes a recall finds, each with its place on its subject. No other
+/// note is quoted: whose words are quoted is checked.
 fn recalled(m: &Machine) -> Vec<String> {
-    let scope = crate::recall::Scope::project(Some("p"));
-    let hits = crate::recall::recall(&m.conn, "note number 9", &scope, 50).unwrap();
+    let ask = crate::Ask {
+        prompt: "note number 9",
+        here: &["p".to_string()],
+        as_ranked: true,
+        ..Default::default()
+    };
+    let hits = crate::recall::recall(&m.conn, &ask, 50).unwrap();
     assert_eq!(hits.len(), 50);
     let mut slots = crate::subject::Slots::new(&m.conn).unwrap();
     let hits = hits.iter().map(|hit| {
-        let slot = crate::subject::slot(hit.id, 3, &mut slots).unwrap();
+        let slot = crate::subject::slot(hit.id, 0, &mut slots).unwrap();
         format!("{} {slot:?}", hit.id)
     });
     hits.collect()

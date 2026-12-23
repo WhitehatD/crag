@@ -1,11 +1,12 @@
 """Test set from real sessions. For each operator prompt: the conversation before it, the agent's
 own recall queries after it, and gold = ledger notes the agent opened (recall source_id) or cited
 (#id, only if crag had surfaced that id) before the next prompt, created before the prompt and
-not already visible in the last few turns."""
+not already visible in the last few turns. CRAG_BENCH_OUT is the folder dataset.json goes to
+(default: beside this script)."""
 import os, re, sys, json, glob, sqlite3
 from collections import Counter
 sys.stdout.reconfigure(encoding="utf-8")
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.environ.get("CRAG_BENCH_OUT") or os.path.dirname(os.path.abspath(__file__))
 LEDGER = os.environ.get("CRAG_DB", os.path.expanduser("~/.crag/engine.db"))
 db = sqlite3.connect(f"file:{LEDGER}?mode=ro", uri=True)
 created = {i: c for i, c in db.execute("SELECT id, created_at FROM insights WHERE origin='ledger'")}
@@ -71,7 +72,7 @@ for f in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
                 and not re.search(rf"#{g}\b", shown)}
         if not gold: continue
         hist = [(tr["role"], tr["text"]) for tr in turns[:i] if tr["text"].strip() and not tr["text"].lstrip().startswith("<")]
-        out.append(dict(session=os.path.basename(f), ts=ts, start=start_ts, project=project(turns[i]["cwd"]),
+        out.append(dict(session=os.path.basename(f), ts=ts, start=start_ts, project=project(turns[i]["cwd"]), cwd=turns[i]["cwd"],
                         prompt=turns[i]["text"][:2000], first=hist[0][1][:1500] if hist else "",
                         context=[(r, t[-1500:]) for r, t in hist[-12:]], queries=queries, gold=sorted(gold),
                         nth=n))

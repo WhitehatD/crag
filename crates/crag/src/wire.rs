@@ -355,6 +355,13 @@ pub fn read_envelopes(mut bytes: &[u8]) -> Result<Vec<Envelope>> {
     Ok(found)
 }
 
+/// 32 random bytes in hex: a token.
+pub fn new_token() -> anyhow::Result<String> {
+    use anyhow::Context;
+    let bytes = crag_crypto::random::<32>().context("no randomness for a token")?;
+    Ok(crag_crypto::encoding::hex(bytes.expose()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

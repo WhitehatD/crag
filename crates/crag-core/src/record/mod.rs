@@ -29,7 +29,7 @@
 //!   [`writers`] and [`about`] say who wrote.
 //!
 //! Everything takes a connection and works in a process that lives for one
-//! call. Nothing here knows the daemon.
+//! call. Nothing here knows who calls.
 
 mod accept;
 mod enter;
@@ -56,7 +56,6 @@ pub use file::{export, export_some, import, Imported, Meant};
 pub use identity::is_owner;
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Missing, Verified};
-pub use view::forget_vectors;
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{told, About, Person, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
 pub use write::{attempt, declare, delete, label, may_write, save, started_again, writer};
@@ -124,6 +123,12 @@ impl Change<'_> {
 /// ledger overwrites them.
 pub fn has_erased_in_log(conn: &Connection) -> Result<bool> {
     Ok(view::in_log(conn)?.is_some())
+}
+
+/// Runs `f` in the caller's [`Change`], or in one of its own when there is none:
+/// for somebody who writes to the record and to other tables at once.
+pub fn change<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    within(conn, f)
 }
 
 /// Runs `f` in the caller's [`Change`], or in one of its own when there is none.

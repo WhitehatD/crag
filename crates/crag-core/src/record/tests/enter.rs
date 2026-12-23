@@ -403,7 +403,7 @@ fn whoever_signs_first_signs_the_replacements_a_released_ledger_has() {
             let said = stated(&m, id, to);
             assert_eq!(said, ("supersedes".into(), Some(m.entry(id))), "{i}: #{id}");
         }
-        // Whoever reads the file sees what is shown here, before the daemon ever
+        // Whoever reads the file sees what is shown here, before anything else ever
         // ran.
         let export = m.export();
         let Some((_, _, heads)) = program(&export) else {
@@ -1506,8 +1506,11 @@ fn a_copy_of_a_real_ledger_is_signed_in_seconds() {
     let (before, current) = (notes_but(&m, &circle), current(&m));
     let recalled = || -> Vec<Vec<i64>> {
         let ask = |words: &&str| {
-            let scope = crate::recall::Scope::project(None);
-            let hits = crate::recall::recall(&m.conn, words, &scope, 20).unwrap();
+            let ask = crate::Ask {
+                prompt: words,
+                ..Default::default()
+            };
+            let hits = crate::recall::recall(&m.conn, &ask, 20).unwrap();
             hits.iter().map(|hit| hit.id).collect()
         };
         let questions = ["deploy server port", "which model", "release notes", "test"];

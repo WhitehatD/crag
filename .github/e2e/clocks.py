@@ -68,23 +68,14 @@ class Computer:
         return self.core("sync", **how)
 
     def save(self, story):
-        """Saves a note on the subject `refunds` as an agent does, through the bridge and a daemon."""
-        port = str(free_port())
-        url = f"http://127.0.0.1:{port}"
-        daemon = subprocess.Popen([self.crag, "daemon", "--db", str(self.ledger), "--port", port], cwd=self.folder,
-                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            wait_for(self.crag, url)
-            note = {"story": story, "headline": story, "subject": "refunds"}
-            calls = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "clocks"}}},
-                     {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "save", "arguments": note}}]
-            done = subprocess.run([self.crag, "mcp", "--url", url], cwd=self.folder, env=self.env, text=True,
-                                  input="".join(json.dumps(call) + "\n" for call in calls), capture_output=True)
-            if "Saved #" not in done.stdout:
-                raise Fail(f"{self.name}: the note was not saved\n{done.stdout}{done.stderr}")
-        finally:
-            daemon.terminate()
-            daemon.wait()
+        """Saves a note on the subject `refunds` as an agent does, through the bridge."""
+        note = {"story": story, "headline": story, "subject": "refunds"}
+        calls = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": "clocks"}}},
+                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "save", "arguments": note}}]
+        done = subprocess.run([self.crag, "mcp"], cwd=self.folder, env=self.env, text=True,
+                              input="".join(json.dumps(call) + "\n" for call in calls), capture_output=True)
+        if "Saved #" not in done.stdout:
+            raise Fail(f"{self.name}: the note was not saved\n{done.stdout}{done.stderr}")
 
     def reads(self, words):
         check(f"{self.name} has {words!r}", words in self.core("show", "refunds"), self.printed)

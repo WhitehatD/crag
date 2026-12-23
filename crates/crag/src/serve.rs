@@ -50,8 +50,8 @@ mod identity;
 mod public_log;
 mod team;
 
-use crate::auth::new_token;
 use crate::load::Gate;
+use crate::wire::new_token;
 use crate::wire::{self, ForMember, Page, Pushed, Wrapped};
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
@@ -1059,7 +1059,29 @@ const VERSION: i64 = 2;
 /// The tables of the format before this one, whose files have no version.
 const V1_TABLES: [&str; 5] = ["cores", "events", "key_envelopes", "members", "entries"];
 
+/// Raise this process's open-file limit to its hard limit: every connection is one,
+/// and so is every file of the public list.
+#[cfg(unix)]
+fn raise_open_files() {
+    // SAFETY: getrlimit/setrlimit read and write a plain struct we own.
+    unsafe {
+        let mut r = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
+            r.rlim_cur = r.rlim_max;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_files() {}
+
 fn open_db(path: &Path) -> Result<Connection> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(raise_open_files);
     let is_old = match path.metadata() {
         Ok(file) => file.len() > 0 && holds_v1(path)?,
         Err(_) => false,

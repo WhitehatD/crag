@@ -13,7 +13,7 @@ use crag_core::cores::{self, Named};
 use crag_core::private_file::{self, Guard};
 use crag_core::record::{self, Install, Meant, Scope, Twice, Verified, Words, WriterSeen};
 use crag_core::store::stamp::iso_of_micros;
-use crag_core::store::{schema, DeviceRoots, Store};
+use crag_core::store::{open as ledger, schema, DeviceRoots, Store};
 use crag_core::words::{many, printable};
 use rusqlite::{Connection, OpenFlags};
 use std::fmt::Write as _;
@@ -73,7 +73,7 @@ Sharing a core between machines and people, through a `crag serve` server:
                                    One line that lets one machine or teammate in,
                                    once, within 7 days: pass it on privately
     crag core join <invite>        Add a shared core here and take in what it holds
-    crag core sync [<owner/name>]  Take in and send now (the daemon also does)
+    crag core sync [<owner/name>]  Take in and send now (every session also does)
     crag core take-list <owner/name>
                                    Take the public list of the core's server as it
                                    is now, and the key it says with whose a computer
@@ -102,6 +102,24 @@ pub(crate) const BATCH: usize = 500;
 
 /// Runs one command, and returns the exit code.
 pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
+    let done = run(args, db, install);
+    put_in_place(db);
+    done
+}
+
+/// An import or a join writes a lot, and nobody else is there to put it in its
+/// place.
+pub(crate) fn put_in_place(db: &Path) {
+    let there = db.exists().then(|| ledger::open(db, ledger::Who::Hook));
+    if let Some(Ok(o)) = there {
+        ledger::empty_log(&o.conn, db, ledger::Who::Hook);
+        if o.ready && o.keeps && crate::tidy::due(&o.conn).unwrap_or(false) {
+            let _ = crate::tidy::start(db);
+        }
+    }
+}
+
+fn run(args: &[String], db: &Path, install: &Install) -> Result<i32> {
     let here = Here {
         folder: std::env::current_dir().context("reading the current folder")?,
         home: crate::home_dir(),
@@ -226,8 +244,8 @@ fn number(word: &str) -> Result<i64> {
 }
 
 impl Here<'_> {
-    /// The ledger, writable, waiting for the daemon's writer when it holds the
-    /// lock, and brought to the shape this binary reads.
+    /// The ledger, writable, waiting for whoever else writes to it, and brought to
+    /// the shape this binary reads.
     fn open(&self) -> Result<Connection> {
         let db = self.db;
         crag_core::private_file::new_database(db)
@@ -240,7 +258,7 @@ impl Here<'_> {
     }
 
     /// [`Here::open`] for a command that signs what waits. The first of them after
-    /// an update can come before the daemon has read the transcripts.
+    /// an update can come before `crag tidy` has read the transcripts.
     fn open_to_sign(&self) -> Result<Connection> {
         let conn = self.open()?;
         crate::harness::settle_sessions(|| &conn, &self.home)?;
@@ -403,7 +421,7 @@ impl Here<'_> {
     /// What this machine calls the repository of this folder.
     fn project(&self) -> Option<String> {
         let store = Store::open_readonly(self.db).ok()?;
-        crate::hook::project_at(&self.folder, &store, &DeviceRoots::load(None))
+        crate::standing::project_at(&self.folder, store.conn(), &DeviceRoots::load(None))
     }
 
     fn which(&self, args: &[String]) -> Result<String> {
@@ -1065,7 +1083,8 @@ fn write_whole<T>(
 // --- What the commands say
 
 /// A line about each core that was started again since somebody was last told,
-/// because the key it was made with is lost. The daemon says the same in its log.
+/// because the key it was made with is lost. A session's bridge and `crag tidy` say
+/// the same in their log ([`say_started_again`]).
 pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
     let names = record::started_again(conn).unwrap_or_default();
     let line = |name: String| {
@@ -1078,6 +1097,13 @@ pub(crate) fn started_again(conn: &Connection) -> Vec<String> {
         )
     };
     names.into_iter().map(line).collect()
+}
+
+/// [`started_again`], in the log.
+pub(crate) fn say_started_again(conn: &Connection) {
+    for line in started_again(conn) {
+        eprintln!("crag: {line}");
+    }
 }
 
 /// `text` in lines of at most 92 characters, each after `indent` spaces.
@@ -1802,8 +1828,8 @@ fn joined_text(joined: &Joined) -> String {
         out.push_str(&wrapped(
             0,
             "It got a new key since the invite was made. That reaches this machine after an \
-             owner's computer has synced, and what was saved since comes with it. The daemon \
-             looks for it every five minutes.",
+             owner's computer has synced, and what was saved since comes with it. crag \
+             looks for it every five minutes while an agent is at work.",
         ));
     }
     if !wanted.moved.is_empty() {
@@ -2098,8 +2124,8 @@ mod tests {
         );
     }
 
-    /// After an update a command can be the first to sign old notes, before any
-    /// daemon has read the transcripts.
+    /// After an update a command can be the first to sign old notes, before anything
+    /// else has read the transcripts.
     #[test]
     fn a_command_that_signs_old_notes_reads_their_sessions_first() {
         let bed = Bed::new("sessions", "laptop");

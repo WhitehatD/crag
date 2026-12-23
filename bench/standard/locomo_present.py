@@ -8,7 +8,7 @@ re-ingested. Each question's recall (notes + passages) is laid out as:
           line may revise an earlier one (the layout Maasv and cachly return)
 
 Answered by Haiku with locomo.py's ANSWER prompt and judged with its (Mem0) judge.
-Run: python -I locomo_present.py --daemon http://127.0.0.1:8836 --arms chrono
+Run: python -I locomo_present.py --arms chrono
 """
 import argparse
 import collections
@@ -66,7 +66,6 @@ def ranked(found, said, saved):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--daemon", default="http://127.0.0.1:8836")
     ap.add_argument("--db", default=os.path.join(L.HERE, "runs", "locomo_deep.db"))
     ap.add_argument("--notes", type=int, default=40)
     ap.add_argument("--said", type=int, default=30)
@@ -76,10 +75,11 @@ def main():
     a = ap.parse_args()
     arms = a.arms.split(",")
     L.budget[0] = a.budget
+    lg = L.Ledger(a.db)
     tag = "" if L.ANSWER_MODEL == L.MODEL else "_" + L.ANSWER_MODEL.split("-")[1]
     out_path = os.path.join(L.HERE, "runs", f"locomo_present_{a.notes}_{a.said}{tag}.jsonl")
     data = json.load(open(L.DATA, encoding="utf-8"))
-    saved_by = D.saved_of(a.db)
+    saved_by = D.saved_of(lg)
     done = collections.defaultdict(set)
     if os.path.exists(out_path):
         for r in map(json.loads, open(out_path, encoding="utf-8")):
@@ -93,8 +93,7 @@ def main():
         saved = saved_by[project]
         conv = x["conversation"]
         q, gold = qa["question"], str(qa["answer"])
-        r = L.post(a.daemon, "/recall", {"query": q[:2000], "projects": [project],
-                                         "limit": a.notes * 2, "said": a.said})
+        r = lg.recall({"query": q[:2000], "projects": [project], "limit": a.notes * 2, "said": a.said})
         found = [h for h in (r.get("hits") or []) if h["id"] in saved][: a.notes]
         said = [p for p in (r.get("said") or []) if p.get("project") == project]
         memory = (chrono if arm == "chrono" else ranked)(found, said, saved)

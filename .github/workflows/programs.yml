@@ -1,0 +1,233 @@
+name: Programs
+
+# Builds crag for every target and tries each program where it has to run. A
+# change is tested by it and a release is made from it, so nothing is ever
+# released that was not tried.
+#
+# What it leaves behind: an artifact `made-<target>` for each, holding the
+# program and the probe tests/devices uses it with.
+#
+#   Linux and FreeBSD  made on one kind of machine with zig as the C compiler:
+#                      one static file for every Linux distribution
+#   Windows, macOS     made on their own systems
+#
+# tools/build/build.sh is how each is made, here and by hand.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "What to build; the commit that called this when empty"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-musl
+          - os: ubuntu-24.04
+            target: armv7-unknown-linux-musleabihf
+          - os: ubuntu-24.04
+            target: riscv64gc-unknown-linux-musl
+          - os: ubuntu-24.04
+            target: x86_64-unknown-freebsd
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Install zig
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --require-hashes -r tools/build/requirements.txt
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          to="made/${{ matrix.target }}"
+          mkdir -p "$to"
+          for what in crag probe; do
+            made="$(tools/build/build.sh "${{ matrix.target }}" "$what" | tail -n 1)"
+            cp "$made" "$to/"
+          done
+          ls -l "$to"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: made-${{ matrix.target }}
+          path: made
+          if-no-files-found: error
+
+  size:
+    name: How large every program is
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: made-*
+          merge-multiple: true
+          path: made
+      - run: python3 tools/build/pack.py --size made | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+  # Every kind of place: empty and old images, 64 and 32 MB, a tenth of a core,
+  # no home, a full disk, a wrong clock, killed at any moment. What it answers
+  # here is what it has to answer everywhere else.
+  linux:
+    name: Linux x64, everywhere
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: made-x86_64-unknown-linux-musl
+          path: made
+      - run: sudo tests/devices/setup.sh
+      - run: |
+          chmod +x made/*/*
+          sudo python3 tests/devices/run.py made/x86_64-unknown-linux-musl --kernel /root/.cache/crag-devices/vmlinuz --answers answers.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: answers
+          path: answers.json
+          if-no-files-found: error
+
+  other-linux:
+    name: Linux ${{ matrix.name }}
+    needs: linux
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: 'armv7, emulated', os: ubuntu-24.04, target: armv7-unknown-linux-musleabihf }
+          - { name: 'riscv64, emulated', os: ubuntu-24.04, target: riscv64gc-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      # With the probe for x64: an emulated crag is used by one that is not.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: made-*-linux-musl*
+          merge-multiple: true
+          path: made
+      - uses: actions/download-artifact@v4
+        with:
+          name: answers
+      - run: sudo tests/devices/setup.sh
+      - run: |
+          chmod +x made/*/*
+          sudo python3 tests/devices/run.py made/${{ matrix.target }} --probe "made/$(uname -m)-unknown-linux-musl/probe" --compare answers.json --seconds 30
+
+  machines:
+    name: ${{ matrix.name }}
+    needs: linux
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: Windows ARM64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { name: macOS Intel, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { name: macOS Apple Silicon, os: macos-15, target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: made-${{ matrix.target }}
+          path: made
+      - uses: actions/download-artifact@v4
+        with:
+          name: answers
+      - shell: bash
+        run: |
+          chmod +x made/*/*
+          if command -v python3 >/dev/null && python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi
+          "$py" tests/devices/run.py --here made/${{ matrix.target }} --compare answers.json --seconds 30
+
+  freebsd:
+    name: FreeBSD, a virtual machine
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: made-x86_64-unknown-freebsd
+          path: made
+      - uses: actions/download-artifact@v4
+        with:
+          name: answers
+      - run: sudo tests/devices/setup.sh freebsd
+      - run: |
+          chmod +x made/*/*
+          sudo python3 tests/devices/run.py --freebsd made/x86_64-unknown-freebsd --kernel /root/.cache/crag-devices/vmlinuz --compare answers.json --seconds 30
+
+  # What a person runs first, against these programs packed as a release packs
+  # them: where it has to work, and where it has to refuse.
+  installers:
+    name: Installers and the npm package
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: made-*
+          merge-multiple: true
+          path: made
+      - run: sudo tests/devices/setup.sh
+      - run: |
+          chmod +x made/*/*
+          sudo python3 tests/ship/installers.py made

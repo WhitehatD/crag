@@ -1,79 +1,77 @@
 //! `crag status`: what this machine's crag is doing, read without the agent.
 //!
-//! One screen, read-only: the binary, the ledger and its schema version,
-//! whether the daemon answers, what the memory holds and what relations
-//! agents declared on it, and per harness and moment how often the hooks ran, how often
-//! they failed and how long they took. Nothing here writes; a ledger that
-//! cannot be opened is said, and the rest still prints.
+//! One screen, read-only: the binary, the ledger, its size and its schema
+//! version, what waits to be put in its place, what the memory holds and what
+//! relations agents declared on it, and per harness and moment how often the
+//! hooks ran, how often they failed and how long they took. Nothing runs
+//! between two calls, so there is nothing to ask but the files. Nothing here
+//! writes; a ledger that cannot be opened is said, and the rest still prints.
 
 use anyhow::Result;
 use crag_core::private_file::Guard;
 use crag_core::record::{self, Install};
+use crag_core::store::open;
 use std::path::Path;
+use std::time::Duration;
 
-/// Print the status of the ledger at `db`, written by `install`, and the daemon
-/// at `daemon_url`.
-pub fn run(db: &Path, install: &Install, daemon_url: &str) -> Result<i32> {
-    print!("{}", render(db, install, daemon_url));
+/// Print the status of the ledger at `db`, written by `install`.
+pub fn run(db: &Path, install: &Install) -> Result<i32> {
+    print!("{}", render(db, install));
     Ok(0)
 }
 
-fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
+fn render(db: &Path, install: &Install) -> String {
     let mut out = String::new();
     out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
-
-    match daemon_health(daemon_url) {
-        Some(h) => {
-            let same = h["db_path"]
-                .as_str()
-                .map(|p| same_file(Path::new(p), db))
-                .unwrap_or(false);
-            out.push_str(&format!(
-                "daemon    {daemon_url} answers, version {}, up {}{}\n",
-                h["version"].as_str().unwrap_or("?"),
-                uptime(h["uptime_seconds"].as_u64().unwrap_or(0)),
-                if same {
-                    String::new()
-                } else {
-                    format!(
-                        ", serving another ledger: {}",
-                        h["db_path"].as_str().unwrap_or("?")
-                    )
-                }
-            ));
-        }
-        None => out.push_str(&format!(
-            "daemon    {daemon_url} does not answer: memory is not delivered until it runs\n"
-        )),
+    if !db.exists() {
+        out.push_str("          not there yet: the first session makes it\n");
+        return out;
     }
-
-    let conn =
-        match rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        {
-            Ok(c) => c,
-            Err(e) => {
-                out.push_str(&format!("          the ledger cannot be opened: {e}\n"));
-                return out;
-            }
-        };
-    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
-    let version = crag_core::store::schema::user_version(&conn).unwrap_or(0);
-    let latest = crag_core::store::schema::latest();
-    let is_current = crag_core::store::schema::is_current(&conn).unwrap_or(false);
+    let ledger = match open::open(db, open::Who::Hook) {
+        Ok(o) => o,
+        Err(e) => {
+            out.push_str(&format!("          it cannot be opened: {e:#}\n"));
+            return out;
+        }
+    };
+    let conn = &ledger.conn;
+    let bytes = std::fs::metadata(db).map_or(0, |m| m.len());
     out.push_str(&format!(
-        "schema    v{version}{}\n",
-        if is_current {
-            String::new()
-        } else {
-            format!(", v{latest} on the daemon's next start")
+        "          {} MB{}\n",
+        bytes.div_ceil(1 << 20),
+        match ledger.keeps {
+            true => "",
+            false => "; it can only be read, so nothing new is kept",
         }
     ));
-
-    if is_current {
-        out.push_str(&key_line(&conn, install));
-        out.push_str(&record_lines(&conn, install));
-        out.push_str(&shared_lines(&conn));
+    out.push_str(&format!("running   {}\n", at_work(conn, db)));
+    let today = crag_core::usage::today();
+    match crag_core::usage::unkept(&crate::crag_home(), &today) {
+        0 => {}
+        n => out.push_str(&format!(
+            "          {} today could not be kept: the ledger was not to be written to in time\n",
+            crag_core::words::plural(n as usize, "moment")
+        )),
+    }
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+    let version = crag_core::store::schema::user_version(conn).unwrap_or(0);
+    let latest = crag_core::store::schema::latest();
+    out.push_str(&format!(
+        "schema    v{version}{}\n",
+        if ledger.ready {
+            String::new()
+        } else {
+            format!(", v{latest} once `crag tidy` has run")
+        }
+    ));
+    if let Some(line) = crate::moving::said(conn, db) {
+        out.push_str(&format!("moving    {line}\n"));
+    }
+    if ledger.ready {
+        out.push_str(&key_line(conn, install));
+        out.push_str(&record_lines(conn, install));
+        out.push_str(&shared_lines(conn));
     }
 
     let notes = n("SELECT COUNT(*) FROM insights
@@ -97,7 +95,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
     ));
 
     out.push_str("\nhooks     harness      moment      runs   failed  mean   worst\n");
-    let rows = crag_core::harness::all(&conn).unwrap_or_default();
+    let rows = crag_core::harness::all(conn).unwrap_or_default();
     let mut any = false;
     for s in rows
         .iter()
@@ -131,7 +129,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             );
             header = true;
         }
-        let folders = recent_folders(&conn, h.name());
+        let folders = recent_folders(conn, h.name());
         let last = rows
             .iter()
             .find(|s| s.harness == h.name() && s.event == "prompt")
@@ -143,7 +141,7 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
             ),
             None => "prompt hook has never run".to_string(),
         };
-        let saved = last_save(&conn, h.name())
+        let saved = last_save(conn, h.name())
             .map(|at| {
                 format!(
                     ", last save through MCP {}",
@@ -305,35 +303,36 @@ fn last_save(conn: &rusqlite::Connection, harness: &str) -> Option<String> {
 /// recent first, at most five: where per-folder trust matters.
 fn recent_folders(conn: &rusqlite::Connection, harness: &str) -> Vec<String> {
     let since = crag_core::store::stamp::utc_iso_days_ago(14);
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT folder FROM observations
-          WHERE harness = ?1 AND folder IS NOT NULL AND seen_at > ?2
-          GROUP BY folder ORDER BY max(seen_at) DESC LIMIT 5",
-    ) else {
-        return Vec::new();
-    };
-    stmt.query_map(rusqlite::params![harness, since], |r| r.get::<_, String>(0))
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
-}
-fn daemon_health(url: &str) -> Option<serde_json::Value> {
-    ureq::get(&format!("{url}/health"))
-        .timeout(std::time::Duration::from_secs(2))
-        .call()
-        .ok()?
-        .into_json()
-        .ok()
+    crag_core::observe::folders_of(conn, harness, &since, 5).unwrap_or_default()
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        crag_core::paths::slash(p.canonicalize().unwrap_or_else(|_| p.to_path_buf())).to_lowercase()
-    };
-    norm(a) == norm(b)
+/// What runs on this machine: nothing between two calls, but for `crag tidy` now
+/// and then. When it last did, what went wrong, and what waits for it.
+fn at_work(conn: &rusqlite::Connection, db: &Path) -> String {
+    let (now, failure) = crate::tidy::last_failure(db);
+    if now {
+        return "`crag tidy`, at low priority; nothing else between calls".into();
+    }
+    let mut said = String::from("nothing between calls");
+    match crate::tidy::since_last(db) {
+        Some(ago) => said.push_str(&format!("; tidied {} ago", ago_words(ago))),
+        None => said.push_str("; never tidied yet"),
+    }
+    let unread = crag_core::index::notes::unread_count(conn).unwrap_or(0);
+    if unread > 0 {
+        said.push_str(&format!(
+            "; the encoder has yet to read {}",
+            crag_core::words::plural(unread as usize, "note")
+        ));
+    }
+    if !failure.is_empty() {
+        said.push_str(&format!("\n          {failure}"));
+    }
+    said
 }
 
-fn uptime(secs: u64) -> String {
-    match secs {
+fn ago_words(ago: Duration) -> String {
+    match ago.as_secs() {
         s if s < 120 => format!("{s} s"),
         s if s < 7200 => format!("{} min", s / 60),
         s if s < 172_800 => format!("{} h", s / 3600),
@@ -344,6 +343,31 @@ fn uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ledger_is_told_of_without_asking_any_process() {
+        let dir = std::env::temp_dir().join(format!("crag-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("engine.db");
+        assert!(render(&db, &Install::default()).contains("not there yet"));
+        assert!(!db.exists(), "looking makes nothing");
+        let o = open::open(&db, open::Who::Bridge).unwrap();
+        let note = record::NewNote {
+            story: "the kettle is blue",
+            note_type: "decision",
+            ..Default::default()
+        };
+        crag_core::save_note(&o.conn, &note).unwrap();
+        crag_core::index::settle(&o.conn).unwrap();
+        let said = render(&db, &Install::default());
+        assert!(
+            said.contains("nothing between calls; never tidied yet; the encoder has yet to read 1"),
+            "{said}"
+        );
+        assert!(said.contains("memory    1 note"), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_notes_that_are_not_signed_are_counted_and_the_ones_that_cannot_be_are_named() {

@@ -1,11 +1,11 @@
 """After a real install, use crag the way an agent does.
 
 Run on a fresh machine (a CI runner) right after install.sh, install.ps1 or the
-npm package set crag up. It checks the binary and the background daemon, then
-reads the configs `crag init` wrote for the agents and runs exactly the
-commands found there: the MCP server Claude Code would start (save a note,
-recall it) and the prompt hook Claude Code would run. Last it uninstalls and
-checks the agents are detached and the memory is kept.
+npm package set crag up. It checks the binary, then reads the configs `crag init`
+wrote for the agents and runs exactly the commands found there: the MCP server
+Claude Code would start (save a note, recall it) and the prompt hook Claude Code
+would run. Last it uninstalls and checks the agents are detached and the memory
+is kept.
 
     python check.py <version>
 
@@ -18,13 +18,11 @@ import shlex
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
 HOME = Path.home()
 BIN = HOME / ".crag" / "bin" / ("crag.exe" if WINDOWS else "crag")
-DAEMON = "http://127.0.0.1:8786"
 STAMP = int(time.time())
 # Two projects, as users have them: a plain folder, and a git repository.
 FOLDERS = {"plain folder": HOME / "e2e-notes", "git repository": HOME / "e2e-repo"}
@@ -73,23 +71,21 @@ def binary(version):
         fail(f"expected 'crag {version}', got {r.stdout.strip()!r}")
 
 
-def daemon():
-    step("daemon")
-    deadline = time.time() + 300
-    last = None
-    while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(f"{DAEMON}/health", timeout=5) as resp:
-                body = json.load(resp)
-            calls = body.get("calls", [])
-            if "save" in calls and "recall" in calls:
-                print(f"{DAEMON}/health answers {calls}")
-                return
-            last = body
-        except Exception as e:  # not up yet
-            last = e
+def ready(argv, cwd):
+    """The memory answers. At once, or as soon as a service `crag init` started is up."""
+    step("the memory answers")
+    since = time.time()
+    while True:
+        m = Mcp(argv, cwd)
+        m.hello()
+        result = m.send("tools/call", {"name": "recall", "arguments": {"query": "anything at all"}})
+        m.close()
+        if not result.get("isError"):
+            print(f"after {time.time() - since:.1f} s")
+            return
+        if time.time() - since > 300:
+            fail(f"recall never answered: {result}")
         time.sleep(3)
-    fail(f"the daemon never answered on {DAEMON}: {last}")
 
 
 def agents():
@@ -158,6 +154,15 @@ class Mcp:
             fail(f"{method} returned an error: {reply['error']}")
         return reply["result"]
 
+    def hello(self):
+        info = self.send("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "e2e"},
+        })
+        self.send("notifications/initialized", notify=True)
+        return info
+
     def tool(self, name, args):
         result = self.send("tools/call", {"name": name, "arguments": args})
         text = "\n".join(c.get("text", "") for c in result.get("content", []))
@@ -175,13 +180,7 @@ def mcp(argv, where, cwd, token):
     step(f"MCP in a {where}: save and recall, as Claude Code would")
     print("server:", argv, "in", cwd)
     m = Mcp(argv, cwd)
-    info = m.send("initialize", {
-        "protocolVersion": "2024-11-05",
-        "capabilities": {},
-        "clientInfo": {"name": "claude-code", "version": "e2e"},
-    })
-    print("initialize ->", info.get("serverInfo"))
-    m.send("notifications/initialized", notify=True)
+    print("initialize ->", m.hello().get("serverInfo"))
     tools = [t["name"] for t in m.send("tools/list")["tools"]]
     if not {"save", "recall"} <= set(tools):
         fail(f"tools/list is {tools}")
@@ -249,9 +248,9 @@ def main():
     if subprocess.run(["git", "init", "-q", str(FOLDERS["git repository"])]).returncode != 0:
         fail("git init failed")
     binary(version)
-    daemon()
     agents()
     prompt, server = claude_commands()
+    ready(server, FOLDERS["plain folder"])
     for n, (where, cwd) in enumerate(FOLDERS.items()):
         token = f"e2e{STAMP}x{n}"
         mcp(server, where, cwd, token)

@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server cannot read them. `crag core` and `crag device` say how.
 - What looks like a key or a password in a note is replaced before it is
   stored, and the agent is told.
-
 - `crag init` finds the sessions your agents kept before crag was attached,
   says how many and how far back they go, and asks once about each agent
   whether to bring them in. It covers every agent crag connects: Claude Code,
@@ -29,48 +28,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without recording anything twice, `--dry-run` only counts, `--list` shows
   the imports made, and `--undo` takes one back whole.
 - History an agent keeps in a form crag cannot read is named with the reason.
-- When more is asked of the daemon than it can do, it says `the daemon is
-  busy` at once instead of leaving the agent to time out, and a hook whose
-  record cannot be written yet is told it is queued.
-- `/health` says what the daemon is doing: requests in flight and waiting,
-  which write holds the ledger and for how long, and how many requests were
-  refused, timed out or given up on. A write that takes more than 2 seconds,
-  waiting for another program included, is named in the log.
-- `bench/load/daemon.py` puts twenty agents' worth of calls on a daemon of its
-  own and measures whether it keeps answering.
+- crag for Linux on ARM64, ARMv7 and RISC-V, for Windows on ARM64 and for
+  FreeBSD. `install.sh`, `install.ps1` and `npx @whitehatd/crag` know them all.
+- crag works where there is next to nothing: with no home folder, no network, a
+  read-only disk but for a temp folder, 64 MB of memory and a tenth of a
+  processor. With a full disk it still answers, and says what it cannot keep.
+- `recall` names the file a result came from, by its whole path, in every
+  supported agent.
+- `crag tidy` does the work nobody waits for: hooks start it when enough has
+  gathered. `crag unpack <file>` writes a copy of the ledger that crag 1.0 can
+  open.
+- `CRAG_RELEASES` names a mirror the installers fetch from.
 
 ### Changed
 
+- **Nothing runs in the background any more.** The daemon, its service, port 8786
+  and its token are gone. Each hook opens the ledger, answers and ends. The first
+  run of this version ends the service an older one registered.
+- **No model to download.** The embedding model (128 MB) and the ONNX runtime are
+  gone. A small encoder inside the program reads each note once, when it is saved.
+  crag answers in full from the first second, offline.
+- An existing ledger moves over by itself, a little at a time, while crag goes on
+  working. Old text is packed and nothing is deleted. Only at the very start,
+  while the new tables are made, does a hook say nothing: some 20 seconds for a
+  ledger of 500 MB.
+- crag puts 299 tokens in front of an agent per session, down from 1,441. Run
+  `crag init` once more to get the short instruction block.
+- A prompt gets up to five notes, a line each, and one quote from another session.
+- A session is pointed to the last one in its folder only when its first prompt
+  goes on with it.
+- On Linux crag is one static file for every distribution, old ones and Alpine
+  included. It no longer needs glibc 2.35. The download is called
+  `x86_64-unknown-linux-musl`; the old name, `x86_64-unknown-linux-gnu`, stays
+  and holds the same file.
+- On Windows crag no longer needs the Visual C++ runtime.
+- `crag serve`, the server for shared cores, is in the program everybody
+  downloads. The image `ghcr.io/whitehatd/crag-serve` runs the same.
+- The installers find the latest release without GitHub's API, which turned
+  away machines that share an address with many others.
 - Where work in a folder stopped, and how new a search result is, go by when
   it was seen, not by when it was recorded.
 
+### Removed
+
+- `crag daemon` only ends what an older crag left running. `--url`, `--ledgers`
+  and `--no-service` are accepted and do nothing.
+- Several containers can no longer share one daemon over HTTP. They mount the
+  ledger's folder, or share a core.
+
 ### Fixed
 
-- The daemon no longer goes silent when its ledger is slow to write. A
-  request that waited for the ledger held up the threads that also serve the
-  network, so one slow write could leave every agent without memory, and even
-  `/health` without an answer, until it ended. Requests now wait without
-  holding a thread.
-- A recall whose caller has gone stops reading, and every request has a
-  deadline.
-- A save is written in one step instead of a few dozen, so it holds up other
-  agents far less. If it fails, nothing of it is kept, and the same is true
-  of relations declared on a note that exists: either can be sent again.
-- A save waits up to 20 seconds for a ledger another program holds, then says
-  the daemon is busy and nothing was written, instead of failing with
-  `database is locked`.
-- A hook's record that has to be tried again is written once and whole.
-- The end of a turn no longer reads every message in the ledger with the
-  ledger held: it reads its own session's, and holds the ledger only to write.
-- A `git` that does not end within 10 seconds is ended, with every process it
-  started.
-- A recall, a prompt's hook and the first prompt in a new folder no longer read
-  whole tables of the ledger, which took seconds once the ledger was hundreds
-  of megabytes. They find the same notes in the same order. The daemon adds two
-  small indexes to an existing ledger the first time it runs, while it answers.
-- The daemon no longer looks through every note after every tool call of every
-  agent for something left to embed. It looks when something was said or saved,
-  and by the notes' numbers, not their text.
+- Hooks no longer wait for a daemon that has stopped answering.
+- A save is written whole or not at all, with its relations and its files.
+- A git that hangs is ended after 10 seconds.
+- A recall and a prompt's hook no longer read whole tables of the ledger, which
+  took seconds once it was hundreds of megabytes.
 
 ## [1.0.8] - 2026-12-21
 

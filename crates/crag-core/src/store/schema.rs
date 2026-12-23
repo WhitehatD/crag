@@ -2,16 +2,15 @@
 //!
 //! crag is one product that attaches to a device, so a fresh install must be
 //! able to open a path that does not exist yet and have a working ledger a
-//! moment later. Nothing else is allowed to be a prerequisite: not a daemon
-//! restart, not a migration runner, not a second language's tooling.
+//! moment later. Nothing else is allowed to be a prerequisite: not a restart,
+//! not a migration runner, not a second language's tooling.
 //!
 //! Every statement in the base batch is `IF NOT EXISTS`, so running it against
 //! a ledger that already carries these tables — including one grown far wider
 //! by an older engine — changes nothing. SQLite compares by NAME, not by
 //! shape: a column this file does not mention is simply not this file's
-//! business. That is what makes `ensure` safe to call on every hook event and
-//! at the top of every daemon boot, which in turn is what makes "the schema
-//! exists" stop being a thing anyone has to remember.
+//! business. That is what makes `ensure` safe to call by whoever opens a
+//! ledger, which in turn is what makes "the schema exists" stop being a thing anyone has to remember.
 //!
 //! A change the batch cannot express — a column added to a table that already
 //! exists, a rewrite of rows — is a numbered migration in [`MIGRATIONS`].
@@ -22,25 +21,50 @@
 //! second. `PRAGMA user_version` is the highest applied.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection};
 
 /// Bring a connection's ledger up to the shape crag reads. Idempotent.
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
+    // The migrations change these tables. A ledger that has run them all may
+    // have put them away ([`crate::moving`]), and does not get them again.
+    if !has_table(conn, "attic")? {
+        conn.execute_batch(RETIRED)?;
+    }
     migrate(conn, MIGRATIONS)
 }
 
-/// Indexes a search and the daemon's upkeep look up by, added to ledgers
-/// already in use. Each is built by reading its table once, so the daemon
-/// builds them after it has begun to answer, not here in [`ensure`], which
-/// runs before. Without them every answer is the same, read from the whole
-/// table. Idempotent; an older crag keeps them in step without knowing them.
-pub fn late_indexes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_passages_project ON passages (project);
-         CREATE INDEX IF NOT EXISTS idx_source_embeddings_model ON source_embeddings (model);",
-    )?;
-    Ok(())
+/// The version of the last crag that found notes without an index of its own
+/// and packed nothing: what `crag unpack` writes.
+pub fn older() -> u32 {
+    let new = number_of("note_index");
+    let before = MIGRATIONS.iter().map(|m| m.0).filter(|n| *n < new);
+    before.max().unwrap_or(0)
+}
+
+/// [`ensure`], as far as [`older`].
+pub fn ensure_older(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(RETIRED)?;
+    let end = MIGRATIONS.partition_point(|m| m.0 <= older());
+    migrate(conn, &MIGRATIONS[..end])
+}
+
+/// Say that a ledger has not had what came after [`older`]: it is written out
+/// without those tables, and gets them again when this crag opens it.
+pub fn is_older(conn: &Connection) -> Result<()> {
+    if has_table(conn, "migrations_run")? {
+        for (_, name, _) in MIGRATIONS.iter().filter(|m| m.0 > older()) {
+            conn.execute("DELETE FROM migrations_run WHERE name = ?1", [name])?;
+        }
+    }
+    let version = user_version(conn)?.min(older());
+    Ok(conn.pragma_update(None, "user_version", version)?)
+}
+
+fn number_of(name: &str) -> u32 {
+    let named = MIGRATIONS.iter().find(|m| m.1 == name);
+    named.map_or(u32::MAX, |m| m.0)
 }
 
 /// One migration: its version, its name, and what it does.
@@ -127,14 +151,39 @@ const MIGRATIONS: &[Migration] = &[
     (62, "jobs_done", jobs_done),
     (63, "record", record),
     (64, "imports", imports),
-    // 65 to 69 are kept for a concurrent change.
+    // 65 to 69 are the last five below, as the branch they come from had them.
     (70, "public_log", crate::record::public_log::tables),
     (71, "identity", crate::record::identity::tables),
     (72, "team", crate::record::team::tables),
     (73, "outs", crate::record::identity::outs_table),
+    // 74 is kept for a concurrent change.
+    // From here on the ledger is in this crag's own format, which an older crag
+    // gets out of `crag unpack` ([`older`]).
+    (75, "note_index", note_index),
+    (76, "seen_index", crate::index::seen::ensure),
+    (77, "session_now", crate::session::ensure),
+    (78, "attic", crate::moving::ensure),
+    (79, "import_rows", crate::index::seen::imported_rows),
 ];
 
-/// One-time work the daemon has finished, by name, so it is never redone.
+/// What notes are found by ([`crate::index::notes`]), and every note there is
+/// indexed by its own words; the encoder reads them after. An older crag may go
+/// on writing to this ledger: the triggers mark what it writes. The full-text
+/// index and the vectors it found notes by stay as they are, for its sake.
+/// A project's notes are kept by date too, so its newest handoff is found
+/// without reading the others.
+fn note_index(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "insights", "created_at", "TEXT")?;
+    crate::index::notes::ensure(conn)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_insights_project_saved ON insights (project, created_at);
+         INSERT OR IGNORE INTO note_changed (note) SELECT id FROM insights;",
+    )?;
+    crate::index::settle(conn)?;
+    Ok(())
+}
+
+/// One-time work that is finished, by name, so it is never redone.
 fn jobs_done(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS jobs_done (
@@ -443,12 +492,28 @@ fn subject_lookup(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// What was said, grouped into passages recall ranks beside the notes
-/// ([`crate::observe::passages`]), built from every prompt and reply already
-/// recorded. Their vectors are computed by the daemon in the background.
+/// What was said, in passages with a vector each: how an older crag found it.
+/// Nothing reads or fills these tables now ([`crate::index::seen`]).
 fn passages(conn: &Connection) -> Result<()> {
-    crate::observe::passages::ensure(conn)?;
-    crate::observe::passages::rebuild_without_authors(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS passages (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_key TEXT    NOT NULL,
+             session_id  TEXT,
+             folder      TEXT    NOT NULL,
+             project     TEXT,
+             first_obs   INTEGER NOT NULL,
+             last_obs    INTEGER NOT NULL,
+             first_at    TEXT    NOT NULL,
+             last_at     TEXT    NOT NULL,
+             text        TEXT    NOT NULL,
+             vector      BLOB
+         );
+         CREATE INDEX IF NOT EXISTS idx_passages_session ON passages (session_key, id);
+         CREATE INDEX IF NOT EXISTS idx_passages_pending ON passages (id) WHERE vector IS NULL;
+         CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts
+             USING fts5(text, content='passages', content_rowid='id');",
+    )?;
     Ok(())
 }
 
@@ -571,7 +636,8 @@ fn note_subject(conn: &Connection) -> Result<()> {
 }
 
 /// A note's headline, written by the agent that saved it, and its sentences
-/// with a vector each ([`crate::recall::sentences`]).
+/// with a vector each, which an older crag showed it by. Nothing reads or fills
+/// those now ([`crate::recall::sentences`]).
 fn headline_and_sentences(conn: &Connection) -> Result<()> {
     if !has_column(conn, "insights", "headline")? {
         conn.execute_batch("ALTER TABLE insights ADD COLUMN headline TEXT;")?;
@@ -1431,9 +1497,6 @@ fn trust_from_history(_conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One vector per ledger source, from one named model, for recall by meaning
-/// ([`crate::recall::embed`]). `vector` is `dims` little-endian `f32`s. Rows from a
-/// model other than the one a build reads are ignored and embedded again.
 /// Who said each message, as the harness recorded it
 /// ([`crate::observe::Observation::said_by`]). Messages recorded before this
 /// carry none: their author was never recorded.
@@ -1455,10 +1518,9 @@ fn who_said_it(conn: &Connection) -> Result<()> {
 /// its end, with what it looked like then, so an unchanged one is not read
 /// again. `import_records` says which source gave which stretch of a session
 /// (microseconds since the epoch; no times for all of it), so what a second
-/// record of it holds too is not brought in from there.
+/// record of it holds too is not brought in from there. Which rows it added is
+/// kept in `import_rows` ([`crate::index::seen::imported_rows`]).
 fn imports(conn: &Connection) -> Result<()> {
-    add_column_if_missing(conn, "observations", "import_id", "INTEGER")?;
-    add_column_if_missing(conn, "passages", "import_id", "INTEGER")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS imports (
              id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1487,19 +1549,13 @@ fn imports(conn: &Connection) -> Result<()> {
              since      INTEGER,
              until      INTEGER,
              PRIMARY KEY (harness, session_id, source, import_id)
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS idx_observations_import
-             ON observations (import_id) WHERE import_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_passages_import
-             ON passages (import_id) WHERE import_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_passages_pending_live
-             ON passages (id) WHERE vector IS NULL AND import_id IS NULL;
-         CREATE INDEX IF NOT EXISTS idx_passages_pending_imported
-             ON passages (id) WHERE vector IS NULL AND import_id IS NOT NULL;",
+         ) WITHOUT ROWID;",
     )?;
     Ok(())
 }
 
+/// One vector for each note, from a model an older crag found notes by. Nothing
+/// reads or fills it now.
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
@@ -1536,16 +1592,30 @@ const RELEASED: u32 = 56;
 /// Migrations above [`RELEASED`] that must not run twice, each with a table it
 /// makes: a ledger that has the table ran it, also where no name says so. The
 /// others change nothing where what they make is there.
-const SHOWN_BY: [(&str, &str); 1] = [("record", "record_entries")];
+const SHOWN_BY: [(&str, &str); 5] = [
+    ("record", "record_entries"),
+    ("note_index", "note_part"),
+    ("seen_index", "seen_part"),
+    ("session_now", "session_now"),
+    ("attic", "attic"),
+];
 
-/// Whether a ledger that keeps names has had this migration.
-fn had(conn: &Connection, version: u32, name: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM migrations_run
-              WHERE name = ?1 OR (name = ?2 AND version >= ?3 AND ?3 <= ?4))",
-        )?
-        .query_row(params![name, BEFORE_NAMES, version, RELEASED], |r| r.get(0))?)
+/// The names of the migrations a ledger has had, those from before names were
+/// kept as [`BEFORE_NAMES`] with the version it was at.
+struct Had(Vec<(String, u32)>);
+
+impl Had {
+    fn of(conn: &Connection) -> Result<Had> {
+        let mut stmt = conn.prepare_cached("SELECT name, version FROM migrations_run")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(Had(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    fn has(&self, version: u32, name: &str) -> bool {
+        self.0.iter().any(|(had, upto)| {
+            had == name || (had == BEFORE_NAMES && *upto >= version && version <= RELEASED)
+        })
+    }
 }
 
 /// Whether the ledger has had every migration of this binary, so that its tables
@@ -1555,60 +1625,58 @@ pub fn is_current(conn: &Connection) -> Result<bool> {
     if !has_table(conn, "migrations_run")? {
         return Ok(false);
     }
-    for (version, name, _) in MIGRATIONS {
-        if !had(conn, *version, name)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let had = Had::of(conn)?;
+    Ok(MIGRATIONS.iter().all(|m| had.has(m.0, m.1)))
 }
 
 /// Apply every migration in `migrations` the ledger has not had, each in its
 /// own transaction with its name and the version inside it, so a migration
 /// that fails leaves the ledger exactly as it was before it.
 ///
-/// Two processes can open one ledger at the same moment. Each transaction
-/// takes the write lock before it does anything, for which the connection's
-/// busy timeout waits, and then asks again: a migration another process ran
-/// meanwhile is passed over, never run twice.
+/// Several processes can open one ledger at the same moment. Each transaction
+/// takes the writer's place before it does anything, for which the connection
+/// waits, and then asks again: a migration another process ran meanwhile is
+/// passed over, never run twice.
 fn migrate(conn: &Connection, migrations: &[Migration]) -> Result<()> {
     if !has_table(conn, "migrations_run")? {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS migrations_run (
-                 name    TEXT    PRIMARY KEY,
-                 version INTEGER NOT NULL
-             ) WITHOUT ROWID;",
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)",
-            params![BEFORE_NAMES, user_version(&tx)?],
-        )?;
-        tx.commit()?;
+        super::together(conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS migrations_run (
+                     name    TEXT    PRIMARY KEY,
+                     version INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO migrations_run (name, version) VALUES (?1, ?2)",
+                params![BEFORE_NAMES, user_version(conn)?],
+            )?;
+            Ok(())
+        })?;
     }
+    let had = Had::of(conn)?;
     for (version, name, apply) in migrations {
-        if had(conn, *version, name)? {
+        if had.has(*version, name) {
             continue;
         }
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        // Another process may have opened this ledger at the same moment.
-        if had(&tx, *version, name)? {
-            continue;
-        }
-        let shown = SHOWN_BY.iter().find(|(of, _)| of == name);
-        let is_there = match shown {
-            Some((_, table)) => has_table(&tx, table)?,
-            None => false,
-        };
-        if !is_there {
-            apply(&tx).with_context(|| format!("migration {version} ({name})"))?;
-        }
-        tx.execute(
-            "INSERT INTO migrations_run (name, version) VALUES (?1, ?2)",
-            params![name, version],
-        )?;
-        tx.pragma_update(None, "user_version", user_version(&tx)?.max(*version))?;
-        tx.commit()?;
+        super::together(conn, |conn| {
+            if Had::of(conn)?.has(*version, name) {
+                return Ok(());
+            }
+            let shown = SHOWN_BY.iter().find(|(of, _)| of == name);
+            let is_there = match shown {
+                Some((_, table)) => has_table(conn, table)?,
+                None => false,
+            };
+            if !is_there {
+                apply(conn).with_context(|| format!("migration {version} ({name})"))?;
+            }
+            conn.execute(
+                "INSERT INTO migrations_run (name, version) VALUES (?1, ?2)",
+                params![name, version],
+            )?;
+            let highest = user_version(conn)?.max(*version);
+            Ok(conn.pragma_update(None, "user_version", highest)?)
+        })?;
     }
     Ok(())
 }
@@ -1651,9 +1719,9 @@ pub fn is_established(conn: &Connection) -> bool {
 /// ledger has many more on `insights`; those columns keep working and crag
 /// keeps ignoring them, because a superset is still a match.
 const SCHEMA: &str = r#"
--- Notes. `content` is the story; `context` exists because the FTS triggers
--- below index it, and a trigger that references a missing column is a
--- syntax error at write time rather than at create time.
+-- Notes. `content` is the story; `context` exists because the triggers of the
+-- full-text index name it, and a trigger that references a missing column is
+-- a syntax error at write time rather than at create time.
 CREATE TABLE IF NOT EXISTS insights (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project       TEXT,
@@ -1673,6 +1741,63 @@ CREATE INDEX IF NOT EXISTS idx_insights_project ON insights (project);
 CREATE INDEX IF NOT EXISTS idx_insights_not_superseded
     ON insights (id) WHERE superseded_by IS NULL;
 
+-- Sessions, as observed. `cwd` is how a project slug gets a directory on THIS
+-- device without anyone configuring one.
+CREATE TABLE IF NOT EXISTS session_meta (
+    session_uuid TEXT PRIMARY KEY,
+    project      TEXT NOT NULL,
+    cwd          TEXT,
+    started_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    source       TEXT NOT NULL DEFAULT 'unknown'
+);
+CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta (project);
+CREATE INDEX IF NOT EXISTS idx_session_meta_last_seen
+    ON session_meta (last_seen_at DESC);
+
+-- What this session actually put its hands on. Paths are repo-relative and
+-- forward-slash so an intersection with a substrate fingerprint is an exact
+-- match rather than a guess.
+CREATE TABLE IF NOT EXISTS working_set (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    project    TEXT,
+    path       TEXT NOT NULL,
+    tool       TEXT NOT NULL,
+    touched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_working_set_session
+    ON working_set (session_id, touched_at);
+CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
+
+-- Which harness actually spoke, and whether crag understood it.
+--
+-- One row per (harness, event) forever: a tally, not a log, so it costs a
+-- bounded handful of rows no matter how many sessions run. This is not
+-- watching the world; it is crag watching its own attachment.
+--
+-- `understood` is the column that earns the table. A harness update that
+-- renames an event drops `seen` to zero, and a harness update that MOVES a
+-- payload field leaves `seen` climbing while `understood` stays put. Those are
+-- different failures with different fixes, and neither is visible from a
+-- config file, which still holds a perfectly valid-looking entry in both cases.
+-- `errored` (migration 8) counts the runs that printed a failure line.
+CREATE TABLE IF NOT EXISTS harness_sightings (
+    harness       TEXT NOT NULL,
+    event         TEXT NOT NULL,
+    seen          INTEGER NOT NULL DEFAULT 0,
+    understood    INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    last_cwd      TEXT,
+    last_session  TEXT,
+    PRIMARY KEY (harness, event)
+);
+"#;
+
+/// The tables only older engines read. A new ledger has them until it is moved
+/// ([`crate::moving`]), since the migrations above work on them.
+const RETIRED: &str = r#"
 -- Search. `content=` makes this an external-content index: the text lives in
 -- `insights` and the triggers keep the index in step, which is why recall can
 -- rank without the ledger storing every note twice. Migration 52
@@ -1832,35 +1957,6 @@ CREATE TABLE IF NOT EXISTS git_watermarks (
     updated_at TEXT NOT NULL
 );
 
--- Sessions, as observed. `cwd` is how a project slug gets a directory on THIS
--- device without anyone configuring one.
-CREATE TABLE IF NOT EXISTS session_meta (
-    session_uuid TEXT PRIMARY KEY,
-    project      TEXT NOT NULL,
-    cwd          TEXT,
-    started_at   TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL,
-    source       TEXT NOT NULL DEFAULT 'unknown'
-);
-CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta (project);
-CREATE INDEX IF NOT EXISTS idx_session_meta_last_seen
-    ON session_meta (last_seen_at DESC);
-
--- What this session actually put its hands on. Paths are repo-relative and
--- forward-slash so an intersection with a substrate fingerprint is an exact
--- match rather than a guess.
-CREATE TABLE IF NOT EXISTS working_set (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    project    TEXT,
-    path       TEXT NOT NULL,
-    tool       TEXT NOT NULL,
-    touched_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_working_set_session
-    ON working_set (session_id, touched_at);
-CREATE INDEX IF NOT EXISTS idx_working_set_path ON working_set (project, path);
-
 -- Every tool call a session made, in order: what a `session` check is
 -- answered against at the next session's start. `seq` counts within one
 -- session; `subject` is the command, the file path, or the call's compact
@@ -1879,30 +1975,6 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_project
     ON tool_calls (project, session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls (session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_at ON tool_calls (at);
-
--- Which harness actually spoke, and whether crag understood it.
---
--- One row per (harness, event) forever: a tally, not a log, so it costs a
--- bounded handful of rows no matter how many sessions run. This is not
--- watching the world; it is crag watching its own attachment.
---
--- `understood` is the column that earns the table. A harness update that
--- renames an event drops `seen` to zero, and a harness update that MOVES a
--- payload field leaves `seen` climbing while `understood` stays put. Those are
--- different failures with different fixes, and neither is visible from a
--- config file, which still holds a perfectly valid-looking entry in both cases.
--- `errored` (migration 8) counts the runs that printed a failure line.
-CREATE TABLE IF NOT EXISTS harness_sightings (
-    harness       TEXT NOT NULL,
-    event         TEXT NOT NULL,
-    seen          INTEGER NOT NULL DEFAULT 0,
-    understood    INTEGER NOT NULL DEFAULT 0,
-    first_seen_at TEXT NOT NULL,
-    last_seen_at  TEXT NOT NULL,
-    last_cwd      TEXT,
-    last_session  TEXT,
-    PRIMARY KEY (harness, event)
-);
 "#;
 
 /// An empty ledger as the last crag released before the record makes it, for
@@ -1910,6 +1982,7 @@ CREATE TABLE IF NOT EXISTS harness_sightings (
 #[cfg(test)]
 pub(crate) fn before_the_record(conn: &Connection) {
     conn.execute_batch(SCHEMA).unwrap();
+    conn.execute_batch(RETIRED).unwrap();
     let shipped: Vec<Migration> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 56).collect();
     migrate(conn, &shipped).unwrap();
     // It kept no names.
@@ -1943,6 +2016,7 @@ mod tests {
         assert_eq!(
             tables(&conn),
             vec![
+                "attic",
                 "check_lanes",
                 "check_results",
                 "check_sites",
@@ -1963,6 +2037,7 @@ mod tests {
                 "harness_sightings",
                 "import_keys",
                 "import_records",
+                "import_rows",
                 "import_sources",
                 "imports",
                 "insights",
@@ -1971,10 +2046,15 @@ mod tests {
                 "line_reasons",
                 "list_proofs",
                 "migrations_run",
+                "note_changed",
                 "note_edits",
                 "note_files",
                 "note_left",
+                "note_list",
+                "note_new",
                 "note_origin",
+                "note_part",
+                "note_project",
                 "note_refs",
                 "note_sentences",
                 "notes_shown",
@@ -1991,7 +2071,13 @@ mod tests {
                 "record_waiting",
                 "record_writers",
                 "save_attempts",
+                "seen_block",
+                "seen_folder",
+                "seen_list",
+                "seen_new",
+                "seen_part",
                 "session_meta",
+                "session_now",
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",
@@ -2009,6 +2095,25 @@ mod tests {
         ensure(&conn).unwrap();
         ensure(&conn).unwrap();
         assert_eq!(tables(&conn), before);
+    }
+
+    #[test]
+    fn a_ledger_that_put_its_old_tables_away_does_not_get_them_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        conn.execute_batch("DROP TABLE checks; DROP TABLE tool_calls")
+            .unwrap();
+        ensure(&conn).unwrap();
+        assert!(!has_table(&conn, "checks").unwrap());
+        assert!(!has_table(&conn, "tool_calls").unwrap());
+        // An older crag has them, and none of the tables that came since.
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_older(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), older());
+        assert!(has_table(&conn, "checks").unwrap());
+        assert!(!has_table(&conn, "note_part").unwrap() && !has_table(&conn, "attic").unwrap());
+        ensure(&conn).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), latest());
     }
 
     #[test]
@@ -2122,6 +2227,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(PRE_V6_CHECKS_AND_LANES).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(RETIRED).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 0);
         conn
     }
@@ -2680,15 +2786,10 @@ mod tests {
     fn whatever_ran_on_a_ledger_before_it_comes_to_the_same_shape() {
         let fresh = Connection::open_in_memory().unwrap();
         ensure(&fresh).unwrap();
-        late_indexes(&fresh).unwrap();
         let fresh = shape(&fresh);
         type Before = fn(&Connection);
-        let before: [(&str, Before); 11] = [
+        let before: [(&str, Before); 12] = [
             ("crag 1.0.8", |_| {}),
-            // Its two indexes have no number.
-            ("the daemon that no longer hangs", |c| {
-                late_indexes(c).unwrap()
-            }),
             ("the record", |c| ran_without_names(c, &[62, 63])),
             // It kept names, and had none of the record's.
             ("the import", |c| {
@@ -2740,6 +2841,33 @@ mod tests {
                 c.execute_batch(DEVELOPMENT).unwrap();
                 ran_without_names(c, &[62]);
             }),
+            // The ones without a daemon numbered their own from 65.
+            ("the lean program, which kept no names", |c| {
+                let lean = ["note_index", "seen_index", "session_now", "attic"];
+                for (name, version) in lean.into_iter().zip(65u32..) {
+                    let (.., apply) = MIGRATIONS.iter().find(|m| m.1 == name).unwrap();
+                    apply(c).unwrap();
+                    c.pragma_update(None, "user_version", version).unwrap();
+                }
+            }),
+            (
+                "the lean program, once it had put the old tables away",
+                |c| {
+                    let lean = ["note_index", "seen_index", "session_now", "attic"];
+                    for (name, version) in lean.into_iter().zip(65u32..) {
+                        let (.., apply) = MIGRATIONS.iter().find(|m| m.1 == name).unwrap();
+                        apply(c).unwrap();
+                        c.pragma_update(None, "user_version", version).unwrap();
+                    }
+                    for table in crate::moving::MADE_AGAIN
+                        .iter()
+                        .chain(crate::moving::PACKED_AWAY)
+                    {
+                        c.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))
+                            .unwrap();
+                    }
+                },
+            ),
             // One whose own number is higher than any here.
             ("the program without a daemon", |c| {
                 c.execute_batch(DEVELOPMENT).unwrap();
@@ -2766,8 +2894,22 @@ mod tests {
             assert!(!is_current(&conn).unwrap(), "{what}");
             ensure(&conn).unwrap();
             assert!(is_current(&conn).unwrap(), "{what}");
-            late_indexes(&conn).unwrap();
-            assert_eq!(shape(&conn), fresh, "{what}");
+            // Tables that were put away do not come back.
+            let away = |line: &str| {
+                let all = crate::moving::MADE_AGAIN
+                    .iter()
+                    .chain(crate::moving::PACKED_AWAY);
+                !has_table(&conn, "tool_calls").unwrap()
+                    && all.into_iter().any(|t| {
+                        line.contains(&format!(" {t}."))
+                            || line.ends_with(&format!(" on {t}"))
+                            || line.contains(&format!(" {t}_"))
+                            || line.contains(&format!(" on {t}_"))
+                    })
+            };
+            let had: Vec<String> = fresh.iter().filter(|l| !away(l)).cloned().collect();
+            let now: Vec<String> = shape(&conn).into_iter().filter(|l| !away(l)).collect();
+            assert_eq!(now, had, "{what}");
             assert_eq!(
                 user_version(&conn).unwrap(),
                 latest().max(version),
@@ -3070,13 +3212,12 @@ mod tests {
 
         // The ledger searches as before: the note is found, the file's old
         // story (its path) is not a note any more.
-        let hits = crate::recall::recall(
-            &conn,
-            "loopback",
-            &crate::recall::Scope::project(Some("crag")),
-            8,
-        )
-        .unwrap();
+        let ask = crate::Ask {
+            prompt: "loopback",
+            here: &["crag".to_string()],
+            ..Default::default()
+        };
+        let hits = crate::recall::recall(&conn, &ask, 8).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
     }

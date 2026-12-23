@@ -1762,7 +1762,7 @@ mod tests {
 
     // --- At the same time
 
-    /// The daemon and a person's commands use one ledger, and one place on the team.
+    /// An agent's crag and a person's commands use one ledger, and one place on the team.
     #[test]
     fn two_programs_of_the_owner_change_the_team_at_once() {
         let bed = Bed::new("team-at-once");
@@ -1780,11 +1780,11 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
-                    let daemon = program();
+                    let agents = program();
                     for n in 0..8 {
-                        daemon.save("daemon", &format!("note {n}"));
+                        agents.save("agents", &format!("note {n}"));
                         // One of them finds that the other was faster, and says so.
-                        let _ = daemon.sync();
+                        let _ = agents.sync();
                     }
                 });
             }

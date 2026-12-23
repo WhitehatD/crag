@@ -20,6 +20,7 @@
 *.jpg      binary
 *.gif      binary
 *.ico      binary
+*.bin      binary
 # Workflows run on Linux runners.
 *.yml text eol=lf
 Dockerfile text eol=lf

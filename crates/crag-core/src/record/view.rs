@@ -13,6 +13,7 @@
 
 use super::{accept, header_of, note_named, note_of, rest_of, state_of, Parts, COLUMNS};
 use crate::refs::{Ref, Relation};
+use crate::store::schema::has_table;
 use crate::store::stamp;
 use anyhow::{ensure, Result};
 use crag_record::{json, Body, Header, Id, Kind, Payload, State};
@@ -785,52 +786,38 @@ fn erase_row(conn: &Connection, id: i64) -> Result<()> {
           WHERE id = ?1",
         params![id, stamp::utcnow_iso()],
     )?;
+    // What it was found by goes with [`merge_index`].
     for (table, column) in [
         ("note_files", "note_id"),
         ("note_edits", "note_id"),
         ("note_sentences", "note_id"),
         ("source_embeddings", "source_id"),
     ] {
-        conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])?;
+        if has_table(conn, table)? {
+            conn.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [id])?;
+        }
     }
     conn.execute("DELETE FROM jobs_done WHERE name = ?1", [MERGED])?;
     is_in_log(conn)
-}
-
-/// Drops what was embedded of notes whose words are gone, and says of how many
-/// that was. A crag that did not look when it stored a vector can have left some.
-/// It writes nothing when there are none.
-pub fn forget_vectors(conn: &Connection) -> Result<usize> {
-    let left = "SELECT i.id FROM insights i
-                 WHERE i.origin = 'ledger' AND i.status = 'deleted'
-                   AND (EXISTS (SELECT 1 FROM source_embeddings WHERE source_id = i.id)
-                        OR EXISTS (SELECT 1 FROM note_sentences WHERE note_id = i.id))";
-    if !conn.prepare(left)?.exists([])? {
-        return Ok(0);
-    }
-    super::within(conn, |conn| {
-        let notes: Vec<i64> = conn
-            .prepare(left)?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in &notes {
-            conn.execute("DELETE FROM source_embeddings WHERE source_id = ?1", [id])?;
-            conn.execute("DELETE FROM note_sentences WHERE note_id = ?1", [id])?;
-        }
-        is_in_log(conn)?;
-        Ok(notes.len())
-    })
 }
 
 /// What `jobs_done` says while the full-text index has no trace of an erased
 /// word.
 const MERGED: &str = "full-text index merged";
 
-/// Takes the last traces of erased words out of the full-text index. It only
-/// marks a word as deleted until its parts are merged, which writes all of it.
-/// So this is done once for everything a change erased, and once for whatever
-/// was marked before the record began.
+/// Brings the index of the notes up to what a change wrote, which takes the words
+/// it erased out of it, and takes the last traces of them out of the full-text
+/// index of an older crag, while a ledger still has it. That one only marks a word
+/// as deleted until its parts are merged, which writes all of it. So this is done
+/// once for everything a change erased, and once for whatever was marked before
+/// the record began.
 pub(super) fn merge_index(conn: &Connection) -> Result<()> {
+    if has_table(conn, "note_changed")? {
+        crate::index::settle(conn)?;
+    }
+    if !has_table(conn, "insights_fts")? {
+        return Ok(());
+    }
     let merged = conn
         .prepare_cached("SELECT 1 FROM jobs_done WHERE name = ?1")?
         .exists([MERGED])?;
@@ -848,7 +835,7 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
 /// What `jobs_done` says while the files of the ledger can hold words that were
 /// erased. Pages without them are written to the log first. Until the log is
 /// written into the file and emptied, the pages as they were are in one or the
-/// other, and a daemon that keeps the ledger open can leave them there for weeks.
+/// other, and a session that keeps the ledger open can leave them there for weeks.
 const IN_LOG: &str = "erased words in the write-ahead log";
 
 fn is_in_log(conn: &Connection) -> Result<()> {

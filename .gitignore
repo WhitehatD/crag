@@ -1,5 +1,7 @@
-# Build output.
+# Build output, and what tools/build makes of it.
 target/
+/made/
+/dist/
 
 # ops/ is a separate, private repository nested inside this one: the
 # deployment layer (launcher, scheduled tasks, backup targets, addresses,
@@ -78,6 +80,12 @@ bench/ab/sm_sent_*.txt
 bench/ab/lmtest/
 bench/ab/box/
 bench/ab/adapters/labels.json
+
+# What training the encoder fetches and makes.
+tools/encoder/raw/
+tools/encoder/*.npz
+tools/encoder/*.pt
+tools/encoder/*.jsonl.gz
 
 # bench/ab: the box copy of the test cases holds real prompts; box logs and Python caches stay local
 bench/ab/cases_box.json

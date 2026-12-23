@@ -245,6 +245,34 @@ impl<'c> Slots<'c> {
         Ok(None)
     }
 
+    /// The note that answers for note `id`: itself when it is live and has no
+    /// subject or is a head on it, the head it is an earlier value of when it is
+    /// not, and none when `id` was replaced, deleted or never a note. The one
+    /// place that says which note of a subject stands.
+    pub fn current(&mut self, id: i64) -> Result<Option<i64>> {
+        let is_live = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM insights WHERE id = ?1 AND origin = 'ledger'
+                    AND status = 'active' AND superseded_by IS NULL",
+            )?
+            .exists([id])?;
+        if !is_live {
+            return Ok(None);
+        }
+        let Some(key) = self.key(id)?.filter(|key| !key.subject.is_empty()) else {
+            return Ok(Some(id));
+        };
+        let on = self.standing(&key)?;
+        if on.heads.iter().any(|head| head.id == id) {
+            return Ok(Some(id));
+        }
+        match on.live.iter().find(|note| note.id == id) {
+            Some(note) => Ok(Some(self.head_over(note, &on)?.unwrap_or(id))),
+            None => Ok(Some(id)),
+        }
+    }
+
     fn quoted(&self, id: i64) -> Result<Quoted> {
         let (saved, content): (Option<String>, String) = self
             .conn
@@ -274,6 +302,11 @@ impl<'c> Slots<'c> {
         same.headline = same.headline.map(signed).transpose()?;
         Ok(same)
     }
+}
+
+/// [`Slots::current`], asked once.
+pub fn current(conn: &Connection, id: i64) -> Result<Option<i64>> {
+    Slots::new(conn)?.current(id)
 }
 
 /// The place of note `id` on its subject, with at most `n` of its earlier values,

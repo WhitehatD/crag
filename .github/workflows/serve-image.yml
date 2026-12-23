@@ -44,6 +44,30 @@ jobs:
             tags="$tags,ghcr.io/whitehatd/crag-serve:$REF_NAME"
           fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      # Run the way a company runs it and asked by its own health check, before
+      # anything is published. The push below takes its layers from this build.
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/serve/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: crag-serve:try
+      - name: It starts, and its health check answers
+        run: |
+          set -euo pipefail
+          docker run -d --name try --read-only --cap-drop ALL \
+            --security-opt no-new-privileges crag-serve:try
+          state=starting
+          for _ in $(seq 30); do
+            state="$(docker inspect -f '{{.State.Health.Status}}' try)"
+            if [ "$state" = healthy ]; then break; fi
+            sleep 2
+          done
+          docker logs try
+          docker rm -f -v try
+          [ "$state" = healthy ]
       - id: push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:

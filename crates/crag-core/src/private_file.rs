@@ -217,7 +217,7 @@ use guard as found_guard;
 fn icacls(path: &Path, args: &[&str]) -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    /// Without it a daemon, which has no console, would flash one.
+    /// Without it a program that has no console would flash one.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     // By its full path: this runs in whatever folder crag was started in.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());

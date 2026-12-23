@@ -22,8 +22,7 @@
 //!   `understood`.
 //! * **errored** — the hook printed `crag: <event> hook failed — <reason>`
 //!   instead of doing its job: a ledger it could not open, a payload it could
-//!   not read, a daemon that was reached and failed, a panic. Not a daemon
-//!   that was down: the hook does that work itself, by design.
+//!   not read, a panic.
 //!
 //! A tally, never a log. One row per pair, forever, so this costs a bounded
 //! dozen rows regardless of how many sessions run — and it is crag counting

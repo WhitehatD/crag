@@ -149,17 +149,14 @@ pub struct Dialect {
     /// handoff or a broken rule handed over once into a dropped stdout is
     /// one the agent never hears.
     pub prompt_context: bool,
-    /// Whether what a post-tool hook prints reaches the model at all. crag
-    /// prints nothing after a tool today but its failure line; the fact is
-    /// kept declared so a line there is never added for a harness that
-    /// drops it.
-    #[allow(dead_code)]
+    /// Whether what a post-tool hook prints reaches the model at all. Where it
+    /// does not, no note is looked for after a tool.
     pub tool_context: bool,
     /// The seconds each moment's hook is given before the harness kills it,
     /// in [`Event::ALL`] order, written into every entry crag installs. The
-    /// hook's own request to the daemon waits two thirds of it
-    /// ([`Event::wait_for`]), so a slow daemon is a failure line the agent
-    /// reads, never a hook the harness killed mid-sentence.
+    /// hook gives itself two thirds of it ([`Event::wait_for`]), so one that is
+    /// slow is a failure line the agent reads, never a hook the harness killed
+    /// mid-sentence.
     pub timeouts: [u64; 4],
     /// Whether the entry's `timeout` is written in milliseconds rather than
     /// seconds. Gemini CLI reads milliseconds; a `5` there kills the hook
@@ -203,6 +200,10 @@ pub struct Dialect {
     /// first string element.
     pub touched_at: &'static [&'static str],
     pub prompt_at: &'static [&'static str],
+    /// What the harness itself puts in front of what a person typed, in the same
+    /// field, each as how it begins and how it ends ([`typed`]). EMPTY where it is
+    /// not known to put anything there.
+    pub prompt_adds: &'static [(&'static str, &'static str)],
     /// Where the agent's last answer rides when its turn ends.
     pub reply_at: &'static [&'static str],
     pub tool_at: &'static [&'static str],
@@ -229,9 +230,16 @@ pub struct Dialect {
     /// Where a payload says why the session started (`startup`, `resume`,
     /// `clear`, `compact`), for a harness whose prompt payload carries it. A
     /// `resume` is when a harness may hand one conversation a second id (the
-    /// daemon links the two at the session's first prompt). EMPTY where not
+    /// two are linked at the session's first prompt). EMPTY where not
     /// known.
     pub start_source_at: &'static [&'static str],
+    /// The tools that open or change one file, by the names a payload gives
+    /// them, or its event where it names no tool. What such a call was about is
+    /// that file and nothing else. Those that take a patch are
+    /// [`Dialect::patch_tools`]; any other tool's files are read off its command
+    /// ([`crag_core::files::named`]). EMPTY where the harness has none and opens
+    /// a file through its shell.
+    pub file_tools: &'static [&'static str],
     /// Fields whose PRESENCE identifies this harness when nothing said which
     /// one is speaking.
     ///
@@ -354,8 +362,14 @@ impl Harness {
                 failed_at: &["error"],
                 session_id_at: &["session_id"],
                 cwd_at: &["cwd"],
-                touched_at: &["tool_input.file_path"],
+                // `NotebookEdit` names its file `notebook_path`.
+                touched_at: &["tool_input.file_path", "tool_input.notebook_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[
+                    ("<system-reminder>", "</system-reminder>"),
+                    ("<ide_opened_file>", "</ide_opened_file>"),
+                    ("<ide_selection>", "</ide_selection>"),
+                ],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP tool call's arguments ride in `tool_input` exactly
@@ -368,6 +382,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &["source"],
+                file_tools: &["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"],
                 // The fallback: recognised by having none of the others'
                 // distinguishing fields, never by a field of its own.
                 detect_by: &[],
@@ -426,6 +441,8 @@ impl Harness {
                 // that names its file in a field.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                // Its editor extension sends the open files along.
+                prompt_adds: &[("# Context from my IDE setup:", "## My request for Codex:")],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 // An MCP call's arguments ride in `tool_input` like every
@@ -439,6 +456,8 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &["source"],
+                // It opens a file through its shell.
+                file_tools: &[],
                 detect_by: &["turn_id"],
                 detect_env: &[],
                 env_fields: &[],
@@ -487,8 +506,16 @@ impl Harness {
                 // Cursor has no cwd: it reports the workspace roots instead,
                 // and the first is the one the session is anchored to.
                 cwd_at: &["cwd", "workspace_roots"],
-                touched_at: &["file_path"],
+                // `afterFileEdit` names it at the top; the documentation does
+                // not name the arguments of the file tools in `postToolUse`.
+                touched_at: &[
+                    "file_path",
+                    "tool_input.file_path",
+                    "tool_input.path",
+                    "tool_input.target_file",
+                ],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &[],
@@ -498,6 +525,14 @@ impl Harness {
                 arguments_at: &[],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &[
+                    "afterFileEdit",
+                    "Read",
+                    "Write",
+                    "StrReplace",
+                    "Delete",
+                    "EditNotebook",
+                ],
                 detect_by: &["workspace_roots", "conversation_id"],
                 detect_env: &[],
                 env_fields: &[],
@@ -545,9 +580,11 @@ impl Harness {
                 failed_at: &[],
                 session_id_at: &["sessionId", "session_id"],
                 cwd_at: &["cwd", "workspaceRoot"],
-                // `search_replace` and `write` both name `file_path`.
-                touched_at: &["toolInput.file_path"],
+                // `search_replace` and `write` name `file_path`, `read_file`
+                // `target_file` (2.0.25 and 1.0.116).
+                touched_at: &["toolInput.file_path", "toolInput.target_file"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["toolName", "tool_name"],
                 // An MCP call goes through a dispatcher whose arguments sit
@@ -557,6 +594,7 @@ impl Harness {
                 arguments_at: &["toolInput"],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &["read_file", "search_replace", "write"],
                 // Claude Code sends `hook_event_name`; only Grok sends the
                 // camelCase one, carrying its own snake_case event name.
                 detect_by: &["hookEventName"],
@@ -608,6 +646,7 @@ impl Harness {
                 // reads either.
                 touched_at: &["toolArgs.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["toolName"],
                 project_at: &["toolArgs.project"],
@@ -616,6 +655,7 @@ impl Harness {
                 arguments_at: &["toolArgs"],
                 response_at: &[],
                 start_source_at: &[],
+                file_tools: &["view", "edit", "create"],
                 detect_by: &["toolArgs"],
                 detect_env: &[],
                 env_fields: &[],
@@ -662,6 +702,7 @@ impl Harness {
                 // `write_file`, `replace` and `read_file` all name `file_path`.
                 touched_at: &["tool_input.file_path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name"],
                 project_at: &["tool_input.project"],
@@ -670,6 +711,7 @@ impl Harness {
                 // `failed_at` already reads `tool_response.error`.
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read_file", "write_file", "replace"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -715,6 +757,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -722,6 +765,13 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &[
+                    "read_file",
+                    "str_replace",
+                    "fs_write",
+                    "fs_append",
+                    "delete_file",
+                ],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[("prompt", "USER_PROMPT")],
@@ -775,6 +825,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -782,6 +833,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read", "edit", "write", "multi_edit", "notebook_edit"],
                 detect_by: &[],
                 detect_env: &["DEVIN_PROJECT_DIR"],
                 env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
@@ -836,6 +888,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -843,6 +896,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read_file", "write_file", "edit", "notebook_edit"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -883,6 +937,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.file_path", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name", "hook_event_name"],
                 project_at: &["tool_input.project"],
@@ -890,6 +945,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["Read", "Edit", "Create"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -964,6 +1020,7 @@ impl Harness {
                 cwd_at: &["cwd"],
                 touched_at: &["tool_input.filePath", "tool_input.path"],
                 prompt_at: &["prompt"],
+                prompt_adds: &[],
                 reply_at: &["last_assistant_message"],
                 tool_at: &["tool_name"],
                 project_at: &["tool_input.project"],
@@ -974,6 +1031,7 @@ impl Harness {
                 arguments_at: &["tool_input"],
                 response_at: &["tool_response"],
                 start_source_at: &[],
+                file_tools: &["read", "edit", "write"],
                 detect_by: &[],
                 detect_env: &[],
                 env_fields: &[],
@@ -1114,8 +1172,8 @@ impl Event {
         harness.dialect().timeouts[self.slot()]
     }
 
-    /// How long this moment's hook waits on the daemon: two thirds of what
-    /// the harness gives it, so the hook always outlives its own request.
+    /// How long this moment's hook takes at most: two thirds of what the
+    /// harness gives it, so it always says itself that it was too slow.
     pub fn wait_for(self, harness: Harness) -> std::time::Duration {
         std::time::Duration::from_secs(self.timeout_for(harness) * 2 / 3)
     }
@@ -1297,7 +1355,7 @@ pub fn normalize_with(
         // Only crag's own tools: another server whose name starts the same
         // way (`crag_dev_save`) keeps its name.
         Some(rest)
-            if d.mcp_tool_prefix != CRAG_TOOL_PREFIX && crate::mcp::AGENT_TOOLS.contains(&rest) =>
+            if d.mcp_tool_prefix != CRAG_TOOL_PREFIX && crate::say::AGENT_TOOLS.contains(&rest) =>
         {
             format!("{CRAG_TOOL_PREFIX}{rest}")
         }
@@ -1377,6 +1435,20 @@ pub fn normalize_with(
     }
 }
 
+/// What a person typed of `prompt`: without what the harness put in front of it
+/// ([`Dialect::prompt_adds`]).
+pub fn typed(harness: Harness, prompt: &str) -> &str {
+    let adds = harness.dialect().prompt_adds;
+    let mut rest = prompt.trim_start();
+    while let Some(after) = adds.iter().find_map(|(begins, ends)| {
+        let added = rest.strip_prefix(begins)?;
+        Some(added.split_once(ends)?.1)
+    }) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// Who wrote the prompt of payload `v`, as `harness` records it
 /// ([`Dialect::author`]). `None` for a payload with no prompt, a harness
 /// that records no author, or a turn its transcript does not hold.
@@ -1420,6 +1492,34 @@ fn raw_at<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
         Some((outer, inner)) => v.get(outer)?.get(inner),
         None => v.get(field),
     }
+}
+
+/// Whether `tool` opens or changes one file, in any harness: a name means the
+/// same in each that has it, and a call kept long ago may not say which one made
+/// it.
+pub fn is_file_tool(tool: &str) -> bool {
+    let has = |h: &Harness| h.dialect().file_tools.contains(&tool);
+    Harness::ALL.iter().any(has)
+}
+
+/// Whether `tool` takes a patch, in any harness: what it was about is every file
+/// the patch names.
+pub fn is_patch_tool(tool: &str) -> bool {
+    let has = |h: &Harness| h.dialect().patch_tools.contains(&tool);
+    Harness::ALL.iter().any(has)
+}
+
+/// What the harnesses call the argument that is a file's path (`file_path`,
+/// `path`, `target_file`, ...).
+pub fn path_arguments() -> Vec<&'static str> {
+    let mut out: Vec<&str> = Harness::ALL
+        .iter()
+        .flat_map(|h| h.dialect().touched_at)
+        .map(|at| at.rsplit('.').next().unwrap_or(at))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// What crag prints back, and how each harness wants to hear it.
@@ -1867,12 +1967,7 @@ fn install_plugin(harness: Harness, home: &Path, exe: &str, source: &str) -> Res
 /// Ground truth read back from the file after writing, never trusted from the
 /// write succeeding: a registration that silently pointed at the wrong binary
 /// is worse than no registration, because it looks attached and is not.
-pub fn register_mcp(
-    harness: Harness,
-    home: &Path,
-    exe: &str,
-    daemon_url: &str,
-) -> Result<Option<PathBuf>> {
+pub fn register_mcp(harness: Harness, home: &Path, exe: &str) -> Result<Option<PathBuf>> {
     let Some(path) = harness.mcp_config_path(home) else {
         return Ok(None);
     };
@@ -1883,8 +1978,8 @@ pub fn register_mcp(
         );
     };
     match harness.dialect().mcp_format {
-        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, daemon_url, harness)?,
-        McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe, daemon_url)?,
+        McpFormat::Json => register_mcp_json(&path, outer, leaf, exe, harness)?,
+        McpFormat::Toml => register_mcp_toml(&path, outer, leaf, exe)?,
     }
     Ok(Some(path))
 }
@@ -1892,12 +1987,12 @@ pub fn register_mcp(
 /// crag's MCP registration in one harness's JSON: the program and its
 /// arguments, or the whole argv as one list where the harness wants that,
 /// and the `type` it asks for.
-fn mcp_entry(harness: Harness, exe: &str, daemon_url: &str) -> Value {
+fn mcp_entry(harness: Harness, exe: &str) -> Value {
     let d = harness.dialect();
     let mut entry = if d.mcp_argv {
-        json!({ "command": [exe, "mcp", "--url", daemon_url] })
+        json!({ "command": [exe, "mcp"] })
     } else {
-        json!({ "command": exe, "args": ["mcp", "--url", daemon_url] })
+        json!({ "command": exe, "args": ["mcp"] })
     };
     if let Some(kind) = d.mcp_type {
         entry["type"] = json!(kind);
@@ -1910,7 +2005,6 @@ fn register_mcp_json(
     outer: &str,
     leaf: &str,
     exe: &str,
-    daemon_url: &str,
     harness: Harness,
 ) -> Result<()> {
     let mut root: Value = if path.exists() {
@@ -1934,10 +2028,8 @@ fn register_mcp_json(
             path.display()
         );
     }
-    // A subprocess, not an HTTP endpoint: `crag mcp` speaks stdio MCP and is
-    // itself a thin client of the daemon's five HTTP calls — the harness
-    // launches the bridge, the bridge talks to the daemon, never the harness
-    // to the daemon directly.
+    // A subprocess, not an HTTP endpoint: the harness launches `crag mcp`,
+    // which speaks stdio MCP and lives as long as the session.
     //
     // Update command/args on an existing entry rather than replacing it: an
     // existing registration may carry keys this function knows nothing
@@ -1955,7 +2047,7 @@ fn register_mcp_json(
         );
     }
     let entry = entry.as_object_mut().unwrap();
-    let want = mcp_entry(harness, exe, daemon_url);
+    let want = mcp_entry(harness, exe);
     for (k, v) in want.as_object().into_iter().flatten() {
         entry.insert(k.clone(), v.clone());
     }
@@ -1997,13 +2089,7 @@ fn register_mcp_json(
 /// `toml::Value` gives no guarantee any of that survives. `toml_edit` edits
 /// the document in place: only the table this function touches changes: every
 /// other byte, key order and comment in the file is untouched.
-fn register_mcp_toml(
-    path: &Path,
-    outer: &str,
-    leaf: &str,
-    exe: &str,
-    daemon_url: &str,
-) -> Result<()> {
+fn register_mcp_toml(path: &Path, outer: &str, leaf: &str, exe: &str) -> Result<()> {
     let raw = if path.exists() {
         std::fs::read_to_string(path)?
     } else {
@@ -2038,8 +2124,6 @@ fn register_mcp_toml(
     entry.insert("command", toml_edit::value(exe));
     let mut args = toml_edit::Array::new();
     args.push("mcp");
-    args.push("--url");
-    args.push(daemon_url);
     entry.insert(
         "args",
         toml_edit::Item::Value(toml_edit::Value::Array(args)),
@@ -2126,7 +2210,7 @@ fn unregister_mcp_toml(path: &Path, outer: &str, leaf: &str) -> Result<bool> {
 ///
 /// The same entries the writers build, never a second template of them, so
 /// the snippet cannot drift from what an install does.
-pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> String {
+pub fn snippet(harness: Harness, home: &Path, exe: &str) -> String {
     let d = harness.dialect();
     let mut hooks = serde_json::Map::new();
     for event in Event::ALL {
@@ -2160,14 +2244,13 @@ pub fn snippet(harness: Harness, home: &Path, exe: &str, daemon_url: &str) -> St
     };
     if let (Some(path), [outer, leaf]) = (harness.mcp_config_path(home), d.mcp_key) {
         let mcp = match d.mcp_format {
-            McpFormat::Json => serde_json::to_string_pretty(
-                &json!({ *outer: { *leaf: mcp_entry(harness, exe, daemon_url) } }),
-            )
-            .unwrap_or_default(),
+            McpFormat::Json => {
+                serde_json::to_string_pretty(&json!({ *outer: { *leaf: mcp_entry(harness, exe) } }))
+                    .unwrap_or_default()
+            }
             McpFormat::Toml => format!(
-                "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\", \"--url\", {}]",
+                "[{outer}.{leaf}]\ncommand = {}\nargs = [\"mcp\"]",
                 toml_edit::Value::from(exe).to_string().trim(),
-                toml_edit::Value::from(daemon_url).to_string().trim(),
             ),
         };
         out.push_str(&format!("\n{}\n{mcp}\n", path.display()));
@@ -3042,7 +3125,7 @@ mod tests {
     #[test]
     fn every_installed_entry_carries_its_moments_timeout_and_the_hook_waits_less() {
         // What `crag init` writes, per harness: every moment, each with the
-        // seconds the harness gives it. The hook's own wait on the daemon is
+        // seconds the harness gives it. The hook's own limit is
         // below it, so the harness never kills a hook mid-answer.
         for h in Harness::ALL {
             let home = tmphome(&format!("timeouts-{}", h.name()));
@@ -3198,7 +3281,7 @@ mod tests {
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let mine = r#"{"zeta":1,"provider":{"p":{"models":{"m":{"variants":{"off":{},"low":{},"high":{},"xhigh":{}}}}}},"alpha":2}"#;
         std::fs::write(&cfg, mine).unwrap();
-        register_mcp(Harness::OpenCode, &home, "/bin/crag", "http://127.0.0.1:1").unwrap();
+        register_mcp(Harness::OpenCode, &home, "/bin/crag").unwrap();
         let after = std::fs::read_to_string(&cfg).unwrap();
         let at = |k: &str| after.find(k).unwrap();
         assert!(at("\"zeta\"") < at("\"provider\"") && at("\"provider\"") < at("\"alpha\""));
@@ -3230,13 +3313,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        register_mcp(
-            Harness::OpenCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::OpenCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["model"], "desktop/qwen4");
         assert_eq!(v["mcp"]["other"]["url"], "https://x");
@@ -3244,7 +3321,7 @@ mod tests {
             v["mcp"]["crag"],
             json!({
                 "type": "local",
-                "command": ["/bin/crag", "mcp", "--url", "http://127.0.0.1:8786"],
+                "command": ["/bin/crag", "mcp"],
                 "timeout": 9000
             })
         );
@@ -3473,23 +3550,15 @@ mod tests {
     #[test]
     fn mcp_registration_launches_the_bridge_as_a_subprocess_not_an_http_call() {
         let home = tmphome("mcpreg");
-        let path = register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap()
-        .expect("Claude Code has an established MCP shape");
+        let path = register_mcp(Harness::ClaudeCode, &home, "/bin/crag")
+            .unwrap()
+            .expect("Claude Code has an established MCP shape");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
-        assert_eq!(
-            v["mcpServers"]["crag"]["args"],
-            json!(["mcp", "--url", "http://127.0.0.1:8786"])
-        );
+        assert_eq!(v["mcpServers"]["crag"]["args"], json!(["mcp"]));
         // Cursor's file lives inside its marker directory, which a fresh
         // machine may not have yet: the registration creates it.
-        let path = register_mcp(Harness::Cursor, &home, "/bin/crag", "http://127.0.0.1:8786")
+        let path = register_mcp(Harness::Cursor, &home, "/bin/crag")
             .unwrap()
             .expect("Cursor has an established MCP shape");
         assert!(path.ends_with(".cursor/mcp.json"));
@@ -3513,13 +3582,7 @@ mod tests {
         )
         .unwrap();
 
-        register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["someOtherKey"], "kept");
         assert_eq!(
@@ -3560,13 +3623,7 @@ mod tests {
         )
         .unwrap();
 
-        register_mcp(
-            Harness::ClaudeCode,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::ClaudeCode, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["crag"]["command"], "/bin/crag");
         assert_eq!(v["mcpServers"]["crag"]["someUnknownKey"], "kept");
@@ -3606,7 +3663,7 @@ inherit = "core"
 "#;
         std::fs::write(&path, original).unwrap();
 
-        register_mcp(Harness::Codex, &home, "/bin/crag", "http://127.0.0.1:8786").unwrap();
+        register_mcp(Harness::Codex, &home, "/bin/crag").unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         let doc: toml_edit::DocumentMut = written.parse().unwrap();
 
@@ -3616,7 +3673,7 @@ inherit = "core"
         );
         assert_eq!(
             doc["mcp_servers"]["crag"]["args"].as_array().unwrap().len(),
-            3
+            1
         );
         // crag's OWN entry is UPDATED, not replaced — a stale command/args
         // must not take a trust setting down with it. approval_mode governs whether Codex asks before
@@ -3709,7 +3766,7 @@ inherit = "core"
         // pasting it by hand attaches crag the way `crag init` would.
         for h in Harness::ALL {
             let home = tmphome(&format!("snippet-{}", h.name()));
-            let text = snippet(h, &home, "/bin/crag", "http://127.0.0.1:8786");
+            let text = snippet(h, &home, "/bin/crag");
             let cfg = h.config_path(&home).display().to_string();
             assert!(text.starts_with(&cfg), "{}: {text}", h.name());
             assert!(!h.config_path(&home).exists(), "connect writes nothing");
@@ -3812,13 +3869,7 @@ inherit = "core"
         .unwrap();
         assert!(Harness::GeminiCli.is_present(&home));
         install(Harness::GeminiCli, &home, "/bin/crag").unwrap();
-        register_mcp(
-            Harness::GeminiCli,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap();
+        register_mcp(Harness::GeminiCli, &home, "/bin/crag").unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(v["theme"], "dark");
         assert!(v.get("version").is_none(), "{v}");
@@ -3849,14 +3900,9 @@ inherit = "core"
             v["hooks"]["postToolUse"][0]["command"],
             "/bin/crag hook post-tool --harness copilot"
         );
-        let path = register_mcp(
-            Harness::Copilot,
-            &home,
-            "/bin/crag",
-            "http://127.0.0.1:8786",
-        )
-        .unwrap()
-        .unwrap();
+        let path = register_mcp(Harness::Copilot, &home, "/bin/crag")
+            .unwrap()
+            .unwrap();
         let m: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(m["mcpServers"]["crag"]["type"], "local");
         let _ = std::fs::remove_dir_all(&home);

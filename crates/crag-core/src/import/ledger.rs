@@ -1,4 +1,4 @@
-//! The ledger's side of bringing history in, under the daemon's writer.
+//! The ledger's side of bringing history in.
 //!
 //! One import is one row, open until it is finished. Entries come in small
 //! batches, each its own transaction, so an import stopped anywhere keeps
@@ -13,9 +13,11 @@
 
 use super::claude_code::COMMAND;
 use super::{Entry, Record, Source};
-use crate::observe::{insert, Batch, Seen, OPERATOR};
-use crate::store::atomically;
+use crate::index::seen::{self, Which};
+use crate::observe::{insert, Seen, OPERATOR};
+use crate::session::{self, Did};
 use crate::store::stamp::{iso_of_micros, parse_iso_micros, utcnow_iso};
+use crate::store::together;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -200,7 +202,7 @@ pub fn add(
     done: Option<&Done>,
     project: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Added> {
-    atomically(conn, |tx| added(tx, id, source, entries, done, project))
+    together(conn, |tx| added(tx, id, source, entries, done, project))
 }
 
 fn added(
@@ -223,6 +225,7 @@ fn added(
     let mut live: HashMap<(String, String), Option<Stretch>> = HashMap::new();
     let mut others: HashMap<(String, String), Vec<Given>> = HashMap::new();
     let mut gave: HashMap<(String, String), (Record, Stretch)> = HashMap::new();
+    let mut last: HashMap<String, Last> = HashMap::new();
     for e in entries {
         let agent = e.seen.harness.clone().unwrap_or_default();
         let session = e.seen.session_id.clone().unwrap_or_default();
@@ -276,17 +279,18 @@ fn added(
         }
         let mut o = e.seen.clone();
         o.project = project(&o.folder);
-        let passages = format!("import:{id}:{source}:{}", who.1);
-        let batch = Batch {
-            import: id,
-            passages: &passages,
-        };
-        if insert(tx, &o, &iso_of_micros(at), Some(batch))?.is_some() {
+        if insert(tx, &o, &iso_of_micros(at), Some(id))?.is_some() {
+            if seen_live.is_none() && !who.1.is_empty() {
+                last.entry(who.1.clone()).or_default().take(&o, at);
+            }
             tx.prepare_cached("INSERT INTO import_keys (key, import_id) VALUES (?1, ?2)")?
                 .execute(params![&key[..], id])?;
             had(&who, at);
             out.added += 1;
         }
+    }
+    for (session, last) in last {
+        last.keep(tx, &session)?;
     }
     let gave = gave
         .iter()
@@ -317,11 +321,14 @@ fn added(
     // Of a session that is running now there is more to come, and some of it was left out.
     let is_running = |d: &Done| {
         let since = crate::store::stamp::now_micros().saturating_sub(2 * COMING);
-        let sql = "SELECT 1 FROM observations
-                    WHERE harness = ?1 AND seen_at > ?2 AND import_id IS NULL
-                      AND (?3 IS NULL OR session_id = ?3)";
-        let given = params![d.agent, iso_of_micros(since), d.session];
-        tx.prepare_cached(sql)?.exists(given)
+        let since = iso_of_micros(since);
+        let mut is = false;
+        // The last one recorded live is the last one seen.
+        seen::newest(tx, &of_live(&d.agent, d.session.as_deref()), |r| {
+            is = r.seen_at > since;
+            Ok(false)
+        })?;
+        Ok::<_, anyhow::Error>(is)
     };
     if let Some(d) = done.filter(|d| !is_running(d).unwrap_or(false)) {
         tx.execute(
@@ -344,22 +351,68 @@ fn digest(agent: &str, key: &str) -> [u8; 16] {
     out
 }
 
+/// What crag itself recorded of an agent, or of one session of it.
+fn of_live<'a>(agent: &'a str, session: Option<&'a str>) -> Which<'a> {
+    Which {
+        harness: Some(agent),
+        session,
+        imported: Some(false),
+        ..Default::default()
+    }
+}
+
 /// When crag first and last saw `session` of `agent` itself.
 fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<Stretch>> {
-    let (a, b): (Option<String>, Option<String>) = conn
-        .prepare_cached(
-            "SELECT MIN(seen_at), MAX(seen_at) FROM observations
-              WHERE session_id = ?2 AND harness = ?1 AND import_id IS NULL",
-        )?
-        .query_row(params![agent, session], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let at = |s: Option<String>| s.as_deref().and_then(parse_iso_micros);
-    Ok(at(a).zip(at(b)))
+    let mut window: Option<Stretch> = None;
+    seen::newest(conn, &of_live(agent, Some(session)), |r| {
+        if let Some(at) = parse_iso_micros(&r.seen_at) {
+            let w = window.get_or_insert((at, at));
+            *w = (w.0.min(at), w.1.max(at));
+        }
+        Ok(true)
+    })?;
+    Ok(window)
+}
+
+/// The last of a session that is brought in, so that the next one in its folder is
+/// told where work stopped, as it is after a session crag saw itself.
+#[derive(Default)]
+struct Last {
+    at: u64,
+    folder: String,
+    did: Did,
+}
+
+impl Last {
+    fn take(&mut self, o: &crate::observe::Observation, at: u64) {
+        if at < self.at {
+            return;
+        }
+        self.at = at;
+        self.folder = crate::observe::folder_key(&o.folder);
+        match o.seen {
+            Seen::Message if o.said_by.as_deref() == Some(OPERATOR) => {
+                self.did.typed = Some(o.text.clone());
+            }
+            Seen::Reply => self.did.replied = Some(o.text.clone()),
+            _ => {}
+        }
+    }
+
+    fn keep(&self, conn: &Connection, session: &str) -> Result<()> {
+        let at = (self.at / 1_000_000) as i64;
+        // Another batch, or another record of it, may have come further.
+        match session::read(conn, session)?.is_some_and(|now| now.at > at) {
+            true => Ok(()),
+            false => session::did(conn, session, &self.folder, at, &self.did),
+        }
+    }
 }
 
 /// The import read everything there was. One that added nothing leaves no
 /// row behind.
 pub fn finish(conn: &Connection, id: i64) -> Result<()> {
-    atomically(conn, |tx| finished(tx, id))
+    together(conn, |tx| finished(tx, id))
 }
 
 fn finished(tx: &Connection, id: i64) -> Result<()> {
@@ -382,11 +435,11 @@ fn finished(tx: &Connection, id: i64) -> Result<()> {
 
 /// Every import still in the ledger, newest first.
 pub fn list(conn: &Connection) -> Result<Vec<Import>> {
-    let rows = conn
+    let mut all: Vec<Import> = conn
         .prepare(
             "SELECT i.id, i.started_at, i.finished_at, i.state,
-                    (SELECT COUNT(*) FROM observations o WHERE o.import_id = i.id),
-                    (SELECT COUNT(DISTINCT o.session_id) FROM observations o WHERE o.import_id = i.id)
+                    (SELECT COUNT(DISTINCT session_id) FROM import_records r
+                      WHERE r.import_id = i.id)
                FROM imports i ORDER BY i.id DESC",
         )?
         .query_map([], |r| {
@@ -395,77 +448,64 @@ pub fn list(conn: &Connection) -> Result<Vec<Import>> {
                 started_at: r.get(1)?,
                 finished_at: r.get(2)?,
                 leaving: r.get::<_, String>(3)? == "leaving",
-                entries: r.get(4)?,
-                sessions: r.get(5)?,
+                entries: 0,
+                sessions: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
+    for import in &mut all {
+        import.entries = seen::entries(conn, import.id)?;
+    }
+    Ok(all)
 }
 
 /// What one step of taking an import back removed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Removed {
-    /// Observations and passages.
     pub rows: usize,
-    /// Passages, whose vectors the daemon still holds in memory.
-    pub passages: Vec<i64>,
     /// Nothing of the import is left.
     pub done: bool,
 }
 
-/// Take back up to `n` rows of import `id`, in one transaction, or as part of the
-/// caller's. Asked again
-/// until it is done; an import half taken back takes no more entries, and
-/// the next call goes on where this one stopped.
-pub fn undo(conn: &Connection, id: i64, n: usize) -> Result<Removed> {
-    atomically(conn, |tx| undone(tx, id, n))
-}
+/// How many keys are taken back in one step.
+const KEYS: usize = 10_000;
 
-fn undone(tx: &Connection, id: i64, n: usize) -> Result<Removed> {
-    if tx.execute("UPDATE imports SET state = 'leaving' WHERE id = ?1", [id])? == 0 {
+/// Take back at most `n` rows of import `id`, about, or once no row is left some
+/// of its keys. Asked again until it is done; an import half taken back takes no
+/// more entries, and the next call goes on where this one stopped.
+pub fn undo(conn: &Connection, id: i64, n: usize) -> Result<Removed> {
+    if conn.execute("UPDATE imports SET state = 'leaving' WHERE id = ?1", [id])? == 0 {
         bail!("there is no import {id}");
     }
     let mut out = Removed::default();
-    let old: Vec<(i64, String)> = tx
-        .prepare_cached("SELECT id, text FROM passages WHERE import_id = ?1 LIMIT ?2")?
-        .query_map(params![id, n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (row, text) in old {
-        tx.prepare_cached(
-            "INSERT INTO passages_fts (passages_fts, rowid, text) VALUES ('delete', ?1, ?2)",
-        )?
-        .execute(params![row, text])?;
-        tx.prepare_cached("DELETE FROM passages WHERE id = ?1")?
-            .execute([row])?;
-        out.passages.push(row);
+    for (first, last) in seen::spans(conn, id)? {
+        // The run says whose the rows are until the last of them is gone.
+        let gone = seen::take_out(conn, (first, last), |_| true)?;
+        let sessions: std::collections::HashSet<&str> = gone
+            .iter()
+            .filter_map(|r| r.session_id.as_deref())
+            .collect();
+        together(conn, |tx| {
+            seen::forget_import(tx, first)?;
+            for session in sessions {
+                forget_session(tx, session)?;
+            }
+            Ok(())
+        })?;
+        out.rows += gone.len();
+        if out.rows >= n {
+            return Ok(out);
+        }
     }
-    let left = n - out.passages.len();
-    let old: Vec<(i64, Option<String>, String)> = tx
-        .prepare_cached("SELECT id, subject, text FROM observations WHERE import_id = ?1 LIMIT ?2")?
-        .query_map(params![id, left as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    out.rows = out.passages.len() + old.len();
-    for (row, subject, text) in old {
-        tx.prepare_cached(
-            "INSERT INTO observations_fts (observations_fts, rowid, subject, text)
-             VALUES ('delete', ?1, ?2, ?3)",
-        )?
-        .execute(params![row, subject.unwrap_or_default(), text])?;
-        tx.prepare_cached("DELETE FROM observations WHERE id = ?1")?
-            .execute([row])?;
-    }
-    if out.rows < n {
-        // The keys and the sources last: while any row of the import is
-        // left, what it brought in is still known.
+    // The keys and the sources last: while any row of the import is
+    // left, what it brought in is still known.
+    together(conn, |tx| {
         let keys = tx.execute(
             "DELETE FROM import_keys WHERE key IN
                  (SELECT key FROM import_keys WHERE import_id = ?1 LIMIT ?2)",
-            params![id, (n * 10) as i64],
+            params![id, KEYS as i64],
         )?;
-        if keys < n * 10 {
+        if keys < KEYS {
             // A source this import read first may have grown and been read
             // again by a later one: that mark goes too, or what is taken
             // back here would never be brought in again. Reading a source
@@ -475,8 +515,27 @@ fn undone(tx: &Connection, id: i64, n: usize) -> Result<Removed> {
             tx.execute("DELETE FROM imports WHERE id = ?1", [id])?;
             out.done = true;
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// Where a session stopped goes with the last of its rows.
+fn forget_session(conn: &Connection, session: &str) -> Result<()> {
+    let mut any = false;
+    let which = Which {
+        session: Some(session),
+        ..Default::default()
+    };
+    seen::newest(conn, &which, |_| {
+        any = true;
+        Ok(false)
+    })?;
+    if !any {
+        conn.prepare_cached("DELETE FROM session_now WHERE session = ?1")?
+            .execute([session])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -840,49 +899,91 @@ mod tests {
         assert_eq!(left.len(), 26, "{left:?}");
         assert!(left.contains(&"said live".to_string()));
         assert!(!left.contains(&"imported number 3".to_string()));
-        for fts in ["observations_fts", "passages_fts"] {
-            conn.execute(
-                &format!("INSERT INTO {fts} ({fts}) VALUES ('integrity-check')"),
-                [],
-            )
-            .unwrap();
-        }
-        let found = crate::observe::search(&conn, "imported number", None, 100).unwrap();
-        assert!(found
-            .iter()
-            .all(|f| f.observation.text != "imported number 3"));
+        let ask = seen::Ask {
+            query: "imported number",
+            ..Default::default()
+        };
+        let found = seen::search(&conn, &ask, 100).unwrap();
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|f| f.row.text != "imported number 3"));
         // The same history can be brought in again.
         let (three, _) = begin(&conn).unwrap();
         assert_eq!(put(&conn, three, &many(0)).added, 25);
     }
 
+    /// Packed, joined into larger parts and read by the encoder, as a ledger is after a while.
     #[test]
-    fn what_is_said_live_is_embedded_before_any_history_and_never_joined_to_it() {
-        use crate::observe::passages::{pending, pending_imported};
+    fn an_import_that_was_packed_is_taken_back_and_what_was_live_is_found_as_before() {
+        let conn = ledger();
+        let live = |i: usize| {
+            let text = format!("live{i} we talked about the kettle and about topic{i}");
+            record_at(
+                &conn,
+                &said("s", &text),
+                &format!("2026-03-02T10:{:02}:00.000000+00:00", i % 60),
+            )
+            .unwrap();
+        };
+        let words = "a long line about the harbour ".repeat(12);
+        let old = |from: usize| -> Vec<Entry> {
+            let one = |i: usize| {
+                let at = format!("2026-03-01T{:02}:{:02}:00Z", i / 60, i % 60);
+                entry(&format!("k{i}"), "s", &at, &format!("old{i} {words}"))
+            };
+            (from..from + 150).map(one).collect()
+        };
+        (0..150).for_each(live);
+        let (one, _) = begin(&conn).unwrap();
+        put(&conn, one, &old(0));
+        finish(&conn, one).unwrap();
+        (150..300).for_each(live);
+        let encoder = crate::index::encoder();
+        while seen::read_some(&conn, &encoder, 64).unwrap() > 0 {}
+        while seen::fold(&conn, 1).unwrap() {}
+        let find = |query: &str| -> Vec<String> {
+            let ask = seen::Ask {
+                query,
+                ..Default::default()
+            };
+            let found = seen::search(&conn, &ask, 5).unwrap();
+            found.into_iter().map(|f| f.row.text).collect()
+        };
+        assert!(find("old77 harbour").iter().any(|t| t.contains("old77")));
+        // In a row of its own, and in a passage of the live turns alone.
+        assert!(find("live149").iter().all(|t| !t.contains("harbour")));
+        while !undo(&conn, one, 10).unwrap().done {}
+        assert!(find("old77 harbour").iter().all(|t| !t.contains("harbour")));
+        for i in [0, 149, 150, 299] {
+            let found = find(&format!("live{i} topic{i}"));
+            assert!(found[0].contains(&format!("topic{i}")), "{i}: {found:?}");
+        }
+        let mut left = Vec::new();
+        seen::each(&conn, 0, |r| {
+            left.push(r.text);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(left.len(), 300);
+        assert!(left.iter().all(|t| t.starts_with("live")));
+    }
+
+    #[test]
+    fn a_session_brought_in_says_where_work_stopped_until_it_is_taken_back() {
         let conn = ledger();
         let (id, _) = begin(&conn).unwrap();
-        let mut task = entry("b", "s", "2026-03-01T10:01:00Z", "a subagent's task");
-        task.seen.said_by = Some(crate::import::SUBAGENT.into());
-        let asked = entry("a", "s", "2026-03-01T10:00:00Z", "asked in March");
-        assert_eq!(put(&conn, id, &[asked, task]).added, 2);
-        assert!(pending(&conn, 9).unwrap().is_empty());
-        let texts = |rows: Vec<(i64, String)>| -> Vec<String> {
-            rows.into_iter().map(|(_, t)| t).collect()
+        let old = [
+            entry("a", "old", "2026-03-01T10:00:00Z", "the March launch plan"),
+            entry("b", "older", "2026-02-01T10:00:00Z", "the plan before it"),
+        ];
+        put(&conn, id, &old);
+        let last = |asking: &str| {
+            let last = session::before(&conn, "D:/w/shop", asking).unwrap();
+            last.map(|now| (now.session, now.state.prompt))
         };
-        assert_eq!(
-            texts(pending_imported(&conn, 9).unwrap()),
-            ["asked in March"]
-        );
-        // The same session goes on, now with crag attached.
-        record_at(
-            &conn,
-            &said("s", "asked today"),
-            "2026-12-22T10:00:00.000000+00:00",
-        )
-        .unwrap();
-        assert_eq!(texts(pending(&conn, 9).unwrap()), ["asked today"]);
+        let is = ("old".to_string(), "the March launch plan".to_string());
+        assert_eq!(last("asking"), Some(is));
         while !undo(&conn, id, 10).unwrap().done {}
-        assert_eq!(texts(pending(&conn, 9).unwrap()), ["asked today"]);
+        assert_eq!(last("asking"), None);
     }
 
     #[test]

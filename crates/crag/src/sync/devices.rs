@@ -168,7 +168,7 @@ fn begun(conn: &Connection, r: &Remote, label: &str) -> Result<Invite> {
         url: r.url.clone(),
         core: r.name.clone(),
         id: r.id.0,
-        token: crate::auth::new_token()?,
+        token: crate::wire::new_token()?,
         label: label.into(),
         member: random()?,
         seed: random()?,

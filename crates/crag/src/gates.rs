@@ -1056,7 +1056,7 @@ mod tests {
 
         let h = crate::harness::Harness::parse("opencode").unwrap();
         crate::harness::install(h, &home, "/bin/crag").unwrap();
-        crate::harness::register_mcp(h, &home, "/bin/crag", "http://127.0.0.1:1").unwrap();
+        crate::harness::register_mcp(h, &home, "/bin/crag").unwrap();
         assert!(codes(&home).is_empty(), "{:?}", opencode(&home));
 
         let cfg = home.join(".config").join("opencode").join("opencode.json");

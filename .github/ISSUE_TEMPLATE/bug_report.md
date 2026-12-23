@@ -40,7 +40,7 @@ $ crag <command>
 
 ## `crag status`
 
-<!-- Paste its output: it says which ledger, which daemon, and how the hooks are doing. -->
+<!-- Paste its output: it says which ledger, and how the hooks are doing. -->
 
 ## Additional context
 

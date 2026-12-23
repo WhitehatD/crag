@@ -13,6 +13,9 @@ use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 
+pub mod disk;
+pub mod named;
+
 /// One declared file as recorded at save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
@@ -142,6 +145,29 @@ pub fn of_note(conn: &Connection, id: i64) -> Result<Vec<Declared>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a note may have declared the file at `abs`: one names a file at that
+/// path in a repository folder of that name. Told from the ledger and git's own
+/// files, without starting git, so that a tool acting on a file no note is about
+/// is not kept waiting. [`notes_declaring`] then says which they are.
+pub fn may_be_declared(conn: &Connection, abs: &Path) -> Result<bool> {
+    let Some(rel) = crate::identity::relative_in_repo(abs, None) else {
+        return Ok(false);
+    };
+    let dir = abs.parent().unwrap_or(abs);
+    let repo = crate::identity::main_worktree(dir).or_else(|| crate::identity::git_toplevel(dir));
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let here = repo.as_deref().and_then(name);
+    let mut stmt =
+        conn.prepare_cached("SELECT repo FROM note_files WHERE rel = ?1 AND repo IS NOT NULL")?;
+    let mut rows = stmt.query([rel])?;
+    while let Some(r) = rows.next()? {
+        if name(Path::new(&r.get::<_, String>(0)?)) == here {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The live notes that declared the file at `abs` (any spelling of the

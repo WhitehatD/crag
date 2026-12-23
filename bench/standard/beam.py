@@ -1,9 +1,8 @@
 """BEAM (Mohammadta/BEAM, 100K and 10M) through crag, on Claude Haiku.
 
-Each conversation runs on its own crag daemon and empty ledger. Every message
-reaches crag through /observe, the way the hooks record prompts and replies,
-and a writer saves notes through crag's real save path (LongMemEval's WRITE
-prompt) for every unit: 20 messages of a 100K session, 40 of a 10M batch.
+Each conversation has an empty ledger of its own. Every message is recorded the
+way the hooks record prompts and replies, and a writer saves notes through
+crag's real save path (LongMemEval's WRITE prompt) for every unit: 20 messages of a 100K session, 40 of a 10M batch.
 Then each probing question is answered from what crag recalls for it (20 notes
 and 30 passages, most relevant first) with OmniMemEval's own BEAM answer
 prompt, and graded the way OmniMemEval grades BEAM: every rubric item by its
@@ -24,12 +23,10 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.request
 
 import anthropic
 
@@ -38,6 +35,8 @@ if os.name == "nt":
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+from crag import Ledger  # noqa: E402
 import lme_all as LME  # noqa: E402  (WRITE prompt, parse_notes)
 
 MODEL = os.getenv("BEAM_MODEL", "claude-haiku-5-5")
@@ -47,9 +46,8 @@ PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00)} 
 PRICE_IN, PRICE_OUT = PRICES[MODEL]
 # BEAM_GRADE=0: no in-run grade (rejudge_crag_beam_omni.py grades with OmniMemEval's judge).
 GRADE = os.getenv("BEAM_GRADE", "1") == "1"
-# A folder: each conversation's ledger is copied there before its daemon's folder is removed.
+# A folder: each conversation's ledger is copied there before its own folder is removed.
 KEEP = os.getenv("BEAM_KEEP", "")
-EXE = os.getenv("CRAG_EXE", os.path.join(HERE, "runs", "crag-beam.exe"))
 WRITERS = int(os.getenv("BEAM_WRITERS", "1"))  # units whose notes are written at once, per conversation
 NOTES, SAID = 20, 30
 WRITER_REPLY_CHARS = 2000
@@ -71,7 +69,6 @@ _lock = threading.Lock()
 spent = [0.0]
 budget = [5.0]
 client = anthropic.Anthropic()
-_ports = [8870 + i for i in range(32)]
 
 
 class Over(Exception):
@@ -99,16 +96,6 @@ def llm(prompt, max_tokens, system=None, model=None):
         except (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError):
             time.sleep(3 * (attempt + 1))
     raise RuntimeError("model call failed")
-
-
-def post(daemon, path, body):
-    req = urllib.request.Request(daemon + path, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=600) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        return json.loads(e.read())
 
 
 # ---- grading, as OmniMemEval scripts/beam/beam_eval.py ----
@@ -167,7 +154,7 @@ def grade(q, response):
     return sum(scores) / len(scores)
 
 
-# ---- one conversation on its own daemon ----
+# ---- one conversation on its own ledger ----
 
 def unit_text(msgs):
     return "\n".join(f"{m['role']}: {m['content'] if m['role'] == 'user' else m['content'][:WRITER_REPLY_CHARS]}"
@@ -175,27 +162,16 @@ def unit_text(msgs):
 
 
 def run_conversation(conv, out_path, done, qworkers):
-    with _lock:
-        port = _ports.pop()
     tmp = tempfile.mkdtemp(prefix="beam-", dir=os.path.join(HERE, "runs"))
-    p = subprocess.Popen([EXE, "daemon", "--db", os.path.join(tmp, "q.db"), "--port", str(port)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=0x00004000 if os.name == "nt" else 0)
-    url = f"http://127.0.0.1:{port}"
+    lg = Ledger(os.path.join(tmp, "q.db"))
     project = f"beam-{conv['id']}"
     try:
-        for _ in range(300):
-            try:
-                urllib.request.urlopen(url + "/health", timeout=2)
-                break
-            except Exception:
-                time.sleep(0.2)
         saved = {}
 
         def write(u, known):
             """The notes of one unit, written seeing the notes saved before its wave."""
             said = " ".join(m["content"] for m in u["msgs"] if m["role"] == "user")[:2000]
-            r = post(url, "/recall", {"query": said, "projects": [project], "limit": 24, "notes_only": True})
+            r = lg.recall({"query": said, "projects": [project], "limit": 24, "notes_only": True})
             shown = [h for h in (r.get("hits") or []) if h["id"] in known][:8]
             listing = "\n".join(f"#{h['id']} ({known[h['id']]['date']}) [{known[h['id']]['subject']}] "
                                 f"{known[h['id']]['story']}" for h in shown) or "(none)"
@@ -208,10 +184,10 @@ def run_conversation(conv, out_path, done, qworkers):
                 wave = list(enumerate(units))[start:start + WRITERS]
                 for k, u in wave:  # the wave's messages are observed in order before its notes are written
                     for m in u["msgs"]:
-                        post(url, "/observe", {"folder": f"beam/{conv['id']}", "project": project,
-                                               "session_id": f"{project}-{k}",
-                                               "seen": "message" if m["role"] == "user" else "reply",
-                                               "text": f"({u['date']}) {m['role']}: {m['content']}"})
+                        lg.observe({"folder": f"beam/{conv['id']}", "project": project,
+                                    "session_id": f"{project}-{k}",
+                                    "seen": "message" if m["role"] == "user" else "reply",
+                                    "text": f"({u['date']}) {m['role']}: {m['content']}"})
                 known = dict(saved)
                 for (k, u), notes in zip(wave, wex.map(lambda ku: write(ku[1], known), wave)):
                     for note in notes:
@@ -219,29 +195,22 @@ def run_conversation(conv, out_path, done, qworkers):
                                 and e.get("rel") in ("replaces", "builds_on", "see")]
                         body = {"story": note["story"], "headline": note["headline"][:200].replace("\n", " "),
                                 "subject": note["subject"], "refs": refs, "files": [], "project": project}
-                        r = post(url, "/save", body)
+                        r = lg.save(body)
                         if not r.get("ok"):
                             body["refs"] = []
-                            r = post(url, "/save", body)
+                            r = lg.save(body)
                         if r.get("ok"):
                             saved[r["source_id"]] = {"date": u["date"], "story": note["story"],
                                                      "subject": note["subject"]}
                 if start and start % (WRITERS * 10) == 0:
                     print(f"conv {conv['id']}: {start}/{len(units)} units, {len(saved)} notes "
                           f"| ${spent[0]:.2f}", flush=True)
-        for _ in range(7200):  # every passage embedded before a question is answered
-            try:
-                with urllib.request.urlopen(url + "/health", timeout=10) as h:
-                    if not json.loads(h.read()).get("passages_pending"):
-                        break
-            except Exception:
-                pass
-            time.sleep(1)
+        lg.index()  # the encoder has read every passage before a question is answered
         print(f"conv {conv['id']}: {len(conv['units'])} units, {len(saved)} notes | ${spent[0]:.2f}", flush=True)
 
         def answer(q):
-            r = post(url, "/recall", {"query": q["question"][:2000], "projects": [project],
-                                      "limit": NOTES * 2, "said": SAID})
+            r = lg.recall({"query": q["question"][:2000], "projects": [project],
+                           "limit": NOTES * 2, "said": SAID})
             found = [h for h in (r.get("hits") or []) if h["id"] in saved][:NOTES]
             passages = [x["text"] for x in (r.get("said") or []) if x.get("project") == project]
             context = "Notes from past conversations, most relevant first:\n" + "\n".join(
@@ -266,16 +235,10 @@ def run_conversation(conv, out_path, done, qworkers):
                     with open(out_path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(row) + "\n")
     finally:
-        p.kill()
-        p.wait()
+        lg.close()
         if KEEP:
-            os.makedirs(KEEP, exist_ok=True)
-            for f in os.listdir(tmp):
-                if f.startswith("q.db"):
-                    shutil.copy(os.path.join(tmp, f), os.path.join(KEEP, f"{conv['id']}{f[1:]}"))
+            lg.keep(os.path.join(KEEP, f"{conv['id']}.db"))
         shutil.rmtree(tmp, ignore_errors=True)
-        with _lock:
-            _ports.append(port)
 
 
 def summary(out_path, scale):

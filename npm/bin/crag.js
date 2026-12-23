@@ -3,15 +3,16 @@
 
 // The npm package is a way to get the crag binary, nothing more. On first run
 // this downloads the binary for this machine from the GitHub Release of this
-// package's version, checks it against the release's checksums.txt, and puts it at ~/.crag/bin, where
-// every installer puts it and where agents are connected to it. Then it runs
-// it with your arguments. There is no install script: npm 12 blocks those by
+// package's version, checks it against the release's checksums.txt, and puts it
+// at ~/.crag/bin, where every installer puts it and where agents are connected
+// to it. Then it runs it with your arguments. There is no install script: npm 12 blocks those by
 // default, and a download at first run needs nothing from npm.
 //
 // A binary already at ~/.crag/bin that is this version or newer is used as
-// it is. An older one is replaced; a running daemon keeps the old file open,
+// it is. An older one is replaced; a running MCP bridge keeps the old file open,
 // so it is renamed aside rather than overwritten.
 
+const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
@@ -22,13 +23,30 @@ const { spawnSync, execFileSync } = require('child_process');
 const REPO = 'WhitehatD/crag';
 const VERSION = require('../package.json').version;
 const TAG = `v${VERSION}`;
+// A mirror of the releases, laid out as GitHub lays them out.
+const RELEASES = process.env.CRAG_RELEASES || `https://github.com/${REPO}/releases`;
 
 const TARGETS = {
-  'win32-x64': { target: 'x86_64-pc-windows-msvc', ext: 'zip', bin: 'crag.exe' },
-  'linux-x64': { target: 'x86_64-unknown-linux-gnu', ext: 'tar.gz', bin: 'crag' },
-  'darwin-x64': { target: 'x86_64-apple-darwin', ext: 'tar.gz', bin: 'crag' },
-  'darwin-arm64': { target: 'aarch64-apple-darwin', ext: 'tar.gz', bin: 'crag' },
+  'win32-x64': 'x86_64-pc-windows-msvc',
+  'win32-arm64': 'aarch64-pc-windows-msvc',
+  'linux-x64': 'x86_64-unknown-linux-musl',
+  'linux-arm64': 'aarch64-unknown-linux-musl',
+  'linux-arm': 'armv7-unknown-linux-musleabihf',
+  'linux-riscv64': 'riscv64gc-unknown-linux-musl',
+  'darwin-x64': 'x86_64-apple-darwin',
+  'darwin-arm64': 'aarch64-apple-darwin',
+  'freebsd-x64': 'x86_64-unknown-freebsd',
 };
+
+/** What to download for this machine, or null when nothing is built for it. */
+function platform(os, arch, armVersion) {
+  // Termux runs the same static program as any other Linux.
+  const target = TARGETS[`${os === 'android' ? 'linux' : os}-${arch}`];
+  // Node says `arm` of every 32-bit ARM; the program needs version 7.
+  if (!target || (arch === 'arm' && Number(armVersion) < 7)) return null;
+  const windows = os === 'win32';
+  return { target, ext: windows ? 'zip' : 'tar.gz', bin: windows ? 'crag.exe' : 'crag' };
+}
 
 function die(msg) {
   process.stderr.write(`\n  crag: ${msg}\n\n`);
@@ -41,11 +59,11 @@ function say(msg) {
 
 function fetch(url, dest) {
   return new Promise((resolve, reject) => {
-    https
+    (url.startsWith('http:') ? http : https)
       .get(url, { headers: { 'User-Agent': 'crag-npm' } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          fetch(res.headers.location, dest).then(resolve, reject);
+          fetch(new URL(res.headers.location, url).href, dest).then(resolve, reject);
           return;
         }
         if (res.statusCode !== 200) {
@@ -84,7 +102,7 @@ function installedVersion(bin) {
 
 async function download(plat, dest) {
   const asset = `crag-${TAG}-${plat.target}.${plat.ext}`;
-  const base = `https://github.com/${REPO}/releases/download/${TAG}`;
+  const base = `${RELEASES}/download/${TAG}`;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-'));
   try {
     const archive = path.join(tmp, asset);
@@ -133,10 +151,9 @@ async function download(plat, dest) {
 }
 
 async function main() {
-  const key = `${process.platform}-${process.arch}`;
-  const plat = TARGETS[key];
+  const plat = platform(process.platform, process.arch, process.config.variables.arm_version);
   if (!plat) {
-    die(`there is no prebuilt crag for ${key}.\n  Build it from source: cargo install --git https://github.com/${REPO} crag`);
+    die(`there is no prebuilt crag for ${process.platform}-${process.arch}.\n  Build it from source: cargo install --git https://github.com/${REPO} crag`);
   }
 
   const bin = path.join(os.homedir(), '.crag', 'bin', plat.bin);
@@ -154,4 +171,5 @@ async function main() {
   process.exit(r.status === null ? 1 : r.status);
 }
 
-main().catch((e) => die(e.message));
+if (require.main === module) main().catch((e) => die(e.message));
+else module.exports = { TARGETS, platform };

@@ -2,19 +2,20 @@
 //! before crag was attached, brought into the memory at the times they
 //! happened.
 //!
-//! This process reads ([`crag_core::import`]) and the daemon writes, as with
-//! everything: entries go to it in small batches, and between two batches
-//! this waits at least as long as the last one took, so a hook or a recall
-//! always finds the daemon free. It runs at the lowest priority the system
+//! Entries are read ([`crag_core::import`]) and written in small batches, and
+//! between two batches this waits at least as long as the last one took, so a hook
+//! or a recall always gets its turn. It runs at the lowest priority the system
 //! has. Stopped anywhere, it carries on from there the next time, and takes
 //! the copies it made of agents' databases with it ([`stopping`]).
 
 use crate::harness::Harness;
-use anyhow::{bail, Context, Result};
-use crag_core::import::ledger::{Added, Done, Import};
+use anyhow::{bail, ensure, Context, Result};
+use crag_core::import::ledger::{self, Added, Done, Import};
 use crag_core::import::{Entry, Found, Places, Reader, Source, Stores, READERS};
+use crag_core::store::{open, DeviceRoots};
 use crag_core::words::plural;
-use serde_json::{json, Value};
+use rusqlite::{Connection, ErrorCode};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -23,15 +24,15 @@ use std::time::{Duration, Instant};
 
 /// Entries sent together, at most.
 const BATCH: usize = 32;
-/// And the most characters of them. Both keep the daemon's writer taken for
-/// some tens of milliseconds: a hook's observation waits at most 300.
+/// And the most characters of them. Both keep the writer's place taken for some
+/// tens of milliseconds: a hook waits for it.
 const BATCH_CHARS: usize = 64 * 1024;
 
 pub const USAGE: &str = "\
 crag import: bring in the sessions your agents kept before crag was attached
 
 USAGE:
-    crag import [--agent <name>]... [--url <daemon-url>]
+    crag import [--agent <name>]... [--db <path>]
                                 Bring them in, or only the named agents'.
                                 Safe to stop and to run again: nothing is
                                 recorded twice
@@ -163,7 +164,7 @@ fn copies() -> PathBuf {
 }
 
 /// Remove copies a run that was killed left. They can hold an agent's
-/// sign-in, so every command of this file and the daemon's start do it.
+/// sign-in, so every command of this file does it.
 pub fn clear_copies() {
     crag_core::import::store::clear_left(&all_copies());
 }
@@ -186,17 +187,11 @@ fn stop_with(folder: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let folder = folder.to_path_buf();
     ONCE.call_once(|| {
+        watch_for_the_end();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let Ok(rt) = rt else { return };
-            rt.block_on(async {
-                if asked_to_end().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            });
-            STOPPING.store(true, Ordering::SeqCst);
+            while !stopping() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let asked = Instant::now();
             // Without copies, only what is said last is waited for.
             while asked.elapsed() < Duration::from_millis(500)
@@ -214,32 +209,43 @@ fn stop_with(folder: &Path) {
 /// What a process ended with Ctrl-C exits with.
 const STOPPED: i32 = 130;
 
-#[cfg(windows)]
-async fn asked_to_end() -> std::io::Result<()> {
-    use tokio::signal::windows as on;
-    let (mut c, mut b) = (on::ctrl_c()?, on::ctrl_break()?);
-    let (mut closed, mut down) = (on::ctrl_close()?, on::ctrl_shutdown()?);
-    tokio::select! {
-        _ = c.recv() => {}
-        _ = b.recv() => {}
-        _ = closed.recv() => {}
-        _ = down.recv() => {}
+/// Have [`STOPPING`] set when this process is asked to end.
+#[cfg(unix)]
+fn watch_for_the_end() {
+    extern "C" fn asked(_: libc::c_int) {
+        STOPPING.store(true, Ordering::SeqCst);
     }
-    Ok(())
+    let asked = asked as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler does nothing but set a flag, which may be done in one.
+        unsafe { libc::signal(signal, asked) };
+    }
 }
 
-#[cfg(unix)]
-async fn asked_to_end() -> std::io::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut c = signal(SignalKind::interrupt())?;
-    let mut end = signal(SignalKind::terminate())?;
-    let mut closed = signal(SignalKind::hangup())?;
-    tokio::select! {
-        _ = c.recv() => {}
-        _ = end.recv() => {}
-        _ = closed.recv() => {}
+/// Have [`STOPPING`] set when this process is asked to end. Windows calls this on a
+/// thread of its own, and ends the process as soon as it returns when the window was
+/// closed or the machine goes down: so then it does not, and the one who puts the
+/// copies away ends it.
+#[cfg(windows)]
+fn watch_for_the_end() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
     }
-    Ok(())
+    unsafe extern "system" fn asked(why: u32) -> i32 {
+        const CTRL_C: u32 = 0;
+        const CTRL_BREAK: u32 = 1;
+        STOPPING.store(true, Ordering::SeqCst);
+        if why != CTRL_C && why != CTRL_BREAK {
+            std::thread::sleep(2 * TO_STOP);
+        }
+        1
+    }
+    // SAFETY: the handler lives as long as the process.
+    unsafe { SetConsoleCtrlHandler(Some(asked), 1) };
 }
 
 /// End here when that was asked for, now that nothing is open.
@@ -253,67 +259,90 @@ fn end_if_stopping(e: Option<&anyhow::Error>) {
 }
 
 // ---------------------------------------------------------------------------
-// The daemon's side of it
+// The ledger's side of it
 // ---------------------------------------------------------------------------
 
-/// The daemon this import writes through.
+/// The ledger history is brought into.
 struct Writer {
-    url: String,
-    agent: ureq::Agent,
-    /// How long a busy daemon is left alone before it is asked again.
-    busy_wait: Duration,
+    db: PathBuf,
+    conn: Connection,
+    roots: DeviceRoots,
+    /// Which project each folder is, asked once.
+    projects: RefCell<HashMap<String, Option<String>>>,
 }
 
-/// How often a busy daemon is asked again before the import stops.
-const BUSY_TRIES: usize = 60;
+/// How often a ledger somebody else is writing to is asked again before the import
+/// stops, each time after the ten seconds a command waits by itself. History can
+/// wait, and the agents at work go first.
+const BUSY_TRIES: usize = 30;
 
 impl Writer {
-    fn at(url: &str) -> Self {
-        Writer {
-            url: url.trim_end_matches('/').to_string(),
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
-                .timeout(Duration::from_secs(120))
-                .build(),
-            busy_wait: Duration::from_secs(5),
+    fn at(db: &Path) -> Result<Self> {
+        let ledger = open::open(db, open::Who::Bridge)?;
+        ensure!(
+            ledger.keeps && ledger.ready,
+            "nothing can be written to the ledger at {}",
+            db.display()
+        );
+        let roots = crate::standing::roots_file(db);
+        Ok(Writer {
+            db: db.to_path_buf(),
+            conn: ledger.conn,
+            roots: DeviceRoots::load(roots.as_deref()),
+            projects: RefCell::default(),
+        })
+    }
+
+    /// One step. While the writer's place is taken it is tried again: every step is
+    /// one transaction, and none records anything twice.
+    fn step<T>(&self, step: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+        let mut tries = 0;
+        loop {
+            let e = match step(&self.conn) {
+                Ok(done) => return Ok(done),
+                Err(e) => e,
+            };
+            let busy = e.chain().any(|c| {
+                let code = c
+                    .downcast_ref()
+                    .and_then(rusqlite::Error::sqlite_error_code);
+                matches!(
+                    code,
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                )
+            });
+            tries += 1;
+            if !busy || tries >= BUSY_TRIES || stopping() {
+                return Err(e);
+            }
         }
     }
 
-    /// One call. A daemon that is restarting (an update, a new login) is
-    /// waited for, and so is one that is busy, for longer: history can wait, and
-    /// the agents at work go first. Every call can be sent again without
-    /// recording anything twice.
-    fn call(&self, path: &str, body: &Value) -> Result<Value> {
-        let url = format!("{}/import/{path}", self.url);
-        let (mut waited, mut busy) = (0, 0);
-        loop {
-            let sent = crate::auth::signed(self.agent.post(&url), &self.url).send_json(body);
-            let why = match sent {
-                Ok(r) => return Ok(r.into_json()?),
-                Err(ureq::Error::Status(404, _)) => bail!(
-                    "the daemon running at {} is of an older crag: restart it, then run `crag import`",
-                    self.url
-                ),
-                // A new daemon has a new token, read again on the next try.
-                Err(ureq::Error::Status(401, _)) if waited > 0 => "it refused the token".into(),
-                Err(ureq::Error::Status(_, r)) => {
-                    let said: Value = r.into_json().unwrap_or(Value::Null);
-                    let why = said["error"].as_str().unwrap_or("the daemon refused");
-                    if said["busy"] != true || busy >= BUSY_TRIES || stopping() {
-                        bail!("{why}");
-                    }
-                    busy += 1;
-                    std::thread::sleep(self.busy_wait);
-                    continue;
-                }
-                Err(e) => e.to_string(),
-            };
-            if waited >= 6 || stopping() {
-                bail!("the daemon at {} does not answer ({why})", self.url);
-            }
-            waited += 1;
-            std::thread::sleep(Duration::from_millis(500 * waited));
+    /// The project `folder` is, as live recording asks it.
+    fn project(&self, folder: &str) -> Option<String> {
+        if let Some(known) = self.projects.borrow().get(folder) {
+            return known.clone();
         }
+        let dir = Path::new(folder);
+        let project = dir
+            .is_absolute()
+            .then(|| crate::standing::project_at(dir, &self.conn, &self.roots))
+            .flatten();
+        let mut all = self.projects.borrow_mut();
+        all.insert(folder.to_string(), project.clone());
+        project
+    }
+
+    fn add(&self, import: i64, source: &str, all: &[Entry], done: Option<&Done>) -> Result<Added> {
+        // The disk is asked before the writer's place is.
+        for e in all {
+            self.project(&e.seen.folder);
+        }
+        let project = |folder: &str| self.project(folder);
+        let added = self.step(|conn| ledger::add(conn, import, source, all, done, &project))?;
+        crate::tidy::pack_gathered(&self.conn, &self.db)?;
+        open::empty_log(&self.conn, &self.db, open::Who::Bridge);
+        Ok(added)
     }
 }
 
@@ -373,15 +402,11 @@ impl Progress {
     }
 }
 
-/// Bring in everything `agents` kept, through the daemon at `url`.
-fn bring(url: &str, places: &Places, agents: &[Harness]) -> Result<()> {
-    crate::idle_priority();
-    let writer = Writer::at(url);
-    let begun = writer.call("begin", &json!({}))?;
-    let import = begun["import"]
-        .as_i64()
-        .context("the daemon named no import")?;
-    let done: Vec<Done> = serde_json::from_value(begun["done"].clone())?;
+/// Bring in everything `agents` kept, into the ledger at `db`.
+fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
+    crate::tidy::idle_priority();
+    let writer = Writer::at(db)?;
+    let (import, done) = writer.step(ledger::begin)?;
     let read: HashMap<(String, String), String> = done
         .into_iter()
         .map(|d| ((d.agent, d.source), d.stamp))
@@ -448,13 +473,15 @@ fn bring(url: &str, places: &Places, agents: &[Harness]) -> Result<()> {
         total += tally.added;
     }
     let _ = std::fs::remove_dir(all_copies());
-    writer.call("finish", &json!({ "import": import }))?;
+    writer.step(|conn| ledger::finish(conn, import))?;
+    // The encoder reads what was said, a process of its own that ends.
+    let _ = crate::tidy::start(db);
     if total.added == 0 {
         println!("Nothing new: everything there was already in the memory.");
         return Ok(());
     }
     println!(
-        "Brought in {} in {}. They are found by their words now. Finding them by\nmeaning comes over the next hours: the daemon works through them slowly, to keep\nthis machine cool. `crag import --undo` takes them back.",
+        "Brought in {} in {}. They are found by their words now. What was said is found by\nmore than its words once crag has read it, over your next sessions and at low\npriority. `crag import --undo` takes them back.",
         crag_core::words::many(total.added, "entry"),
         seconds(started.elapsed())
     );
@@ -515,16 +542,12 @@ fn one(
     let mut held: Vec<Entry> = Vec::new();
     let mut chars = 0;
     let mut given = 0;
-    // An error of the daemon's ends the import; one of the source, only it.
+    // An error of the ledger's ends the import; one of the source, only it.
     let mut lost: Option<anyhow::Error> = None;
     let mut send = |held: &mut Vec<Entry>, done: Option<Done>| -> Result<()> {
         let began = Instant::now();
-        let body = json!({
-            "import": import, "source": source.id, "entries": held, "done": done,
-        });
-        let got = writer.call("add", &body)?;
+        tally.added += writer.add(import, &source.id, held, done.as_ref())?;
         held.clear();
-        tally.added += serde_json::from_value::<Added>(got)?;
         std::thread::sleep(began.elapsed().max(Duration::from_millis(1)));
         Ok(())
     };
@@ -622,13 +645,13 @@ fn seconds(d: Duration) -> String {
 
 /// `crag import`.
 pub fn command(argv: &[String]) -> Result<()> {
-    let mut url = crate::DAEMON_URL.to_string();
+    let mut db = crate::default_db();
     let mut agents: Vec<String> = Vec::new();
     let (mut dry, mut list, mut undo) = (false, false, None);
     let mut it = argv.iter().peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--url" => url = it.next().context("--url needs a value")?.clone(),
+            "--db" => db = PathBuf::from(it.next().context("--db needs a value")?),
             "--agent" => {
                 agents.push(a.clone());
                 agents.push(it.next().context("--agent needs a name")?.clone());
@@ -644,16 +667,15 @@ pub fn command(argv: &[String]) -> Result<()> {
     }
     let agents = crate::selected_agents(&agents)?;
     clear_copies();
-    let writer = Writer::at(&url);
     if list {
-        return listed(&writer);
+        return listed(&imports(&db)?);
     }
     if let Some(which) = undo {
-        return take_back(&writer, which);
+        return take_back(&db, which);
     }
     let places = Places::here(&crate::home_dir());
     if !dry {
-        let brought = bring(&url, &places, &agents);
+        let brought = bring(&db, &places, &agents);
         end_if_stopping(brought.as_ref().err());
         return brought;
     }
@@ -669,13 +691,15 @@ pub fn command(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn imports(writer: &Writer) -> Result<Vec<Import>> {
-    let got = writer.call("list", &json!({}))?;
-    Ok(serde_json::from_value(got["imports"].clone())?)
+/// The imports the ledger at `db` holds, newest first. None when there is no ledger.
+fn imports(db: &Path) -> Result<Vec<Import>> {
+    match db.exists() {
+        true => ledger::list(&Writer::at(db)?.conn),
+        false => Ok(Vec::new()),
+    }
 }
 
-fn listed(writer: &Writer) -> Result<()> {
-    let all = imports(writer)?;
+fn listed(all: &[Import]) -> Result<()> {
     if all.is_empty() {
         println!("no imports");
     }
@@ -696,9 +720,12 @@ fn listed(writer: &Writer) -> Result<()> {
     Ok(())
 }
 
+/// About how many rows one step takes back, before others get their turn.
+const UNDO_ROWS: usize = 100;
+
 /// Take import `which` back, the newest when none is named.
-fn take_back(writer: &Writer, which: Option<i64>) -> Result<()> {
-    let all = imports(writer)?;
+fn take_back(db: &Path, which: Option<i64>) -> Result<()> {
+    let all = imports(db)?;
     let id = match which {
         Some(id) if all.iter().any(|i| i.id == id) => id,
         Some(id) => bail!("there is no import {id}: `crag import --list` shows them"),
@@ -710,14 +737,16 @@ fn take_back(writer: &Writer, which: Option<i64>) -> Result<()> {
             }
         },
     };
-    crate::idle_priority();
+    crate::tidy::idle_priority();
+    let writer = Writer::at(db)?;
     let mut progress = Progress::new();
     let mut gone = 0;
     loop {
         let began = Instant::now();
-        let got = writer.call("undo", &json!({ "import": id }))?;
-        gone += got["rows"].as_u64().unwrap_or(0) as usize;
-        if got["done"] == true {
+        let got = writer.step(|conn| ledger::undo(conn, id, UNDO_ROWS))?;
+        open::empty_log(&writer.conn, db, open::Who::Bridge);
+        gone += got.rows;
+        if got.done {
             break;
         }
         progress.show(&format!("taking back import {id}: {} rows", grouped(gone)));
@@ -816,8 +845,8 @@ fn step(flag: Option<bool>, person: bool) -> Step {
 }
 
 /// The end of `crag init`: say what the agents kept, and with a yes bring it
-/// in through the daemon at `url`, when one answers there.
-pub fn at_init(agents: &[Harness], flag: Option<bool>, url: Option<&str>) -> Result<()> {
+/// into the ledger at `db`.
+pub fn at_init(agents: &[Harness], flag: Option<bool>, db: &Path) -> Result<()> {
     clear_copies();
     let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let step = step(flag, person);
@@ -834,10 +863,8 @@ pub fn at_init(agents: &[Harness], flag: Option<bool>, url: Option<&str>) -> Res
     }
     let before = answers(&answer_file());
     // A yes that was stopped before its end is worth a line.
-    let open = |url| {
-        imports(&Writer::at(url)).is_ok_and(|all| all.iter().any(|i| i.finished_at.is_none()))
-    };
-    if flag.is_none() && before.values().any(|yes| *yes) && url.is_some_and(open) {
+    let is_open = || imports(db).is_ok_and(|all| all.iter().any(|i| i.finished_at.is_none()));
+    if flag.is_none() && before.values().any(|yes| *yes) && is_open() {
         println!("history     an import stopped before its end: `crag import` carries on");
     }
     let agents = asked_about(agents, flag, &before);
@@ -877,14 +904,10 @@ Before crag, your agents kept: {found}."
         println!("Left where it is; `crag import` brings it in any time.");
         return Ok(());
     }
-    let Some(url) = url else {
-        println!("The daemon is not running yet: `crag import` brings it in once it is.");
-        return Ok(());
-    };
     println!(
         "Bringing it in. You can work meanwhile, and stop this any time: `crag import` carries on."
     );
-    let brought = bring(url, &places, &agents);
+    let brought = bring(db, &places, &agents);
     end_if_stopping(brought.as_ref().err());
     brought
 }
@@ -1038,7 +1061,7 @@ mod tests {
             out: &mut crag_core::import::Sink<'_>,
         ) -> Result<crag_core::import::Readout> {
             for i in 0..BATCH - 1 {
-                out(serde_json::from_value(json!({
+                out(serde_json::from_value(serde_json::json!({
                     "key": i.to_string(), "at": "2026-03-01T10:00:00.000000+00:00",
                     "folder": "/w", "seen": "message", "text": "x",
                 }))?)?;
@@ -1050,7 +1073,7 @@ mod tests {
 
     #[test]
     fn a_stopped_import_takes_nothing_more_from_the_source_it_is_in() {
-        let writer = Writer::at("http://127.0.0.1:9");
+        let writer = writer("stopped-source");
         let places = Places::new(Path::new("/none"), crag_core::import::Os::Linux, []);
         let stop = AtomicBool::new(true);
         let run = Run {
@@ -1068,44 +1091,74 @@ mod tests {
         assert_eq!(long.0.load(Ordering::SeqCst), 0);
     }
 
-    /// The daemon says at once that it is busy, and the agents at work go first.
-    /// What was sent is sent again, and the import does not end there.
+    fn writer(tag: &str) -> Writer {
+        let dir = std::env::temp_dir().join(format!("crag-writes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Writer::at(&dir.join("engine.db")).unwrap()
+    }
+
+    fn said(key: &str, text: &str) -> Entry {
+        serde_json::from_value(serde_json::json!({
+            "key": key, "at": "2026-03-01T10:00:00.000000+00:00", "folder": "/w",
+            "harness": "codex", "session_id": "s", "seen": "message", "text": text,
+            "said_by": "operator",
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn a_busy_daemon_is_asked_again_and_one_that_refuses_is_not() {
-        use std::io::Read;
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut writer = Writer::at(&format!("http://{}", server.local_addr().unwrap()));
-        writer.busy_wait = Duration::from_millis(1);
-        let answers = std::thread::spawn(move || {
-            let busy = r#"{"ok":false,"busy":true,"error":"the daemon is busy"}"#;
-            let refused = r#"{"ok":false,"error":"import 1 is not open"}"#;
-            let mut asked = Vec::new();
-            for (status, body) in [
-                ("503 Service Unavailable", busy),
-                ("503 Service Unavailable", busy),
-                ("200 OK", r#"{"ok":true,"import":1}"#),
-                ("400 Bad Request", refused),
-            ] {
-                let (mut client, _) = server.accept().unwrap();
-                let mut said = [0; 4096];
-                let n = client.read(&mut said).unwrap();
-                asked.push(String::from_utf8_lossy(&said[..n]).into_owned());
-                let length = body.len();
-                let answer = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                     content-length: {length}\r\nconnection: close\r\n\r\n{body}"
-                );
-                client.write_all(answer.as_bytes()).unwrap();
-            }
-            asked
+    fn history_is_brought_in_once_packed_as_it_comes_and_taken_back_whole() {
+        let writer = writer("whole");
+        let (import, _) = writer.step(ledger::begin).unwrap();
+        let all: Vec<Entry> = (0..400)
+            .map(|i| said(&i.to_string(), &format!("the kettle number {i}")))
+            .collect();
+        for some in all.chunks(BATCH) {
+            assert_eq!(
+                writer.add(import, "f", some, None).unwrap().added,
+                some.len()
+            );
+        }
+        let waiting = "SELECT COUNT(*) FROM observations";
+        let waiting: i64 = writer.conn.query_row(waiting, [], |r| r.get(0)).unwrap();
+        assert!(
+            waiting < 200,
+            "{waiting} rows wait: a hook looks through them"
+        );
+        assert_eq!(writer.add(import, "f", &all[..9], None).unwrap().known, 9);
+        writer.step(|conn| ledger::finish(conn, import)).unwrap();
+        let there = imports(&writer.db).unwrap();
+        assert_eq!((there.len(), there[0].entries), (1, 400));
+        take_back(&writer.db, None).unwrap();
+        assert!(imports(&writer.db).unwrap().is_empty());
+        let mut left = 0;
+        crag_core::index::seen::each(&writer.conn, 0, |_| {
+            left += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// The agents at work go first. What could not be written is tried again, and
+    /// what is refused is not.
+    #[test]
+    fn a_busy_ledger_is_asked_again_and_one_that_refuses_is_not() {
+        let writer = writer("busy");
+        writer.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        let other = Connection::open(&writer.db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
         });
-        let got = writer.call("begin", &json!({})).unwrap();
-        assert_eq!(got["import"], 1);
-        let refused = writer.call("add", &json!({})).unwrap_err();
-        assert_eq!(refused.to_string(), "import 1 is not open");
-        let asked = answers.join().unwrap();
-        assert_eq!(asked.len(), 4);
-        assert!(asked[2].starts_with("POST /import/begin "), "{}", asked[2]);
+        let (import, _) = writer.step(ledger::begin).unwrap();
+        let_go.join().unwrap();
+        writer.step(|conn| ledger::finish(conn, import)).unwrap();
+        let refused = writer
+            .add(import, "f", &[said("a", "x")], None)
+            .unwrap_err();
+        assert!(refused.to_string().contains("is not open"), "{refused:#}");
     }
 
     #[test]
@@ -1130,8 +1183,7 @@ mod tests {
             .unwrap();
         let places = Places::new(&dir, crag_core::import::Os::Linux, []);
         let copies = dir.join("copies");
-        // Nothing listens there: a stopped run has nothing to say to it.
-        let writer = Writer::at("http://127.0.0.1:9");
+        let writer = writer("stopped-import");
         let stop = AtomicBool::new(true);
         let run = Run {
             writer: &writer,

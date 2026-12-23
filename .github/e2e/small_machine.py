@@ -2,8 +2,8 @@
 
 The machine is a container with 64 MB of memory and no swap, a read-only root,
 no network, no HOME, and one folder it can write to. Nothing but crag runs in
-it. Notes are saved the way an agent saves them, through `crag mcp` and the
-daemon. Every step after that is a process of its own, with no daemon.
+it. Notes are saved the way an agent saves them, through `crag mcp`. Every step
+after that is a process of its own.
 
 Then a ledger from before the record, on a machine that has a home folder with
 more transcripts in it than it has memory. The first command that signs reads
@@ -29,7 +29,6 @@ from pathlib import Path
 NOTES = 5000
 SUBJECTS = 900
 MEMORY = "64m"
-URL = "http://127.0.0.1:8799"
 VERIFIER = Path(__file__).parents[2] / "crates/crag-record/tests/verify_core.py"
 NAME = f"crag-small-{os.getpid()}"
 # `env` takes away the HOME Docker gives every process.
@@ -92,39 +91,25 @@ class Machine:
                f'mkdir -p "$(dirname {file})" && cat > {file}', input=content)
 
     def save(self, notes):
-        """Saves notes through the bridge an agent starts, beside the daemon."""
-        docker("run", "--detach", "--name", NAME, *self.limits, *CRAG,
-               "daemon", "--db", "/data/engine.db", "--port", URL.rsplit(":", 1)[1])
-        deadline = time.time() + 60
-        while run(["docker", "exec", NAME, *CRAG, "serve-health", f"{URL}/health"]).returncode != 0:
-            if time.time() > deadline or not self.runs():
-                fail(f"the daemon does not answer\n{self.log()}")
-            time.sleep(0.5)
+        """Saves notes through the bridge an agent starts."""
         calls = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
                   "params": {"clientInfo": {"name": "small-machine"}}}]
         calls += [{"jsonrpc": "2.0", "id": i, "method": "tools/call",
                    "params": {"name": "save", "arguments": note}} for i, note in enumerate(notes, 1)]
         started = time.time()
-        done = run(["docker", "exec", "--interactive", NAME, *CRAG, "mcp", "--url", URL],
+        # The whole container ends with it: what comes next finds the ledger as a
+        # machine that was switched off leaves it.
+        done = run(["docker", "run", "--rm", "--interactive", *self.limits, *CRAG,
+                    "mcp", "--db", "/data/engine.db"],
                    input="".join(json.dumps(call) + "\n" for call in calls).encode())
         replies = [json.loads(line) for line in done.stdout.splitlines()]
         refused = [r for r in replies if "error" in r or r["result"].get("isError")]
         if done.returncode != 0 or refused or len(replies) != len(calls):
             fail(f"{len(replies)} of {len(calls)} calls were answered, {len(refused)} with a "
-                 f"refusal: {refused[:1]}\n{self.log()}")
+                 f"refusal: {refused[:1]}\n{done.stderr.decode(errors='replace')[-2000:]}")
         print(f"{len(notes)} notes saved: {time.time() - started:.1f} s", flush=True)
-        # What comes next finds the ledger as a process that was killed leaves it.
-        docker("rm", "--force", NAME)
-
-    def runs(self):
-        return docker("inspect", "--format", "{{.State.Running}}", NAME).strip() == b"true"
-
-    def log(self):
-        done = run(["docker", "logs", "--tail", "40", NAME])
-        return (done.stdout + done.stderr).decode(errors="replace")
 
     def remove(self):
-        run(["docker", "rm", "--force", NAME])
         run(["docker", "volume", "rm", NAME])
 
 

@@ -25,15 +25,10 @@ week, and a fix and advisory coordinated with you.
 
 crag runs on a developer's machine, as the user who installed it.
 
-- **The daemon listens on `127.0.0.1` only, and every call is checked.** At
-  each start it writes a random token to `~/.crag/daemon-<port>.token`,
-  readable by the user who runs it, and refuses any call without that token
-  (`401`). A request carrying an `Origin` header, which a browser adds to a
-  cross-origin request, is refused, and so is one whose `Host` is not
-  loopback and the daemon's port, which stops DNS rebinding (`403`).
-  `/health` carries no memory and needs no token. A process running as the
-  same user can read the token, as it can read the ledger file itself: the
-  user account is the boundary.
+- **Nothing listens.** crag opens no port and keeps no process running. Hooks
+  and the MCP bridge open the ledger file themselves, as the user who runs the
+  agent: the user account is the boundary. (`crag serve`, the server for shared
+  cores, is a separate program.)
 - **crag keeps what sessions saw.** The hooks record every prompt, the
   agent's replies and each tool call with its output, by folder, and agents
   save notes. All of it stays in the ledger on this machine, except the notes
@@ -51,8 +46,8 @@ crag runs on a developer's machine, as the user who installed it.
   `~/.crag/import`, readable by your account alone. The copy is of the whole
   file, which for some agents holds their sign-in too. It is deleted as soon as
   that agent is read, and when you stop the import. If the process is killed
-  outright, the copy stays until the daemon starts or any `crag init` or `crag
-  import` command runs, whichever is first.
+  outright, the copy stays until crag next tidies up after a session, or the
+  next `crag init` or `crag import`.
 - **crag runs nothing it reads.** It never executes a command, a note, or
   anything an agent saved. It reads files only to record the ones a note
   declares (their hash and the commit), and runs `git` read-only to say
@@ -62,7 +57,7 @@ crag runs on a developer's machine, as the user who installed it.
   reads like an instruction, as any file the agent reads can; the harness's
   own permission model is the boundary, not crag.
 - **The hooks are bounded.** Each hook answers within the time its harness
-  gives it; with the daemon down they return at once and say nothing.
+  gives it, and says so on one line when something could not be kept.
 - **Every note is signed**, with a key that is made on this machine, kept in
   `<ledger>.key`, readable by the user who runs crag, and sent nowhere. A note
   whose words were changed in the ledger afterwards is not given to an agent,
@@ -90,11 +85,8 @@ crag runs on a developer's machine, as the user who installed it.
   caller for a token, and speaks plain HTTP: put it behind something that ends
   TLS. It never needs a key that opens a note.
 - **What leaves the machine.** Of the ledger only the notes of a core you share,
-  sealed: no prompt, file, command or path that a session saw. Besides that,
-  three things use the network:
-  - the first start downloads the embedding model
-    (`BAAI/bge-small-en-v1.5`) into `~/.crag/models`; with no network, recall
-    falls back to full-text search;
+  sealed: no prompt, file, command or path that a session saw. crag works with no
+  network at all. Besides that, two things use it:
   - **usage counts** (hook timings, error counts, how many notes and
     passages were delivered), each hour the counts of the day so far, to
     `api.crag.sh`. `crag init` shows what is sent and turns them on unless you
@@ -118,7 +110,7 @@ crag runs on a developer's machine, as the user who installed it.
 
 ## Scope
 
-In scope: the binary (daemon, MCP bridge, hooks, CLI, `crag serve`), the
+In scope: the binary (MCP bridge, hooks, CLI, `crag serve`), the
 signed record and its rules (`crates/crag-record`), what `crag init`
 writes into a harness's configuration (including the plugin module OpenCode
 runs, `crates/crag/src/opencode/crag.js`), the installers, and the release

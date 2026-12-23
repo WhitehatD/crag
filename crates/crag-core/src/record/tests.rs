@@ -2193,7 +2193,7 @@ fn erased_words_are_in_no_table_and_not_in_the_file() {
              INSERT INTO source_embeddings VALUES ({note}, 'm', 1, CAST('xylophon' AS BLOB), 't');"
         ))
         .unwrap();
-    // As a daemon does, which has the ledger open for as long as it runs. While
+    // As a bridge does, which has the ledger open for as long as it runs. While
     // somebody has, SQLite does not write the log into the file by itself.
     let open = Connection::open(&ledger).unwrap();
     open.query_row("SELECT COUNT(*) FROM insights", [], |_| Ok(()))

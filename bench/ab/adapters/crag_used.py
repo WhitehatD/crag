@@ -1,6 +1,6 @@
 """crag after use: the same as crag_auto, plus the notes the developer's agents saved. Each `save`
-tool call in the transcript is replayed into crag's real /save at the moment it was made, as the MCP
-bridge forwards it. These notes exist because those agents were using crag; this arm shows what crag
+tool call in the transcript is replayed as a real save at the moment it was made, as an agent's bridge
+makes it. These notes exist because those agents were using crag; this arm shows what crag
 gives once agents use it, crag_auto what it gives on day one.
 
 Three things are adjusted so a save lands as it did then:
@@ -65,7 +65,7 @@ class Adapter(Auto):
             body["headline"], body["subject"] = body.get("headline") or label[0], body.get("subject") or label[1]
             self.saves["labelled_from_backfill"] += 1
         try:
-            r = self._post("/save", body, {"x-crag-cwd": e["cwd"], "x-crag-harness": "claude-code"})
+            r = self.ledger.save({**body, "folder": e["cwd"]}, e["ts"])
         except Exception:
             self.saves["skipped"] += 1
             return

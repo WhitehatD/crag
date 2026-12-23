@@ -12,18 +12,21 @@
 //! boundary: nothing here waits for a session to end, because sessions are
 //! closed, not ended.
 //!
-//! Unlike the tool log, nothing here is ever pruned.
+//! Unlike the tool log, nothing here is ever pruned. A row is written to
+//! `observations`; once there are many it is packed, and then read and searched
+//! where it is ([`crate::index::seen`]).
 
 pub mod author;
 pub mod backfill;
 pub mod call;
-pub mod passages;
 pub mod records;
 
+use crate::index::seen::{self, newest, Row, Which};
 use crate::read::redact::scan_content_secrets;
 use crate::store::stamp::utcnow_iso;
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
+use std::collections::HashMap;
 
 /// The most characters of one observation's text that are kept. A tool
 /// result past it, a whole file read or a long build log, keeps its head and
@@ -100,21 +103,6 @@ impl Observation {
     }
 }
 
-/// One recorded observation, as read back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Recorded {
-    pub id: i64,
-    pub seen_at: String,
-    pub folder: String,
-    pub project: Option<String>,
-    pub session_id: Option<String>,
-    pub seen: String,
-    pub tool: Option<String>,
-    pub subject: Option<String>,
-    pub text: String,
-    pub said_by: Option<String>,
-}
-
 /// Every line that carries a credential replaced by `[redacted: <kind>]`, the
 /// rest kept verbatim, then cut to `cap` characters.
 ///
@@ -139,7 +127,7 @@ pub fn scrub_lines(text: &str, cap: usize) -> String {
     }
 }
 
-/// Append one observation and index it for search, in one transaction.
+/// Append one observation, in one transaction; from then on it is found.
 /// Returns its id, or `None` for an observation with nothing to keep.
 pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
     record_at(conn, o, &utcnow_iso())
@@ -149,25 +137,16 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// before crag was attached is brought into the stream at the time it was
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
-    crate::store::atomically(conn, |tx| insert(tx, o, seen_at, None))
+    crate::store::together(conn, |conn| insert(conn, o, seen_at, None))
 }
 
-/// What an imported observation belongs to.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Batch<'a> {
-    /// The import that brings it in ([`crate::import::ledger`]).
-    pub import: i64,
-    /// The passages it joins: one source's turns are grouped among
-    /// themselves, never with what was recorded live.
-    pub passages: &'a str,
-}
-
-/// The inserts of one observation, inside the caller's transaction.
+/// One observation, inside the caller's transaction, brought in by `import` when
+/// it is history ([`crate::import::ledger`]).
 pub(crate) fn insert(
     conn: &Connection,
     o: &Observation,
     seen_at: &str,
-    batch: Option<Batch<'_>>,
+    import: Option<i64>,
 ) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
         return Ok(None);
@@ -175,7 +154,7 @@ pub(crate) fn insert(
     // An imported text was cut to the cap where it was read
     // ([`crate::import::Entry::trimmed`]) and says how much is missing: it is
     // scrubbed again here, and cut only when it was not cut there.
-    let cap = match batch {
+    let cap = match import {
         Some(_) if o.text.chars().count() <= TEXT_CAP + CUT_MARK => usize::MAX,
         _ => TEXT_CAP,
     };
@@ -185,71 +164,123 @@ pub(crate) fn insert(
         .as_deref()
         .map(|s| scrub_lines(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO observations
              (seen_at, folder, project, harness, session_id, seen, tool, subject, text, said_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            seen_at,
-            folder_key(&o.folder),
-            o.project,
-            o.harness,
-            o.session_id,
-            o.seen.as_str(),
-            o.tool,
-            subject,
-            text,
-            o.said_by,
-        ],
-    )?;
+    )?
+    .execute(params![
+        seen_at,
+        folder_key(&o.folder),
+        o.project,
+        o.harness,
+        o.session_id,
+        o.seen.as_str(),
+        o.tool,
+        subject,
+        text,
+        o.said_by,
+    ])?;
     let id = conn.last_insert_rowid();
-    if let Some(b) = batch {
-        conn.prepare_cached("UPDATE observations SET import_id = ?1 WHERE id = ?2")?
-            .execute(params![b.import, id])?;
+    if let Some(import) = import {
+        seen::came_with(conn, import, id)?;
     }
-    conn.execute(
-        "INSERT INTO observations_fts (rowid, subject, text) VALUES (?1, ?2, ?3)",
-        params![id, subject.unwrap_or_default(), text],
-    )?;
-    passages::extend(conn, id, o, &text, seen_at, batch)?;
+    if o.seen != Seen::Tool {
+        seen::heard(conn, import.is_none())?;
+    }
     Ok(Some(id))
+}
+
+/// The newest `limit` rows that are wanted, newest first.
+///
+/// What crag records live is recorded as it is seen, so the last ones recorded are
+/// the last ones seen. What an import brought in has high numbers and happened
+/// before: it is asked for by itself, and put where it belongs by its time.
+fn some(conn: &Connection, which: &Which, limit: usize) -> Result<Vec<Row>> {
+    let read = |which: &Which| -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        if limit > 0 {
+            newest(conn, which, |r| {
+                out.push(r);
+                Ok(out.len() < limit)
+            })?;
+        }
+        Ok(out)
+    };
+    if !seen::has_imported(conn)? {
+        return read(which);
+    }
+    let of = |imported| Which {
+        imported: Some(imported),
+        ..*which
+    };
+    let mut out = read(&of(false))?;
+    out.extend(read(&of(true))?);
+    out.sort_by(|a, b| (&b.seen_at, b.id).cmp(&(&a.seen_at, a.id)));
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// The newest `limit` observations seen from `folder` or below it, newest
 /// first: where work in that folder stands, whichever session or harness
 /// saw it.
-pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Recorded>> {
+pub fn recent(conn: &Connection, folder: &str, limit: usize) -> Result<Vec<Row>> {
     let folder = folder_key(folder);
-    let folder = folder.as_str();
-    let mut stmt = conn.prepare(
-        "SELECT id, seen_at, folder, project, session_id, seen, tool, subject, text, said_by
-           FROM observations
-          WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'
-          ORDER BY seen_at DESC, id DESC
-          LIMIT ?3",
-    )?;
-    let below = format!("{}/%", escape_like(folder));
-    let rows = stmt.query_map(params![folder, below, limit as i64], row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let which = Which {
+        under: Some(&folder),
+        ..Default::default()
+    };
+    some(conn, &which, limit)
 }
 
-/// The columns [`row`] reads, in its order.
-const COLUMNS: &str =
-    "o.id, o.seen_at, o.folder, o.project, o.session_id, o.seen, o.tool, o.subject, o.text, o.said_by";
+/// The last thing of its kind that was seen in `session`.
+fn last(conn: &Connection, session: &str, seen: Seen) -> Result<Option<Row>> {
+    let which = Which {
+        session: Some(session),
+        seen: Some(seen),
+        ..Default::default()
+    };
+    Ok(some(conn, &which, 1)?.pop())
+}
 
-fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Recorded> {
-    Ok(Recorded {
-        id: r.get(0)?,
-        seen_at: r.get(1)?,
-        folder: r.get(2)?,
-        project: r.get(3)?,
-        session_id: r.get(4)?,
-        seen: r.get(5)?,
-        tool: r.get(6)?,
-        subject: r.get(7)?,
-        text: r.get(8)?,
-        said_by: r.get(9)?,
-    })
+/// What the agent of `session` last replied, when it has.
+pub fn last_reply(conn: &Connection, session: &str) -> Result<Option<String>> {
+    Ok(last(conn, session, Seen::Reply)?.map(|r| r.text))
+}
+
+/// When `session` was last given a prompt, when it has been.
+pub fn last_prompt_at(conn: &Connection, session: &str) -> Result<Option<String>> {
+    Ok(last(conn, session, Seen::Message)?.map(|r| r.seen_at))
+}
+
+/// The folders `harness` was seen in since `since`, the last first, at most
+/// `most`.
+pub fn folders_of(
+    conn: &Connection,
+    harness: &str,
+    since: &str,
+    most: usize,
+) -> Result<Vec<String>> {
+    let seconds = |at: &str| crate::clock::unix_seconds(at).unwrap_or(0);
+    let from = u32::try_from(seconds(since)).unwrap_or(0);
+    let mut last: HashMap<String, i64> = seen::last_in_folders(conn, harness, from)?
+        .into_iter()
+        .map(|(folder, at)| (folder, i64::from(at)))
+        .collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT folder, MAX(seen_at) FROM observations
+          WHERE harness = ?1 AND seen_at > ?2 GROUP BY folder",
+    )?;
+    let mut waiting = stmt.query([harness, since])?;
+    while let Some(r) = waiting.next()? {
+        let at = seconds(&r.get::<_, String>(1)?);
+        let known = last.entry(r.get(0)?).or_insert(at);
+        *known = at.max(*known);
+    }
+    let mut out: Vec<(String, i64)> = last.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out.truncate(most);
+    Ok(out.into_iter().map(|f| f.0).collect())
 }
 
 /// Where work in a folder stopped: the last session that worked there, other
@@ -277,143 +308,57 @@ pub const SAID_KEPT: usize = 10;
 /// How many distinct last actions [`session`] keeps.
 pub const DID_KEPT: usize = 15;
 
+/// The most rows of a session [`left_off`] and [`session`] read.
+const ROWS_READ: usize = 400;
+
 /// [`LeftOff`] for `folder`, as the session `asking` would be told it.
 ///
 /// `None` when `asking` has already seen something besides its first prompt
 /// (it is not starting, so it already knows), or when no other session ever
 /// worked in this folder or below it.
 pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result<Option<LeftOff>> {
+    let of = |session| Which {
+        session: Some(session),
+        ..Default::default()
+    };
     if let Some(s) = asking {
-        let seen: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-            [s],
-            |r| r.get(0),
-        )?;
-        if seen > 1 {
+        if some(conn, &of(s), 2)?.len() > 1 {
             return Ok(None);
         }
     }
     let folder = folder_key(folder);
-    let folder = folder.as_str();
-    let below = format!("{}/%", escape_like(folder));
     // A session the harness gave no id cannot be told apart from another,
-    // and from the one asking: it never counts as "the last one". The rows
-    // are found in the index of folders first: walking back from the newest
-    // reads the whole stream for a folder nothing was ever seen in.
-    // By time it is walked back from the newest of all, in the index of when
-    // things were seen: only a folder with something of its own comes to that.
-    let last = newest(|order| {
-        let stream = match order {
-            Order::Recorded => "observations",
-            Order::Seen => "observations INDEXED BY idx_observations_seen_at",
-        };
-        let found = conn
-            .query_row(
-                &format!(
-                    "SELECT session_id, harness, seen_at, import_id IS NOT NULL FROM {stream}
-                      WHERE id IN (SELECT id FROM observations
-                                    WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\')
-                        AND session_id IS NOT NULL AND session_id IS NOT ?3
-                      ORDER BY {} LIMIT 1",
-                    order.sql("")
-                ),
-                params![folder, below, asking],
-                |r| Ok(((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
-            )
-            .optional()?;
-        Ok(found.into_iter().collect())
-    })?;
-    let Some((session, harness, last_seen_at)) = last.into_iter().next() else {
+    // and from the one asking: it never counts as "the last one".
+    let another = Which {
+        under: Some(&folder),
+        not_session: Some(asking.unwrap_or_default()),
+        ..Default::default()
+    };
+    let Some(last) = some(conn, &another, 1)?.pop() else {
         return Ok(None);
     };
-    let rows = newest(|order| {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS}, o.import_id IS NOT NULL FROM observations o
-              WHERE o.session_id = ?1 AND (o.folder = ?2 OR o.folder LIKE ?3 ESCAPE '\\')
-              ORDER BY {} LIMIT {ROWS_READ}",
-            order.sql("o.")
-        ))?;
-        let rows = stmt.query_map(params![session, folder, below], |r| {
-            Ok((row(r)?, r.get(10)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })?;
-    Ok(Some(told(session, harness, last_seen_at, &rows)))
-}
-
-/// The last reply the agent gave in a session, when one was recorded.
-pub fn last_reply(conn: &Connection, session_id: &str) -> Result<Option<String>> {
-    let last = newest(|order| {
-        let last = conn
-            .query_row(
-                &format!(
-                    "SELECT text, import_id IS NOT NULL FROM observations
-                      WHERE session_id = ?1 AND seen = 'reply' ORDER BY {} LIMIT 1",
-                    order.sql("")
-                ),
-                [session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(last.into_iter().collect())
-    })?;
-    Ok(last.into_iter().next())
-}
-
-/// How many of a session's rows are read for its record.
-const ROWS_READ: usize = 400;
-
-/// The order rows are asked for in, the newest first.
-#[derive(Debug, Clone, Copy)]
-enum Order {
-    /// As they were recorded, which an index gives.
-    Recorded,
-    /// As they were seen, for which every row that is asked about is read.
-    Seen,
-}
-
-impl Order {
-    fn sql(self, of: &str) -> String {
-        match self {
-            Order::Recorded => format!("{of}id DESC"),
-            Order::Seen => format!("{of}seen_at DESC, {of}id DESC"),
-        }
-    }
-}
-
-/// The newest rows by when they were seen. `read` gives them in an order, each
-/// with whether it was imported.
-///
-/// What crag records live is recorded as it is seen, and what an import brought in
-/// happened before it was brought in. So the last ones recorded are the last ones
-/// seen, unless an imported one is among them: only then is every row read. A
-/// session at work has no such row, and this is asked at each of its prompts.
-fn newest<T>(read: impl Fn(Order) -> Result<Vec<(T, bool)>>) -> Result<Vec<T>> {
-    let mut rows = read(Order::Recorded)?;
-    if rows.iter().any(|(_, imported)| *imported) {
-        rows = read(Order::Seen)?;
-    }
-    Ok(rows.into_iter().map(|(row, _)| row).collect())
+    let session = last.session_id.unwrap_or_default();
+    let there = Which {
+        under: Some(&folder),
+        ..of(&session)
+    };
+    let rows = some(conn, &there, ROWS_READ)?;
+    Ok(Some(told(session, last.harness, last.seen_at, &rows)))
 }
 
 /// One session's record, wherever it worked: what was said there and its
 /// last actions. `None` for a session the stream holds nothing of. This is
 /// what [`left_off`] points a new session to, opened whole.
 pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
-    let rows: Vec<(Recorded, Option<String>)> = newest(|order| {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS}, o.harness, o.import_id IS NOT NULL FROM observations o
-              WHERE o.session_id = ?1 ORDER BY {} LIMIT {ROWS_READ}",
-            order.sql("o.")
-        ))?;
-        let rows = stmt.query_map([session_id], |r| Ok(((row(r)?, r.get(10)?), r.get(11)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    })?;
-    let Some((newest, harness)) = rows.first() else {
+    let which = Which {
+        session: Some(session_id),
+        ..Default::default()
+    };
+    let rows = some(conn, &which, ROWS_READ)?;
+    let Some(newest) = rows.first() else {
         return Ok(None);
     };
-    let (last_seen_at, harness) = (newest.seen_at.clone(), harness.clone());
-    let rows: Vec<Recorded> = rows.into_iter().map(|(r, _)| r).collect();
+    let (last_seen_at, harness) = (newest.seen_at.clone(), newest.harness.clone());
     Ok(Some(told(
         session_id.to_string(),
         harness,
@@ -425,12 +370,7 @@ pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
 /// [`LeftOff`] from a session's rows, newest first. A message goes by who
 /// the harness recorded as saying it: the operator's own words, a message of
 /// no recorded author, or a harness's own turn, which is left out.
-fn told(
-    session: String,
-    harness: Option<String>,
-    last_seen_at: String,
-    rows: &[Recorded],
-) -> LeftOff {
+fn told(session: String, harness: Option<String>, last_seen_at: String, rows: &[Row]) -> LeftOff {
     let mut said = Vec::new();
     let mut unattributed = Vec::new();
     let mut did: Vec<String> = Vec::new();
@@ -514,87 +454,6 @@ fn action(tool: Option<&str>, subject: Option<&str>) -> Option<String> {
     None
 }
 
-/// One observation found by [`search`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct Found {
-    pub observation: Recorded,
-    /// The matching part of its text, the match marked with `[` `]`.
-    pub snippet: String,
-    pub score: f64,
-}
-
-/// Observations matching `query` in any folder, best first.
-///
-/// Every folder is searched: what one project needs was often seen in
-/// another. Where it was seen only ranks it: `near` and below it first,
-/// then folders sharing its parent, then the rest, and newer above older at
-/// equal match.
-pub fn search(
-    conn: &Connection,
-    query: &str,
-    near: Option<&str>,
-    limit: usize,
-) -> Result<Vec<Found>> {
-    // Each word once, as recall's own terms: a query carrying a whole reply
-    // repeats its words, and every repeat is another pass over the index.
-    let terms: Vec<String> = crate::recall::query_terms(query)
-        .into_iter()
-        .filter(|w| w.chars().count() >= 3)
-        .map(|w| format!("\"{}\"", w.replace('"', "")))
-        .collect();
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Ordered by `rank`, which is bm25 worked out inside the index: ordered by
-    // bm25() itself, every observation sharing a word with the query is read
-    // from the table before the first is chosen.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLUMNS}, observations_fts.rank,
-                snippet(observations_fts, 1, '[', ']', '…', 16)
-           FROM observations_fts JOIN observations o ON o.id = observations_fts.rowid
-          WHERE observations_fts MATCH ?1
-          ORDER BY observations_fts.rank LIMIT ?2"
-    ))?;
-    let pool = (limit * 8).max(40) as i64;
-    let rows = stmt.query_map(params![terms.join(" OR "), pool], |r| {
-        Ok((row(r)?, r.get::<_, f64>(10)?, r.get::<_, String>(11)?))
-    })?;
-    let near = near.map(folder_key);
-    let parent = near
-        .as_deref()
-        .and_then(|n| n.rsplit_once('/').map(|(p, _)| p.to_string()));
-    // How new an observation is, 0 to 1 over the time the stream covers: by
-    // when it was seen, since history brought in later has the highest ids.
-    let seconds = |sql: &str| -> Result<Option<i64>> {
-        let at: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;
-        Ok(at.as_deref().and_then(crate::clock::unix_seconds))
-    };
-    let oldest = seconds("SELECT MIN(seen_at) FROM observations")?.unwrap_or(0);
-    let span = (seconds("SELECT MAX(seen_at) FROM observations")?.unwrap_or(0) - oldest).max(1);
-    let mut found: Vec<Found> = Vec::new();
-    for got in rows {
-        let (o, bm25, snippet) = got?;
-        // bm25 is lower-is-better and negative; flip it.
-        let mut score = -bm25;
-        let at = |base: &str| o.folder == base || o.folder.starts_with(&format!("{base}/"));
-        if near.as_deref().is_some_and(at) {
-            score *= 2.0;
-        } else if parent.as_deref().is_some_and(at) {
-            score *= 1.4;
-        }
-        let at = crate::clock::unix_seconds(&o.seen_at).unwrap_or(oldest);
-        score *= 1.0 + 0.3 * ((at - oldest) as f64 / span as f64);
-        found.push(Found {
-            observation: o,
-            snippet: one_line(&snippet, 240),
-            score,
-        });
-    }
-    found.sort_by(|a, b| b.score.total_cmp(&a.score));
-    found.truncate(limit);
-    Ok(found)
-}
-
 /// `text` on one line, cut to `max` characters.
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -610,12 +469,6 @@ fn one_line(text: &str, max: usize) -> String {
 /// sends `D:/w/crag`, the MCP bridge `D:\w\crag`; both are the same folder.
 pub fn folder_key(folder: &str) -> String {
     folder.replace('\\', "/").trim_end_matches('/').to_string()
-}
-
-fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
 }
 
 /// Whether a file is one meant to last. A scratch file, a
@@ -768,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn an_observation_is_kept_as_seen_and_found_by_its_words() {
+    fn an_observation_is_kept_as_it_was_seen() {
         let conn = ledger();
         let id = record(&conn, &tool("D:/w/crag", "the deadline is 7 Dec"))
             .unwrap()
@@ -778,14 +631,6 @@ mod tests {
         assert_eq!(got[0].id, id);
         assert_eq!(got[0].text, "the deadline is 7 Dec");
         assert_eq!(got[0].seen, "tool");
-        let hit: i64 = conn
-            .query_row(
-                "SELECT rowid FROM observations_fts WHERE observations_fts MATCH 'deadline'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(hit, id);
     }
 
     #[test]
@@ -992,30 +837,6 @@ EOF"
         record(&conn, &said("D:/w/leyoda", "old", "the brief")).unwrap();
         record(&conn, &said("D:/w/crag", "new", "hi")).unwrap();
         assert_eq!(left_off(&conn, "D:/w/crag", Some("new")).unwrap(), None);
-    }
-
-    #[test]
-    fn search_reaches_every_folder_and_ranks_the_near_one_first() {
-        let conn = ledger();
-        record(&conn, &tool("D:/w/leyoda", "the loan deadline is 7 Dec")).unwrap();
-        record(
-            &conn,
-            &tool("D:/w/crag", "the deadline for the release is 7 Dec"),
-        )
-        .unwrap();
-        let got = search(&conn, "deadline 7 Dec", Some("D:/w/crag"), 5).unwrap();
-        assert_eq!(got.len(), 2, "another folder's observation is still found");
-        assert_eq!(got[0].observation.folder, "D:/w/crag");
-        assert!(got[0].snippet.contains("[deadline]"), "{}", got[0].snippet);
-        let elsewhere = search(&conn, "loan", Some("D:/w/crag"), 5).unwrap();
-        assert_eq!(elsewhere[0].observation.folder, "D:/w/leyoda");
-    }
-
-    #[test]
-    fn a_query_of_only_short_words_finds_nothing_rather_than_everything() {
-        let conn = ledger();
-        record(&conn, &tool("D:/w/crag", "a b c")).unwrap();
-        assert!(search(&conn, "a b ?", None, 5).unwrap().is_empty());
     }
 
     #[test]
