@@ -1,8 +1,8 @@
 # Contributing to crag
 
-Thanks for wanting to make crag better. This document is short on purpose.
+Thanks for wanting to make crag better. This page is short on purpose.
 
-## Quick start
+## Start
 
 ```bash
 git clone https://github.com/WhitehatD/crag.git
@@ -11,17 +11,32 @@ cargo test --workspace
 cargo run -p crag -- --help
 ```
 
-Rust 1.90 or newer (`rust-version` in `Cargo.toml`). One Cargo workspace,
-one binary. `crates/crag-find` is how a note is found, from bytes to bytes;
-`crates/crag-core` the library: the ledger, recall, refs, files, the signed
-record; `crates/crag` all the binary does: hooks, MCP bridge, CLI and `crag
-serve`; `crates/program` its `main`; `crates/crag-record` the format of a signed
-entry; `crates/crag-crypto` all cryptography. `AGENTS.md` says what is where.
-The tests are the specification: a change in behaviour changes a test.
+You need Rust 1.90 or newer and a C compiler. With Python 3.11 and its
+`cryptography` package the tests also compare crag with the program that checks a
+record without it. When they are not there, that part is skipped.
+
+One workspace has all of it.
+
+| Crate | What it is |
+|---|---|
+| `crates/crag` | the program. The commands, the hooks, the two tools an agent gets, the daemon and `crag serve` |
+| `crates/crag-core` | the library. The memory file, search, what sessions saw, the signed record in it, and one reader for each agent's old sessions |
+| `crates/crag-record` | the format of a signed note, and the rules that say what counts. [Its README](./crates/crag-record/README.md) is the whole format |
+| `crates/crag-crypto` | all cryptography. No other crate has any. [Its README](./crates/crag-crypto/README.md) has the rules |
+<!-- THEN rc/keys
+| `crates/crag-tlog` | the public list, and how a computer checks it |
+| `crates/crag-principal` | who acted, and who vouches for that |
+| `crates/crag-mls` | the keys a team's own devices make |
+| `crates/crag-keys` | for a server. A company's own key around each entry |
+| `crates/crag-audit` | for a server. What may be destroyed, and the log of what happened |
+| `crates/crag-aws` | signing in to AWS |
+/THEN rc/keys -->
+
+[`AGENTS.md`](./AGENTS.md) says what is in each file.
 
 ## The gate
 
-Every commit passes all four, in this order:
+Every commit passes all four, in this order.
 
 ```bash
 cargo fmt --all -- --check
@@ -30,84 +45,122 @@ cargo test --workspace
 cargo test --workspace --no-default-features
 ```
 
-CI runs the first three on Linux, Windows and macOS, then builds the program for
-all nine targets and tries each where it has to run
-(`tests/devices`). `tools/build/build.sh <target>` makes one the same way, and
-`tools/build/build.sh <target> small` one for a very small device, without the
-server and without the network that reads a project's pages.
+<!-- NOW feat/optimise -->
+The last one builds crag without the search model. Search then goes by words only.
 
-A change to what crag finds or costs is judged by [`bench/perf`](./bench/perf)
-against the program before it.
+<!-- /NOW feat/optimise -->
+The tests say what crag does. A change in behavior changes a test.
 
-## The ledger and its migrations
+On a pull request GitHub runs these, each only when something it checks has changed.
 
-Every table and column crag reads is declared in
-`crates/crag-core/src/store/schema.rs`. A new table goes in the base batch
-there, as `CREATE TABLE IF NOT EXISTS`. Any change to something that already
-exists — a column added, a column dropped, rows rewritten — is a **numbered
-migration** in `MIGRATIONS`:
+- Clippy and the tests on Linux, Windows and macOS, and the format on Linux. The
+  fourth command is for you to run, since GitHub only runs clippy on that build.
+- On Linux, that `crag-record` builds for a browser, and
+  `.github/e2e/small_machine.py`. That one saves, exports, checks and imports 5,000
+  notes with 64 MB of memory. It needs Docker.
+- The installers and the npm package.
+- `Author identity guard`, which looks only at the email addresses of the commits. It
+  passes for the maintainers alone, so it is red on a pull request from anybody else.
+  It says nothing about your change.
 
-- the next unused number; a number is never reused, even one reserved and
-  never shipped;
-- an entry is never edited or renamed once it has shipped. Which ones a
-  ledger has run is kept by name in its `migrations_run`, so of two changes
-  made side by side the lower number still runs when it is merged second. It
-  must not count on running before the higher one;
-- each runs in its own transaction with its name and the version inside it, so
-  a migration that fails leaves the ledger where it was;
-- it must be safe on a ledger an older engine already widened (use
-  `add_column_if_missing`), and it comes with a test that runs it on a
-  fixture ledger and checks the rows it touched.
+## Changing the memory file
 
-## Rules for tests
+Every table and column is declared in `crates/crag-core/src/store/schema.rs`. A new
+table goes into the base batch there, as `CREATE TABLE IF NOT EXISTS`. Any other
+change is a numbered migration in `MIGRATIONS`. That is a new column, a column that
+goes, or rows that are written again.
 
-- A test never opens a ledger outside a temp directory, and never ends a service
-  or binds port 8786: an older crag's daemon there may be someone's live memory.
-- Tests of `crag serve` drive the router with `Router::oneshot`; they do not
-  start a server.
-- The reason a constraint exists belongs in a test, not in a comment.
+- Take the next number nobody used. A number is never used twice, not even one that
+  was set aside and never shipped.
+- Never edit or rename a migration that has shipped. A memory file keeps the names of
+  those it has run. When two changes are made side by side, the one with the lower
+  number still runs if it is merged second, so it must not count on running first.
+- Each one runs in its own transaction. When it fails, the memory file is as it was.
+- It has to be safe on a file that an older version already widened. Use
+  `add_column_if_missing`.
+- It comes with a test that runs it on a prepared file and checks the rows it touched.
 
-## How to contribute
+## Tests
 
-1. **Open an issue first** for anything non-trivial.
-2. Fork, branch (`git checkout -b feat/my-improvement`), make one focused
-   change.
+- A test never uses port 8786 and never opens a memory file outside a temporary folder.
+  The daemon on 8786 is somebody's live memory.
+- Tests of the daemon call the router with `Router::oneshot` and start no server.
+- Why a limit exists belongs in a test and not in a comment.
+- A test file for an agent's old sessions never holds what a real person wrote.
+
+## Adding or changing an agent
+
+An agent is one `Dialect` in `crates/crag/src/harness.rs`, with its settings files,
+its events and the names it uses. Its instruction file is named in
+`crates/crag/src/instructions.rs`, and what it has to allow in `gates.rs` beside that.
+It also needs a reader in `crates/crag-core/src/import/`, and a test fails while it has
+none.
+
+`agents.json` is made from that list, and the website reads it. When you change an
+agent, write it again.
+
+```bash
+cargo run -p crag -- agents --json > agents.json
+```
+
+The table of agents in `README.md` has the same rows, so change it with them.
+
+<!-- THEN test/install-eleven
+Then run `tests/install`, which installs crag for each agent on a clean Linux machine and
+uses it as that agent does. [Its README](./tests/install/README.md) says how.
+
+/THEN test/install-eleven -->
+## Sending a change
+
+1. For anything that is not small, open an issue first.
+2. Fork, make a branch such as `feat/my-improvement`, and make one change.
 3. Run the gate.
-4. Commit with Conventional Commits: `feat(scope):`, `fix(scope):`,
-   `refactor(scope):`, `docs:`. A commit written with an agent carries a
-   `Co-Authored-By:` trailer.
-5. Open a pull request against `master` saying what and why.
+4. Name the commit the way Conventional Commits does, with `feat(scope):`,
+   `fix(scope):`, `refactor(scope):` or `docs:` in front. When an agent wrote it with
+   you, end the message with a `Co-Authored-By:` line.
+5. Open a pull request against `master`. Say what it does and why.
 
-## Code style
+## Style
 
-- `rustfmt` decides formatting; clippy with `-D warnings` decides the rest.
-- Comments say what the code does and why, in the present tense — no dates,
-  incident stories, note numbers or commit hashes.
-- Anything that must answer the same way in two places goes through one
-  function, never two kept in step by hand.
-- No absolute local paths in code, docs or instruction files; paths are
-  repository-relative.
-- No secrets in the tree; `.gitleaks.toml` configures the scan.
+- `rustfmt` decides how code looks, and clippy decides the rest.
+- A comment says what the code does and why, as it is now. It has no dates, stories of
+  what went wrong, note numbers or commit hashes.
+- What has to give the same answer in two places is one function, and never two that
+  somebody keeps alike by hand.
+- Paths in code, in documents and in instruction files start at the repository. None is
+  a path on your own computer.
+- No secrets in the repository. `.gitleaks.toml` configures the scan for them.
 
-## Releases (maintainers)
+## Releases, for maintainers
 
-Bump `version` under `[workspace.package]` in `Cargo.toml` (and
-`npm/package.json`), add the matching `## [X.Y.Z]` section to
-`CHANGELOG.md`, commit, and push a `vX.Y.Z` tag. `.github/workflows/release.yml`
-builds the binary for every target, publishes a GitHub release with
-checksums, and uses that changelog section as the release notes.
+The installers always fetch the latest release, and the pages on `master` describe that
+one. So text about something new goes to `master` together with the release that has it,
+and never before.
+
+1. Set the new version in `Cargo.toml` under `[workspace.package]` and in
+   `npm/package.json`. Build once, so that `Cargo.lock` has it too, and write
+   `agents.json` again, because it holds the version and a test compares them.
+2. In `CHANGELOG.md`, turn `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`, with the
+   date of the release.
+   That section becomes the text of the release.
+3. Commit, and push a tag `vX.Y.Z`.
+
+`.github/workflows/release.yml` does the rest. It builds the program for Windows, for
+Linux and for both kinds of Mac, signs each archive, and publishes a prerelease. Then it
+installs that on ten fresh machines and uses it as an agent does. Only when all of them
+pass does it become the latest release and go to npm. The image of `crag serve` comes from
+`serve-image.yml`, which you can start by hand.
 
 ## Security
 
-If you find a security issue, **do not open a public issue**. Email
-support@crag.sh instead.
+Please do not open a public issue for a security problem. Write to support@crag.sh.
+[`SECURITY.md`](./SECURITY.md) says what to put in it.
 
 ## License
 
-crag is licensed under the Functional Source License, Version 1.1, ALv2
-Future License (FSL-1.1-ALv2): anyone may use, change and redistribute it for
-any purpose except offering it, or something substantially like it, as a
-competing commercial product or service; each version becomes Apache 2.0 two
-years after its release. By contributing, you agree that your contributions
-are licensed under the same terms, and that the maintainer may relicense them
-with the rest of the project.
+crag is licensed under the Functional Source License, Version 1.1, ALv2 Future
+License (FSL-1.1-ALv2). Anyone may use, change and redistribute it for any purpose
+except offering it, or something substantially like it, as a competing commercial
+product or service. Each version becomes Apache 2.0 two years after its release. By
+contributing, you agree that your contributions are licensed under the same terms, and
+that the maintainer may relicense them with the rest of the project.

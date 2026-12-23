@@ -2,7 +2,7 @@
 
 ## What this does
 
-<!-- 1-3 sentences. If it fixes an issue: "Fixes #42". -->
+<!-- One to three sentences. If it fixes an issue, write "Fixes #42". -->
 
 ## Why
 
@@ -14,5 +14,6 @@
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace`
 - [ ] `cargo test --workspace --no-default-features`
-- [ ] A change in behaviour changes a test
-- [ ] `CHANGELOG.md` and `README.md` updated if what a user sees changed
+- [ ] A change in behavior changes a test
+- [ ] `CHANGELOG.md` and `README.md` are updated if what a person sees changed
+- [ ] `SECURITY.md` is updated if what crag keeps, signs, seals or sends changed

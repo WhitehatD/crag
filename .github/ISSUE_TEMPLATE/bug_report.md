@@ -8,7 +8,7 @@ assignees: ''
 
 ## What happened
 
-<!-- A clear, concise description of the bug. -->
+<!-- What went wrong, in a sentence or two. A security problem does not belong here. Write to support@crag.sh instead. -->
 
 ## Expected behavior
 
@@ -25,13 +25,13 @@ assignees: ''
 ## Environment
 
 - **crag version:** (run `crag --version`)
-- **Harness:** (Claude Code, Codex, Grok Build, ...)
-- **OS:** (e.g. macOS 14.2, Windows 11, Ubuntu 22.04)
-- **Shell:** (bash / zsh / fish / Git Bash / PowerShell)
+- **Agent and its version:** (`crag agents` lists the names)
+- **Operating system:** (such as macOS 15, Windows 11 or Ubuntu 24.04)
+- **Shell:** (bash, zsh, fish, Git Bash or PowerShell)
 
 ## Command output
 
-<!-- Paste the full command and its output. Redact anything sensitive. -->
+<!-- Paste the whole command and what it printed. Take out anything private. -->
 
 ```
 $ crag <command>
@@ -40,8 +40,8 @@ $ crag <command>
 
 ## `crag status`
 
-<!-- Paste its output: it says which ledger, and how the hooks are doing. -->
+<!-- Paste what it prints. It says which memory file crag uses, whether crag is running, and how it does in each agent. It holds the names of your folders, so take out what is private. -->
 
 ## Additional context
 
-<!-- Anything else that might help — screenshots, related issues, hunches. -->
+<!-- Anything else that might help, such as a screenshot, a related issue or a guess. -->

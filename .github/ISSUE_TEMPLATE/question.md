@@ -8,17 +8,17 @@ assignees: ''
 
 ## What you're trying to do
 
-<!-- Describe the goal, not just the immediate step. -->
+<!-- What you want in the end, and not only the step you are at. -->
 
 ## What you've tried
 
-<!-- Show what you already attempted and where it broke down. -->
+<!-- What you did, and where it stopped working. -->
 
-## Relevant files
+## What crag says
 
-<!-- The instruction file (AGENTS.md, CLAUDE.md, ...), any error output, `crag status`. Redact secrets. -->
+<!-- What `crag status` prints, and any error. Take out passwords, keys and anything private. -->
 
 ## Environment
 
 - **crag version:** (run `crag --version`)
-- **Harness:** (Claude Code, Codex, Grok Build, ...)
+- **Agent and its version:** (`crag agents` lists the names)

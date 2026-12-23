@@ -1,242 +1,293 @@
-# Security Policy
+# Security
+
+## Reporting a problem
+
+Write to support@crag.sh. Please do not open a public issue for it.
+
+Tell us three things.
+
+1. What is wrong, what somebody could do with it, and what they would need to
+   have first.
+2. The smallest steps that show it. That is the note, the prompt or the tool
+   call, and the `crag` command it was used with.
+3. What `crag --version` prints, and your operating system.
+
+We aim to answer within 72 hours, and to tell you what we found within a week. When
+the fix and the public notice come out is agreed with you.
 
 ## Supported versions
 
-crag ships from `master`. Security fixes land in the latest release and are
-released as a patch bump. Older versions do not receive backports.
+Only the newest release. A fix comes out as a new release, and older ones do not
+get it.
 
-## Reporting a vulnerability
+## Who crag keeps out
 
-**Do not open a public GitHub issue for security reports.**
+crag runs on your computer, under your own account. That account is the border.
+Other accounts, other computers and web pages are kept out. A program that runs
+under your account is not, because it can read crag's files as it can read all
+your others.
 
-Email `support@crag.sh`, or use "Report a vulnerability" on the
-repository's Security tab, with:
+- On macOS and Linux the memory file, the signing key and every token are made
+  so that only your account can read them.
+- On Windows the key and the tokens have an access list of their own. The memory
+  file has that of its folder, and the usual folder is inside your user folder.
+- A memory file that version 1.0.8 or an earlier one made on macOS or Linux
+  keeps the permissions it had, until you share a core from it.
+  `chmod 600 ~/.crag/engine.db*` closes it.
 
-1. What the issue is and the threat model it breaks: what an attacker can
-   do, what access is assumed, and the impact.
-2. A minimal reproducer: the note, prompt or tool call, and the `crag`
-   command, hook or MCP call that triggers it.
-3. `crag --version` and the platform.
+## What crag keeps
 
-You can expect an acknowledgment within 72 hours, an assessment within a
-week, and a fix and advisory coordinated with you.
+Everything is in one file, `~/.crag/engine.db`. It holds the notes agents save,
+and what every session saw. That is each prompt, each reply and each tool call
+with its output, sorted by folder. crag throws none of it away with time.
 
-## Threat model
+**The file is not encrypted.** If somebody could take the disk, use the disk
+encryption of your system.
 
-crag runs on a developer's machine, as the user who installed it.
+**Passwords and keys can end up in it.** crag looks at each line a session saw,
+and replaces the whole line when it finds a kind of secret it knows. These are
+AWS access keys, live Stripe keys, GitHub and Slack tokens, Anthropic keys, the
+older OpenAI keys, `Bearer` tokens, and `password=` with a value after it. It can
+miss others. Some it is known to miss are
 
-- **Nothing listens.** crag opens no port and keeps no process running. Hooks
-  and the MCP bridge open the ledger file themselves, as the user who runs the
-  agent: the user account is the boundary. (`crag serve`, the server for shared
-  cores, is a separate program.)
-- **crag keeps what sessions saw.** The hooks record every prompt, the
-  agent's replies and each tool call with its output, by folder, and agents
-  save notes. All of it stays in the ledger on this machine, except the notes
-  of a core you share. Before anything is stored, what looks like a credential is
-  blacked out where it stands: the key forms of the big providers, private keys,
-  passwords in addresses, and values beside a name or a word that says password,
-  token, secret or key. In a note that happens before it is signed, and its agent is
-  told. The same check runs again on what crag hands to an agent. It cannot know every
-  secret: a password that is an ordinary word in an ordinary sentence is kept as it
-  was typed. Treat the ledger like your shell history.
-- **Earlier sessions come in only with your yes.** `crag init` counts them and
-  asks once about each agent, and `crag import` does it when you run it. It
-  reads the files where your agents keep their sessions, never writes there,
-  and puts what it reads through the same replacing of credentials. Files and
-  tables that hold an agent's sign-in are never read for it.
-- **First notes send old text to your agent's model, only after your yes.** What
-  you typed in recent sessions is sent. Answers and often-run commands are added
-  only from sessions whose own file shows that nothing from outside had come in by
-  then, so that an instruction on a web page or in somebody else's file does not
-  become a note. crag knows a short list of harmless tools and commands and takes
-  everything else for outside. What it cannot see: a short passage you pasted
-  without a mark looks typed, and a hostile file inside your own project is read as
-  yours. A session that did not begin in a git repository shows no answers at all.
-  A note that gives an order you did not type is refused, but crag judges
-  words here, not meaning. Look the notes through; `crag first-notes undo` takes
-  all of them back.
-- **An agent's yes is the agent's word.** crag writes down which agent passed it
-  on. It cannot see whether you were asked. A shell that does not say which agent
-  it belongs to is given nothing until you typed the yes for that agent in a
-  terminal, and crag then writes that it does not know who typed it: another agent
-  that names itself nowhere could use the same name.
-- **A database an agent has open is copied to be counted or read**, into
-  `~/.crag/import`, readable by your account alone. The copy is of the whole
-  file, which for some agents holds their sign-in too. It is deleted as soon as
-  that agent is read, and when you stop the import. If the process is killed
-  outright, the copy stays until crag next tidies up after a session, or the
-  next `crag init` or `crag import`.
-- **You decide what it leaves alone.** One function decides whether a moment may
-  be recorded and notes may be handed over in it (`crates/crag-core/src/keep`).
-  Every hook of every agent, the MCP bridge and an import of earlier sessions
-  ask it before anything else. Where it says no, crag opens no ledger and counts
-  nothing.
-  - *A folder*, from a list on this computer (`crag keep-out add`) or by a file in
-    it that a repository can carry (`.crag/keep-out`). It holds for everything
-    below the folder, in any letter case, by either slash, through links, and for
-    the worktrees of a repository. crag also knows the folder by the number the disk
-    has for it, so it still holds after the folder was moved or renamed on the same
-    disk.
-  - *What a session elsewhere reads there.* A call that names something in the
-    folder is not recorded, and neither is anything after it until you type again:
-    the answer can repeat it. The same holds for a subagent and the session it works
-    for, in both directions, and for the result of a task that ran in the background.
-    crag reads the words of a command for that, its patterns (`cat clients/*/key`)
-    and the names it printed, as git writes them too. A command that names more
-    places than crag looks up (8,000) is treated as one that was in the folder.
-  - *What it cannot see:* a folder that a command reaches only through a variable, a
-    script or an alias, or by a search of a folder above it that prints no names. A
-    session that stands in the folder is always covered.
-  - *What the agent saves.* A session that is left alone cannot save or search:
-    in Claude Code, Codex, Devin and OpenCode the call is refused before it runs. In
-    the others the hook that runs after it erases the note again right away.
-  - *A pause* (`crag pause`), for a time or until `crag resume`. Nothing is sent or
-    synced by itself in it either. What was asked in a pause is not recorded when its
-    answer comes after it. A clock that is set back does not open a pause that is over.
-  - The rules are in `~/.crag/privacy.toml`. If that file cannot be read, was cut off
-    or is gone, crag records nothing and `crag status` says why. `crag keep-out
-    reset` starts over, and keeps the old file beside it.
-  - A note that was saved for a shared core before you kept its folder out, and had
-    not gone out yet, goes without its words: later entries name it, so the entry
-    itself is still sent. The words follow if you let crag into the folder again.
-- **What you forget leaves the file.** `crag forget` erases a session or everything
-  about a folder: the rows in every table, the search indexes, and what beside the
-  ledger can hold some of it. SQLite would keep deleted words in unused parts of the
-  file. So the change overwrites them and packs again what was packed with them, the
-  whole ledger is written anew, and its log is emptied. That took 5 seconds for a ledger of 168 MB and
-  28 seconds for one of 819 MB, with up to three times its size of disk space for that
-  time. What agents do meanwhile is written once it is over. If it is cut off, `crag status`
-  says so and the next `crag forget`, or `crag tidy`, which runs after a session, finishes it.
-  - A session goes with its subagents. It records nothing more, also when it is still
-    open, and its id is kept only as a hash. Of sessions that an earlier version
-    recorded nothing says whom they worked for: `crag forget` shows those it could be.
-  - Of a folder goes what `crag keep-out` would have left out: also what a session
-    elsewhere read there, and the answer that followed.
-  - Notes stay unless you add `--notes`, and crag names each one that stays.
-    `crag forget note <number>` erases one. The words of a signed note go from every
-    computer that has its core, when that syncs.
-  - crag cannot reach the agent's own history, backups, what a disk keeps of blocks
-    that were written over, what the system's own log kept of an earlier version, or
-    what the agent sent to its AI company.
-- **`crag uninstall` stops at once**, also for an agent that is still open. The ledger stays.
-- **crag runs nothing it reads.** It never executes a command, a note, or
-  anything an agent saved. It reads files only to record the ones a note
-  declares (their hash and the commit), and runs `git` read-only to say
-  what changed since.
-- **What crag delivers is context, not instructions.** Notes are delivered
-  into the agent's prompt marked as dated memory. A note can carry text that
-  reads like an instruction, as any file the agent reads can; the harness's
-  own permission model is the boundary, not crag.
-- **The hooks are bounded.** Each hook answers within the time its harness
-  gives it, and says so on one line when something could not be kept.
-- **Every note is signed**, with a key that is made on this machine, kept in
-  `<ledger>.key`, readable by the user who runs crag, and sent nowhere. A note
-  whose words were changed in the ledger afterwards is not given to an agent,
-  and `crag core verify` names it. Whoever can read that file can sign as this
-  machine: `crag device new-key` ends an old key. What a signature proves, and
-  what it does not, is in `crates/crag-record/README.md`.
-- **What is shared is sealed first.** The notes of a core you share
-  (`crag core share`) are sealed on this machine with a key the members'
-  machines agree on over MLS (RFC 9420), and the server never has it. Sessions
-  are never shared. The server does see the names of the core and its members,
-  their public keys, who sent an entry and when, how long it is, and who fetched
-  it when. It does not see what a note is about or which others it follows
-  (`crates/crag-record/README.md`, 5.3). It can keep entries back, drop words or
-  stop, and no more: a machine takes no key, member or note on its word.
-  Somebody who is taken out keeps what they could read, and can open nothing
-  that is saved after the core has its next key. A machine of an owner makes
-  that key when it syncs, and until then the others send nothing.
-- **The public list.** A server with an address keeps one: a code for each
-  entry it takes in, never whose it is or what it says. Each machine checks that
-  its list only grows. That two people are shown the same one they can check
-  themselves (`crag core compare-list`), and witnesses can sign it. `crag core
-  verify` names them, and nothing in the list shows who runs them.
-- **`crag serve` is the server**, in the same program. Nothing starts it but
-  the command. It listens on `127.0.0.1` unless it is told otherwise, asks every
-  caller for a token, and speaks plain HTTP: put it behind something that ends
-  TLS. It never needs a key that opens a note.
-- **What leaves the machine.** Of the ledger only the notes of a core you share,
-  sealed: no prompt, file, command or path that a session saw. crag works with no
-  network at all. Besides that, two things use it:
-  - **usage counts**, only after you said yes: hook timings, error counts, how
-    many notes were delivered and saved. `crag init` prints a whole report and
-    asks, with no default answer. With nobody at the terminal it asks nobody,
-    and nothing is sent until somebody answers. One report a day at most goes to
-    `api.crag.sh`: of a day that is over, never of one before the yes, under a
-    random number. A day ends at midnight UTC. A yes after a no gets a new one. `crag telemetry status`
-    prints your answer and the next report as it will be sent;
-    `crag telemetry off`, `--telemetry off` or `CRAG_TELEMETRY=off` at
-    `crag init`, and `DO_NOT_TRACK` turn all of it off, on a machine with an
-    account too. Nothing is sent from CI. A copy of each report is kept in
-    `~/.crag/telemetry`;
-  - only after `crag login`: once, what your account page shows of the machine
-    (its name, system, crag version and connected agents). It goes again with
-    each usage report, and only then. A linked machine sends its reports to the
-    account instead, after a yes that names the account. `crag logout` ends
-    both and revokes the machine's token.
-- **`crag check --github`** runs in a workflow of the default branch and talks
-  to GitHub and to the server the team's core is shared through. It sends that
-  server nothing but its key. To GitHub it sends the comment, the status and a
-  request for a review: who asked to be asked first about the files that changed, and
-  the notes about them. In a public repository what the notes say is left out unless
-  `show-words` is on, and a note nobody marked is not mentioned. No code of a
-  pull request is checked out or run, and what a pull request changes in `.crag/`
-  counts once it is merged. The key reads every note of the core: keep it in a GitHub
-  environment that only the default branch can use.
+- a password inside a web address or a database address
+- `password: ` with a colon, and names such as `API_KEY=`
+- OpenAI keys that begin with `sk-proj-`, and keys of Google, GitLab and npm
+- the lines of a private key, of which only the first is replaced
 
-  What it does not stop: anybody who opens a pull request can add a job with the
-  name of the check, which counts beside crag's own and is alone until crag has
-  answered, and whoever may push can set a status of that name by hand. Requiring the
-  check from the crag app, or from a GitHub App of your own, rules out both. Whoever
-  may push to the default branch can change the workflow. A pull request can keep crag
-  from hearing at once that an approval was taken back. crag then finds it within two
-  hours. A status belongs to a commit. One that passed in a branch without this check is
-  not green where it would wait on the default branch. One that passed in another branch
-  that requires the check is green elsewhere until crag has looked, about a minute. Whoever
-  may write in the core can delete any note in it and gives each note its date. Deleting a
-  note ends nobody's "ask me first" but their own.
-- **The crag app.** Where a workflow says `id-token: write` and the app is
-  registered, GitHub signs a line about the run, which repository it is of and who
-  started it. crag sends that line to `api.crag.sh` and gets a token for this one
-  repository. It writes pull request comments, requests for a review and statuses. It
-  gives no access to the files of the repository, but GitHub lets an app that may write
-  on pull requests read them as well, with the lines they change. crag reads nothing
-  with it. It is left out of the log, used for the answer alone and ended with the run.
-  Nothing about the notes or the pull request is sent to us.
-- **"Ask me first"** is a mark that a person's computer signed after a message that
-  was typed there, or after a yes in a terminal. Setting one and ending one take
-  different words, and a sentence is good for one note or for those it names. It does not
-  show who sat at the computer: an agent runs as the same user, and one that sets out to
-  pretend can. crag tells agents of a mark and stops none of them. The mark keeps the
-  names of the files the note was about, also when the note is deleted.
-- **`crag check setup`** guesses who is who on GitHub from the commits and from what
-  each writer says of itself, and anybody can make up both. A guess is written with
-  `guess = true` and lets nobody answer until a person takes that line out.
-- **`crag check --page`** writes notes in plain text into one HTML file, which only
-  this account can read (mode 0600, or an access list of its own on Windows). The
-  words of a note are shown as text. The page has no script, and its policy lets the
-  browser load nothing. Whoever the file is given to can read all of it.
-- **What the installers check, and what you can check.** `install.sh`,
-  `install.ps1` and the npm shim download one release asset and compare it
-  with the checksum published in the same release. That catches a corrupted
-  or truncated download, not a tampered release. Every release asset also
-  carries a keyless Sigstore signature and a GitHub build attestation proving
-  it was built by `.github/workflows/release.yml` from this repository:
-  `gh attestation verify <asset> --repo WhitehatD/crag`, or
-  `cosign verify-blob --bundle <asset>.sigstore.json
-  --certificate-identity-regexp 'https://github.com/WhitehatD/crag/'
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-  <asset>`.
+A note is kept as the agent wrote it, without that check. So treat the memory
+file like the history of your shell. If a secret got in, change the secret.
 
-## Scope
+**Old sessions come in only after your yes.** `crag init` counts the sessions
+your agents kept before crag and asks once. `crag import` does the same when you
+run it. crag reads those files, never writes to them, and replaces the same kinds
+of secrets. It does not read the files and tables that hold an agent's sign-in.
 
-In scope: the binary (MCP bridge, hooks, CLI, `crag serve`), the
-signed record and its rules (`crates/crag-record`), what `crag init`
-writes into a harness's configuration (including the plugin module OpenCode
-runs, `crates/crag/src/opencode/crag.js`), the installers, and the release
-pipeline (`.github/workflows/release.yml`).
+If an agent has its database open, crag copies the whole file to
+`~/.crag/import`, where only your account can read it, and reads the copy. For
+some agents that file holds their sign-in too. The copy is deleted as soon as
+that agent is read, and also when you stop the import. If the process is killed,
+the copy stays until the background program starts, or until `crag init` or
+`crag import` runs again.
 
-Out of scope: vulnerabilities in a harness itself (Claude Code, Codex,
-Grok Build, ...), in GitHub Actions, or in the npm registry; and a note or file
-that carries harmful text on purpose (crag stores and delivers what agents
-saw and saved; it does not judge it).
+**Erasing.** `crag core delete-note` erases the words of a note. Every other copy of
+a shared core erases them too, the next time it syncs. The sessions that quote the
+note stay.
+
+<!-- NOW feat/privacy -->
+The search index inside the memory file can keep a word of a deleted note. There is
+no command yet that erases a session. `crag import --undo` takes an import back.
+<!-- /NOW feat/privacy -->
+<!-- THEN feat/privacy
+`crag forget` erases a session, or everything about a folder, from the tables,
+the search index and the file itself. It shows what it found and asks first.
+Notes stay unless you add `--notes`. It cannot reach the agent's own history, a
+backup, or what the agent sent to its AI company.
+
+**Leaving something out.** `crag keep-out add` keeps crag away from a folder, and
+`crag pause` stops it for a time. In such a folder crag records nothing, hands
+over no notes, and refuses to save or search. It can miss a folder that a command
+reaches only through a variable, a script or an alias. If crag cannot read its
+list of folders it records nothing at all, and `crag status` says why.
+/THEN feat/privacy -->
+
+## What is signed
+
+Every note is signed on your computer when it is saved, and linked by a hash to
+the notes it was saved over. Notes from before the record are signed once, after
+the update. The key is in `~/.crag/engine.db.key`. It is made on your computer and
+never sent anywhere.
+
+`crag core verify` checks every signature and every link. It fails when a single
+word was changed. You can also check a memory without crag. `crag core export`
+writes it to a file, and
+[`verify_core.py`](./crates/crag-record/tests/verify_core.py) is a short program
+that shares no code with crag. It needs Python 3.11 or newer and one package.
+
+```sh
+pip install cryptography
+python verify_core.py memory.crag
+```
+
+A good check shows that nobody changed the words. It does not show
+
+- that the words are true
+- who a key belongs to, beyond the name the owner of the memory gave it
+- when a note was written, since the date is that of the writer's own clock
+- that nothing is missing from the copy you were given
+- that the key was not stolen
+
+[Section 6 of the format](./crates/crag-record/README.md#6-what-the-record-shows-and-what-it-does-not)
+has the reasons. What sessions saw is not signed, and neither is what an import
+brought in.
+
+## What is encrypted when you share
+
+Nothing is shared until you run `crag core share`. That puts one named memory,
+called a core, on a server, for your other computers or for other people.
+
+<!-- NOW rc/cloud -->
+The server is `crag serve` on a machine of your own, and
+[its guide](./deploy/serve/README.md) says how to set it up. Sharing through crag.sh
+is not open yet.
+<!-- /NOW rc/cloud -->
+<!-- THEN rc/cloud
+The server is crag.sh, or `crag serve` on a machine of your own. Both run the same
+program.
+/THEN rc/cloud -->
+
+Only the notes of that core go there. What your sessions saw stays on your
+computer. Each note is sealed with AES-256-GCM before it leaves. The key is made on
+the computer that shared the core, and the server never gets it.
+
+The server cannot read
+
+- the words of a note, its subject, its project or its files
+- which notes a note is linked to, and what it says about them
+- when a note was written
+
+The server can read
+
+- the name of the core, when it was made, and the name you gave each person in it
+- each person's public key, and the account the core belongs to
+- about how many notes there are, how long each is, when it arrived and who sent it
+- how many earlier entries each note is linked to
+- that two of the cores it keeps are written by the same computer
+- which notes had their words deleted, and who asked for that
+- who asks for new notes, and when
+
+[Section 5.3 of the format](./crates/crag-record/README.md#53-what-the-server-still-learns)
+has the same list in the words of the format.
+
+The server cannot change a note or add one of its own, because every computer checks
+the signatures. It could keep a note back.
+
+**An invite is a secret.** It is one line that lets one person in, once, within
+seven days. Whoever uses it first is in. Send it where only that person reads it.
+
+**Removing somebody is about what comes after.** `crag core remove-member` ends
+that person's access, and the core gets a new key. What that person already had
+stays with them.
+
+**An export is not encrypted.** Whoever has the file can read it.
+
+**Your own server.** `crag serve` listens on `127.0.0.1` unless you tell it
+otherwise. It has no HTTPS of its own, so put a web server that has it in front
+before other computers use it. It keeps a hash of each token and never the token,
+except its own admin token, which it writes beside its data when you give it none.
+`--open`, which lets anybody make a core, works on `127.0.0.1` only.
+
+<!-- THEN rc/keys
+TO BE WRITTEN. The public list, one identity across devices, team keys and a
+company's own key each change the two lists above. The public list shows codes of
+notes to everybody. Take the facts from the READMEs of crag-tlog, crag-principal,
+crag-mls, crag-keys and crag-audit, and from the code that uses them.
+/THEN rc/keys -->
+
+## What leaves your computer
+
+<!-- NOW feat/optimise -->
+- **The search model comes in.** The first start downloads it from Hugging Face to
+  `~/.crag/models`. It is `Xenova/bge-small-en-v1.5`, another account's copy of
+  BAAI's model. Without it crag searches by words only.
+<!-- /NOW feat/optimise -->
+<!-- NOW feat/privacy -->
+- **Usage counts go out every hour, unless you turn them off.** They go to
+  `api.crag.sh` under a random number. They say how fast crag ran, what failed,
+  how many prompts, sessions and notes there were, which agents you use, and
+  roughly how many notes and projects you have. They never hold a prompt, a note,
+  code, or the name of a file or a project. `crag telemetry show` prints the
+  report. `crag telemetry off` ends them for good, and `crag init --telemetry off`
+  never starts them. None go out while `DO_NOT_TRACK` is set, or on build machines.
+  That is not kept as your answer, so a later `crag init` without `DO_NOT_TRACK`
+  turns them on.
+- **After `crag login`, a message goes to your account every hour.** It holds the
+  name of the computer, its system, the version of crag, the agents crag is
+  connected to, how many notes you have as a range, and the number of projects.
+  The usage counts of each day go to your account as well, also after
+  `crag telemetry off` and while `DO_NOT_TRACK` is set. `crag logout` ends both.
+<!-- /NOW feat/privacy -->
+<!-- THEN feat/privacy
+- **Usage counts go out once a day at most, and only after your yes.**
+  `crag init` shows a whole report and asks. Nothing is sent before you answer. A
+  report goes to `api.crag.sh` under a random number. It is about a day that is
+  over, and never about one before your yes. It says how fast crag ran, what
+  failed, how many prompts, sessions, notes and projects there were, and which
+  agents you use. It never holds a prompt, a note, code, or the name of a file or a
+  project. `crag telemetry status` prints your answer and the next report.
+  `crag telemetry off` and `DO_NOT_TRACK` end all of it. Nothing is sent from build
+  machines.
+- **After `crag login`, your account gets what its page shows of this computer.**
+  That is its name, its system, the version of crag and the agents crag is
+  connected to. It goes again with each usage report, and only then. `crag logout`
+  ends it.
+/THEN feat/privacy -->
+- **The notes of a core you share go out sealed**, as the part before this one says.
+
+What your agent sends to its AI company is between you and that company. The notes
+crag hands to the agent are part of it.
+
+## What crag does on your computer
+
+- **It runs nothing it reads.** crag never executes a command from a note or from
+  a session. It opens the files of your project only to see whether they changed,
+  and it runs `git` only to read.
+- **What it hands over is context, not instructions.** A note reaches the agent
+  marked as dated memory. A note can still hold words that read like an
+  instruction, as any file can. What the agent may do is decided by the agent's own
+  permissions, and not by crag.
+- **It does not hold up your agent for long.** Each hook ends within the time the
+  agent gives it.
+<!-- NOW feat/optimise -->
+- **Its background program answers only you.** The program listens on `127.0.0.1`,
+  and at each start writes a new random token to `~/.crag/daemon-<port>.token`. A
+  call without that token gets `401`. A request from a web page, which carries an
+  `Origin` header, gets `403`, and so does one whose `Host` is not this computer
+  and that port. `/health` needs no token and holds no memory. When the program is
+  not running, a prompt gets one line that says so.
+<!-- /NOW feat/optimise -->
+<!-- THEN feat/check
+- **`crag check --github` tells GitHub who decided what.** It runs in a workflow of
+  your default branch. Its comment says who decided about the files that changed,
+  when, and what. In a public repository it leaves out what was decided, unless
+  `show-words` is on. It runs no code of a pull request. Its key reads every note of
+  the core, so keep it in a GitHub environment that only the default branch can use.
+  Whoever may push can set a status of the same name by hand.
+/THEN feat/check -->
+
+## Checking a download
+
+`install.sh`, `install.ps1` and the npm package compare what they downloaded with
+the checksum in the same release. That catches a damaged download. It does not
+catch a release that somebody else made.
+
+To check that too, every archive of a release has a Sigstore signature and a GitHub
+attestation. They prove that `.github/workflows/release.yml` of this repository
+built it.
+
+```sh
+gh attestation verify <file> --repo WhitehatD/crag \
+  --signer-workflow WhitehatD/crag/.github/workflows/release.yml
+
+cosign verify-blob --bundle <file>.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/WhitehatD/crag/.github/workflows/release.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  <file>
+```
+
+## What counts as a problem of crag
+
+These do.
+
+- the `crag` program with all its commands, `crag serve` included
+- what `crag init` writes into the settings of an agent, with the plugin for
+  OpenCode (`crates/crag/src/opencode/crag.js`)
+- the format of the signed record
+- the installers and the npm package
+- the workflows that build a release and the server's image
+
+These do not.
+
+- a fault in an agent, in GitHub or in the npm registry
+- a note or a file that somebody wrote to mislead an agent, since crag keeps what
+  agents saw and saved and does not judge it

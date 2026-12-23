@@ -2,7 +2,10 @@ blank_issues_enabled: false
 contact_links:
   - name: crag documentation
     url: https://github.com/WhitehatD/crag#readme
-    about: What crag is, how to install it, its five calls and its commands
+    about: What crag is, how to install it, and its commands
   - name: crag discussions
     url: https://github.com/WhitehatD/crag/discussions
     about: Ask questions and discuss ideas
+  - name: A security problem
+    url: https://github.com/WhitehatD/crag/blob/master/SECURITY.md
+    about: Please do not open an issue for it. Write to support@crag.sh
