@@ -20,10 +20,11 @@ pub mod author;
 pub mod backfill;
 pub mod call;
 pub mod records;
+pub mod rows;
 
 use crate::index::seen::{self, newest, Row, Which};
 use crate::keep::{self, Moment, Said, Why};
-use crate::read::redact::scan_content_secrets;
+use crate::read::redact::black_out;
 use crate::store::stamp::utcnow_iso;
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -211,27 +212,28 @@ impl Observation {
     }
 }
 
-/// Every line that carries a credential replaced by `[redacted: <kind>]`, the
-/// rest kept verbatim, then cut to `cap` characters.
+/// How many characters after what is kept of a text are looked at for a secret.
+const BEHIND: usize = 4_000;
+
+/// `text` with every secret in it blacked out ([`black_out`]), then cut to `cap`
+/// characters.
 ///
-/// Line by line, not whole: a file read with one key in it is still a record
-/// of everything else the agent saw in that file.
+/// Only the secret goes: a file read with one key in it is still a record of
+/// everything else the agent saw in that file, the line it stood on among it.
 pub fn scrub_lines(text: &str, cap: usize) -> String {
-    let scrubbed: Vec<String> = text
-        .lines()
-        .map(|line| match scan_content_secrets(line) {
-            Some(kind) => format!("[redacted: {kind}]"),
-            None => line.to_string(),
-        })
-        .collect();
-    let joined = scrubbed.join("\n");
-    let t = joined.trim();
-    let count = t.chars().count();
-    if count > cap {
-        let head: String = t.chars().take(cap).collect();
-        format!("{head}… (+{} chars)", count - cap)
+    let text = text.trim();
+    // Of a long one only what can stay is looked at, and as much after it as a secret
+    // that begins in it can have.
+    let end = text.char_indices().nth(cap.saturating_add(BEHIND));
+    let (kept, rest) = text.split_at(end.map_or(text.len(), |(at, _)| at));
+    let scrubbed = black_out(kept).replace("\r\n", "\n");
+    let count = scrubbed.chars().count();
+    let more = count.saturating_sub(cap) + rest.chars().count();
+    if more > 0 {
+        let head: String = scrubbed.chars().take(cap).collect();
+        format!("{head}… (+{more} chars)")
     } else {
-        t.to_string()
+        scrubbed
     }
 }
 
@@ -297,6 +299,11 @@ pub(crate) fn insert(
     import: Option<i64>,
 ) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
+        return Ok(None);
+    }
+    // What the reading of the first notes shows and hands back is old sessions
+    // again: recorded here it would outlive them.
+    if crate::first::reads::is_part_of_one(conn, o, seen_at)? {
         return Ok(None);
     }
     // An imported text was cut to the cap where it was read
@@ -768,7 +775,7 @@ mod tests {
             record(&conn, &said).unwrap();
         };
         let found = |note, first| asked_me_first(&conn, "codex", Some("s1"), note, first).unwrap();
-        // What the daemon does once it takes a sentence for a note.
+        // What a save does once it takes a sentence for a note.
         let takes = |note: i64, first: bool| match found(note, first) {
             Yes(message) => {
                 let sql = "INSERT OR REPLACE INTO asks_said VALUES (?1, ?2, ?3)";

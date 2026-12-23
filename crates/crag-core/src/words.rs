@@ -43,6 +43,12 @@ fn noun(n: usize, singular: &str) -> String {
     }
 }
 
+/// A name with the article it takes: `a Codex`, `an OpenCode`.
+pub fn a(name: &str) -> String {
+    let vowel = name.starts_with(['A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u']);
+    format!("{} {name}", if vowel { "an" } else { "a" })
+}
+
 /// `"text"`, with any quote inside it escaped, on one line.
 pub fn quote(text: &str) -> String {
     format!("\"{}\"", one_line(text).replace('"', "\\\""))
@@ -60,6 +66,11 @@ pub fn one_line(text: &str) -> String {
 /// each note. Those of a note saved here have been held to less than this.
 pub fn printable(text: &str) -> String {
     untagged(&clip(&visible(text), 300))
+}
+
+/// [`printable`] without the limit on its length.
+pub fn harmless(text: &str) -> String {
+    untagged(&one_line(&visible(text)))
 }
 
 /// `text` without what a terminal acts on or what turns the direction of the text

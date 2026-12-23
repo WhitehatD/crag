@@ -3,9 +3,14 @@
 //! ever added to, words in chunks and a tool call as its start and its end.
 //! `summary.json` beside it says the folder and what kind of session it is.
 //!
+//! Grok Build 2 keeps them somewhere else, `~/.grok/agent-host/sessions/
+//! <session>/`: a database in the form of Cursor's command-line agent, and
+//! `meta.json` beside it with the folder and the time.
+//!
 //! Another program (`grok-dev`) shares the folder and keeps a database of
 //! its own there; it is not Grok Build and is not read.
 
+use super::cursor::{conversation, Told};
 use super::places::{above, changed, entries, name, stamp};
 use super::talk::Moment;
 use super::{
@@ -26,6 +31,8 @@ impl Reader for GrokBuild {
     }
 
     fn find(&self, at: &Places, _: &Stores) -> Found {
+        // The database is opened only to be read: what is needed to count is
+        // beside it.
         let mut found = Found::default();
         let root = at.var_dir("GROK_HOME").unwrap_or_else(|| at.home(".grok"));
         for group in entries(&root.join("sessions")) {
@@ -48,6 +55,21 @@ impl Reader for GrokBuild {
                 });
             }
         }
+        for s in entries(&root.join("agent-host/sessions")) {
+            let db = s.join(STORE);
+            if !db.is_file() {
+                continue;
+            }
+            let about = lines::json(&s.join("meta.json")).unwrap_or(Value::Null);
+            found.sources.push(Source {
+                id: crate::paths::slash(&db),
+                stamp: stamp(&[&db, &db.with_file_name("session.sqlite-wal")]),
+                session: Some(name(&s).to_string()),
+                counted: true,
+                from: when(&about["createdAtMs"]).or_else(|| changed(&db)),
+                folder: about["workspacePaths"][0].as_str().map(str::to_string),
+            });
+        }
         // A fork repeats its source's updates: the older session first.
         found
             .sources
@@ -55,9 +77,41 @@ impl Reader for GrokBuild {
         found
     }
 
-    fn read(&self, _: &Places, _: &Stores, source: &Source, out: &mut Sink<'_>) -> Result<Readout> {
-        updates(source, out)
+    fn read(
+        &self,
+        _: &Places,
+        stores: &Stores,
+        source: &Source,
+        out: &mut Sink<'_>,
+    ) -> Result<Readout> {
+        match source.id.ends_with(STORE) {
+            true => stored(stores, source, out),
+            false => updates(source, out),
+        }
     }
+}
+
+/// The database of a session of Grok Build 2.
+const STORE: &str = "session.sqlite";
+
+/// One session of Grok Build 2.
+fn stored(stores: &Stores, source: &Source, out: &mut Sink<'_>) -> Result<Readout> {
+    let db = Path::new(&source.id);
+    let conn = stores.open(db)?;
+    let about = lines::json(&db.with_file_name("meta.json")).unwrap_or(Value::Null);
+    let blob = |id: &str| -> Option<Vec<u8>> {
+        conn.prepare_cached("SELECT CAST(value AS BLOB) FROM cursorDiskKV WHERE key = ?1")
+            .ok()?
+            .query_row([format!("agentKv:blob:{id}")], |r| r.get(0))
+            .ok()
+    };
+    let told = Told {
+        agent: "grok-build",
+        root: text(&about, "latestRootBlobIdHex"),
+        began: when(&about["createdAtMs"]),
+        of_agent: false,
+    };
+    conversation(&told, &blob, source, out)
 }
 
 /// The folder a group of sessions is of: kept in a file where its name was
@@ -203,4 +257,73 @@ fn returned(u: &Value) -> String {
         .or_else(|| raw.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| crate::observe::call::response_text(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::Os;
+    use rusqlite::{params, Connection};
+
+    #[test]
+    fn a_session_of_the_second_line_is_read_from_its_database() {
+        let home = std::env::temp_dir().join(format!("crag-grok-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".grok/agent-host/sessions/s-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join(STORE)).unwrap();
+        conn.execute_batch("CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB)")
+            .unwrap();
+        // The root names each message by the 32 bytes of its id.
+        let mut root = Vec::new();
+        for (n, message) in [
+            r#"{"role":"system","content":"You are an agent."}"#,
+            r#"{"role":"user","content":[{"type":"text","text":"<user_query>\nuse postgres 16\n</user_query>"}]}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Pinned."}]}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = [n as u8 + 1; 32];
+            root.extend([0x0a, 32]);
+            root.extend(id);
+            let key = format!("agentKv:blob:{}", crag_crypto::encoding::hex(&id));
+            conn.execute("INSERT INTO cursorDiskKV VALUES (?1, ?2)", params![key, message])
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO cursorDiskKV VALUES ('agentKv:blob:ab', ?1)",
+            [&root],
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::write(
+            dir.join("meta.json"),
+            r#"{"createdAtMs":1796900000000,"workspacePaths":["/home/emily/shop"],"latestRootBlobIdHex":"ab"}"#,
+        )
+        .unwrap();
+        let places = Places::new(&home, Os::Linux, []);
+        let stores = Stores::reading(&home.join("copies"));
+        let found = GrokBuild.find(&places, &stores);
+        assert_eq!(found.sessions(), 1);
+        let mut got = Vec::new();
+        let read = GrokBuild.read(&places, &stores, &found.sources[0], &mut |e| {
+            got.push(e);
+            Ok(())
+        });
+        assert!(!read.unwrap().unknown_format());
+        let said: Vec<_> = got
+            .iter()
+            .map(|e| (e.seen.text.as_str(), e.seen.said_by.as_deref()))
+            .collect();
+        assert_eq!(
+            said,
+            [("use postgres 16", Some(OPERATOR)), ("Pinned.", None)]
+        );
+        assert_eq!(got[0].seen.folder, "/home/emily/shop");
+        assert_eq!(got[0].seen.harness.as_deref(), Some("grok-build"));
+        assert!(got[0].at.starts_with("2026-12-10"), "{}", got[0].at);
+        drop(stores);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

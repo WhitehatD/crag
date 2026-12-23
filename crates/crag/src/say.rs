@@ -178,6 +178,8 @@ fn note_line(hit: &Hit, project: Option<&String>, query: &str, checked: &str, n:
         }
         None => part(&hit.story, query, n),
     };
+    let from = json!({ "afterwards": hit.afterwards });
+    out.push_str(&crag_core::text::from_before(&from));
     // The words of a colleague come with their name. Which of one's own agents wrote
     // a note is said by `recall`.
     let by = hit.by.as_deref().map(printable);
@@ -405,6 +407,9 @@ pub(crate) struct Hit {
     /// The date the note was written.
     #[serde(default)]
     pub(crate) saved: Option<String>,
+    /// The old session it was written from afterwards, when it was.
+    #[serde(default)]
+    pub(crate) afterwards: Option<String>,
     /// The one line the saving agent wrote for what the note says.
     #[serde(default)]
     pub(crate) headline: Option<String>,

@@ -15,6 +15,7 @@
 //!   right; anything else is crag's own trouble.
 
 pub(crate) mod asks;
+pub(crate) mod first;
 pub(crate) mod moments;
 pub(crate) mod past;
 pub(crate) mod recall;

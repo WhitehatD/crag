@@ -84,11 +84,16 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
         }
         text
     };
-    let story = hide(new.story);
     let headline = new.headline.map(&mut hide);
     let tags = new.tags.map(&mut hide);
     // A subject is a key others name the note by. One with a secret in it is none.
     let subject = new.subject.filter(|subject| hide(subject) == *subject);
+    // It is read under both: a password alone is one under a headline that says so.
+    let above = [headline.as_deref(), new.subject].map(Option::unwrap_or_default);
+    let (story, found) = crate::read::redact::hide_under(&above, new.story);
+    hidden.splice(0..0, found);
+    let mut seen = std::collections::HashSet::new();
+    hidden.retain(|kind| seen.insert(*kind));
     let new = &NewNote {
         story: &story,
         headline: headline.as_deref(),

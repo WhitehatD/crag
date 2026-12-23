@@ -95,7 +95,12 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say"
+      "ask_first": "say",
+      "shell_env": [
+        "CLAUDECODE"
+      ],
+      "asks_with": "AskUserQuestion",
+      "part_bytes": 24000
     },
     {
       "id": "codex",
@@ -107,7 +112,13 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say"
+      "ask_first": "say",
+      "shell_env": [
+        "CODEX_THREAD_ID",
+        "CODEX_SANDBOX",
+        "CODEX_CI"
+      ],
+      "part_bytes": 24000
     },
     {
       "id": "cursor",
@@ -124,7 +135,11 @@
         "name": "Cursor CLI",
         "command": "cursor-agent"
       },
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [
+        "CURSOR_AGENT"
+      ],
+      "part_bytes": 9000
     },
     {
       "id": "grok-build",
@@ -140,7 +155,12 @@
         "name": "Grok CLI 1.x",
         "command": "grok"
       },
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [
+        "GROK_AGENT"
+      ],
+      "asks_with": "AskQuestion",
+      "part_bytes": 24000
     },
     {
       "id": "copilot",
@@ -152,7 +172,11 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [
+        "COPILOT_CLI"
+      ],
+      "part_bytes": 16000
     },
     {
       "id": "gemini-cli",
@@ -164,7 +188,12 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [
+        "GEMINI_CLI"
+      ],
+      "asks_with": "ask_user",
+      "part_bytes": 24000
     },
     {
       "id": "kiro",
@@ -176,7 +205,9 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [],
+      "part_bytes": 9000
     },
     {
       "id": "devin",
@@ -188,7 +219,9 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [],
+      "part_bytes": 9000
     },
     {
       "id": "qwen-code",
@@ -200,7 +233,12 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say"
+      "ask_first": "say",
+      "shell_env": [
+        "QWEN_CODE"
+      ],
+      "asks_with": "ask_user_question",
+      "part_bytes": 24000
     },
     {
       "id": "factory-droid",
@@ -212,7 +250,12 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm"
+      "ask_first": "confirm",
+      "shell_env": [
+        "FACTORY_SESSION_ID"
+      ],
+      "asks_with": "AskUser",
+      "part_bytes": 24000
     },
     {
       "id": "opencode",
@@ -224,7 +267,12 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say"
+      "ask_first": "say",
+      "shell_env": [
+        "OPENCODE"
+      ],
+      "asks_with": "question",
+      "part_bytes": 24000
     }
   ]
 }

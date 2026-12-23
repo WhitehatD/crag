@@ -337,6 +337,7 @@ fn whole(conn: &Connection, id: i64, until: Deadline) -> Result<Answer> {
     }
     drop(slots);
     reply["by"] = json!(told(conn, id));
+    say_afterwards(conn, id, &source.note_type, &mut reply);
     if is_changed(conn, id) {
         reply["story"] = json!(record::CHANGED);
     } else {
@@ -429,6 +430,7 @@ pub(crate) fn hit_json(h: &Hit, conn: &Connection, slots: &mut Slots) -> Value {
     if let Some(by) = told(conn, h.id) {
         hit["by"] = json!(by);
     }
+    say_afterwards(conn, h.id, &h.note_type, &mut hit);
     if let Some(open) = slot.and_then(|s| s.open) {
         hit["open_on_subject"] = json!(open);
     }
@@ -442,6 +444,23 @@ pub(crate) fn hit_json(h: &Hit, conn: &Connection, slots: &mut Slots) -> Value {
         hit["superseded_by_newer"] = json!(current);
     }
     hit
+}
+
+/// Says in `out` which session a note was written from afterwards, `a Codex session of
+/// 2026-11-03`, and when. Both are the person's own days, as the note itself has them.
+/// Nothing for a note its own session saved.
+fn say_afterwards(conn: &Connection, id: i64, note_type: &str, out: &mut Value) {
+    if note_type != crag_core::first::NOTE_TYPE {
+        return;
+    }
+    let Ok(Some(from)) = crag_core::first::ledger::written_from(conn, id) else {
+        return;
+    };
+    let tool = crate::harness::Harness::parse(&from.harness);
+    let shown = tool.map_or(from.harness, |h| h.dialect().display.into());
+    let of = crag_core::words::a(&shown);
+    out["afterwards"] = format!("{of} session of {}", from.happened_on).into();
+    out["saved"] = from.written_on.into();
 }
 
 /// Whether the words of a note are not the ones that were signed

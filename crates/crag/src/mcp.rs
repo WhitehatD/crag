@@ -24,6 +24,7 @@ use crate::sync::InStep;
 use anyhow::Result;
 use crag_core::keep::{self, Moment, Said};
 use crag_core::observe::Observation;
+use crag_core::read::redact::black_out;
 use crag_core::record::{self, Install, Scope};
 use crag_core::store::open::{self, Opened, Who};
 use crag_core::store::DeviceRoots;
@@ -344,7 +345,8 @@ impl Bridge {
         let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
         let said = match self.in_json {
             true => body.to_string(),
-            false => render(name, &args, &body, ok),
+            // A note or a session from before crag knew a form of secret can hold one.
+            false => black_out(&render(name, &args, &body, ok)),
         };
         json!({
             "content": [{ "type": "text", "text": said }],

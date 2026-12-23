@@ -43,7 +43,9 @@ pub use places::{Os, Places};
 pub use store::Stores;
 pub use talk::Talk;
 
+use crate::first::outside::Judged;
 use crate::keep::{self, Moment, Past, Said};
+use crate::observe::rows::Row;
 use crate::observe::{scrub_lines, Observation, Seen, OPERATOR, SUBJECT_CAP, TEXT_CAP};
 use anyhow::Result;
 use serde_json::Value;
@@ -296,6 +298,24 @@ pub trait Reader: Sync {
         source: &Source,
         out: &mut Sink<'_>,
     ) -> Result<Readout>;
+
+    /// Until when the agent's own record of this session shows that nothing from
+    /// outside can have come into it ([`crate::first::outside`]). `may` says
+    /// whether what a call touched may be read.
+    ///
+    /// `None` where the record cannot show it: its answers are then never shown to
+    /// another session. A reader says so for every kind of line it does not know
+    /// to be harmless, and for a file with a line it cannot read. Only those of
+    /// Claude Code and Codex answer this so far.
+    fn judged(
+        &self,
+        _at: &Places,
+        _stores: &Stores,
+        _source: &Source,
+        _may: &dyn Fn(&Row) -> bool,
+    ) -> Option<Judged> {
+        None
+    }
 }
 
 /// A reader for every agent crag attaches to, in the order they are read:

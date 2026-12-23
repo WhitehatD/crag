@@ -1,6 +1,6 @@
-//! `crag import`, and what `crag init` asks: the sessions each agent kept
-//! before crag was attached, brought into the memory at the times they
-//! happened.
+//! `crag import`: the sessions each agent kept before crag was attached,
+//! brought into the memory at the times they happened. Whether to is asked in
+//! [`crate::answer`].
 //!
 //! Entries are read ([`crag_core::import`]) and written in small batches, and
 //! between two batches this waits at least as long as the last one took, so a hook
@@ -10,16 +10,19 @@
 
 use crate::harness::Harness;
 use anyhow::{bail, ensure, Context, Result};
+use crag_core::asked::{self, Answer};
+use crag_core::first::outside::{in_a_repository, Files};
 use crag_core::import::ledger::{self, Added, Done, Import};
 use crag_core::import::{Entry, Found, Places, Reader, Readout, Source, Stores, READERS};
-use crag_core::keep::Past;
+use crag_core::keep::{self, Past};
+use crag_core::observe::rows::Row;
 use crag_core::store::stamp::parse_iso_micros;
 use crag_core::store::{open, DeviceRoots};
-use crag_core::words::{many, plural};
+use crag_core::words::{grouped, many, plural};
 use rusqlite::{Connection, ErrorCode};
 use std::cell::RefCell;
 use std::collections::hash_map::Entry as Slot;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,25 +48,25 @@ USAGE:
 ";
 
 /// What one agent kept.
-struct History {
-    agent: Harness,
-    found: Found,
+pub struct History {
+    pub agent: Harness,
+    pub found: Found,
 }
 
 impl History {
-    fn display(&self) -> &'static str {
+    pub fn display(&self) -> &'static str {
         self.agent.dialect().display
     }
 
     /// There is something to bring in, or there may be: a database in use
     /// can hold all of it in its log.
-    fn any(&self) -> bool {
+    pub fn any(&self) -> bool {
         !self.found.sources.is_empty() || !self.found.in_use.is_empty()
     }
 }
 
 /// What the agents in `agents` kept, those with none left out.
-fn survey(places: &Places, agents: &[Harness]) -> Vec<History> {
+pub fn survey(places: &Places, agents: &[Harness]) -> Vec<History> {
     let folder = copies();
     stop_with(&folder);
     let all = READERS
@@ -85,31 +88,37 @@ fn survey(places: &Places, agents: &[Harness]) -> Vec<History> {
     all
 }
 
-/// `Claude Code 352 sessions, Codex 96, Kiro 66, going back to March 2025`.
-/// `None` when no agent kept any that can be read.
-fn told(all: &[History]) -> Option<String> {
-    let mut parts = Vec::new();
+/// `352 sessions of Claude Code, 96 of Codex and 66 of Kiro, going back to
+/// March 2025`. `None` when no agent kept any that can be read.
+pub fn told(all: &[History]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
     for h in all.iter().filter(|h| h.any()) {
         let n = h.found.sessions();
         parts.push(if n == 0 && !h.found.in_use.is_empty() {
-            format!("{} (in use, counted when brought in)", h.display())
+            format!("those of {} (in use, counted when brought in)", h.display())
         } else if parts.is_empty() {
-            format!("{} {}", h.display(), plural(n, "session"))
+            format!(
+                "{} of {}",
+                crag_core::words::many(n, "session"),
+                h.display()
+            )
         } else {
-            format!("{} {}", h.display(), grouped(n))
+            format!("{} of {}", grouped(n), h.display())
         });
     }
-    if parts.is_empty() {
-        return None;
-    }
+    let last = parts.pop()?;
+    let told = match parts.is_empty() {
+        true => last,
+        false => format!("{} and {last}", parts.join(", ")),
+    };
     let since = all.iter().filter_map(|h| h.found.since()).min();
     let since = since.map(|s| format!(", going back to {}", month(s)));
-    Some(parts.join(", ") + &since.unwrap_or_default())
+    Some(told + &since.unwrap_or_default())
 }
 
 /// What stands beside the counts: what else is there, and what is not
 /// brought in and why.
-fn beside(all: &[History]) -> Vec<String> {
+pub fn beside(all: &[History]) -> Vec<String> {
     let mut out = Vec::new();
     for h in all {
         for a in &h.found.also {
@@ -138,19 +147,6 @@ fn month(micros: u64) -> String {
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let at = time::UtcOffset::local_offset_at(at).map_or(at, |o| at.to_offset(o));
     format!("{} {}", at.month(), at.year())
-}
-
-/// `12,345`.
-fn grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +248,7 @@ fn watch_for_the_end() {
 }
 
 /// End here when that was asked for, now that nothing is open.
-fn end_if_stopping(e: Option<&anyhow::Error>) {
+pub fn end_if_stopping(e: Option<&anyhow::Error>) {
     if stopping() {
         if let Some(e) = e {
             println!("\n{e:#}");
@@ -266,7 +262,7 @@ fn end_if_stopping(e: Option<&anyhow::Error>) {
 // ---------------------------------------------------------------------------
 
 /// The ledger history is brought into.
-struct Writer {
+pub struct Writer {
     db: PathBuf,
     conn: Connection,
     roots: DeviceRoots,
@@ -280,7 +276,7 @@ struct Writer {
 const BUSY_TRIES: usize = 30;
 
 impl Writer {
-    fn at(db: &Path) -> Result<Self> {
+    pub fn at(db: &Path) -> Result<Self> {
         let ledger = open::open(db, open::Who::Bridge)?;
         ensure!(
             ledger.keeps && ledger.ready,
@@ -298,7 +294,7 @@ impl Writer {
 
     /// One step. While the writer's place is taken it is tried again: every step is
     /// one transaction, and none records anything twice.
-    fn step<T>(&self, step: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    pub fn step<T>(&self, step: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         let mut tries = 0;
         loop {
             let e = match step(&self.conn) {
@@ -375,6 +371,7 @@ struct Tally {
 struct Progress {
     terminal: bool,
     last: Instant,
+    quiet: bool,
 }
 
 impl Progress {
@@ -382,10 +379,22 @@ impl Progress {
         Progress {
             terminal: std::io::stdout().is_terminal(),
             last: Instant::now(),
+            quiet: false,
+        }
+    }
+
+    /// Says nothing: an agent reads what this command prints.
+    fn quiet() -> Self {
+        Progress {
+            quiet: true,
+            ..Self::new()
         }
     }
 
     fn show(&mut self, line: &str) {
+        if self.quiet {
+            return;
+        }
         let every = Duration::from_millis(if self.terminal { 200 } else { 30_000 });
         if self.last.elapsed() < every {
             return;
@@ -408,15 +417,9 @@ impl Progress {
 }
 
 /// Bring in everything `agents` kept, into the ledger at `db`.
-fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
+pub fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
     crate::tidy::idle_priority();
-    let rules = crag_core::keep::load(&crate::crag_home());
-    if let Err(why) = rules.kept() {
-        bail!(
-            "nothing is brought in: privacy.toml cannot be read: {why}. {}",
-            crag_core::keep::REPAIR
-        );
-    }
+    let rules = rules()?;
     let writer = Writer::at(db)?;
     let (import, done) = writer.step(ledger::begin)?;
     let read: HashMap<(String, String), String> = done
@@ -453,7 +456,7 @@ fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
             continue;
         }
         // Here and not before: a yes no import came of is asked again.
-        remember(&[*h], true)?;
+        remember(*h)?;
         let sessions = found.sessions();
         let (late, now): (Vec<_>, Vec<_>) = found.sources.into_iter().partition(Source::of_many);
         if !late.is_empty() {
@@ -498,6 +501,160 @@ fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
         crag_core::words::many(total.added, "entry"),
         seconds(started.elapsed())
     );
+    Ok(())
+}
+
+/// What crag was told to leave alone. Nothing is read where that cannot be known.
+fn rules() -> Result<keep::Rules> {
+    let rules = keep::load(&crate::crag_home());
+    if let Err(why) = rules.kept() {
+        bail!(
+            "nothing is brought in: privacy.toml cannot be read: {why}. {}",
+            keep::REPAIR
+        );
+    }
+    Ok(rules)
+}
+
+/// Starts bringing in what `agents` kept, in a process of its own that ends when it is
+/// done. An agent's shell ends a command long before a whole history is read. Two that
+/// run at once do no harm: nothing is recorded twice.
+pub fn start(agents: &[Harness], db: &Path) -> Result<()> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let db_name = db.to_string_lossy();
+    let mut args = vec!["import", "--db", &db_name];
+    for h in agents {
+        args.extend(["--agent", h.name()]);
+    }
+    let args: Vec<&std::ffi::OsStr> = args.into_iter().map(AsRef::as_ref).collect();
+    crate::tidy::detached(&args, db, None)
+}
+
+/// The newest sources of `agent` that hold a session of its own, at most `n`.
+fn newest(reader: &dyn Reader, places: &Places, stores: &Stores, n: usize) -> Vec<Source> {
+    let found = reader.find(places, stores).sources.into_iter();
+    let mut all: Vec<Source> = found.filter(|s| s.counted && s.session.is_some()).collect();
+    // One whose beginning is not known is looked at as well, after the others.
+    all.sort_by_key(|s| std::cmp::Reverse(s.from));
+    all.truncate(n);
+    all
+}
+
+/// What an agent kept of its recent sessions.
+#[derive(Default)]
+pub struct Recent {
+    /// Each session as its rows.
+    pub sessions: Vec<Vec<Row>>,
+    /// How many times that much there is: 1 unless the time was over before the
+    /// last of them was read.
+    pub of: f64,
+    /// Until when each one's own file shows that nothing came in from outside.
+    pub files: Files,
+}
+
+/// The recent sessions `agent` kept, read until `until`. What `rules` say crag may not
+/// have is not in them.
+pub fn recent(
+    agent: Harness,
+    places: &Places,
+    n: usize,
+    until: Instant,
+    rules: &keep::Rules,
+    project: &dyn Fn(&str) -> Option<String>,
+) -> Recent {
+    let folder = copies();
+    stop_with(&folder);
+    let Some(reader) = READERS.iter().find(|r| r.agent() == agent.name()) else {
+        return Recent {
+            of: 1.0,
+            ..Recent::default()
+        };
+    };
+    let stores = Stores::looking(&folder);
+    let sources = newest(*reader, places, &stores, n);
+    let (mut rows, mut read) = (Vec::new(), 0);
+    let mut files = Files::new();
+    for source in &sources {
+        if stopping() || Instant::now() >= until && read >= crag_core::first::LEAST_SESSIONS {
+            break;
+        }
+        let mut entries = Vec::new();
+        let mut past = Past::new(rules);
+        let done = reader.read(places, &stores, source, &mut |e| {
+            if e.may(&mut past) {
+                entries.push(e);
+            }
+            Ok(())
+        });
+        read += 1;
+        if done.is_ok() && !entries.is_empty() {
+            // Below nothing: these numbers are never one of the ledger's.
+            let from = -1_000_000_000 + rows.iter().map(Vec::len).sum::<usize>() as i64;
+            rows.push(crag_core::first::rows(entries, from, project));
+        }
+        let may = crag_core::first::may_read(rules);
+        let judged = reader.judged(places, &stores, source, &may);
+        // Where it began decides what is of the project.
+        let began = rows.last().and_then(|r: &Vec<Row>| r.first());
+        let began = began.filter(|r| Some(&r.session) == source.session.as_ref());
+        let judged = judged.filter(|_| began.is_some_and(|r| in_a_repository(&r.folder)));
+        let session = source.session.clone().unwrap_or_default();
+        // Two files of one session: both have to show it.
+        let judged = judged.unwrap_or_default();
+        files
+            .entry(session)
+            .and_modify(|j| j.own_until = j.own_until.min(judged.own_until))
+            .or_insert(judged);
+    }
+    Recent {
+        sessions: rows,
+        of: sources.len().max(1) as f64 / read.max(1) as f64,
+        files,
+    }
+}
+
+/// Brings in these sessions of `agent` and no others. The import stays open for the rest,
+/// which [`start`] brings in.
+pub fn bring_sessions(
+    writer: &Writer,
+    places: &Places,
+    agent: Harness,
+    sessions: &HashSet<String>,
+) -> Result<()> {
+    let folder = copies();
+    stop_with(&folder);
+    let Some(reader) = READERS.iter().find(|r| r.agent() == agent.name()) else {
+        return Ok(());
+    };
+    let rules = rules()?;
+    let stores = Stores::reading(&folder);
+    let wanted = |s: &Source| s.session.as_ref().is_some_and(|s| sessions.contains(s));
+    // A session's own file and those of its subagents, in one order.
+    let found = reader.find(places, &stores).sources;
+    let sources: Vec<Source> = found.into_iter().filter(wanted).collect();
+    // One that goes on beside this may end the import meanwhile. Then it is begun again.
+    for again in [true, true, false] {
+        let (import, done) = writer.step(ledger::begin)?;
+        let run = Run {
+            writer,
+            import,
+            places,
+            read: done
+                .into_iter()
+                .map(|d| ((d.agent, d.source), d.stamp))
+                .collect(),
+            stop: &STOPPING,
+            past: RefCell::new(Past::new(&rules)),
+        };
+        let display = agent.dialect().display;
+        match run.all(*reader, display, &stores, &sources, &mut Progress::quiet()) {
+            Ok(_) => return Ok(()),
+            Err(e) if again && format!("{e:#}").contains("is not open") => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -851,7 +1008,7 @@ pub fn command(argv: &[String]) -> Result<()> {
 }
 
 /// The imports the ledger at `db` holds, newest first. None when there is no ledger.
-fn imports(db: &Path) -> Result<Vec<Import>> {
+pub fn imports(db: &Path) -> Result<Vec<Import>> {
     match db.exists() {
         true => ledger::list(&Writer::at(db)?.conn),
         false => Ok(Vec::new()),
@@ -917,180 +1074,23 @@ fn take_back(db: &Path, which: Option<i64>) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// What init asks
-// ---------------------------------------------------------------------------
-
-/// Where the answers to init's question are kept, one per agent, so it is
-/// asked once about each and still asked about one that comes later.
-fn answer_file() -> PathBuf {
-    crate::crag_home().join("import.toml")
-}
-
-/// By agent, whether its history was wanted.
-type Answers = BTreeMap<String, bool>;
-
-fn answers(path: &Path) -> Answers {
-    let kept = || -> Option<Answers> {
-        let v: toml::Value = std::fs::read_to_string(path).ok()?.parse().ok()?;
-        let of = v.get("import")?.as_table()?.iter();
-        Some(
-            of.filter_map(|(k, v)| Some((k.clone(), v.as_bool()?)))
-                .collect(),
-        )
-    };
-    kept().unwrap_or_default()
-}
-
-fn write_answers(path: &Path, all: &Answers) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let lines: String = all.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
-    std::fs::write(path, format!("[import]\n{lines}"))?;
-    Ok(())
-}
-
-fn remember(agents: &[Harness], yes: bool) -> Result<()> {
-    let path = answer_file();
-    let mut all = answers(&path);
-    all.extend(agents.iter().map(|h| (h.name().to_string(), yes)));
-    write_answers(&path, &all)
-}
-
-/// `agents` are detached: what they do from here on crag does not see, so
-/// when they come back they are asked about like new ones.
-pub fn forget(agents: &[Harness]) -> Result<()> {
-    let path = answer_file();
-    let mut all = answers(&path);
-    let before = all.len();
-    all.retain(|k, _| !agents.iter().any(|h| h.name() == k));
-    if all.len() == before {
+/// What `agent` kept is brought in: a yes, unless there was one already.
+fn remember(agent: Harness) -> Result<()> {
+    let home = crate::crag_home();
+    if asked::load(&home).history(agent.name()) == asked::State::Yes {
         return Ok(());
     }
-    write_answers(&path, &all)
-}
-
-/// Those of `agents` a run of init is about: all of them when a flag says
-/// what to do, else the ones nobody has answered for.
-fn asked_about(agents: &[Harness], flag: Option<bool>, before: &Answers) -> Vec<Harness> {
-    let open = |h: &&Harness| flag.is_some() || !before.contains_key(h.name());
-    agents.iter().filter(open).copied().collect()
-}
-
-/// What the end of `crag init` does about history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    /// Say what is there and bring it in.
-    Bring,
-    /// Say what is there and ask the person.
-    Ask,
-    /// Say what is there and how to bring it in: nobody is at the terminal.
-    Tell,
-    /// Bring in nothing, now or at the next init.
-    Leave,
-}
-
-/// What to do about the agents nobody has answered for, from what the flags
-/// said and whether a person is at the terminal. Nothing is ever brought in
-/// without a yes, and a flag is one.
-fn step(flag: Option<bool>, person: bool) -> Step {
-    match (flag, person) {
-        (Some(true), _) => Step::Bring,
-        (Some(false), _) => Step::Leave,
-        (None, true) => Step::Ask,
-        (None, false) => Step::Tell,
-    }
-}
-
-/// The end of `crag init`: say what the agents kept, and with a yes bring it
-/// into the ledger at `db`.
-pub fn at_init(agents: &[Harness], flag: Option<bool>, db: &Path) -> Result<()> {
-    clear_copies();
-    let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let step = step(flag, person);
-    let home = crate::home_dir();
-    let here = |of: &[Harness]| -> Vec<Harness> {
-        let there = of.iter().filter(|h| h.is_present(&home));
-        there.copied().collect()
-    };
-    if step == Step::Leave {
-        // For the agents there are. One that comes later is asked about.
-        remember(&here(agents), false)?;
-        println!("history     not brought in; `crag import` does it any time");
-        return Ok(());
-    }
-    let before = answers(&answer_file());
-    // A yes that was stopped before its end is worth a line.
-    let is_open = || imports(db).is_ok_and(|all| all.iter().any(|i| i.finished_at.is_none()));
-    if flag.is_none() && before.values().any(|yes| *yes) && is_open() {
-        println!("history     an import stopped before its end: `crag import` carries on");
-    }
-    let agents = asked_about(agents, flag, &before);
-    if agents.is_empty() {
-        return Ok(());
-    }
-    let places = Places::here(&home);
-    let all = survey(&places, &agents);
-    end_if_stopping(None);
-    // An agent that is here and kept nothing has no history from before crag:
-    // from now on crag sees its sessions itself.
-    let none: Vec<Harness> = here(&agents)
-        .into_iter()
-        .filter(|h| !all.iter().any(|a| a.agent == *h))
-        .collect();
-    remember(&none, false)?;
-    let Some(found) = told(&all) else {
-        for line in beside(&all) {
-            println!("history     {line}");
-        }
-        return Ok(());
-    };
-    println!(
-        "
-Before crag, your agents kept: {found}."
-    );
-    for line in beside(&all) {
-        println!("  {line}");
-    }
-    if step == Step::Tell {
-        println!("`crag import` brings it into crag's memory.");
-        return Ok(());
-    }
-    if step != Step::Bring && !ask()? {
-        let about = all.iter().filter(|h| h.any()).map(|h| h.agent);
-        remember(&about.collect::<Vec<_>>(), false)?;
-        println!("Left where it is; `crag import` brings it in any time.");
-        return Ok(());
-    }
-    println!(
-        "Bringing it in. You can work meanwhile, and stop this any time: `crag import` carries on."
-    );
-    let brought = bring(db, &places, &agents);
-    end_if_stopping(brought.as_ref().err());
-    brought
-}
-
-/// The one question. Enter is yes; no answer at all is no.
-fn ask() -> Result<bool> {
-    print!("Bring it into crag's memory? It stays on this machine. [Y/n] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        println!();
-        return Ok(false);
-    }
-    Ok(is_yes(&line))
-}
-
-fn is_yes(line: &str) -> bool {
-    matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+    let yes = Answer::now(true, "crag import");
+    asked::change(&home, |a| {
+        a.answer_history(&[agent.name().to_string()], &yes)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crag_core::import::Unread;
+    use serde_json::json;
 
     fn history(name: &str, n: usize, from: Option<u64>) -> History {
         let agent = Harness::parse(name).unwrap();
@@ -1135,7 +1135,8 @@ mod tests {
         ];
         assert_eq!(
             told(&all).unwrap(),
-            "Claude Code 1214 sessions, Codex 37, Grok Build desktop app 1, going back to March 2025"
+            "1,214 sessions of Claude Code, 37 of Codex and 1 of Grok Build desktop app, going back to \
+             March 2025"
         );
         assert_eq!(told(&[]), None);
     }
@@ -1146,9 +1147,60 @@ mod tests {
         h.found.in_use.push("OpenCode's opencode.db".into());
         assert_eq!(
             told(std::slice::from_ref(&h)).unwrap(),
-            "OpenCode (in use, counted when brought in)"
+            "those of OpenCode (in use, counted when brought in)"
         );
         assert!(beside(&[h])[0].starts_with("OpenCode's opencode.db is in use: "));
+    }
+
+    /// Counting stops when its time is over, and says how much more there is.
+    #[test]
+    fn counting_what_is_kept_has_an_end() {
+        let dir = std::env::temp_dir().join(format!("crag-import-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = dir.join(".claude/projects/-w-shop");
+        // One of them began in a repository, the others in a folder that is gone.
+        std::fs::create_dir_all(dir.join("shop/.git")).unwrap();
+        std::fs::create_dir_all(&at).unwrap();
+        for i in 0..8 {
+            let shop = match i {
+                0 => crag_core::paths::slash(dir.join("shop")),
+                _ => "/w/shop".into(),
+            };
+            let line = json!({
+                "type": "user", "uuid": format!("u{i}"), "sessionId": format!("s{i}"),
+                "cwd": shop, "timestamp": format!("2026-12-0{}T10:00:00.000Z", i + 1),
+                "promptSource": "typed",
+                "message": { "role": "user", "content": format!("we decided on plan {i}") },
+            });
+            let name = format!("0000000{i}-0000-4000-8000-000000000000.jsonl");
+            std::fs::write(at.join(name), format!("{line}\n")).unwrap();
+        }
+        let places = Places::new(&dir, crag_core::import::Os::Linux, []);
+        let claude = Harness::parse("claude-code").unwrap();
+        let recent = |until| {
+            recent(claude, &places, 120, until, &keep::load(&dir), &|_| {
+                Some("shop".into())
+            })
+        };
+        let got = recent(Instant::now() + Duration::from_secs(60));
+        let all = got.sessions;
+        assert_eq!((all.len(), got.of), (8, 1.0));
+        let own = got.files.iter().filter(|(_, j)| j.own_until > 0);
+        assert_eq!(own.count(), 1, "{:?}", got.files);
+        assert_eq!(got.files.len(), 8);
+        let ids: HashSet<i64> = all.iter().flatten().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 8, "no two rows have one number");
+        assert!(all
+            .iter()
+            .flatten()
+            .all(|r| r.project.as_deref() == Some("shop")));
+        let some = recent(Instant::now());
+        assert_eq!(
+            (some.sessions.len(), some.of),
+            (5, 1.6),
+            "the fewest there can be a reading of"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1166,38 +1218,6 @@ mod tests {
                 "{display}: 3 old Cascade chats cannot be brought in: encrypted"
             )]
         );
-    }
-
-    #[test]
-    fn nothing_is_brought_in_without_a_yes() {
-        for person in [true, false] {
-            assert_eq!(step(Some(true), person), Step::Bring);
-            assert_eq!(step(Some(false), person), Step::Leave);
-        }
-        assert_eq!(step(None, true), Step::Ask);
-        assert_eq!(step(None, false), Step::Tell);
-    }
-
-    #[test]
-    fn the_question_comes_once_about_each_agent_whatever_was_said_of_the_others() {
-        let dir = std::env::temp_dir().join(format!("crag-import-agents-{}", std::process::id()));
-        let f = dir.join("import.toml");
-        let [claude, codex, cursor] =
-            ["claude-code", "codex", "cursor"].map(|n| Harness::parse(n).unwrap());
-        let all = [claude, codex, cursor];
-        assert_eq!(asked_about(&all, None, &answers(&f)), all);
-        // `crag import --agent codex`, then a no about Cursor.
-        write_answers(&f, &BTreeMap::from([("codex".into(), true)])).unwrap();
-        assert_eq!(asked_about(&all, None, &answers(&f)), [claude, cursor]);
-        let mut now = answers(&f);
-        now.insert("cursor".into(), false);
-        write_answers(&f, &now).unwrap();
-        assert_eq!(asked_about(&all, None, &answers(&f)), [claude]);
-        assert_eq!(answers(&f), now, "read back as written");
-        for flag in [true, false] {
-            assert_eq!(asked_about(&all, Some(flag), &answers(&f)), all);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reader whose one source goes on for as long as it is taken from.
@@ -1523,29 +1543,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM import_sources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(done, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn enter_is_yes_and_anything_else_but_yes_is_no() {
-        for yes in ["\n", "y\n", "YES\r\n"] {
-            assert!(is_yes(yes), "{yes:?}");
-        }
-        for no in ["n\n", "no\n", "later\n"] {
-            assert!(!is_yes(no), "{no:?}");
-        }
-    }
-
-    #[test]
-    fn an_answer_is_kept_and_a_broken_file_is_no_answer() {
-        let dir = std::env::temp_dir().join(format!("crag-import-answer-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("import.toml");
-        assert_eq!(answers(&f), Answers::new());
-        std::fs::write(&f, "[import]\ncodex = false\n").unwrap();
-        assert_eq!(answers(&f), Answers::from([("codex".into(), false)]));
-        std::fs::write(&f, "import = [").unwrap();
-        assert_eq!(answers(&f), Answers::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

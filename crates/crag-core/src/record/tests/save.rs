@@ -683,19 +683,12 @@ fn a_key_in_a_note_is_replaced_before_it_is_signed() {
     };
     let saved = save(&m.conn, &m.install, &new).unwrap();
     assert_eq!(saved.unsigned, None);
-    assert_eq!(
-        saved.hidden,
-        [
-            "stripe_live_key",
-            "generic_password_assign",
-            "bearer_token_inline"
-        ]
-    );
+    assert_eq!(saved.hidden, ["Stripe key", "password", "token"]);
     let text: String = m.one(
         "SELECT content || headline || tags || subject FROM insights WHERE id = ?1",
         saved.id,
     );
-    assert!(text.contains("Checkout needs the key [redacted: stripe_live_key]"));
+    assert!(text.contains("Checkout needs the key [redacted: Stripe key]"));
     assert!(text.ends_with("checkout.key"));
     let mut all = Vec::new();
     export(&m.conn, 1, &mut all).unwrap();

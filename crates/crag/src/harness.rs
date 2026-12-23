@@ -379,6 +379,20 @@ pub struct Dialect {
     /// whose answer a call gives. EMPTY where they share one.
     pub parent_at: &'static [&'static str],
     pub child_at: &'static [&'static str],
+    /// Variables it sets for the commands its shell runs: how a command of
+    /// crag's knows which tool ran it. EMPTY where it sets none crag has seen;
+    /// the command is then told with `--agent`.
+    pub shell_env: &'static [&'static str],
+    /// Variables of another tool's it sets as well, because it is built on that
+    /// one's engine: they do not name the other where this one's own are set.
+    pub also_sets: &'static [&'static str],
+    /// What it puts a question to the person with: a tool of its own, or `None`
+    /// for a message.
+    pub asks_with: Option<&'static str>,
+    /// The longest part of the first notes, in bytes. Its model is given at least
+    /// that much of a command's output whole (tests/install/first_notes.py
+    /// measures it); 9,000 where nobody could look.
+    pub part_bytes: usize,
     /// How this harness records who wrote a prompt ([`Author`]). Declared
     /// from what the harness was seen to record, never assumed:
     /// [`Author::Unrecorded`] until it is.
@@ -551,6 +565,10 @@ impl Harness {
                 refuses: Refuses::Permission,
                 parent_at: &[],
                 child_at: &[],
+                shell_env: &["CLAUDECODE"],
+                also_sets: &[],
+                asks_with: Some("AskUserQuestion"),
+                part_bytes: 24_000,
                 author: Author::Recorded(CLAUDE_CODE_RECORD),
             },
             Harness::Codex => Dialect {
@@ -647,6 +665,10 @@ impl Harness {
                 refuses: Refuses::Permission,
                 parent_at: &[],
                 child_at: &[],
+                shell_env: &["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"],
+                also_sets: &[],
+                asks_with: None,
+                part_bytes: 24_000,
                 author: Author::Recorded(CODEX_RECORD),
             },
             Harness::Cursor => Dialect {
@@ -771,6 +793,10 @@ impl Harness {
                 // Unrecorded: Cursor's hook docs name no author field, its
                 // transcript lines have no published schema, and `transcript_path`
                 // is reported null at beforeSubmitPrompt (checked 2026-12-20).
+                shell_env: &["CURSOR_AGENT"],
+                also_sets: &[],
+                asks_with: None,
+                part_bytes: 9_000,
                 author: Author::Unrecorded,
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
@@ -884,6 +910,10 @@ impl Harness {
                 // (xai-grok-sampling-types conversation.rs), but the item is keyed by
                 // `prompt_index`, not the hook's `promptId`, and a plan-resume prompt
                 // is recorded as human though Grok calls it synthetic (2026-12-20).
+                shell_env: &["GROK_AGENT"],
+                also_sets: &["CURSOR_AGENT"],
+                asks_with: Some("AskQuestion"),
+                part_bytes: 24_000,
                 author: Author::Unrecorded,
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
@@ -964,6 +994,10 @@ impl Harness {
                 // Unrecorded: Copilot's session events carry `source` and
                 // `isAutopilotContinuation` on a user message, but its prompt hook
                 // names no transcript and no message id to find it by (2026-12-20).
+                shell_env: &["COPILOT_CLI"],
+                also_sets: &[],
+                asks_with: None,
+                part_bytes: 16_000,
                 author: Author::Unrecorded,
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
@@ -1044,6 +1078,10 @@ impl Harness {
                 // user, info, error, warning or gemini, and background-task results
                 // and "Please continue." are recorded as `user` (gemini-cli
                 // chatRecordingTypes.ts, geminiChat.ts; checked 2026-12-20).
+                shell_env: &["GEMINI_CLI"],
+                also_sets: &[],
+                asks_with: Some("ask_user"),
+                part_bytes: 24_000,
                 author: Author::Unrecorded,
             },
             // kiro.dev/docs/hooks.md, hooks/types.md, hooks/actions.md,
@@ -1125,6 +1163,10 @@ impl Harness {
                 child_at: &[],
                 // Unrecorded: Kiro's prompt hook names no transcript or turn, and its
                 // session files have no published schema (checked 2026-12-20).
+                shell_env: &[],
+                also_sets: &[],
+                asks_with: None,
+                part_bytes: 9_000,
                 author: Author::Unrecorded,
             },
             // Devin Desktop (formerly Windsurf) and Devin CLI share one
@@ -1211,6 +1253,10 @@ impl Harness {
                 // Unrecorded: Devin's prompt hook gives a `prompt_id` but no
                 // transcript, and no author field is documented in its local
                 // session stores (checked 2026-12-20).
+                shell_env: &[],
+                also_sets: &[],
+                asks_with: None,
+                part_bytes: 9_000,
                 author: Author::Unrecorded,
             },
             // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
@@ -1296,6 +1342,10 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                shell_env: &["QWEN_CODE"],
+                also_sets: &[],
+                asks_with: Some("ask_user_question"),
+                part_bytes: 24_000,
                 author: Author::Recorded(QWEN_CODE_RECORD),
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
@@ -1368,6 +1418,10 @@ impl Harness {
                 // Task subagent's session or for a background result, but not every
                 // automatic path is covered, and its transcript lines have no
                 // documented author field (checked 2026-12-20).
+                shell_env: &["FACTORY_SESSION_ID"],
+                also_sets: &[],
+                asks_with: Some("AskUser"),
+                part_bytes: 24_000,
                 author: Author::Unrecorded,
             },
             // OpenCode 1.x and 2.x, the CLI and the desktop app alike
@@ -1472,6 +1526,10 @@ impl Harness {
                 // its own.
                 parent_at: &["parent_session_id"],
                 child_at: &["child_session_id"],
+                shell_env: &["OPENCODE"],
+                also_sets: &[],
+                asks_with: Some("question"),
+                part_bytes: 24_000,
                 author: Author::Typed(Some(OPENCODE_RECORD)),
             },
         }
@@ -1850,6 +1908,10 @@ pub fn catalog() -> Value {
                 })),
                 // How a person asks to be asked first about a note.
                 "ask_first": h.ask_first(),
+                // How the first notes are asked for and read in it.
+                "shell_env": d.shell_env,
+                "asks_with": d.asks_with,
+                "part_bytes": d.part_bytes,
             }))
         })
         .collect();

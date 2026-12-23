@@ -995,7 +995,7 @@ mod tests {
         long.seen.text = format!("password = 'hunter22'\n{}", "x".repeat(20_000));
         put(&conn, id, &[long.clone().trimmed()]);
         let kept = &texts(&conn)[0];
-        assert!(kept.starts_with("[redacted: generic_password_assign]\n"));
+        assert!(kept.starts_with("password = '[redacted: password]'\n"));
         assert_eq!(
             *kept,
             crate::observe::scrub_lines(&long.seen.text, crate::observe::TEXT_CAP),

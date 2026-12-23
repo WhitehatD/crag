@@ -6,11 +6,13 @@
 //! still holds into the instruction file the agent reads while standing there.
 
 mod account;
+mod answer;
 mod arrival;
 mod calls;
 mod check;
 mod core_cmd;
 mod edit;
+mod first;
 mod forget_cmd;
 mod gates;
 mod harness;
@@ -49,10 +51,16 @@ USAGE:
                                             Set crag up on this machine: the
                                             memory, and every agent found, or
                                             only the agents named (`crag agents`
-                                            lists the names). It says what your
-                                            agents kept from before crag and asks
-                                            once whether to bring it in; the two
-                                            flags answer beforehand
+                                            lists the names). It ends with what
+                                            crag asks once: whether to bring in the
+                                            sessions from before crag. The two flags
+                                            answer beforehand
+    crag answer    [yes | no] [--agent <name>]
+                                            That question again, or the answer
+    crag first-notes [show | ask | undo]    Your tool reads its own old sessions
+                                            once and writes the first notes. Say to
+                                            it: Run crag first-notes and do what it
+                                            says. `crag first-notes -h`
     crag import    [--agent <name>]... [--dry-run | --list | --undo [<n>]]
                                             Bring in the sessions your agents kept
                                             before crag, at the times they happened
@@ -182,6 +190,8 @@ fn run(args: &[String]) -> Result<i32> {
                 "ask-first" => core_cmd::ask_first::USAGE,
                 "check" => check::USAGE,
                 "import" => import::USAGE,
+                "answer" => answer::USAGE,
+                "first-notes" => first::USAGE,
                 "keep-out" => keep_cmd::USAGE,
                 "forget" => forget_cmd::USAGE,
                 "pause" | "resume" => keep_cmd::PAUSE_USAGE,
@@ -268,6 +278,15 @@ fn run(args: &[String]) -> Result<i32> {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
             tidy::index(&db, &install(&db))
+        }
+        Some(what @ ("answer" | "first-notes")) => {
+            let db = db_of(args);
+            // `--url` named the daemon an older crag had.
+            let rest = strip_flag(&strip_flag(&args[1..], "--db"), "--url");
+            match what {
+                "answer" => answer::command(&rest, &db),
+                _ => first::command(&rest, &db, &install),
+            }
         }
         Some("tidy") => {
             let db = flag(&args[1..], "--db")
@@ -487,7 +506,7 @@ pub(crate) fn selected_agents(argv: &[String]) -> Result<Vec<harness::Harness>> 
 // ---------------------------------------------------------------------------
 
 /// `argv` without `name` and the value after it.
-fn strip_flag(argv: &[String], name: &str) -> Vec<String> {
+pub(crate) fn strip_flag(argv: &[String], name: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -663,7 +682,7 @@ fn remember_db(path: &Path, db: &Path) -> Result<()> {
 /// What gets written into every harness config. A bare `crag` assumes the
 /// binary is on the PATH of whatever process the harness spawns — which is not
 /// this shell, and on a checkout that was never installed is nothing at all.
-fn own_exe() -> Result<String> {
+pub(crate) fn own_exe() -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let s = crag_core::identity::strip_verbatim(&exe.to_string_lossy()).to_string();
@@ -976,9 +995,9 @@ fn init(argv: &[String]) -> Result<()> {
     if account::load().is_none() {
         println!("\n{}", account::SUGGESTION);
     }
-    // Last, since it can take minutes: by now everything else is done, and
-    // what goes wrong here undoes none of it.
-    if let Err(e) = import::at_init(&agents, history, &here.db) {
+    // Last: an agent that ran this acts on what stands at the end. It can take
+    // minutes too, and what goes wrong here undoes nothing before it.
+    if let Err(e) = answer::at_init(&agents, history, &here.db) {
         println!("history     {e:#}");
     }
     Ok(())
@@ -1111,7 +1130,7 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     }
     let left = edit::connected(&home);
     instructions::settle(&home, &|h| left.iter().any(|a| a == h.name()));
-    let _ = import::forget(&agents);
+    let _ = answer::forget(&agents);
     // An older crag's service serves every agent: it stays while any of them is
     // attached.
     if every {

@@ -44,6 +44,30 @@ pub fn normalise(raw: &str) -> std::result::Result<String, String> {
     Ok(s)
 }
 
+/// Longest headline a note carries, in characters.
+pub const HEADLINE_CHARS: usize = 200;
+
+/// Why a headline is refused, or `None`: it is there, one line, not longer
+/// than [`HEADLINE_CHARS`].
+pub fn headline_refusal(headline: Option<&str>) -> Option<String> {
+    let h = headline.map(str::trim).unwrap_or_default();
+    if h.is_empty() {
+        return Some(
+            "headline is missing: say in one line what this note decides, approves or finds".into(),
+        );
+    }
+    if h.contains('\n') {
+        return Some("headline is one line: no line breaks".into());
+    }
+    if h.chars().count() > HEADLINE_CHARS {
+        return Some(format!(
+            "headline is {} characters; keep it to {HEADLINE_CHARS}: the full account is the story",
+            h.chars().count()
+        ));
+    }
+    None
+}
+
 /// The heads of a subject in core `core`: its live notes that no other live note
 /// stands over ([`crag_record::heads`]), newest first. One is the current value.
 /// Two or more mean that nobody has said which of them holds, and nothing here

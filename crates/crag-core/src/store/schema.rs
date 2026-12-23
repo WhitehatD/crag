@@ -164,7 +164,7 @@ const MIGRATIONS: &[Migration] = &[
     (77, "session_now", crate::session::ensure),
     (78, "attic", crate::moving::ensure),
     (79, "import_rows", crate::index::seen::imported_rows),
-    // 80 is kept for a concurrent change.
+    (80, "first_notes", first_notes),
     (81, "left_alone", left_alone),
 ];
 
@@ -1584,6 +1584,84 @@ fn imports(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What [`crate::first`] keeps. The program this comes from made it in two steps, under
+/// names of their own: neither changes anything that is there.
+fn first_notes(conn: &Connection) -> Result<()> {
+    first_readings(conn)?;
+    first_safe(conn)
+}
+
+/// The reading an agent does once of a tool's own old sessions, to write the
+/// first notes ([`crate::first`]). `first_lines` names the observations each
+/// part shows, by number and never by their words, so what is forgotten is gone
+/// from a part as well. A session belongs to one reading (`first_sessions`), and
+/// `first_notes` says from which session, and of when, a note was written.
+fn first_readings(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS first_readings (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             harness     TEXT    NOT NULL,
+             reader      TEXT    NOT NULL,
+             agreed_at   TEXT    NOT NULL,
+             agreed_by   TEXT    NOT NULL,
+             parts       INTEGER NOT NULL,
+             part        INTEGER NOT NULL,
+             wanted      INTEGER NOT NULL,
+             finished_at TEXT,
+             undone_at   TEXT
+         );
+         CREATE TABLE IF NOT EXISTS first_lines (
+             reading     INTEGER NOT NULL,
+             part        INTEGER NOT NULL,
+             line        INTEGER NOT NULL,
+             kind        TEXT    NOT NULL,
+             observation INTEGER NOT NULL,
+             times       INTEGER NOT NULL,
+             PRIMARY KEY (reading, part, line, kind)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_sessions (
+             harness    TEXT    NOT NULL,
+             session_id TEXT    NOT NULL,
+             reading    INTEGER NOT NULL,
+             PRIMARY KEY (harness, session_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_notes (
+             note_id     INTEGER PRIMARY KEY,
+             reading     INTEGER NOT NULL,
+             harness     TEXT    NOT NULL,
+             session_id  TEXT    NOT NULL,
+             happened_at TEXT    NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+/// What makes a reading safe to show and to take back ([`crate::first`]).
+/// `first_files` is what a session's own file showed of it: until when nothing from
+/// outside can have come in, and what it touched until then, as folders and paths.
+/// `first_chats` says which chats did a reading and when, and nothing of what they
+/// saw. A note keeps the days it says it was written and happened on, so that they
+/// are the same wherever it is delivered.
+fn first_safe(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS first_files (
+             reading    INTEGER NOT NULL,
+             session_id TEXT    NOT NULL,
+             own_until  INTEGER NOT NULL,
+             touched    TEXT    NOT NULL,
+             PRIMARY KEY (reading, session_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_chats (
+             harness    TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             at         TEXT NOT NULL,
+             PRIMARY KEY (harness, session_id, at)
+         ) WITHOUT ROWID;",
+    )?;
+    add_column_if_missing(conn, "first_notes", "written_on", "TEXT")?;
+    add_column_if_missing(conn, "first_notes", "happened_on", "TEXT")
+}
+
 /// What `crag keep-out` and `crag forget` need to know of the record: which
 /// session another one works for, since some agents run a subagent in a session of
 /// its own ([`crate::forget::record_parent`]); what a note is still found by once
@@ -2089,6 +2167,12 @@ mod tests {
                 "extractions",
                 "fact_cache",
                 "fact_deliveries",
+                "first_chats",
+                "first_files",
+                "first_lines",
+                "first_notes",
+                "first_readings",
+                "first_sessions",
                 "git_watermarks",
                 "harness_sightings",
                 "import_keys",
@@ -2847,7 +2931,7 @@ mod tests {
         ensure(&fresh).unwrap();
         let fresh = shape(&fresh);
         type Before = fn(&Connection);
-        let before: [(&str, Before); 14] = [
+        let before: [(&str, Before); 16] = [
             ("crag 1.0.8", |_| {}),
             ("the record", |c| ran_without_names(c, &[62, 63])),
             // It kept names, and had none of the record's.
@@ -2937,6 +3021,18 @@ mod tests {
                     "DROP TABLE asks_said; ALTER TABLE asks_waiting DROP COLUMN message;",
                 )
                 .unwrap();
+            }),
+            // Its tables were in the first batch, and no number of its own said so.
+            ("what is left alone", |c| {
+                ran_without_names(c, &[62, 63]);
+                left_alone(c).unwrap();
+            }),
+            ("the first notes", |c| {
+                let mut list: Vec<Migration> =
+                    MIGRATIONS.iter().filter(|m| m.0 <= 64).copied().collect();
+                list.push((75, "first_readings", first_readings));
+                list.push((76, "first_safe", first_safe));
+                migrate(c, &list).unwrap();
             }),
             // One whose own number is higher than any here.
             ("the program without a daemon", |c| {

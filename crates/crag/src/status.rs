@@ -109,6 +109,25 @@ fn render(here: &Here, install: &Install) -> String {
         declared, replaces
     ));
 
+    let asked = crate::answer::lines(&crag_core::asked::load(&crate::crag_home()));
+    out.push_str(&under("asked", &asked));
+    if crag_core::import::ledger::list(conn)
+        .is_ok_and(|all| all.iter().any(|i| i.finished_at.is_none() && !i.leaving))
+    {
+        let line =
+            "The old sessions are not all in. `crag import` goes on with them, if none is at \
+                    it now";
+        out.push_str(&under("import", &[line.to_string()]));
+    }
+    let first = crag_core::first::ledger::notes(conn).unwrap_or_default();
+    if !first.is_empty() {
+        let line = format!(
+            "{}. `crag first-notes show` shows them whole, `crag first-notes undo` takes them back",
+            crag_core::words::plural(first.len(), "note")
+        );
+        out.push_str(&under("first", &[line]));
+    }
+
     out.push_str("\nhooks     harness      moment      runs   failed  mean   worst\n");
     let rows = crag_core::harness::all(conn).unwrap_or_default();
     let mut any = false;

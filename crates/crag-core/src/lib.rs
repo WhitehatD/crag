@@ -34,6 +34,12 @@ pub mod observe;
 // per agent, and the ledger's side of bringing it in.
 pub mod import;
 
+// The questions crag asks a person once, and what they answered.
+pub mod asked;
+
+// The first notes: what an agent is shown of old sessions, and what it writes.
+pub mod first;
+
 // What later notes declared about a note.
 pub mod later;
 

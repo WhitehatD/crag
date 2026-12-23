@@ -135,7 +135,7 @@ impl<'a, 'b> Talk<'a, 'b> {
 
 /// Whether a call is to crag's own tools, however the agent spells an MCP
 /// tool, or passes one on through a tool of its own.
-fn crags_own(name: &str, arguments: &Value) -> bool {
+pub(super) fn crags_own(name: &str, arguments: &Value) -> bool {
     let named = |n: &str| {
         let n = n.to_ascii_lowercase();
         n.starts_with("mcp__crag__")
@@ -173,7 +173,7 @@ const SEARCH: [&str; 5] = ["pattern", "query", "glob_pattern", "regex", "pattern
 
 /// What a call was about: its command, the files of its patch, its file, or
 /// its arguments whole; as a live hook reads it from a payload.
-fn subject(arguments: &Value) -> Option<String> {
+pub(super) fn subject(arguments: &Value) -> Option<String> {
     if let Some(p) = patch(arguments) {
         let files = apply_patch_paths(p);
         if !files.is_empty() {

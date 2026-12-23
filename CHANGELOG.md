@@ -72,8 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A core can be shared between your computers and with a team, through crag.sh or
   a server of your own (`crag serve`). Notes are sealed before they leave and
   the server cannot read them. `crag core` and `crag device` say how.
-- What looks like a key or a password in a note is replaced before it is
-  stored, and the agent is told.
 - `crag init` finds the sessions your agents kept before crag was attached,
   says how many and how far back they go, and asks once about each agent
   whether to bring them in. It covers every agent crag connects: Claude Code,
@@ -84,6 +82,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag import` does the same any time. It can be stopped and run again
   without recording anything twice, `--dry-run` only counts, `--list` shows
   the imports made, and `--undo` takes one back whole.
+- First notes, for whoever asks for them. Say "Run crag first-notes and do what it
+  says" in one of your tools: it reads its own recent sessions once and writes notes
+  from them. The question before that says how many sessions, how many tokens and
+  where the text goes, and nothing is read before a yes. A note says when it was
+  written and which session it is from and is kept in the personal core.
+  `crag first-notes show` shows them whole, and `crag first-notes undo` takes all of
+  them back. crag does not bring this up by itself.
+- What the first notes are written from is what you typed. Answers of the agent
+  and commands it ran are shown only of a session whose own file shows that
+  nothing from outside had come into it by then: no web page, no other server, no
+  file from outside the repository, no command crag does not know. Only the files of
+  Claude Code and Codex can show that so far, so in every other agent it is your
+  own words alone. Pasted and long texts are left out.
+- A first note that tells later agents to do something is refused unless you typed
+  that yourself, and one that sends them to an address always is. The newest thing
+  you said on a subject stands, however old the session is it was said in.
+- An agent whose shell does not say its name (Kiro and Devin) reads nothing until
+  you type `crag first-notes --agent <name>` in a terminal of your own.
+- When there is much more to read than you were told, crag asks once more. After a
+  no or an undo nobody asks again; `crag first-notes ask` does.
+- `crag status` says when bringing in the old sessions was stopped before its end.
+- An agent that runs `crag init` gets the question about the old sessions to put to
+  the person, with one command for each answer. An answer given anywhere closes the
+  question everywhere, `crag answer` asks again, and `crag status` says who answered.
+- `crag agents --json` says how each agent's shell is known, what it asks a
+  person with, and how much of a command's output its model gets whole.
+- The sessions of Grok Build 2, which keeps them in another place than 1.
 - History an agent keeps in a form crag cannot read is named with the reason.
 - crag for Linux on ARM64, ARMv7 and RISC-V, for Windows on ARM64 and for
   FreeBSD. `install.sh`, `install.ps1` and `npx @whitehatd/crag` know them all.
@@ -158,6 +183,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   downloads. The image `ghcr.io/whitehatd/crag-serve` runs the same.
 - The installers find the latest release without GitHub's API, which turned
   away machines that share an address with many others.
+- One check for secrets in everything crag keeps and hands out. It knows the forms
+  of many more providers, passwords in addresses, and what stands beside a name or
+  a word like `password`, `token` or `key`, in several languages. In what a session
+  saw, the secret alone is blacked out and its line stays. In a note that
+  happens before it is signed, and its agent is told what kind it was. What older notes and sessions hold is blacked out when it
+  is handed to an agent.
+- Nobody at a terminal is no answer any more. An empty line was a yes to the
+  question about old sessions and is now no answer, and the question stays open
+  until somebody types yes or no.
+- Old sessions agreed to through an agent are brought in by a process of their
+  own, so an agent's limit on how long a command runs does not cut them short.
 - Where work in a folder stopped, and how new a search result is, go by when
   it was seen, not by when it was recorded.
 - crag asks before it sends usage counts. `crag init` shows a whole report and

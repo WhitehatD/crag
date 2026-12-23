@@ -1125,7 +1125,7 @@ fn a_post_tool_payload_crag_cannot_read_is_captured_scrubbed_and_bounded() {
     });
     let path = capture_unknown(&dir, Harness::Codex, Event::PostTool, &secret).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("[redacted:"), "{text}");
+    assert!(text.contains("[redacted: "), "{text}");
     assert!(!text.contains("abcdefghijkl"));
 
     // At most CAPTURES_KEPT files survive, the oldest going first.

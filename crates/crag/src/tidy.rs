@@ -384,7 +384,11 @@ pub(crate) fn hand_over(args: &[&std::ffi::OsStr], db: &Path, at: &str, said: &[
 /// This program with `args`, on its own: it outlives whoever starts it, holds
 /// none of the pipes its harness waits on, and stands in no folder of the user's.
 #[cfg(not(test))]
-fn detached(args: &[&std::ffi::OsStr], db: &Path, told: Option<(&str, &[u8])>) -> Result<()> {
+pub(crate) fn detached(
+    args: &[&std::ffi::OsStr],
+    db: &Path,
+    told: Option<(&str, &[u8])>,
+) -> Result<()> {
     use std::process::{Command, Stdio};
     // One this process started before has ended by now, or will: it is asked
     // after so that the system can forget it.
@@ -415,7 +419,7 @@ fn detached(args: &[&std::ffi::OsStr], db: &Path, told: Option<(&str, &[u8])>) -
 
 /// A test never starts this program: it is the tests themselves.
 #[cfg(test)]
-fn detached(_: &[&std::ffi::OsStr], _: &Path, _: Option<(&str, &[u8])>) -> Result<()> {
+pub(crate) fn detached(_: &[&std::ffi::OsStr], _: &Path, _: Option<(&str, &[u8])>) -> Result<()> {
     Ok(())
 }
 

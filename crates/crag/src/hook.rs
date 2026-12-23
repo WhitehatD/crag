@@ -609,7 +609,8 @@ impl Run {
             self.did.replied.clone_from(&self.incoming.reply);
             return Ok(self.render(""));
         }
-        Ok(self.render(&said))
+        // What is handed over can be older than what crag knows of secrets now.
+        Ok(self.render(&crag_core::read::redact::black_out(&said)))
     }
 
     /// What the agent has to hear of an ask it saved: that no person said it in this
@@ -948,6 +949,7 @@ impl Run {
         }
         let _line = open::in_line(db);
         let mut refused = None;
+        let mut did = self.did.clone();
         let due = together(conn, |conn| {
             KEEPING.store(WRITES, Ordering::SeqCst);
             // Asked once more now that nobody else can write: a session that is being
@@ -957,7 +959,12 @@ impl Run {
                 return Ok(false);
             }
             if let Some(seen) = &seen {
-                moments::observe(conn, seen)?;
+                let kept = moments::observe(conn, seen)?;
+                // The answer at the end of a reading for the first notes lists them, and is
+                // kept nowhere ([`crag_core::first::reads`]).
+                if kept.is_none() && self.event == Event::Reply {
+                    did.replied = Some(String::new());
+                }
             }
             if let (Some(id), Some(parent)) = (&self.incoming.session_id, &self.incoming.parent) {
                 forget::record_parent(conn, id, parent)?;
@@ -970,7 +977,7 @@ impl Run {
                 if self.first {
                     moments::begun(conn, &by, &self.first_prompt(here))?;
                 }
-                session::did(conn, id, &folder, at, &self.did)?;
+                session::did(conn, id, &folder, at, &did)?;
                 if !self.touched.is_empty() {
                     let touch = Touch {
                         session_id: id.to_string(),
@@ -1403,9 +1410,8 @@ const CAPTURES_KEPT: usize = 20;
 /// looks like a credential, as `<harness>-<event>-<utc timestamp>.json`, and
 /// drop the oldest captures past [`CAPTURES_KEPT`].
 ///
-/// The scrub is the one every reply passes through before it lands in the
-/// ledger: a payload that embeds a live key is replaced whole, not kept with
-/// the key cut out, because the surrounding shape is often enough.
+/// The scrub is the one everything passes through before it lands in the ledger:
+/// a secret is blacked out where it stands.
 fn capture_unknown(
     dir: &Path,
     harness: Harness,

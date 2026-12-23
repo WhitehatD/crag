@@ -21,7 +21,7 @@ mod tests;
 pub use gone::take_out;
 pub(crate) use imported::{came_with, has_imported, Imported};
 pub use imported::{entries, forget_import, imported_rows, spans};
-pub(crate) use rows::{last_in_folders, newest, sign, Which};
+pub(crate) use rows::{by_id, last_in_folders, newest, sign, Which};
 
 use super::at_one_moment;
 use crate::store::together;

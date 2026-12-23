@@ -82,6 +82,20 @@ pub fn date_of_unix(secs: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The local day of an instant in microseconds, as a person writes it:
+/// `3 November 2026`.
+pub fn day_in_words(micros: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp((micros / 1_000_000) as i64)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let (t, _) = local(at);
+    format!("{} {} {}", t.day(), t.month(), t.year())
+}
+
+/// The same day as a list or a heading has it: `2026-11-03`.
+pub fn day(micros: u64) -> String {
+    date_of_unix((micros / 1_000_000) as i64)
+}
+
 /// The date of a stored timestamp, as stored: `2026-09-30`.
 pub fn date(iso: &str) -> &str {
     iso.get(0..10).unwrap_or(iso)
@@ -115,6 +129,16 @@ mod tests {
             Some(1_790_949_839)
         );
         assert_eq!(unix_seconds("not a time"), None);
+    }
+
+    #[test]
+    fn a_day_is_one_day_however_it_is_written() {
+        for hours in 0..48 {
+            let at = 1_790_949_839_000_000 + hours * 3_600_000_000;
+            let words = day_in_words(at);
+            let number: u8 = day(at)[8..].parse().unwrap();
+            assert_eq!(words.split(' ').next().unwrap(), number.to_string());
+        }
     }
 
     #[test]

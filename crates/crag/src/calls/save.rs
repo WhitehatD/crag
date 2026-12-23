@@ -65,30 +65,6 @@ impl Save {
     }
 }
 
-/// Longest headline a note carries, in characters.
-const HEADLINE_CHARS: usize = 200;
-
-/// Why a headline is refused, or `None`: it is there, one line, not longer
-/// than [`HEADLINE_CHARS`].
-fn headline_refusal(headline: Option<&str>) -> Option<String> {
-    let h = headline.map(str::trim).unwrap_or_default();
-    if h.is_empty() {
-        return Some(
-            "headline is missing: say in one line what this note decides, approves or finds".into(),
-        );
-    }
-    if h.contains('\n') {
-        return Some("headline is one line: no line breaks".into());
-    }
-    if h.chars().count() > HEADLINE_CHARS {
-        return Some(format!(
-            "headline is {} characters; keep it to {HEADLINE_CHARS}: the full account is the story",
-            h.chars().count()
-        ));
-    }
-    None
-}
-
 /// Write a note, or declare `refs`, a headline or a subject on the one `note`
 /// names. The answer is JSON, which
 /// [`crag_core::text::saved`] puts in words. Writes.
@@ -367,7 +343,7 @@ fn relations(ask: &Save, story: &str) -> std::result::Result<Vec<Ref>, String> {
                 .into(),
         );
     }
-    if let Some(why) = headline_refusal(ask.headline.as_deref()) {
+    if let Some(why) = subject::headline_refusal(ask.headline.as_deref()) {
         return Err(why);
     }
     // A caller whose tool list is older than the subject saves without one.
@@ -424,7 +400,7 @@ fn declare(conn: &Connection, install: &Install, id: i64, ask: &Save) -> Result<
     let hide = |text: &str| crag_core::read::redact::hide(text).0;
     let headline = ask.headline.as_deref().map(|h| hide(h.trim()));
     let headline = headline.as_deref();
-    if let Some(why) = headline.and_then(|h| headline_refusal(Some(h))) {
+    if let Some(why) = headline.and_then(|h| subject::headline_refusal(Some(h))) {
         return refuse(why);
     }
     let subject = match ask.subject.as_deref().map(subject::normalise).transpose() {

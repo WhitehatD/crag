@@ -73,6 +73,13 @@ fn written_by(note: &Value) -> String {
     by.unwrap_or_default()
 }
 
+/// `, from a Codex session of 2026-11-03`, for a note that was written afterwards from an
+/// old session ([`crate::first`]): its own day is not when it happened.
+pub fn from_before(note: &Value) -> String {
+    let from = name(note, "afterwards").map(|from| format!(", from {from}"));
+    from.unwrap_or_default()
+}
+
 /// `#5801 (2026-11-25)`: another note, by its number and its day.
 fn dated(v: &Value) -> String {
     let id = n(v, "id").unwrap_or_default();
@@ -195,6 +202,7 @@ fn found_note(hit: &Value, query: &str) -> Vec<String> {
             head.push_str(&format!(" {t}"));
         }
     }
+    head.push_str(&from_before(hit));
     head.push_str(&written_by(hit));
     if let Some(newer) = n(hit, "superseded_by_newer") {
         head.push_str(&format!(" (replaced by #{newer})"));
@@ -693,6 +701,7 @@ pub fn whole_note(v: &Value) -> String {
     if let Some(d) = said(v, "updated").filter(|u| u != s(v, "saved")) {
         head.push_str(&format!(", updated {d}"));
     }
+    head.push_str(&from_before(v));
     head.push_str(&written_by(v));
     if let Some(newer) = n(v, "superseded_by") {
         head.push_str(&format!(", replaced by #{newer}"));

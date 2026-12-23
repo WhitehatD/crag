@@ -301,6 +301,11 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// The row with this number, waiting or packed.
+pub(crate) fn by_id(conn: &Connection, id: i64) -> Result<Option<Row>> {
+    at_one_moment(conn, |conn| Rows::new(conn).get(id))
+}
+
 /// Which rows are wanted. What is left empty is not asked.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Which<'a> {

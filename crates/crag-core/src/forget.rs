@@ -443,7 +443,8 @@ fn tied(conn: &Connection, tie: &str) -> Result<Vec<i64>> {
 fn keep_ties(conn: &Connection, what: &What, found: &Found) -> Result<()> {
     let mut sessions_of = conn.prepare(
         "SELECT session_id FROM note_edits WHERE note_id = ?1
-         UNION SELECT session_id FROM note_origin WHERE note_id = ?1 AND session_id IS NOT NULL",
+         UNION SELECT session_id FROM note_origin WHERE note_id = ?1 AND session_id IS NOT NULL
+         UNION SELECT session_id FROM first_notes WHERE note_id = ?1 AND session_id != ''",
     )?;
     let mut folders_of = conn.prepare(
         "SELECT DISTINCT folder FROM save_attempts WHERE note_id = ?1 AND folder IS NOT NULL",
@@ -707,6 +708,7 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
         for sql in [
             "SELECT note_id FROM note_edits WHERE session_id = ?1",
             "SELECT note_id FROM note_origin WHERE session_id = ?1",
+            "SELECT note_id FROM first_notes WHERE session_id = ?1",
             // What was signed names the session among the words of its entry.
             "SELECT o.note_id FROM note_origin o JOIN record_entries e ON e.n = o.entry
               WHERE e.payload IS NOT NULL AND instr(e.payload, CAST(?1 AS BLOB)) > 0",
@@ -1056,9 +1058,19 @@ fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Res
             "DELETE FROM import_sources WHERE instr(source, ?1) > 0 OR (harness, source) IN
                  (SELECT harness, source FROM import_records WHERE session_id = ?1)",
             "DELETE FROM import_records WHERE session_id = ?1",
+            // What a reading for the first notes knows of it. A note that was written
+            // from it stays or goes like one that was saved in it.
+            "DELETE FROM first_sessions WHERE session_id = ?1",
+            "DELETE FROM first_chats WHERE session_id = ?1",
+            "UPDATE first_notes SET session_id = '' WHERE session_id = ?1",
         ] {
             conn.execute(sql, [session])?;
         }
+    }
+    // Which files a session touched while nothing from outside could be in it. Without
+    // that its answers are not read any more, which is right for one that lost a part.
+    for session in found.whole.iter().chain(&found.touched) {
+        conn.execute("DELETE FROM first_files WHERE session_id = ?1", [session])?;
     }
     match what {
         What::Session(_) => by_time(conn, found)?,
