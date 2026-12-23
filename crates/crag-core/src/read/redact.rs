@@ -1485,6 +1485,21 @@ pub fn black_out(text: &str) -> String {
     without(text, &secrets(text))
 }
 
+/// The same with every line where it was, for a file whose lines are named beside what is
+/// quoted of it: a key of many lines leaves as many empty ones.
+pub fn black_out_in_place(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for s in secrets(text) {
+        out.push_str(&text[from..s.at.start]);
+        out.push_str(&format!("[redacted: {}]", s.kind));
+        let lines = text[s.at.clone()].matches('\n').count();
+        out.extend(std::iter::repeat_n('\n', lines));
+        from = s.at.end;
+    }
+    out + &text[from..]
+}
+
 fn without(text: &str, secrets: &[Secret]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut from = 0;

@@ -79,6 +79,9 @@ pub mod recall;
 // What notes, and what was seen and said, are found by, kept beside them.
 pub mod index;
 
+// The pages of the projects people work in, and the ones a prompt is about.
+pub mod pages;
+
 // What a session is doing now, in one row.
 pub mod session;
 

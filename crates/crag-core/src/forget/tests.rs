@@ -269,6 +269,10 @@ fn every_table_that_knows_a_session_or_a_folder_is_dealt_with() {
         "seen_new.session",
         "import_records.session_id",
         "git_watermarks.repo_path",
+        // The pages in it, and what was read of them.
+        "page_place.folder",
+        "page_place.folders",
+        "page_file.path",
         // It works for the one that is erased, and goes with it.
         "session_parents.session_id",
         "session_parents.parent_id",
