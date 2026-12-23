@@ -1,0 +1,425 @@
+{
+ "written": "2026-12-23 02:21",
+ "contexts": "handed over by crag d9e3487 in the published runs of December 21, 2026, given again word for word in the same answer prompts",
+ "answers": "one fresh session of the interactive Claude Code a question, on the owner's own sign-in: no tools, no memory, the model's default effort. The program adds about 1,000 tokens of its own to each question",
+ "judging_cost_usd": {
+  "lme": 1.0436,
+  "beam": 0.459,
+  "locomo": 0.2177,
+  "blind": 0.0749
+ },
+ "void_sessions": 42,
+ "tests": {
+  "lme": {
+   "questions": 500,
+   "judge": "LongMemEval's own judge, gpt-4o-2024-08-06",
+   "published": {
+    "answered": "Claude Sonnet 5.5",
+    "n": 500,
+    "right": 477,
+    "score": 95.4,
+    "interval": [
+     93.2,
+     96.9
+    ],
+    "not_set_aside": {
+     "n": 400,
+     "right": 382,
+     "score": 95.5,
+     "interval": [
+      93.0,
+      97.1
+     ]
+    },
+    "by_kind": {
+     "knowledge-update": 94.9,
+     "multi-session": 92.5,
+     "single-session-assistant": 98.2,
+     "single-session-preference": 96.7,
+     "single-session-user": 98.6,
+     "temporal-reasoning": 95.5
+    }
+   },
+   "models": {
+    "claude-opus-5-5": {
+     "n": 500,
+     "right": 478,
+     "score": 95.6,
+     "interval": [
+      93.4,
+      97.1
+     ],
+     "not_set_aside": {
+      "n": 400,
+      "right": 383,
+      "score": 95.8,
+      "interval": [
+       93.3,
+       97.3
+      ]
+     },
+     "by_kind": {
+      "knowledge-update": 97.4,
+      "multi-session": 92.5,
+      "single-session-assistant": 96.4,
+      "single-session-preference": 100.0,
+      "single-session-user": 97.1,
+      "temporal-reasoning": 95.5
+     },
+     "beside_sonnet": {
+      "questions": 500,
+      "better": 9,
+      "worse": 8,
+      "p": 1.0
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 9499,
+     "tokens_out": 243,
+     "seconds": 6.5,
+     "of_the_23_wrong_with_sonnet_now_right": 9,
+     "right_with_sonnet_now_wrong": [
+      "2bf43736",
+      "58ef2f1c",
+      "6d550036",
+      "71017277",
+      "7405e8b1",
+      "8a137a7f",
+      "a96c20ee_abs",
+      "gpt4_2f8be40d"
+     ],
+     "wrong": [
+      "09ba9854_abs",
+      "2bf43736",
+      "370a8ff4",
+      "37f165cf",
+      "58ef2f1c",
+      "618f13b2",
+      "6d550036",
+      "71017277",
+      "7405e8b1",
+      "852ce960",
+      "8752c811",
+      "8a137a7f",
+      "9a707b81",
+      "a96c20ee_abs",
+      "ba358f49",
+      "e3038f8c",
+      "eac54add",
+      "gpt4_2f8be40d",
+      "gpt4_93159ced_abs",
+      "gpt4_a56e767c",
+      "gpt4_d6585ce8",
+      "gpt4_f2262a51"
+     ]
+    },
+    "claude-opus-5-6": {
+     "n": 500,
+     "right": 489,
+     "score": 97.8,
+     "interval": [
+      96.1,
+      98.8
+     ],
+     "not_set_aside": {
+      "n": 400,
+      "right": 390,
+      "score": 97.5,
+      "interval": [
+       95.5,
+       98.6
+      ]
+     },
+     "by_kind": {
+      "knowledge-update": 100.0,
+      "multi-session": 94.7,
+      "single-session-assistant": 98.2,
+      "single-session-preference": 100.0,
+      "single-session-user": 100.0,
+      "temporal-reasoning": 97.7
+     },
+     "beside_sonnet": {
+      "questions": 500,
+      "better": 15,
+      "worse": 3,
+      "p": 0.008
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 9499,
+     "tokens_out": 186,
+     "seconds": 7.5,
+     "of_the_23_wrong_with_sonnet_now_right": 15,
+     "right_with_sonnet_now_wrong": [
+      "7405e8b1",
+      "9ee3ecd6",
+      "gpt4_2f8be40d"
+     ],
+     "wrong": [
+      "370a8ff4",
+      "7405e8b1",
+      "8752c811",
+      "9ee3ecd6",
+      "ba358f49",
+      "d851d5ba",
+      "e3038f8c",
+      "eac54add",
+      "gpt4_2f8be40d",
+      "gpt4_a56e767c",
+      "gpt4_d6585ce8"
+     ]
+    }
+   },
+   "same_answers_graded_twice": {
+    "n": 500,
+    "right": 476,
+    "score": 95.2,
+    "interval": [
+     93.0,
+     96.8
+    ],
+    "questions": 500,
+    "better": 1,
+    "worse": 2,
+    "p": 1.0
+   },
+   "opus_5_6_beside_5_5": {
+    "questions": 500,
+    "better": 13,
+    "worse": 2,
+    "p": 0.007
+   },
+   "wrong_with_all_three": [
+    "370a8ff4",
+    "8752c811",
+    "ba358f49",
+    "e3038f8c",
+    "eac54add",
+    "gpt4_a56e767c",
+    "gpt4_d6585ce8"
+   ]
+  },
+  "beam": {
+   "questions": 400,
+   "judge": "OmniMemEval's BEAM judge, gpt-4o-mini-2024-07-18",
+   "published": {
+    "answered": "Claude Sonnet 5.5",
+    "n": 400,
+    "right": null,
+    "score": 76.5,
+    "interval": [
+     73.4,
+     79.7
+    ],
+    "not_set_aside": {
+     "n": 300,
+     "right": null,
+     "score": 77.2,
+     "interval": [
+      73.6,
+      80.7
+     ]
+    },
+    "by_kind": {
+     "abstention": 65.0,
+     "contradiction_resolution": 85.3,
+     "event_ordering": 48.2,
+     "information_extraction": 89.7,
+     "instruction_following": 95.6,
+     "knowledge_update": 70.0,
+     "multi_session_reasoning": 70.8,
+     "preference_following": 94.4,
+     "summarization": 73.9,
+     "temporal_reasoning": 72.5
+    }
+   },
+   "models": {
+    "claude-opus-5-5": {
+     "n": 400,
+     "right": null,
+     "score": 77.4,
+     "interval": [
+      74.3,
+      80.6
+     ],
+     "not_set_aside": {
+      "n": 300,
+      "right": null,
+      "score": 78.0,
+      "interval": [
+       74.3,
+       81.6
+      ]
+     },
+     "by_kind": {
+      "abstention": 68.8,
+      "contradiction_resolution": 79.1,
+      "event_ordering": 49.0,
+      "information_extraction": 89.5,
+      "instruction_following": 93.8,
+      "knowledge_update": 70.0,
+      "multi_session_reasoning": 76.9,
+      "preference_following": 93.8,
+      "summarization": 78.1,
+      "temporal_reasoning": 75.6
+     },
+     "beside_sonnet": {
+      "questions": 400,
+      "better": 67,
+      "worse": 64,
+      "p": 0.861
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 8779,
+     "tokens_out": 1235,
+     "seconds": 13.6
+    },
+    "claude-opus-5-6": {
+     "n": 400,
+     "right": null,
+     "score": 72.8,
+     "interval": [
+      69.6,
+      76.0
+     ],
+     "not_set_aside": {
+      "n": 300,
+      "right": null,
+      "score": 73.0,
+      "interval": [
+       69.3,
+       76.6
+      ]
+     },
+     "by_kind": {
+      "abstention": 65.0,
+      "contradiction_resolution": 85.6,
+      "event_ordering": 55.1,
+      "information_extraction": 83.3,
+      "instruction_following": 89.4,
+      "knowledge_update": 65.0,
+      "multi_session_reasoning": 65.8,
+      "preference_following": 88.8,
+      "summarization": 61.5,
+      "temporal_reasoning": 68.8
+     },
+     "beside_sonnet": {
+      "questions": 400,
+      "better": 58,
+      "worse": 102,
+      "p": 0.001
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 8780,
+     "tokens_out": 840,
+     "seconds": 10.5
+    }
+   },
+   "same_answers_graded_twice": {
+    "n": 400,
+    "right": null,
+    "score": 76.3,
+    "interval": [
+     73.2,
+     79.4
+    ],
+    "questions": 400,
+    "better": 9,
+    "worse": 11,
+    "p": 0.824
+   },
+   "opus_5_6_beside_5_5": {
+    "questions": 400,
+    "better": 51,
+    "worse": 108,
+    "p": 0.0
+   }
+  },
+  "locomo": {
+   "questions": 1540,
+   "judge": "the Mem0 paper's judge, gpt-4o-mini-2024-07-18",
+   "published": {
+    "answered": "Claude Sonnet 5.5",
+    "n": 1540,
+    "right": 1459,
+    "score": 94.7,
+    "interval": [
+     93.5,
+     95.7
+    ],
+    "not_set_aside": {
+     "n": 1238,
+     "right": 1170,
+     "score": 94.5,
+     "interval": [
+      93.1,
+      95.6
+     ]
+    },
+    "by_kind": {
+     "multi-hop": 93.3,
+     "open-domain": 78.1,
+     "single-hop": 97.0,
+     "temporal": 95.0
+    }
+   },
+   "models": {
+    "claude-opus-5-6": {
+     "n": 1540,
+     "right": 1482,
+     "score": 96.2,
+     "interval": [
+      95.2,
+      97.1
+     ],
+     "not_set_aside": {
+      "n": 1238,
+      "right": 1189,
+      "score": 96.0,
+      "interval": [
+       94.8,
+       97.0
+      ]
+     },
+     "by_kind": {
+      "multi-hop": 95.7,
+      "open-domain": 93.8,
+      "single-hop": 97.0,
+      "temporal": 95.3
+     },
+     "beside_sonnet": {
+      "questions": 1540,
+      "better": 41,
+      "worse": 18,
+      "p": 0.004
+     },
+     "effort": [
+      "medium"
+     ],
+     "tokens_in": 10305,
+     "tokens_out": 51,
+     "seconds": 6.2
+    }
+   },
+   "same_answers_graded_twice": {
+    "n": 1540,
+    "right": 1455,
+    "score": 94.5,
+    "interval": [
+     93.2,
+     95.5
+    ],
+    "questions": 1540,
+    "better": 1,
+    "worse": 5,
+    "p": 0.219
+   }
+  }
+ }
+}
