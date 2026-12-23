@@ -46,6 +46,13 @@ const OPENED: usize = 12;
 /// that was asked for.
 const OPENS: usize = 120;
 
+/// Where the words are wanted whole, for each passage this many more of the
+/// operator's own messages follow. What an agent says is long and mostly known to
+/// any agent; what the operator said of himself is short, and stands nowhere else.
+const MESSAGES: usize = 2;
+/// The most characters of one that is given for the reply it was answered with.
+const MESSAGE: usize = 1_200;
+
 /// How many rows before a reply the message it answers is looked for in: between
 /// them is what was done for it. And the most characters that are given of it.
 const ANSWERS: i64 = 40;
@@ -539,7 +546,9 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
 /// A passage that was found, with the rows of the turns joined to its first.
 pub(super) type Talk = (Found, HashSet<i64>);
 
-/// The best `most` passages, with at most `quoted` characters of each as its part.
+/// The best `most` passages, with at most `quoted` characters of each as its part;
+/// or whole, and after them the best [`MESSAGES`] times as many of the operator's own
+/// messages. A message is found by its own words or by those of its reply.
 pub(super) fn said(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<Talk>> {
     if most == 0 || ask.query.trim().is_empty() {
         return Ok(Vec::new());
@@ -636,8 +645,16 @@ fn find(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<
     // them that were given before one and are whole there.
     let mut told: HashSet<i64> = HashSet::new();
     let mut whole_before: HashSet<i64> = HashSet::new();
+    let operators = |r: &Row| {
+        r.seen == Seen::Message.as_str() && r.said_by.as_deref().is_none_or(|b| b == OPERATOR)
+    };
+    let all = if ask.whole {
+        most * (1 + MESSAGES)
+    } else {
+        most
+    };
     for (number, score) in ranked {
-        if out.len() == most {
+        if out.len() == all {
             break;
         }
         if given.contains(&i64::from(number)) {
@@ -650,6 +667,23 @@ fn find(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<
             continue;
         };
         if whole_before.contains(&row.id) && p.turns.is_empty() {
+            continue;
+        }
+        if out.len() >= most && !operators(&row) {
+            let asked = p.answered(&mut rows, &row)?;
+            if let Some(asked) = asked.filter(|a| operators(a) && told.insert(a.id)) {
+                if asked.text.chars().count() <= MESSAGE {
+                    whole_before.insert(asked.id);
+                }
+                let found = Found {
+                    part: crate::text::cut(&asked.text, MESSAGE),
+                    score,
+                    also: Vec::new(),
+                    until: asked.seen_at.clone(),
+                    row: asked,
+                };
+                out.push((found, HashSet::new()));
+            }
             continue;
         }
         // The very same said again is given once, with when else.

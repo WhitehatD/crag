@@ -720,6 +720,41 @@ fn a_reply_given_whole_comes_with_what_it_answers_and_that_is_not_said_twice() {
 }
 
 #[test]
+fn what_the_operator_said_follows_what_was_found_best() {
+    let conn = ledger();
+    let long = "A garden wants water, light and patience in every season. ".repeat(20);
+    for i in 0..30 {
+        let session = format!("s{i}");
+        let mine = format!("My garden has {i} roses, and I water them on my own.");
+        keep(&conn, &seen("/w", &session, Seen::Message, &mine));
+        keep(&conn, &seen("/w", &session, Seen::Reply, &long));
+        let mut hook = seen("/w", &session, Seen::Message, "garden task done");
+        hook.said_by = Some("task-notification".into());
+        keep(&conn, &hook);
+    }
+    let all = Ask {
+        whole: true,
+        ..ask("water, light and patience for a garden in every season")
+    };
+    for _ in 0..2 {
+        let got = search(&conn, &all, 5).unwrap();
+        assert_eq!(got.len(), 15);
+        let mine = |f: &Found| f.row.seen == "message" && f.part.starts_with("My garden has");
+        assert!(got[5..].iter().all(mine), "{got:?}");
+        let mut told: Vec<&str> = got.iter().map(|f| f.part.as_str()).collect();
+        told.sort_unstable();
+        told.dedup();
+        assert_eq!(told.len(), 15, "each once");
+        let cut = Ask {
+            whole: false,
+            ..all
+        };
+        assert!(search(&conn, &cut, 5).unwrap().len() <= 5);
+        fold_all(&conn);
+    }
+}
+
+#[test]
 fn what_was_said_on_the_day_asked_about_comes_first() {
     let conn = ledger();
     for day in 1..=20 {

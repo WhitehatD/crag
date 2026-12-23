@@ -19,6 +19,7 @@ mod tests;
 pub(crate) use rows::{last_in_folders, newest, sign, Which};
 
 use super::{asked_for, at_one_moment};
+use crate::observe::Seen;
 use crate::store::together;
 use anyhow::Result;
 use crag_find::{words, Encoder};
@@ -131,6 +132,7 @@ fn again(f: &mut Found, at: String) {
 
 /// The best `most` of all that was seen: rows by their words, and by turns with
 /// them passages of what was said ([`said`]), which are found by more than that.
+/// Where they are wanted whole, more of what the operator said follows.
 pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
         let rows = search::search(conn, ask, most)?;
@@ -142,7 +144,8 @@ pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
 /// Rows and passages by turns, a row first. Nothing is given twice: a passage with
 /// a turn that was given as a row is passed over, and so is a row that a passage
 /// has given. Of a long turn one passage is enough, unless its words are wanted
-/// `whole`: then no turn is among the rows, and the passages repeat nothing.
+/// `whole`: then no turn is among the rows, the passages repeat nothing, and the
+/// operator's messages that are over come after the `most`.
 fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize, whole: bool) -> Vec<Found> {
     let mut given = std::collections::HashSet::new();
     let (mut rows, mut talk) = (rows.into_iter(), talk.into_iter());
@@ -160,7 +163,12 @@ fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize, whole: bool) -
             out.push(passage);
         }
         if out.len() >= most || out.len() == before {
-            out.truncate(most);
+            if whole {
+                let messages = talk.filter(|t| t.0.row.seen == Seen::Message.as_str());
+                out.extend(messages.map(|t| t.0));
+            } else {
+                out.truncate(most);
+            }
             return out;
         }
     }

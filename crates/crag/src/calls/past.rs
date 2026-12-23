@@ -71,6 +71,11 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         })
     };
     let seen = or_none("seen", seen::search(conn, &past, ask.seen));
+    // Whoever reads these cuts them for itself.
+    let past = seen::Ask {
+        whole: false,
+        ..past
+    };
     let said = or_none("said", seen::said(conn, &past, ask.said));
     let mut disk = Disk::default();
     let home = crag_core::paths::slash(crate::home_dir());
