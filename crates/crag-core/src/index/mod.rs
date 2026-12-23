@@ -23,6 +23,12 @@ pub fn encoder() -> notes::Encoder {
     notes::Encoder::open()
 }
 
+/// What reads the pages of projects: the encoder of notes, and the network that also
+/// reads a prompt.
+pub fn page_reader() -> crag_find::pages::Reader {
+    crag_find::pages::Reader::new(encoder())
+}
+
 /// The same out of a packed model: the program for Windows is the one with no room
 /// for it as it is. Unpacked it is memory of this process alone, where otherwise
 /// it is a part of a file that all of them share.

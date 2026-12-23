@@ -15,7 +15,8 @@ is open all along talks to it through MCP. Then:
 And on computers of their own, the ways around a rule that are easy to miss: what git
 shows of a folder, patterns, links and names with a space, an agent that saves a note
 itself, a subagent, a task in the background, a turn that is running when the rule is
-made, notes that stay, rules that are lost, and hooks that come while the ledger is held.
+made, notes that stay, rules that are lost, hooks that come while the ledger is held, and
+what was read of the pages of a project.
 
 A made-up word is said in everything that must leave no trace, and another one in
 everything that must stay.
@@ -612,7 +613,54 @@ def everything(crag):
     agent.close()
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held)
+def pages(crag):
+    """What crag read of the pages of a project, to find the one a prompt is about."""
+    c = Folders(crag, "pages", "app/docs/private", "app/src", "site/docs", "site/.crag")
+    asks = "when are the gulls fed in the afternoon?"
+
+    def write():
+        for top in ("app/docs/private", "site/docs"):
+            (c.root / top / "gulls.md").write_text(
+                f"# Gulls\n\nThe gulls and the {SECRET} are fed at four in the afternoon, by Emily alone.\n")
+        (c.root / "app" / "docs" / "ferry.md").write_text(
+            f"# The ferry\n\nThe ferry leaves at noon and carries the {KEPT}, whatever the weather is.\n")
+
+    def read(*folders):
+        for folder in folders:
+            c.typed(f"first-{time.time_ns()}", folder)
+        code, said = c.run("index", "--db", str(c.db))
+        check("the pages are read", code == 0, said)
+
+    def handed(folder, text=asks):
+        return c.typed(f"asks-{time.time_ns()}", folder, text)
+
+    write()
+    for top in ("app", "site"):
+        git("init", "-q", at=c.root / top)
+    read("app/src", "site")
+    check("a prompt gets the page it is about", SECRET in handed("app/src") and SECRET in handed("site"))
+    check("and its words are in the ledger", c.files_with(SECRET))
+    code, said = c.run("forget", "folder", c.at("app/docs/private"), "--yes")
+    check("forgetting a folder says that pages of it were read", code == 0 and "1 page" in said, said)
+    (c.root / "site" / ".crag" / "keep-out").write_text("")
+    check("a repository that says so is silent at once", "<crag-pages>" not in handed("site"))
+    c.run("keep-out", "add", c.at("site"))
+    c.leaves_nothing("no word of either is left")
+    read("app/src")
+    check("the rest of the project is read as before", KEPT in handed("app/src", "when does the ferry leave?"))
+    c.leaves_nothing("and what was forgotten is not read again")
+    c.keeps_out("app/docs/private")
+    write()
+    read("app/src")
+    check("a page in a folder that is left alone is not handed over", SECRET not in handed("app/src"))
+    c.leaves_nothing("nor read, when it is written anew")
+    code, said = c.run("pause", "pages")
+    check("a person turns pages off", code == 0 and "only notes" in said, said)
+    check("and none comes", "<crag-pages>" not in handed("app/src", "when does the ferry leave?"))
+    c.leaves_nothing("and no word of any page is left", KEPT)
+
+
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, pages)
 
 
 def main(crag, *names):

@@ -146,3 +146,94 @@ impl Bed {
         self.conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 }
+
+/// A computer with a home folder and a repository that has three pages: what a test of
+/// pages goes through as a person's own would, hooks, `crag tidy` and all.
+pub(crate) struct Shop {
+    pub(crate) home: PathBuf,
+    pub(crate) top: PathBuf,
+    pub(crate) db: PathBuf,
+}
+
+pub(crate) const ASKS_PORT: &str = "on which port does the kettle listen?";
+pub(crate) const ASKS_HOLD: &str = "how long is a seat on the ferry held while the passenger pays?";
+
+impl Shop {
+    pub(crate) fn new(tag: &str) -> Shop {
+        let dir = std::env::temp_dir().join(format!("crag-shop-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".crag")).unwrap();
+        let db = home.join(".crag").join("engine.db");
+        drop(open(&db, Who::Bridge).unwrap());
+        let mut shop = Shop {
+            top: PathBuf::new(),
+            home,
+            db,
+        };
+        shop.top = shop.project("shop");
+        shop
+    }
+
+    pub(crate) fn crag_home(&self) -> PathBuf {
+        self.home.join(".crag")
+    }
+
+    pub(crate) fn conn(&self) -> Connection {
+        open(&self.db, Who::Bridge).unwrap().conn
+    }
+
+    /// Another repository beside the first, with the same pages.
+    pub(crate) fn project(&self, name: &str) -> PathBuf {
+        let top = self.home.parent().unwrap().join("work").join(name);
+        std::fs::create_dir_all(top.join("docs")).unwrap();
+        for (page, text) in [
+            (
+                "kettle",
+                "# The kettle\n\nIt boils water for the team.\n\n## Ports\n\nThe kettle listens on \
+                 port 5433, and on no other.\n",
+            ),
+            (
+                "hold",
+                "# Seat hold\n\nA seat on the ferry is held for ten minutes while the passenger \
+                 pays with a card.\n",
+            ),
+            (
+                "backups",
+                "# Backups\n\nThe database is copied to the second disk at 03:00 each night, and \
+                 each copy is kept for 90 days.\n",
+            ),
+        ] {
+            std::fs::write(top.join("docs").join(format!("{page}.md")), text).unwrap();
+        }
+        git(&top, &["init", "-q"]);
+        git(&top, &["add", "-A"]);
+        git(&top, &["commit", "-q", "-m", "first"]);
+        top
+    }
+
+    /// A note about the first repository.
+    pub(crate) fn note(&self, headline: &str) {
+        let note = crag_core::record::NewNote {
+            story: headline,
+            headline: Some(headline),
+            project: Some("shop"),
+            note_type: "decision",
+            ..Default::default()
+        };
+        crag_core::save_note(&self.conn(), &note).unwrap();
+    }
+
+    /// `crag tidy`, to its end.
+    pub(crate) fn tidy(&self) {
+        let install = own_key(&self.db);
+        let failed = crate::tidy::run(
+            &self.conn(),
+            &self.db,
+            &install,
+            &self.home,
+            Deadline::never(),
+        );
+        assert_eq!(failed, 0);
+    }
+}

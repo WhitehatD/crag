@@ -85,6 +85,8 @@ pub struct Found {
     /// How many of them all were seen outside the folder.
     pub elsewhere: usize,
     pub notes: Vec<Note>,
+    /// How many pages crag read in the folder ([`crate::pages`]).
+    pub pages: usize,
     /// Sessions that can have worked for this one, and of which that is not known.
     pub beside: Vec<Seen>,
     rows: Vec<i64>,
@@ -103,7 +105,8 @@ pub struct Found {
 
 impl Found {
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.whole.is_empty() && self.notes.is_empty()
+        let has_no_more = self.notes.is_empty() && self.pages == 0;
+        self.rows.is_empty() && self.whole.is_empty() && has_no_more
     }
 }
 
@@ -599,6 +602,7 @@ pub fn look(conn: &Connection, crag_home: &Path, what: &What) -> Result<Found> {
                 }
             }
             found.projects = projects(conn, &within, &skim)?;
+            found.pages = crate::pages::count_in(conn, &|folder| here.has(folder))?;
         }
     }
     found.sessions.sort_by(|a, b| b.last.cmp(&a.last));
@@ -1137,6 +1141,7 @@ fn by_folder(conn: &Connection, crag_home: &Path, folder: &Folder, found: &Found
             conn.execute(&format!("{change} WHERE {column} = ?1"), [here])?;
         }
     }
+    crate::pages::take_out(conn, &|folder| within.has(folder))?;
     purge(conn, "git_watermarks", &["repo_path"], &mut |of| {
         within.has(&of[0])
     })?;

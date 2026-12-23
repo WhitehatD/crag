@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     /// One moment of a session. It waits about 3 s for another's write, and
-    /// leaves a ledger of an older crag as it is ([`Opened::ready`]).
+    /// leaves a ledger of an older crag as it is ([`Opened::ready`]), unless all
+    /// it lacks is made in no time ([`schema::catch_up`]).
     Hook,
     /// A session's bridge, or a command. It waits about 10 s, and brings an
     /// older ledger up to date first.
@@ -57,6 +58,9 @@ pub fn open(path: &Path, who: Who) -> Result<Opened> {
         // move, so nobody has to come back later.
         make(&conn, who).with_context(named)?;
         ready = true;
+    }
+    if !ready && keeps && who == Who::Hook {
+        ready = schema::catch_up(&conn).unwrap_or(false);
     }
     if !ready && keeps && who == Who::Bridge {
         let older = || format!("bringing {} up to date", path.display());

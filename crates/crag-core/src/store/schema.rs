@@ -167,6 +167,7 @@ const MIGRATIONS: &[Migration] = &[
     (80, "first_notes", first_notes),
     (81, "left_alone", left_alone),
     (82, "project_folders", project_folders),
+    (83, "pages", crate::pages::ensure),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -1775,6 +1776,25 @@ pub fn is_current(conn: &Connection) -> Result<bool> {
     Ok(MIGRATIONS.iter().all(|m| had.has(m.0, m.1)))
 }
 
+/// Migrations that only make new tables, which takes about a thousandth of a second. A
+/// hook does these itself, so that nothing of a session is lost after an update.
+const QUICK: [&str; 1] = ["pages"];
+
+/// Gives the ledger what it lacks when that is nothing but [`QUICK`]. Whether it lacks
+/// nothing now.
+pub fn catch_up(conn: &Connection) -> Result<bool> {
+    if !has_table(conn, "migrations_run")? {
+        return Ok(false);
+    }
+    let had = Had::of(conn)?;
+    let mut missing = MIGRATIONS.iter().filter(|m| !had.has(m.0, m.1));
+    if !missing.all(|m| QUICK.contains(&m.1)) {
+        return Ok(false);
+    }
+    migrate(conn, MIGRATIONS)?;
+    Ok(true)
+}
+
 /// Apply every migration in `migrations` the ledger has not had, each in its
 /// own transaction with its name and the version inside it, so a migration
 /// that fails leaves the ledger exactly as it was before it.
@@ -2216,6 +2236,10 @@ mod tests {
                 "notes_shown_in",
                 "observations",
                 "observations_fts",
+                "page_file",
+                "page_place",
+                "page_shelf",
+                "page_text",
                 "passages",
                 "passages_fts",
                 "project_folders",

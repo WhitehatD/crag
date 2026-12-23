@@ -9,7 +9,8 @@ step 1 settled" speak of the prototypes that decided it, except where they say "
 
 - **No process stays alive.** Each hook opens the ledger, answers, records what it saw and exits.
   `crag mcp` lives as long as its agent session.
-- **No model runs when a question is asked.** A 2.5 MB encoder inside the program reads each note
+- **No model runs when a note is looked for.** (One does for the pages of a project since 1.1, see `pages.md`: a
+  network of 13.5 MB inside the program reads the prompt.) A 2.5 MB encoder inside the program reads each note
   once, when it is saved, and adds the word pieces a question about it would use. A question is
   looked up in lists of words and pieces, and the matches are added up.
 - **One SQLite file, with its own compact index.** Old text is packed. Nothing is deleted.
@@ -1303,7 +1304,7 @@ Five long sessions on LoCoMo's conversations, 60 questions about them each, with
 - **A quote a session has not had still comes under a prompt about something else.** To be silent there would need the cutoff
   that `AGENTS.md` rules out.
 - In a ledger with little in it no word can be told to be rare, and nothing comes again.
-- A page can be kept the same way: `given::key("page", path)`.
+- A page is kept the same way, by its path and what it said when it was quoted: one that changed is quoted again.
 
 ## What one program settled
 
@@ -1318,8 +1319,9 @@ The signed record, shared cores, the server, the check, what is left alone and t
 | Windows x64 | 23,263,744 |
 | crag 1.0.8, Linux x64, with a model of 128 MB beside it | 32,561,416 |
 
-No limit is set on it: the owner decided that the size does not matter at this scale. The network that finds pages (13.5 MB)
-is in none of these, because nothing in the program calls it yet and the linker leaves it out.
+No limit is set on it: the owner decided that the size does not matter at this scale. With the pages of projects, which came
+after this table, the network that finds them (13.5 MB) is in all but the small one: 34,177,200 bytes on Linux x64 and 37,373,440 on
+Windows x64. The small one for Linux x64 has 14,624,192.
 
 **A memory of crag 1.0**, made up: 6,000 notes, 45,000 things seen, 24,911 passages, 704 MB. The service of 1.0.8 ran on it.
 

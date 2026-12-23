@@ -20,6 +20,15 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 
 ### Added
 
+- The page a prompt is about. With a prompt an agent gets the page of the project that
+  fits it, quoted as the file is at that moment, and where two others are. Pages are
+  the Markdown files of a project, whatever tool wrote them, and what Claude Code, Qwen
+  Code, Gemini CLI and Grok Build keep for the project in the home folder. On 270
+  made-up questions a right page was among the three for 199, and 34 of 60 prompts that
+  need no page got none. Cursor, Grok Build and clients without hooks get it with the reply
+  to `recall`. `crag tidy` reads the pages of a project after the first prompt in it, at
+  low priority. A project may have 2,000 pages and 4 MB of text. `crag status` says how many there are.
+- `crag pause pages` and `crag resume pages` turn that off and on.
 - "Ask me first". Say it to your agent about a decision, and the agent marks the
   note it saves with it, or an older one. Every agent on the team is then told that
   you asked to be asked before this changes: with the prompt, before it edits a file

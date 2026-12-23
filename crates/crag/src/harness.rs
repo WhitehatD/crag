@@ -31,8 +31,11 @@
 //!   a SIGHTING: a tally per harness and moment of how often it fired and
 //!   how often crag understood the payload.
 
+pub mod memory;
+
 use crate::edit::{Doc, Toml, Whose};
 use anyhow::{bail, Context, Result};
+use memory::Memory;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -397,6 +400,13 @@ pub struct Dialect {
     /// ([`Background`]). `None` where it has no such calls, or was not seen to say
     /// so: nothing is then said of any.
     pub background: Option<Background>,
+    /// The folders of a project this harness reads its rules and the like from, in
+    /// Markdown: pages in them go by what is under the folder, and in a project without
+    /// git only these are looked for among the folders that begin with a dot. EMPTY where
+    /// it has a single file for that, which is no page.
+    pub pages_at: &'static [&'static str],
+    /// Where it keeps what it learnt of a project outside it ([`Memory`]).
+    pub memory: Memory,
     /// How this harness records who wrote a prompt ([`Author`]). Declared
     /// from what the harness was seen to record, never assumed:
     /// [`Author::Unrecorded`] until it is.
@@ -645,6 +655,10 @@ impl Harness {
                     ],
                     ended_by: &["<task-id>", "\"task_id\":\"", "\"shell_id\":\""],
                 }),
+                pages_at: &[".claude/rules"],
+                memory: Memory::Spelled {
+                    at: ".claude/projects",
+                },
                 author: Author::Recorded(CLAUDE_CODE_RECORD),
             },
             Harness::Codex => Dialect {
@@ -746,6 +760,8 @@ impl Harness {
                 asks_with: None,
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[],
+                memory: Memory::None,
                 author: Author::Recorded(CODEX_RECORD),
             },
             Harness::Cursor => Dialect {
@@ -875,6 +891,8 @@ impl Harness {
                 asks_with: None,
                 part_bytes: 9_000,
                 background: None,
+                pages_at: &[".cursor/rules"],
+                memory: Memory::None,
                 author: Author::Unrecorded,
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
@@ -993,6 +1011,10 @@ impl Harness {
                 asks_with: Some("AskQuestion"),
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[],
+                memory: Memory::OfRepository {
+                    at: ".grok/memory-v2/workspaces",
+                },
                 author: Author::Unrecorded,
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
@@ -1078,6 +1100,8 @@ impl Harness {
                 asks_with: None,
                 part_bytes: 16_000,
                 background: None,
+                pages_at: &[".github/instructions"],
+                memory: Memory::None,
                 author: Author::Unrecorded,
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
@@ -1163,6 +1187,8 @@ impl Harness {
                 asks_with: Some("ask_user"),
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[],
+                memory: Memory::Told { at: ".gemini/tmp" },
                 author: Author::Unrecorded,
             },
             // kiro.dev/docs/hooks.md, hooks/types.md, hooks/actions.md,
@@ -1249,6 +1275,8 @@ impl Harness {
                 asks_with: None,
                 part_bytes: 9_000,
                 background: None,
+                pages_at: &[".kiro/steering", ".kiro/specs"],
+                memory: Memory::None,
                 author: Author::Unrecorded,
             },
             // Devin Desktop (formerly Windsurf) and Devin CLI share one
@@ -1340,6 +1368,8 @@ impl Harness {
                 asks_with: None,
                 part_bytes: 9_000,
                 background: None,
+                pages_at: &[".devin/rules", ".windsurf/rules"],
+                memory: Memory::None,
                 author: Author::Unrecorded,
             },
             // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
@@ -1430,6 +1460,10 @@ impl Harness {
                 asks_with: Some("ask_user_question"),
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[".qwen/rules", ".qwen/team-memory"],
+                memory: Memory::SpelledAndHashed {
+                    at: ".qwen/projects",
+                },
                 author: Author::Recorded(QWEN_CODE_RECORD),
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
@@ -1507,6 +1541,8 @@ impl Harness {
                 asks_with: Some("AskUser"),
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[".factory/rules", ".factory/docs"],
+                memory: Memory::None,
                 author: Author::Unrecorded,
             },
             // OpenCode 1.x and 2.x, the CLI and the desktop app alike
@@ -1616,6 +1652,8 @@ impl Harness {
                 asks_with: Some("question"),
                 part_bytes: 24_000,
                 background: None,
+                pages_at: &[],
+                memory: Memory::None,
                 author: Author::Typed(Some(OPENCODE_RECORD)),
             },
         }

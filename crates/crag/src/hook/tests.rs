@@ -205,8 +205,9 @@ fn what_was_said_elsewhere_is_quoted_again_only_to_a_prompt_about_it() {
         "did the warehouse export overrun the index build again",
     );
     assert!(quoted(&about), "{about}");
-    // Another session was not given it.
-    let new = says("s2", "the reports look nice");
+    // Another session was not given it. Nobody else said these words, so how many seconds
+    // ago each was said does not decide.
+    let new = says("s2", "what was it that runs at 03:40");
     assert!(quoted(&new), "{new}");
 }
 

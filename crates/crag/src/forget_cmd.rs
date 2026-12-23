@@ -275,7 +275,8 @@ fn found_text(what: &What, found: &Found, with_notes: bool) -> String {
         What::Session(_) => String::from("This is on record of the session:\n\n"),
         What::Folder(folder) => format!("This is on record about {}:\n\n", folder.path),
     };
-    if found.sessions.is_empty() && !found.notes.is_empty() {
+    let has_more = !found.notes.is_empty() || found.pages > 0;
+    if found.sessions.is_empty() && has_more {
         out += "  nothing any more that was typed, answered or run\n";
     } else if !found.sessions.is_empty() {
         out += COLUMNS;
@@ -300,6 +301,12 @@ fn found_text(what: &What, found: &Found, with_notes: bool) -> String {
             "  {} of these came from other folders: calls that went into this one, with the rest\n  \
              of their turn, and what sessions did after they were used in it\n",
             crag_core::words::grouped(found.elsewhere)
+        );
+    }
+    if found.pages > 0 {
+        out += &format!(
+            "  what crag read of {} there, to find the one a prompt is about. The files stay\n",
+            plural(found.pages, "page")
         );
     }
     if !found.beside.is_empty() {

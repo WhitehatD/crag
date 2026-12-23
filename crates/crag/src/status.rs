@@ -109,6 +109,10 @@ fn render(here: &Here, install: &Install) -> String {
         declared, replaces
     ));
 
+    if ledger.ready {
+        out.push_str(&under("pages", &[page_line(conn, &here.crag_home())]));
+    }
+
     let asked = crate::answer::lines(&crag_core::asked::load(&crate::crag_home()));
     out.push_str(&under("asked", &asked));
     if crag_core::import::ledger::list(conn)
@@ -159,7 +163,7 @@ fn render(here: &Here, install: &Install) -> String {
 
 /// Where agents keep their configuration: what this shell's variables name,
 /// and what a variable it does not have named when crag was installed.
-fn known_folders(home: &Path) -> Vec<(String, std::path::PathBuf)> {
+pub(crate) fn known_folders(home: &Path) -> Vec<(String, std::path::PathBuf)> {
     let mut folders = crate::harness::named_folders();
     for (var, seen) in crate::edit::moved(home) {
         if let Some(last) = seen
@@ -474,6 +478,33 @@ fn at_work(conn: &rusqlite::Connection, db: &Path) -> String {
     said
 }
 
+/// How many pages of how many projects a prompt is held against, and what waits.
+pub(crate) fn page_line(conn: &rusqlite::Connection, crag_home: &Path) -> String {
+    use crag_core::words::{grouped, plural};
+    if crag_core::pages::are_off(crag_home) {
+        return "turned off. `crag resume pages` turns them on".into();
+    }
+    let all = match crag_core::pages::counts(conn) {
+        Ok(all) => all,
+        Err(why) => return format!("cannot be read: {why:#}"),
+    };
+    if all.pages == 0 {
+        return "none yet: those of a project are read after somebody asked something there".into();
+    }
+    let mut said = format!(
+        "{} of {}",
+        plural(all.pages, "page"),
+        plural(all.projects, "project")
+    );
+    if all.waiting > 0 {
+        said += &format!(" · {} yet to be read", grouped(all.waiting));
+    }
+    if all.left_out > 0 {
+        said += &format!(" · {} left out, over the limit", grouped(all.left_out));
+    }
+    said
+}
+
 fn ago_words(ago: Duration) -> String {
     match ago.as_secs() {
         s if s < 120 => format!("{s} s"),
@@ -517,6 +548,25 @@ mod tests {
         );
         assert!(said.contains("memory    1 note"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_line_says_how_many_pages_of_how_many_projects_there_are() {
+        let shop = crate::calls::bed::Shop::new("status");
+        let line = || page_line(&shop.conn(), &shop.crag_home());
+        assert!(line().starts_with("none yet"), "{}", line());
+        let place = crag_core::pages::Place::at(&shop.top);
+        crag_core::pages::stood(&shop.conn(), &place, false).unwrap();
+        shop.tidy();
+        assert_eq!(line(), "3 pages of 1 project");
+        let waits = "UPDATE page_text SET version = 0; UPDATE page_place SET left_out = 1200";
+        shop.conn().execute_batch(waits).unwrap();
+        assert_eq!(
+            line(),
+            "3 pages of 1 project · 3 yet to be read · 1,200 left out, over the limit"
+        );
+        crag_core::pages::turn(&shop.crag_home(), false).unwrap();
+        assert!(line().starts_with("turned off."), "{}", line());
     }
 
     #[test]

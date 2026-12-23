@@ -18,7 +18,7 @@
 
 use crate::calls::recall::{recall, Recall};
 use crate::calls::save::{save, Save};
-use crate::calls::{moments, Caller, Ledger};
+use crate::calls::{moments, pages, Caller, Ledger};
 use crate::say::*;
 use crate::sync::InStep;
 use anyhow::Result;
@@ -167,6 +167,9 @@ struct Bridge {
     ledger: Option<Opened>,
     cores: InStep,
     after: After,
+    /// The pages this session was quoted ([`crag_core::pages::Found::quoted`]): no hook keeps
+    /// them, and the bridge lives as long as the session.
+    quoted: Vec<i64>,
     /// A note this session saved may still wait for the hook that says which
     /// session that was, and be signed without it once it waited long enough.
     may_wait: bool,
@@ -184,6 +187,8 @@ struct After {
     searched: bool,
     /// The note it wrote or said something new of.
     wrote: Option<i64>,
+    /// Whose pages it looked for, and whether they have to be looked at again.
+    place: Option<(crag_core::pages::Place, bool)>,
 }
 
 impl Bridge {
@@ -203,6 +208,7 @@ impl Bridge {
             ledger: None,
             cores: InStep::new(db, install),
             after: After::default(),
+            quoted: Vec::new(),
             may_wait: false,
         }
     }
@@ -401,9 +407,27 @@ impl Bridge {
             return Ok(saved);
         }
         let ask: Recall = serde_json::from_value(args.clone())?;
-        let found = recall(on, &by, &ask, until)?;
+        // The pages of the project are looked for meanwhile.
+        let place = place_of_pages(on, &by, &ask, self.harness.as_deref());
+        let page = place.clone().and_then(|place| {
+            let ask = pages::Ask {
+                crag_home: self.crag_home.clone(),
+                place,
+                prompt: ask.query.clone().unwrap_or_default(),
+                had: pages::Had::These(self.quoted.clone()),
+                ahead: None,
+            };
+            pages::begin(on.conn, ask)
+        });
+        let mut found = recall(on, &by, &ask, until)?;
         self.after.shown = found.shown;
         self.after.searched = ask.query.is_some();
+        let page = page.map(|page| page.end(on.conn)).unwrap_or_default();
+        if !page.text.is_empty() {
+            found.reply["pages"] = json!(page.text);
+        }
+        self.after.place = place.map(|place| (place, page.look));
+        self.quoted.extend(page.quoted);
         Ok(found.reply)
     }
 
@@ -444,8 +468,14 @@ impl Bridge {
         };
         let conn = &ledger.conn;
         if ledger.keeps && (after.searched || !after.shown.is_empty()) {
+            let place = after
+                .place
+                .filter(|_| !crag_core::pages::are_off(&self.crag_home));
             let kept = crag_core::store::together(conn, |conn| {
                 moments::shown(conn, &by, &after.shown)?;
+                if let Some((place, look)) = &place {
+                    crag_core::pages::stood(conn, place, *look)?;
+                }
                 if after.searched {
                     usage::add(conn, &usage::today(), "recall\tagent", 1)?;
                 }
@@ -479,6 +509,34 @@ impl Bridge {
             }
         }
     }
+}
+
+/// Whose pages a search is given with what it finds: only a client that gets none with a
+/// prompt, because its harness drops what a hook says there or because it has no hooks. None
+/// for a search in another project.
+fn place_of_pages(
+    on: Ledger,
+    by: &Caller,
+    ask: &Recall,
+    harness: Option<&str>,
+) -> Option<crag_core::pages::Place> {
+    let known = harness.and_then(crate::harness::Harness::of_client);
+    let gets_them = known.is_some_and(|h| h.dialect().prompt_context);
+    if gets_them || ask.query.is_none() || ask.session.is_some() || ask.notes_only {
+        return None;
+    }
+    let cwd = PathBuf::from(by.folder.as_deref()?);
+    let incoming = crate::harness::Incoming {
+        cwd: Some(cwd.clone()),
+        ..Default::default()
+    };
+    let here = crate::standing::standing(&incoming, on.conn, on.roots)?;
+    let named = ask.project.as_deref().map(str::trim);
+    let is_here = |project: &str| project.is_empty() || here.projects().contains(&project);
+    named
+        .is_none_or(is_here)
+        .then(|| pages::place(&here, Some(&cwd)))
+        .flatten()
 }
 
 /// Sign the notes that waited long enough for the hook that knows their session.
@@ -534,7 +592,13 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
         ("recall", true) if body["moment"].is_object() => text::moment(&body["moment"]),
         ("recall", true) if given("source_id") => text::whole_note(body),
         ("recall", true) if given("session") && body["within"].is_null() => text::session(body),
-        ("recall", true) => text::recall_hits(body),
+        ("recall", true) => {
+            let found = text::recall_hits(body);
+            match pages(body["pages"].as_str().unwrap_or_default()) {
+                pages if pages.is_empty() => found,
+                pages => format!("{found}\n{pages}"),
+            }
+        }
         ("save", true) => text::saved(body),
         _ => body.to_string(),
     }

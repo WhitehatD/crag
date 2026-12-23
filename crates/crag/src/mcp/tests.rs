@@ -530,3 +530,64 @@ fn recall_says_it_only_reads_and_save_does_not() {
         assert_eq!(reads, t["name"] == "recall");
     }
 }
+
+/// A client that is given no page with a prompt gets it in the reply to a search, and one
+/// that is given it there does not get it twice.
+#[test]
+fn a_search_brings_the_page_to_whoever_gets_none_with_a_prompt() {
+    use crate::calls::bed::{Shop, ASKS_HOLD, ASKS_PORT};
+    use crate::harness::Harness;
+    let shop = Shop::new("mcp");
+    let client = |name: Option<&str>| {
+        let mut b = Bridge::new(
+            &shop.db,
+            Arc::new(crate::calls::bed::own_key(&shop.db)),
+            None,
+        );
+        b.crag_home = shop.crag_home();
+        b.harness = name.map(str::to_string);
+        // As a script says it: the folder this bridge runs in is the test's.
+        b.in_json = true;
+        b
+    };
+    let search = |b: &mut Bridge, query: &str| {
+        let args = json!({ "query": query, "folder": shop.top.to_string_lossy() });
+        let (said, is_error) = asked(b, "recall", args.clone());
+        assert!(!is_error, "{said}");
+        let body: Value = serde_json::from_str(&said).unwrap();
+        render("recall", &args, &body, true)
+    };
+    // The first search has them read.
+    let said = search(&mut client(Some("cursor")), ASKS_PORT);
+    assert!(!said.contains("crag-pages"), "{said}");
+    shop.tidy();
+    for name in Harness::ALL
+        .map(|h| Some(h.name()))
+        .into_iter()
+        .chain([None, Some("zed")])
+    {
+        let known = name.and_then(Harness::of_client);
+        let mut b = client(name);
+        let said = search(&mut b, ASKS_PORT);
+        let gets = known.is_none_or(|h| !h.dialect().prompt_context);
+        assert_eq!(said.contains("port 5433"), gets, "{name:?}: {said}");
+        if gets {
+            let again = search(&mut b, ASKS_PORT);
+            assert!(again.contains("docs/kettle.md") && !again.contains("port 5433"));
+            assert!(search(&mut b, ASKS_HOLD).contains("ten minutes"));
+        }
+    }
+    let mut b = client(Some("copilot"));
+    for args in [
+        json!({ "query": ASKS_PORT, "project": "another" }),
+        json!({ "query": ASKS_PORT, "session": "s" }),
+        json!({ "query": ASKS_PORT, "notes_only": true }),
+    ] {
+        let mut args = args;
+        args["folder"] = json!(shop.top.to_string_lossy());
+        let (said, _) = asked(&mut b, "recall", args);
+        assert!(!said.contains("5433"), "{said}");
+    }
+    crag_core::pages::turn(&shop.crag_home(), false).unwrap();
+    assert!(!search(&mut b, ASKS_PORT).contains("crag-pages"));
+}

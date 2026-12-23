@@ -150,6 +150,12 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 .github/e2e/replaces.py target/debug/crag
 
+      # The page a prompt is about: read by a run that is killed again and again, and handed
+      # to every agent.
+      - name: Pages
+        if: runner.os == 'Linux'
+        run: python3 .github/e2e/pages.py target/debug/crag
+
       # The index has to come out the same wherever it is made.
       - name: crag-find gives the same bytes on every processor
         if: runner.os == 'Linux'

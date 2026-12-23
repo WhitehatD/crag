@@ -786,11 +786,47 @@ impl Rules {
         Look::new(self, Reach::Whole).place(folder).err()
     }
 
+    /// The same for many folders one after another, where the disk is asked about none
+    /// twice.
+    pub fn places(&self) -> Places<'_> {
+        Places(Look::new(self, Reach::Whole))
+    }
+
+    /// Whether `folder`, or one above it that is below `top`, was forgotten after `at`, in
+    /// microseconds. What is about all of `top` comes back when somebody works there
+    /// again, and a part of it only when it is written anew.
+    pub fn was_forgotten(&self, folder: &Path, top: Option<&Path>, at: u64) -> bool {
+        if !self.has_forgotten() {
+            return false;
+        }
+        let top = top.map(|top| key(&names::text_of(top)));
+        let folder = key(&names::text_of(folder));
+        let mut here = Some(folder.as_str());
+        while let Some(one) = here.filter(|one| top.as_deref() != Some(*one)) {
+            if self.is_forgotten(&hash(one), at) {
+                return true;
+            }
+            here = one.rsplit_once('/').map(|(above, _)| above);
+        }
+        false
+    }
+
     /// Whether anything at all goes on: no pause, a file that can be read, and an
     /// agent left that crag is connected to. For work that is about no session,
     /// like sending counts.
     pub fn runs(&self) -> std::result::Result<(), Why> {
         self.may(&Moment::default())
+    }
+}
+
+/// [`Rules::keeps_out_of`] for many folders.
+pub struct Places<'r>(Look<'r>);
+
+impl Places<'_> {
+    /// Whether crag may look into `folder`.
+    pub fn may(&self, folder: &Path) -> bool {
+        self.0.is_at(None);
+        self.0.place(folder).is_ok()
     }
 }
 

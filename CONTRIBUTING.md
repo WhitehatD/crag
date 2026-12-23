@@ -53,7 +53,7 @@ On a pull request GitHub runs these, each only when something it checks has chan
   command on Linux.
 - On Linux, that `crag-record` and `crag-find` build for a browser, and the scripts in
   `.github/e2e`. They run the real program with 64 MB of memory, with wrong clocks, with
-  folders that are kept out, and against something that answers like GitHub.
+  folders that are kept out, killed while it reads pages, and against something that answers like GitHub.
 - The program for all nine targets, each tried where it has to run (`tests/devices`).
   `tools/build/build.sh <target>` makes one the same way, and
   `tools/build/build.sh <target> small` one for a very small device, without the server
