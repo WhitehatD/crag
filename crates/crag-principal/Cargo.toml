@@ -17,9 +17,7 @@ aws = ["dep:crag-aws"]
 # chain, its own key and passes alone.
 server = [
     "aws",
-    "dep:biscuit-auth",
     "dep:cedar-policy",
-    "dep:rand_core",
     "dep:rustls-pki-types",
     "dep:rustls-webpki",
     "dep:time",
@@ -27,6 +25,10 @@ server = [
     "dep:ureq",
     "dep:url",
 ]
+# Making a pass for an agent that starts others, and taking one. It brings a
+# Datalog engine, 1.1 MB of a server's program, so a server that issues none
+# leaves it out and refuses them.
+passes = ["server", "dep:biscuit-auth", "dep:rand_core"]
 # Hashes and signatures come from the AWS-LC FIPS module: crag-crypto's switch.
 fips = ["crag-crypto/fips", "crag-aws?/fips"]
 
@@ -47,7 +49,7 @@ cedar-policy = { version = "4.16", optional = true, default-features = false, fe
 # cryptography: crag-crypto checks the signatures. rustls brings both anyway.
 rustls-pki-types = { version = "1.12", optional = true }
 rustls-webpki = { version = "0.103", optional = true, default-features = false, features = ["std"] }
-time = { workspace = true, optional = true }
+time = { workspace = true, optional = true, features = ["formatting", "parsing"] }
 toml = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -55,7 +57,7 @@ url = { workspace = true, optional = true }
 [dev-dependencies]
 # Itself, with the server side on: `cargo test` and `clippy --all-targets`
 # cover both sides, and a plain build stays the device's.
-crag-principal = { path = ".", features = ["server"] }
+crag-principal = { path = ".", features = ["passes"] }
 # Makes the test certificates.
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # Signs RS256 test tokens. crag-crypto verifies RSA and never signs with it.

@@ -151,21 +151,36 @@ fn the_computer_that_made_a_core_is_taken_out_by_another_of_the_same_person() {
     assert_eq!((out.until, out.is_owner), (Some(4), true));
     assert!(is_unsent(&desktop.conn, out.removed.unwrap()).unwrap());
 
-    // Whoever has it lets somebody in, and the desktop had not seen that. They are not on
-    // the team either, on any copy. Whom it let in before stays.
+    // Whoever has it writes a note and lets somebody in, and the desktop had not seen that.
+    // Neither counts, on any copy, whichever of the two it hears first. Whom it let in
+    // before stays.
+    let bank = ben.save("bank", "Pay suppliers through First National.", &[]);
+    ana.pull(&ben);
+    ana.save("bank", "Pay suppliers at Coastal Bank.", &[]);
     ana.let_in(public(5), "thief", Role::Writer);
-    for m in [&desktop, &sarah, &ben] {
-        m.pull(&ana);
-        m.pull(&desktop);
+    for (m, first, second) in [
+        (&desktop, &ana, &ben),
+        (&sarah, &ana, &desktop),
+        (&ben, &desktop, &ana),
+    ] {
+        for other in [first, second, &desktop] {
+            m.pull(other);
+        }
         let until: Vec<Option<u32>> = of(m).iter().map(|seat| seat.until).collect();
         assert_eq!(until, [Some(4), None, None, None, Some(0)]);
-        assert_eq!(agreed(m), agreed(&desktop));
         let seats = writers(&m.conn, m.core).unwrap().seats;
         let out: Vec<bool> = seats.iter().map(|seat| seat.is_out).collect();
-        assert_eq!(out, [true, false, false, false, true]);
-        assert!(seats.iter().all(|seat| !seat.is_removed));
+        assert_eq!(out, [true, false, false, false, false]);
+        let removed: Vec<bool> = seats.iter().map(|seat| seat.is_removed).collect();
+        assert_eq!(removed, [false, false, false, false, true]);
+        assert_eq!(seats[0].uncounted, 2);
+        let found = crate::record::verify(&m.conn, m.core).unwrap();
+        assert_eq!((found.after_removal, found.damaged), (2, 0));
+        assert_eq!(m.snapshot().heads["bank"], BTreeSet::from([bank]));
         assert_verifies(m);
     }
+    assert_eq!(agreed(&sarah), agreed(&desktop));
+    assert_eq!(agreed(&ben), agreed(&desktop));
 
     // It is found again, and comes back with a seat of its own.
     desktop.let_in(public(6), "laptop", Role::Owner);

@@ -62,7 +62,12 @@ impl Moment {
         })
     }
 
-    fn words(&self) -> String {
+    /// The last moment of it, in microseconds since the epoch.
+    pub fn end_micros(&self) -> u64 {
+        (self.until + 1).saturating_mul(1_000_000) - 1
+    }
+
+    pub fn words(&self) -> String {
         let is_day = self.until % 86_400 == 86_399 && self.given.len() == 10;
         if is_day {
             day(self.until)
@@ -146,6 +151,10 @@ struct Inside {
     /// The date it was asked about.
     #[serde(skip_serializing_if = "Option::is_none")]
     on: Option<String>,
+    /// When another note took the place of this one, in seconds since the epoch, as far as
+    /// the ledger the page was made from knows. That is its word and no part of the proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced: Option<u64>,
 }
 
 /// A page whose proof holds.
@@ -237,9 +246,19 @@ pub fn of_note(
         list: Named::of(proof)?,
         bundle: bundle.only(*leaf, &codes)?.to_string(),
         on: on.map(|on| on.given),
+        replaced: replaced(conn, id)?,
     };
     let page = Page::check(inside)?;
     Ok((page.text()?, page.also()))
+}
+
+/// When a note was signed that took the place of this one, in seconds since the epoch.
+fn replaced(conn: &Connection, id: i64) -> Result<Option<u64>> {
+    let by = "SELECT superseded_by FROM insights WHERE id = ?1";
+    let by: Option<i64> = conn.query_row(by, [id], |r| r.get(0))?;
+    let signed = by.map(|by| record::about(conn, by)).transpose()?;
+    let signed = signed.and_then(|by| by.signed);
+    Ok(signed.map(|signed| signed.saved_at.unwrap_or(signed.at) / 1_000_000))
 }
 
 fn proofs_of(conn: &Connection, id: i64) -> Result<Vec<Kept>> {
@@ -340,6 +359,15 @@ impl Page {
                 ),
             ),
         }
+        if let Some(at) = self.inside.replaced {
+            row(
+                "Replaced",
+                &format!(
+                    "on {}, by another note, as {computer}'s side said when it made this page",
+                    day(at)
+                ),
+            );
+        }
         out.push('\n');
         out += &wrapped(
             0,
@@ -350,8 +378,8 @@ impl Page {
         out += &wrapped(
             0,
             &format!(
-                "What it does not show: that the note is right, or that no other note had taken \
-                 its place. The names are what its people call the computer and the memory. The \
+                "What it does not show: that the note is right, that an agent was given it, or \
+                 that no other note had taken its place. The names are what its people call the computer and the memory. The \
                  proof knows them as key {} and core {}.",
                 hex(&self.writer),
                 self.core
@@ -602,7 +630,10 @@ pub fn check_export(
         Header::from_bytes(&entry.header)?;
         open.insert(leaf(&id_of(&entry.header), &entry.signature));
     }
+    let here = open.clone();
     let all = open.len();
+    // What the proofs are about and the file does not have: it was longer.
+    let mut gone: HashSet<Vec<u8>> = HashSet::new();
 
     let mut lines = proofs.lines();
     let bad = "the file beside it with the proofs is damaged";
@@ -642,6 +673,9 @@ pub fn check_export(
                         last = last.max(state.time);
                         for code in &leaves {
                             open.remove(*code);
+                            if !here.contains(*code) {
+                                gone.insert(code.to_vec());
+                            }
                             if !state.cosigned.cosignatures.is_empty() {
                                 witnessed.extend(<[u8; 32]>::try_from(*code));
                             }
@@ -664,6 +698,13 @@ pub fn check_export(
             "{} in the file {} no proof",
             many(open.len(), "entry"),
             if open.len() == 1 { "has" } else { "have" }
+        ));
+    }
+    if !gone.is_empty() {
+        wrong.push(format!(
+            "{} that the proof beside it is about {} not in the file: it was cut",
+            many(gone.len(), "entry"),
+            if gone.len() == 1 { "is" } else { "are" }
         ));
     }
     let mut out = String::new();

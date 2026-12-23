@@ -73,6 +73,10 @@ pub enum Actor {
         /// The account behind it, where an account service said whose it is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+        /// What people call that account. The feed names them by it, with the computer
+        /// beside it. A server that has to forget names puts it in when the event is read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
     },
     /// Whoever signed in with a proof. In the feed an enrolled device has the
     /// same `uid` as the member with its key, and a sub-agent that of whoever
@@ -143,7 +147,12 @@ pub enum Action {
     #[serde(rename = "core.member.owner")]
     MemberOwner { member: String },
     #[serde(rename = "core.member.remove")]
-    MemberRemove { member: String },
+    MemberRemove {
+        member: String,
+        /// When it was nobody in the core who did it: they left the company, say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// A member told the server a key that it signs with from now on.
     #[serde(rename = "core.writer.add")]
     WriterAdd { key: PublicKey },
@@ -231,6 +240,7 @@ impl Event {
             },
             ("removed", Some(member), _) => Action::MemberRemove {
                 member: member.into(),
+                why: None,
             },
             ("key changed", _, Some(epoch)) => Action::KeyChange { epoch },
             ("deleted entries", _, Some(entries)) => Action::EntriesDelete { entries },
@@ -248,6 +258,7 @@ impl Event {
                 label: actor.into(),
                 key: None,
                 account: None,
+                login: None,
             }
         };
         Event {
@@ -272,6 +283,7 @@ mod tests {
             label: label.into(),
             key: None,
             account: None,
+            login: None,
         }
     }
 
@@ -285,6 +297,7 @@ mod tests {
                 label: "emily".into(),
                 key: Some(key.parse().unwrap()),
                 account: Some("acct-1".into()),
+                login: None,
             },
             from: Some("203.0.113.9".parse().unwrap()),
             what: Action::HoldPlace {
@@ -367,7 +380,10 @@ mod tests {
             (
                 "removed",
                 Some("desktop"),
-                Action::MemberRemove { member: desktop() },
+                Action::MemberRemove {
+                    member: desktop(),
+                    why: None,
+                },
             ),
             ("key changed", Some("3"), Action::KeyChange { epoch: 3 }),
             (

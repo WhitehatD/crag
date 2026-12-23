@@ -82,7 +82,9 @@ that identifies you. `crag telemetry show` prints exactly what is sent, and
 
 An account is optional. `crag login` links the machine to a free crag.sh
 account, whose page shows how crag is doing for you on each machine and when an
-update is out. Your notes stay on the machine.
+update is out. Your notes stay on the machine, unless you share a core with
+your other computers or your team: then its notes are sealed here first, and the
+server cannot read them. Sessions are never shared.
 
 ## What it does
 

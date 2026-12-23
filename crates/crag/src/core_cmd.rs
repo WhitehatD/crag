@@ -20,6 +20,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 pub mod device;
+mod show;
 
 pub const USAGE: &str = "\
 crag core: named memories, who may write to them, and who wrote what
@@ -32,6 +33,9 @@ USAGE:
     crag core which                The core this folder saves to, and why
     crag core move <core> <#id>... Put notes in a core, and take them out of
                                    the one they are in
+    crag core show <name> [<subject>] [--at <date>]
+                                   What stands on each subject of a core, or on one
+                                   of them. With --at, what stood on that date
     crag core note <#id>           Who wrote a note, and what it was written over
     crag core delete-note <#id>    Erase a note's words here, and from every copy
                                    of its core when that gets the deletion
@@ -39,8 +43,8 @@ USAGE:
                                    computers stand together
     crag core authors <name> [people|agents]
                                    What agents are told of who wrote a note: the
-                                   agent alone, or the person and the computer too
-                                   (an owner decides)
+                                   person and the computer, as in every shared core,
+                                   or the agent alone (an owner decides)
     crag core export <name> [<file>] [--at <date>]
                                    Every entry of a core as one file. With --at,
                                    what was on the public list by that date, and
@@ -48,12 +52,12 @@ USAGE:
     crag core import <file> [--core <id>]
                                    Merge an export into its core; a core this
                                    machine does not have is added
-    crag core verify [<name>|<file>] [--core <id>] [--complete]
+    crag core verify [<name>|<file>] [--core <id>]
                                    Check every signature, link and word. Exits 1
-                                   when something does not verify, when the core is
-                                   not the one with this id, and with --complete
-                                   when an entry waits for one that is missing. It
-                                   checks a page of `crag core prove` as well
+                                   when something does not verify, when an entry
+                                   that another one points to is missing, and when
+                                   the core is not the one with this id. It checks a
+                                   page of `crag core prove` as well
     crag core prove <#id> [<file>] [--on <date>]
                                    A page to give to somebody else: the note, who
                                    signed it, and proof of when it was there. For a
@@ -72,8 +76,13 @@ Sharing a core between machines and people, through a `crag serve` server:
     crag core sync [<owner/name>]  Take in and send now (the daemon also does)
     crag core take-list <owner/name>
                                    Take the public list of the core's server as it
-                                   is now. Only when a sync said that it is another
-                                   one, and whoever runs the server said why
+                                   is now, and the key it says with whose a computer
+                                   is. Only when a sync said that one of them is
+                                   another, and whoever runs the server said why
+    crag core compare-list <owner/name> [<line>]
+                                   Whether you and somebody else in the core are
+                                   shown one public list. Without a line it prints
+                                   yours, to send to them
     crag core remove-member <owner/name> <label> [--last <entry>]...
                                    End a member's seat, and give the core a new
                                    key. With --last, nothing it signed after that
@@ -104,6 +113,7 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("list") | None => here.list(rest),
         Some("new") => here.make(rest),
         Some("use") => here.name_it(rest),
+        Some("show") => here.show(rest),
         Some("which") => here.which(rest),
         Some("move") => here.move_notes(rest),
         Some("note") => here.note(rest),
@@ -119,6 +129,11 @@ pub fn command(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("join") => here.join(rest),
         Some("sync") => return here.sync(rest).map(|(text, code)| shown(&text, code)),
         Some("take-list") => here.take_list(rest),
+        Some("compare-list") => {
+            return here
+                .compare_list(rest)
+                .map(|(text, code)| shown(&text, code))
+        }
         Some("remove-member") => here.remove_member(rest),
         Some("restore") => here.restore(rest),
         Some("log") => here.log(rest),
@@ -604,7 +619,8 @@ impl Here<'_> {
 
     /// The text, and 1 as the exit code when something does not verify.
     fn verify(&self, args: &[String]) -> Result<(String, i32)> {
-        let shape = "verify [<name>|<file>] [--core <id>] [--complete]";
+        // --complete is what every check does now. Scripts still say it.
+        let shape = "verify [<name>|<file>] [--core <id>]";
         let given = Given::read(args, &["--core", "--complete"], shape)?;
         let named = self.named();
         let meant = Meant {
@@ -665,8 +681,14 @@ impl Here<'_> {
                     checked.damaged += broken.len();
                     checked.damage.extend(broken);
                     found.push((checked, list));
+                    out = wrapped(
+                        0,
+                        "A file cannot show that it is all there was: when its newest entries were \
+                         left out, nothing in it points to them. Compare how many there are with \
+                         somebody else who has the core.",
+                    );
                     if !imported.is_vouched {
-                        out = which_core_text(&imported.id);
+                        out.push_str(&which_core_text(&imported.id));
                     }
                 }
             }
@@ -677,7 +699,7 @@ impl Here<'_> {
         for (verified, more) in &found {
             text.push_str(&verified_text(verified));
             text.push_str(more);
-            if verified.damaged > 0 || given.complete && verified.waiting > 0 {
+            if verified.damaged > 0 || verified.waiting > 0 {
                 code = 1;
             }
         }
@@ -718,6 +740,12 @@ impl Here<'_> {
         let core = self.core(&conn, name)?;
         let name = cores::name_of(&conn, core)?;
         let (before, now) = sync::public_log::take(&conn, core)?;
+        // The server vouches for people with another key, which goes with the list when a
+        // backup is put back without them.
+        let url = sync::remotes(&conn)?.into_iter().find(|r| r.core == core);
+        if let Some(r) = url {
+            record::identity::take_server_key(&conn, core, &r.url)?;
+        }
         let mut out = match before {
             Some(before) if before != now.key => {
                 format!("The public list of {name}'s server was\n  {before}\nand is now\n")
@@ -738,9 +766,35 @@ impl Here<'_> {
                 }
             }
         }
-        out.push_str("What the one before proves stays proven.\n");
+        out.push_str(
+            "What the one before proves stays proven. The key the server says with whose a \
+             computer is was taken anew too.\n",
+        );
         let done = sync::sync(&conn, self.install, core)?;
         Ok(out + &synced_text(&name, &done))
+    }
+
+    /// The text, and 1 as the exit code when there are two lists.
+    fn compare_list(&self, args: &[String]) -> Result<(String, i32)> {
+        let shape = "compare-list <owner/name> [<line>]";
+        let words = Given::read(args, &[], shape)?.words;
+        let conn = self.open()?;
+        match words[..] {
+            [name] => {
+                let line = sync::public_log::shown(&conn, self.core(&conn, name)?)?;
+                eprintln!(
+                    "What this computer was shown of the public list. Send it to somebody else in \
+                     {name}. There: crag core compare-list {name} <this line>\n"
+                );
+                Ok((line + "\n", 0))
+            }
+            [name, line] => {
+                let core = self.core(&conn, name)?;
+                let (text, is_one) = sync::public_log::compare(&conn, core, line)?;
+                Ok((text, i32::from(!is_one)))
+            }
+            _ => bail!("crag core {shape}\n\n{USAGE}"),
+        }
     }
 
     fn share(&self, args: &[String]) -> Result<String> {
@@ -820,7 +874,10 @@ impl Here<'_> {
         let mut code = 0;
         for (name, done) in done {
             match done {
-                Ok(done) => out.push_str(&synced_text(&name, &done)),
+                Ok(done) => {
+                    code = code.max(i32::from(done.list.wrong.is_some()));
+                    out.push_str(&synced_text(&name, &done));
+                }
                 Err(why) => {
                     code = 1;
                     writeln!(out, "{name}: {why:#}")?;
@@ -1212,6 +1269,15 @@ fn verified_text(v: &Verified) -> String {
             if v.waiting == 1 { "waits" } else { "wait" }
         ));
     }
+    for record::Missing { id, of } in &v.missing {
+        say(match of {
+            Some((label, seq)) => format!(
+                "Entry {id} is missing: number {seq} of {}, whose next one is here.",
+                printable(label)
+            ),
+            None => format!("Entry {id} is missing, and another one was written over it."),
+        });
+    }
     for label in &v.removals_waiting {
         let label = printable(label);
         say(format!(
@@ -1329,19 +1395,11 @@ fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
         ));
     }
     if seat.is_out {
-        let line = "taken out by another computer of the same person: it gets no note and no \
-                    new key. It made the core, so what it signs still counts for whoever gets it";
-        out.push_str(&wrapped(indent, line));
+        let line = "taken out by another computer of the same person";
+        out.push_str(&wrapped(indent, &ended_text(line, seat.uncounted)));
     }
     if seat.is_removed && seat.key.is_some() {
-        let mut line = "removed: what it writes now does not count".to_string();
-        if seat.uncounted > 0 {
-            line.push_str(&format!(
-                ", and neither do {} the owner did not hold then",
-                many(seat.uncounted, "entry")
-            ));
-        }
-        out.push_str(&wrapped(indent, &line));
+        out.push_str(&wrapped(indent, &ended_text("removed", seat.uncounted)));
     }
     if seat.removal_waits {
         out.push_str(&wrapped(
@@ -1361,6 +1419,19 @@ fn seat_text(core: &str, seat: &WriterSeen, wide: usize) -> String {
         out.push_str(&wrapped(indent, &line));
     }
     out
+}
+
+/// What became of a seat that ended, and of what it signed that nobody had by then.
+fn ended_text(how: &str, uncounted: usize) -> String {
+    let mut line = format!("{how}: what it writes now does not count");
+    if uncounted > 0 {
+        let does = if uncounted == 1 { "does" } else { "do" };
+        line.push_str(&format!(
+            ", and neither {does} {} the owner did not have then",
+            many(uncounted, "entry")
+        ));
+    }
+    line
 }
 
 /// What happened to a key that was used twice. `crag status` says it of the keys
@@ -1504,6 +1575,11 @@ fn note_text(conn: &Connection, install: &Install, id: i64) -> Result<String> {
         }
     }
     let words = match &signed.words {
+        Words::Here if record::is_changed(conn, id)? => Some(
+            "changed in this ledger after they were signed, so no agent is shown them. `crag core \
+             verify` says more"
+                .into(),
+        ),
         Words::Here => None,
         Words::Deleted { by, at } => Some(format!(
             "erased: deleted by {} on {}",
@@ -1654,11 +1730,34 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
 pub(crate) fn trouble(done: &Synced) -> String {
     let mut out = String::new();
     let mut say = |line: String| out.push_str(&wrapped(2, &line));
+    if let Some(why) = &done.list.wrong {
+        say(format!("{why}."));
+    }
+    if done.wordless > 0 {
+        say(format!(
+            "{} here without {} words, and nobody deleted {}: a member had the server drop them. \
+             An owner who has them sends them again with `crag core restore`.",
+            match done.wordless {
+                1 => "1 note is".to_string(),
+                n => format!("{} notes are", crag_core::words::grouped(n)),
+            },
+            if done.wordless == 1 { "its" } else { "their" },
+            if done.wordless == 1 { "it" } else { "them" },
+        ));
+    }
     if done.waiting > 0 {
         let wait = if done.waiting == 1 { "waits" } else { "wait" };
         say(format!(
             "{} {wait} for entries this copy does not have.",
             many(done.waiting, "entry")
+        ));
+    }
+    for (label, before, now) in &done.renamed {
+        let [label, before, now] = [label, before, now].map(|name| printable(name));
+        say(format!(
+            "What {label} signs says now that it comes from a computer called {now}, and it was \
+             {before} before. When nobody gave it another name, somebody has a copy of its key: \
+             run `crag device new-key` on {label}."
         ));
     }
     for ((sealer, why), n) in &done.unread {
@@ -1690,6 +1789,7 @@ fn joined_text(joined: &Joined) -> String {
         synced,
         wanted,
         unsure,
+        waits,
     } = joined;
     let label = printable(label);
     let mut out = format!(
@@ -1698,6 +1798,14 @@ fn joined_text(joined: &Joined) -> String {
         many(synced.pulled, "entry"),
         crag_core::words::grouped(synced.notes)
     );
+    if *waits {
+        out.push_str(&wrapped(
+            0,
+            "It got a new key since the invite was made. That reaches this machine after an \
+             owner's computer has synced, and what was saved since comes with it. The daemon \
+             looks for it every five minutes.",
+        ));
+    }
     if !wanted.moved.is_empty() {
         out.push_str(&format!(
             "{} waited for it here and {} in it now: {}\n",
@@ -1798,6 +1906,51 @@ mod tests {
 
     fn why<T>(done: Result<T>) -> String {
         format!("{:#}", done.err().expect("it worked"))
+    }
+
+    #[test]
+    fn what_stands_in_a_core_is_shown_now_and_on_a_date() {
+        let bed = Bed::new("show", "laptop");
+        let here = bed.here();
+        for (day, subject, story) in [
+            ("2026-03-02", "refunds", "Refunds take 14 days."),
+            (
+                "2026-03-03",
+                "taxes",
+                "Prices include tax.\nDon't add it at checkout.",
+            ),
+            ("2026-03-09", "refunds", "Refunds take 30 days."),
+        ] {
+            let id = bed.save(subject, story);
+            let sql = "UPDATE insights SET created_at = ?2 WHERE id = ?1";
+            let at = format!("{day}T10:00:00Z");
+            bed.conn().execute(sql, rusqlite::params![id, at]).unwrap();
+        }
+        let now = here.show(&args("personal")).unwrap();
+        assert!(now.starts_with("personal, now\n\nrefunds, in p\n  Refunds take 30 days.\n"));
+        let then = here.show(&args("personal --at 2026-03-06")).unwrap();
+        let head =
+            "personal, as it was on March 6, 2026\n\nrefunds, in p\n  Refunds take 14 days.\n    \
+                    #1, saved 2026-03-02 ";
+        assert!(then.starts_with(head), "{then}");
+        assert!(then.contains(" by laptop for ana\n"), "{then}");
+        assert!(
+            then.contains("\ntaxes, in p\n  Prices include tax. Don't add it at checkout.\n"),
+            "{then}"
+        );
+        assert!(!then.contains("30 days"), "{then}");
+        let one = here.show(&args("personal Taxes --at 2026-03-06")).unwrap();
+        assert!(
+            one.contains("\n  Prices include tax.\n  Don't add it at checkout.\n"),
+            "{one}"
+        );
+        assert!(!one.contains("refunds"), "{one}");
+        assert!(here
+            .show(&args("personal other"))
+            .unwrap()
+            .contains("No note stands on other."));
+        let early = why(here.show(&args("personal --at 2026-03-01")));
+        assert_eq!(early, "nothing in personal is from then or before");
     }
 
     #[test]
@@ -2139,7 +2292,11 @@ mod tests {
         let (of_file, code) = check("--complete").unwrap();
         assert!(of_file.starts_with(&said) && of_file.contains("This file's core is"));
         assert_eq!(code, 0);
-        assert_eq!(check(&format!("--core {id}")).unwrap(), (said, 0));
+        // It is not said to be all there was: nobody can tell from a file.
+        let (known, code) = check(&format!("--core {id}")).unwrap();
+        assert!(known.starts_with(&said) && !known.contains("This file's core is"));
+        assert!(known.contains("A file cannot show that it is all there was"));
+        assert_eq!(code, 0);
         assert!(why(check(&format!("--core {other}"))).contains(&format!("not of {other}")));
         assert!(!nobody.db.exists());
 
@@ -2150,7 +2307,13 @@ mod tests {
         std::fs::write(&file, holed).unwrap();
         let (of_file, code) = check("").unwrap();
         assert!(of_file.contains("1 entry waits for entries this copy does not have."));
-        assert_eq!(code, 0);
+        let one_line = crag_core::words::one_line(&of_file);
+        assert!(
+            one_line.contains("is missing: number 2 of laptop, whose next one is here."),
+            "{of_file}"
+        );
+        // Whoever cut the file is not told that it is well.
+        assert_eq!(code, 1);
         assert_eq!(check("--complete").unwrap().1, 1);
         std::fs::write(&file, text.replace("the first", "the 1irst")).unwrap();
         assert!(why(check("")).contains("line 4: the words are not the ones signed"));
@@ -2439,7 +2602,7 @@ mod tests {
         assert_eq!(says[0], "laptop               created");
         assert_eq!(says[2], "laptop               invited desktop");
         assert_eq!(says.last(), Some(&"laptop               key changed 3"));
-        assert!(why(tower.here().log(&args("acme/backend"))).contains("ask its owner"));
+        assert!(why(tower.here().log(&args("acme/backend"))).contains("only an owner of"));
         assert_eq!(
             ana.here().delete(&args("acme/backend")).unwrap(),
             "acme/backend is deleted on its server, and no copy of it syncs any more. Its notes \

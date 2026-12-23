@@ -149,11 +149,7 @@ fn shared(conn: &Connection, core: i64) -> Result<Remote> {
 
 fn owned(conn: &Connection, core: i64) -> Result<Remote> {
     let r = shared(conn, core)?;
-    ensure!(
-        r.is_owner,
-        "only the machine that shared {} may do that: ask its owner",
-        r.name
-    );
+    ensure!(r.is_owner, "only an owner of {} may do that", r.name);
     Ok(r)
 }
 
@@ -233,6 +229,44 @@ enum Sent<'a> {
     Entries(&'a [u8]),
 }
 
+/// A server's address as people are shown it.
+pub(crate) fn host(url: &str) -> &str {
+    let host = url.split_once("://").map_or(url, |(_, host)| host);
+    host.split(['/', '?']).next().unwrap_or(host)
+}
+
+/// Why nobody answered, in a few plain words. The library names the whole address and the
+/// number the system has for the error.
+fn no_answer(url: &str, why: &ureq::Transport) -> anyhow::Error {
+    use ureq::ErrorKind::{ConnectionFailed, Dns, InsecureRequestHttpsOnly, Io};
+    let host = host(url);
+    let text = why.to_string();
+    let why = match why.kind() {
+        Dns => "its name is not known. Is this computer online?".into(),
+        ConnectionFailed if text.contains("ertificate") => {
+            format!("its certificate is not taken: {text}")
+        }
+        ConnectionFailed | InsecureRequestHttpsOnly => "nothing answers there".into(),
+        Io => "the connection broke off, or it took too long".into(),
+        _ => text,
+    };
+    anyhow!("the server {host} did not answer: {why}")
+}
+
+/// The address of a server somebody typed, as [`address`] writes it, when it is one.
+fn typed(url: &str) -> Result<String> {
+    let url = address(url);
+    let is_one = ["https://", "http://"].iter().any(|scheme| {
+        let host = url.strip_prefix(scheme).map(host);
+        host.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+    });
+    ensure!(
+        is_one,
+        "{url:?} is not the address of a server: one looks like https://cores.example.com"
+    );
+    Ok(url)
+}
+
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -251,6 +285,7 @@ fn agent() -> &'static ureq::Agent {
 /// Makes one call and gives the body of the reply, which has at most `most`
 /// bytes.
 fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Result<Vec<u8>> {
+    let url = req.url().to_string();
     let req = match authorization {
         "" => req,
         given => req.set("authorization", given),
@@ -281,7 +316,7 @@ fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Res
             let why = printable(why);
             Err(anyhow!(Refused { status, why }))
         }
-        Err(e) => bail!("the server did not answer: {e}"),
+        Err(ureq::Error::Transport(why)) => Err(no_answer(&url, &why)),
     }
 }
 
@@ -360,6 +395,8 @@ pub struct Synced {
     pub deletions: usize,
     /// How many entries of the core wait for one that is not here.
     pub waiting: usize,
+    /// Whose key signs as another computer than before: the label, and both names.
+    pub renamed: BTreeSet<(String, String, String)>,
     /// Entries nobody can do anything with, counted by who sealed them and why.
     pub unread: BTreeMap<(String, String), usize>,
     pub pushed: usize,
@@ -369,6 +406,10 @@ pub struct Synced {
     pub forgotten: usize,
     /// Those it does not drop: whoever runs it has put a legal hold on the core.
     pub held: usize,
+    /// Notes of the core whose words are not here although nobody deleted them. Any member
+    /// can have the server drop words, and it cannot tell whether they were deleted. So
+    /// whoever joins after that is told, and an owner can send them again ([`restore`]).
+    pub wordless: usize,
     /// Keys received. The core gets one whenever its team changes.
     pub new_keys: usize,
     pub team: team::Followed,
@@ -377,20 +418,28 @@ pub struct Synced {
 
 /// Pulls, merges and pushes core `core` once. When the core gets another key while this
 /// runs, from another program of this machine or from another owner's, it starts over.
+/// What a person should know of it is kept, for `crag status` to say.
 pub fn sync(conn: &Connection, install: &Install, core: i64) -> Result<Synced> {
     let mut done = Synced::default();
+    let ran = sync_into(conn, install, core, &mut done).map(|()| done);
+    let why = match &ran {
+        Ok(done) => crate::core_cmd::trouble(done),
+        Err(why) => format!("{why:#}"),
+    };
+    server::keep_trouble(conn, core, crag_core::words::one_line(&why).trim())?;
+    ran
+}
+
+/// [`sync`], which adds what it does to `done`.
+fn sync_into(conn: &Connection, install: &Install, core: i64, done: &mut Synced) -> Result<()> {
     for _ in 0..OVERTAKEN {
         let r = shared(conn, core)?;
-        match run(conn, install, &r, &mut done) {
+        match run(conn, install, &r, done) {
             Err(e) if e.is::<Overtaken>() || status(&e) == Some(409) => {}
-            ran => {
-                ran?;
-                return Ok(done);
-            }
+            ran => return ran.map(drop),
         }
     }
-    run(conn, install, &shared(conn, core)?, &mut done)?;
-    Ok(done)
+    run(conn, install, &shared(conn, core)?, done).map(drop)
 }
 
 /// How often a sync starts over because the core has another key by now.
@@ -462,7 +511,7 @@ fn run<'a>(
         followed => followed?,
     };
     if let Some(epoch) = reading.stopped {
-        bail!(no_key(r, epoch));
+        return Err(no_key(r, epoch).into());
     }
 
     let sealer = ready(conn, install, r.core)?;
@@ -476,7 +525,7 @@ fn run<'a>(
         "the server asks for an older key than {} uses",
         r.name
     );
-    let epoch_key = *keys.get(&epoch).with_context(|| no_key(r, epoch))?;
+    let epoch_key = *keys.get(&epoch).ok_or_else(|| no_key(r, epoch))?;
     let sending = Sending {
         conn,
         r,
@@ -494,8 +543,11 @@ fn run<'a>(
         pushed => pushed?,
     }
     forget(conn, r, done)?;
-    done.list = public_log::check(conn, r)?;
+    // Everything has gone and come by now. What is wrong with the list is said, and is no
+    // reason to stop whoever has somebody to take out.
+    done.list = public_log::checked(conn, r)?;
     done.waiting = server::waiting(conn, r.core)?;
+    done.wordless = server::wordless(conn, r.core)?;
     conn.execute(
         "UPDATE core_remotes SET synced_at = ?2 WHERE core = ?1",
         params![r.core, stamp::utcnow_iso()],
@@ -503,24 +555,46 @@ fn run<'a>(
     Ok(sending)
 }
 
-fn no_key(r: &Remote, epoch: u32) -> String {
-    format!(
-        "{} uses key {epoch} now, which has not reached this machine yet: it comes when a \
-         computer of its owner syncs",
-        r.name
-    )
+/// The core has a key that this machine has not got yet. It holds the core's name and the
+/// number of the key.
+#[derive(Debug)]
+struct NoKey(String, u32);
+
+impl std::fmt::Display for NoKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} uses key {} now, which has not reached this machine yet: it comes when a \
+             computer of its owner syncs",
+            self.0, self.1
+        )
+    }
+}
+
+impl std::error::Error for NoKey {}
+
+fn no_key(r: &Remote, epoch: u32) -> NoKey {
+    NoKey(r.name.clone(), epoch)
 }
 
 /// Takes the keys the server has for this machine and it does not have yet. Gives
 /// every key of the core that is here, and what the server says of the current one.
+///
+/// A member that is on the core's team, or ever was, has its keys from there and takes none
+/// of these: the secret they are wrapped with came in its invite, which others can have
+/// read. An owner leaves them for itself, with a secret that was in no invite.
 fn take_keys(conn: &Connection, r: &Remote, done: &mut Synced) -> Result<(Keys, team::Said)> {
     let given: wire::Keys = r.get_json("/v2/keys", &[])?;
     let mut keys = keys_of(conn, r.core)?;
+    let from_team = !r.is_owner && team::was_on(conn, r.core)?;
+    // Asked again: it changes once this machine is on the team.
+    let member = "SELECT member FROM core_remotes WHERE core = ?1";
+    let member = secret(&conn.query_row(member, [r.core], |r| r.get::<_, String>(0))?)?;
     for Wrapped { epoch, key } in &given.envelopes {
-        if keys.contains_key(epoch) {
+        if from_team || keys.contains_key(epoch) {
             continue;
         }
-        let key = open_epoch(&r.member, &r.id, &r.label, *epoch, key)
+        let key = open_epoch(&member, &r.id, &r.label, *epoch, key)
             .with_context(|| format!("key {epoch} of {} did not open", r.name))?;
         let key: [u8; 32] = key.expose().as_slice().try_into()?;
         keep_key(conn, r.core, *epoch, &key)?;
@@ -631,6 +705,10 @@ fn take_page(
             (Taken::Known, _) => {}
             (Taken::New | Taken::Waits, Some(Kind::Note)) => done.notes += 1,
             (Taken::New | Taken::Waits, Some(Kind::Deletion)) => done.deletions += 1,
+            (Taken::New, Some(Kind::Identity)) => {
+                let renamed = record::identity::renamed(&change, r.core, &sealed.id)?;
+                done.renamed.extend(renamed);
+            }
             (Taken::New | Taken::Waits, _) => {}
         }
     }
@@ -897,7 +975,7 @@ pub fn share(
     has_owner(&name)?;
     let made = record::maker(conn, install, core)?;
     record::may_write(conn, install, core)?;
-    let url = address(url);
+    let url = typed(url)?;
     let r = match Remote::of(conn, core)? {
         Some(r) if r.is_ready() => bail!(
             "{name} is shared already, through {}: `crag core sync {name}` sends what is new",
@@ -1162,6 +1240,10 @@ pub struct Joined {
     pub wanted: record::Wanted,
     /// Notes that wait for a core of this name, and nothing says it is this one.
     pub unsure: Vec<i64>,
+    /// The core got another key since the invite was made, and it is not here yet: an
+    /// owner's computer passes it on when it syncs next. Until then nothing new comes or
+    /// goes. The machine is in all the same.
+    pub waits: bool,
 }
 
 /// Joins the core an invite names, with the seat its owner opened. No owner has
@@ -1213,8 +1295,15 @@ pub fn join(conn: &Connection, install: &Install, line: &str) -> Result<Joined> 
         change.commit()?;
     }
     let r = shared(conn, r.core)?;
-    run(conn, install, &r, &mut synced)?;
+    let waits = match sync_into(conn, install, r.core, &mut synced) {
+        Err(why) if why.is::<NoKey>() => true,
+        done => {
+            done?;
+            false
+        }
+    };
     Ok(Joined {
+        waits,
         unsure: cores::wanted_by_name(conn, &invite.core)?,
         name: r.name,
         label: r.label,
@@ -1238,10 +1327,7 @@ fn begin_join(conn: &Connection, install: &Install, invite: &Invite) -> Result<R
                 return Ok(r);
             }
             let is_in = match r.is_owner {
-                true => format!(
-                    "{} was shared from this machine: it needs no invite",
-                    r.name
-                ),
+                true => format!("this computer owns {} already: it needs no invite", r.name),
                 false => format!("this machine is in {} already, as {}", r.name, r.label),
             };
             // A machine that was removed is not told so by the core: its token
@@ -1417,6 +1503,8 @@ pub fn restore(conn: &Connection, install: &Install, core: i64) -> Result<usize>
     }
 }
 
+#[cfg(test)]
+mod hostile;
 #[cfg(test)]
 mod whole;
 
@@ -1828,7 +1916,7 @@ mod tests {
         let actions: Vec<String> = actions.collect();
         assert_eq!(actions[..3], ["created", "writer key added", "invited"]);
         assert!(actions.iter().any(|action| action == "words dropped"));
-        assert!(why(who(&tower)).contains("only the machine that shared acme/backend"));
+        assert!(why(who(&tower)).contains("only an owner of acme/backend may do that"));
         delete_remote(&laptop.conn, core).unwrap();
         assert!(why(tower.sync()).contains("the core was deleted on its server"));
         assert_eq!(laptop.words("1Password has it"), 1, "the notes stay here");
@@ -2015,7 +2103,7 @@ mod tests {
         let laptop = bed.machine("laptop", "backend");
         laptop.make();
         laptop.save("s", "by the owner");
-        let lost = |done: String| assert!(done.contains("the server did not answer"), "{done}");
+        let lost = |done: String| assert!(done.contains("did not answer"), "{done}");
 
         between.lose("/v2/cores");
         lost(why(laptop.share(&between.url)));
@@ -2205,8 +2293,8 @@ mod tests {
         laptop.remove("tower").unwrap();
         desktop.synced();
         assert_eq!(desktop.keys(), laptop.keys());
-        assert!(why(desktop.invite("den")).contains("only the machine that shared"));
-        assert!(why(desktop.remove("laptop")).contains("only the machine that shared"));
+        assert!(why(desktop.invite("den")).contains("only an owner of acme/backend may do that"));
+        assert!(why(desktop.remove("laptop")).contains("only an owner of acme/backend may do that"));
     }
 
     #[test]
@@ -2426,7 +2514,7 @@ mod tests {
         assert_eq!((found.wordless, found.damaged, found.waiting), (2, 0, 0));
 
         assert!(
-            why(restore(&tower.conn, &tower.install, tower.core())).contains("only the machine")
+            why(restore(&tower.conn, &tower.install, tower.core())).contains("only an owner of")
         );
         let restored = restore(&laptop.conn, &laptop.install, laptop.core()).unwrap();
         assert_eq!(restored, 5, "all but the deleted note");

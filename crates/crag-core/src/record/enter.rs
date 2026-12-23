@@ -156,10 +156,17 @@ pub fn try_again(conn: &Connection, core: Option<i64>) -> Result<()> {
 
 // --- What waits
 
-/// Which notes still wait for their session, in a query that is given the moment
-/// [`SESSION_WAIT`] began. Only a note this crag saved does, and only until its
-/// session is known. Its date is one crag wrote.
-const STILL_WAITS: &str = "(o.held IS NOT NULL AND o.session_id IS NULL AND i.created_at >= ?1)";
+/// Which notes were saved so long ago that their session is not waited for, in a query that
+/// is given the moment [`SESSION_WAIT`] began. The date is one crag wrote, and one that has
+/// not come yet is from a clock that was ahead: nobody waits until it comes.
+const WAITED: &str = "(i.created_at < ?1
+      OR i.created_at > strftime('%Y-%m-%dT%H:%M:%f', 'now', '+1 minute') || '~')";
+
+/// Which notes still wait for their session. Only a note this crag saved does, and only
+/// until its session is known.
+fn still_waits() -> String {
+    format!("(o.held IS NOT NULL AND o.session_id IS NULL AND NOT {WAITED})")
+}
 
 /// Whether a note still waits for its session. Once it waited long enough
 /// [`Scope::Held`] signs it.
@@ -167,7 +174,8 @@ pub fn waits_for_a_session(conn: &Connection) -> Result<bool> {
     let since = stamp::utc_iso_seconds_ago(SESSION_WAIT.as_secs());
     let sql = format!(
         "SELECT 1 FROM note_origin o JOIN insights i ON i.id = o.note_id
-          WHERE o.entry IS NULL AND o.unsigned_why IS NULL AND {STILL_WAITS}"
+          WHERE o.entry IS NULL AND o.unsigned_why IS NULL AND {}",
+        still_waits()
     );
     Ok(conn.prepare_cached(&sql)?.exists([since])?)
 }
@@ -186,7 +194,7 @@ impl Waiting {
     fn of(scope: Scope) -> Waiting {
         let wait = || Value::Text(stamp::utc_iso_seconds_ago(SESSION_WAIT.as_secs()));
         let (notes, given, relations) = match scope {
-            Scope::All => (format!("NOT {STILL_WAITS}"), vec![wait()], Some(None)),
+            Scope::All => (format!("NOT {}", still_waits()), vec![wait()], Some(None)),
             Scope::Core(core) => ("o.core = ?1".into(), vec![core.into()], Some(Some(core))),
             Scope::Subject(core, project, subject) => (
                 "o.core = ?1 AND i.subject = ?2 AND COALESCE(i.project, '') = ?3".into(),
@@ -199,12 +207,12 @@ impl Waiting {
             ),
             Scope::Note(id) => ("o.note_id = ?1".into(), vec![id.into()], None),
             Scope::Held => (
-                "o.held IS NOT NULL AND i.created_at < ?1".into(),
+                format!("o.held IS NOT NULL AND {WAITED}"),
                 vec![wait()],
                 None,
             ),
             Scope::Ready(core) => (
-                format!("NOT {STILL_WAITS} AND o.core = ?2"),
+                format!("NOT {} AND o.core = ?2", still_waits()),
                 vec![wait(), core.into()],
                 Some(Some(core)),
             ),

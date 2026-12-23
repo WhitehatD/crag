@@ -12,8 +12,8 @@ use crag_crypto::encoding::hex;
 use crag_crypto::{sha256, Domain};
 use crag_record::{
     cuts, heads, id_of, json, judge, line, replaced, stands_over, Body, Chains, Cuts, Entry,
-    Header, Id, Judged, Kind, LetIn, Linked, Links, Note, Payload, Place, Rel, Removal, Removed,
-    Role, State,
+    Header, Id, Judged, Kind, Leaving, LetIn, Link, Linked, Links, Note, Out, Payload, Place, Rel,
+    Removal, Removed, Role, State,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
@@ -216,6 +216,31 @@ impl Core {
         self.put(by, Kind::WriterRemoved, &words, &ascending(last), |_| ())
     }
 
+    /// Says who it is, with these links.
+    fn says(&mut self, by: u8, links: &[(&str, String)]) -> Id {
+        let link = |(kind, name): &(&str, String)| Link {
+            kind: (*kind).into(),
+            name: name.clone(),
+            vouched: None,
+        };
+        let words = words(&Payload::Identity(links.iter().map(link).collect()));
+        self.put(by, Kind::Identity, &words, &[], |_| ())
+    }
+
+    /// Says that the computer of this key is the same person's.
+    fn names(&mut self, by: u8, other: u8) -> Id {
+        self.says(
+            by,
+            &[("device", format!("ed25519:{}", hex(&public(other))))],
+        )
+    }
+
+    /// Says that the computer that made the core is out, after its `last` entry.
+    fn leave_out(&mut self, by: u8, last: Id) -> Id {
+        let (key, until) = (public(ANA), 4);
+        self.says(by, &[("out", Out { key, until, last }.text())])
+    }
+
     /// The same core in a copy that never got these entries.
     fn without(&self, missing: &[Id]) -> Core {
         let here = self.entries.iter().filter(|(id, _)| !missing.contains(id));
@@ -379,11 +404,77 @@ impl Reading {
                 Some(Payload::Writer(let_in)) => Some(let_in.clone()),
                 _ => None,
             },
+            stays: !(self.said(held, "out").is_empty() && self.said(held, "device").is_empty()),
         })
     }
 
     fn links(&self, id: Id) -> Result<Links<Id>, Infallible> {
         Ok(links(&self.held[&id].header))
+    }
+
+    /// The links of this kind that an identity has and nobody vouches for.
+    fn said(&self, held: &Held, kind: &str) -> Vec<String> {
+        let passed = matches!(held.judged.state, State::Counts | AfterRemoval);
+        match &held.says {
+            Some(Payload::Identity(links)) if passed => {
+                let own = links.iter().filter(|link| link.vouched.is_none());
+                let own = own.filter(|link| link.kind == kind);
+                own.map(|link| link.name.clone()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The first `out` of each owner whom the creator's seat named.
+    fn outs(&self) -> Vec<Leaving> {
+        let Some(first) = self.held.get(&self.core) else {
+            return Vec::new();
+        };
+        let all = self.in_order();
+        let text = |key: &[u8; 32]| format!("ed25519:{}", hex(key));
+        let mut holds = HashMap::from([(text(&first.header.writer), self.core)]);
+        for held in &all {
+            if held.judged.state != State::Counts {
+                continue;
+            }
+            let (key, seat) = match &held.says {
+                Some(Payload::Writer(LetIn::Added { key, .. })) => (key, held.place.id),
+                Some(Payload::Writer(LetIn::Continues { key })) => {
+                    (key, held.judged.seat.unwrap().rank.id)
+                }
+                _ => continue,
+            };
+            holds.entry(text(key)).or_insert(seat);
+        }
+        let seat_of = |held: &Held| held.judged.seat;
+        let of_maker = |held: &&&Held| seat_of(held).is_some_and(|seat| seat.rank.id == self.core);
+        let named = all.iter().filter(of_maker);
+        let named = named.flat_map(|held| self.said(held, "device"));
+        let named: HashSet<Id> = named.filter_map(|key| holds.get(&key).copied()).collect();
+        let mut outs: Vec<Leaving> = Vec::new();
+        for held in &all {
+            for said in self.said(held, "out") {
+                let (seat, out) = (seat_of(held).unwrap(), Out::read(&said));
+                let Some(out) = out.filter(|out| out.key == first.header.writer) else {
+                    continue;
+                };
+                let last = self.held.get(&out.last).and_then(seat_of);
+                let is_first = !outs.iter().any(|out| out.rank == seat.rank);
+                if seat.role == Role::Owner
+                    && seat.rank.id != self.core
+                    && named.contains(&seat.rank.id)
+                    && last.is_some_and(|last| last.rank.id == self.core)
+                    && is_first
+                {
+                    outs.push(Leaving {
+                        place: held.place,
+                        rank: seat.rank,
+                        last: out.last,
+                    });
+                }
+            }
+        }
+        outs
     }
 
     fn cuts(&self) -> Cuts {
@@ -399,7 +490,7 @@ impl Reading {
                 });
             }
         }
-        unwrap(cuts(&self.core, removals, &mut &*self))
+        unwrap(cuts(&self.core, self.outs(), removals, &mut &*self))
     }
 
     /// In the order of the file.
@@ -624,7 +715,9 @@ fn state_for(why: &str) -> State {
         | "not its writer's next entry"
         | "its key had been handed over" => Unadmitted,
         "its writer had been removed" => AfterRemoval,
-        "may not let a key in" | "may not remove this seat" => NotPermitted,
+        "may not let a key in"
+        | "may not remove this seat"
+        | "may not erase whose a computer is" => NotPermitted,
         "a kind this program does not know"
         | "its links are not in the known form"
         | "its words are not in the known form"
@@ -1253,6 +1346,89 @@ fn a_second_removal_can_keep_more() {
     assert_eq!(seats, [(&ben, &BTreeSet::from([ben, one, two]))]);
 }
 
+/// Ana made the core on her laptop, and Ben is her desktop. The laptop is lost. What it
+/// signs from then on is worth nothing, whoever it lets in and whomever it removes.
+#[test]
+fn the_computer_that_made_a_core_can_be_taken_out() {
+    let mut core = Core::new();
+    core.let_in(ANA, BEN, Role::Owner);
+    let named = core.names(ANA, BEN);
+    let before = core.note(ANA, &[]);
+    let cleo = core.let_in(ANA, CLEO, Role::Writer);
+    let hers = core.note(BEN, &[before]);
+    let last = core.next[&ANA].0;
+    let out = core.leave_out(BEN, last);
+    core.expect(&[], &[hers]);
+    assert!(Reading::of(&core.export()).cuts().takes_out(&out));
+
+    // Whoever has it writes over her note, lets somebody in and turns Cleo out.
+    let theirs = core.note(ANA, &[hers]);
+    let thief = core.let_in(ANA, DAN, Role::Owner);
+    let by_thief = core.note(DAN, &[theirs]);
+    let removal = core.remove(ANA, cleo, &[cleo]);
+    let late = core.names(ANA, DAN);
+    let after = [theirs, thief, by_thief, removal, late].map(|id| (id, AfterRemoval));
+    core.expect(&after, &[hers]);
+    // The one they let in does not say how long the laptop counts.
+    let again = core.leave_out(DAN, late);
+    let after = [&after[..], &[(again, AfterRemoval)]].concat();
+    core.expect(&after, &[hers]);
+    // Cleo goes on.
+    let hers = core.note(CLEO, &[hers]);
+    core.expect(&after, &[hers]);
+    // Nobody erases that it is out.
+    let erases = [out, named].map(|id| (core.delete(CLEO, id), NotPermitted));
+    let after = [&after[..], &erases[..]].concat();
+    core.expect(&after, &[hers]);
+
+    // It takes the laptop to have said that they are one person's, and an owner to say this.
+    let mut core = core.without(&[named, late]);
+    core.next.insert(ANA, (core.id, 1));
+    assert!(!Reading::of(&core.export()).cuts().takes_out(&out));
+    let mut core = Core::new();
+    core.let_in(ANA, BEN, Role::Writer);
+    core.names(ANA, BEN);
+    core.let_in(ANA, CLEO, Role::Owner);
+    let last = core.next[&ANA].0;
+    core.leave_out(BEN, last);
+    core.leave_out(CLEO, last);
+    let note = core.note(ANA, &[]);
+    core.expect(&[], &[note]);
+}
+
+/// Each of a person's two computers says that the other is lost, and neither knew. One of
+/// them is with a thief, and nothing signed here shows which. So neither goes on, and what
+/// each had said before stays.
+#[test]
+fn of_two_computers_that_take_each_other_out_neither_goes_on() {
+    let mut core = Core::new();
+    let ben = core.let_in(ANA, BEN, Role::Owner);
+    core.names(ANA, BEN);
+    core.let_in(ANA, CLEO, Role::Owner);
+    let one = core.note(BEN, &[]);
+    let last = core.next[&ANA].0;
+    let out = core.leave_out(BEN, last);
+    let removal = core.remove(ANA, ben, &[one]);
+    let two = core.note(BEN, &[one]);
+    let three = core.note(ANA, &[one]);
+    let four = core.note(CLEO, &[one]);
+    let gone = [out, removal, two, three].map(|id| (id, AfterRemoval));
+    core.expect(&gone, &[four]);
+    // The third computer, or whoever else owns the core, still can do what an owner does.
+    let new = core.let_in(CLEO, DAN, Role::Owner);
+    assert_eq!(Reading::of(&core.export()).state(&new), State::Counts);
+
+    // One that had been removed, and knew it, takes nobody out.
+    let mut core = Core::new();
+    let ben = core.let_in(ANA, BEN, Role::Owner);
+    core.names(ANA, BEN);
+    let one = core.note(BEN, &[]);
+    let removal = core.remove(ANA, ben, &[one]);
+    let out = core.leave_out(BEN, removal);
+    let two = core.note(ANA, &[one]);
+    core.expect(&[(out, AfterRemoval)], &[two]);
+}
+
 #[test]
 fn a_removal_waits_for_the_entries_it_names() {
     let mut core = Core::new();
@@ -1468,6 +1644,9 @@ fn random_core(seed: u64) -> Core {
     for new in [BEN, CLEO] {
         let role = dice.pick(&[Role::Owner, Role::Writer]);
         seats.push(core.let_in(ANA, new, role));
+        if role == Role::Owner {
+            core.names(ANA, new);
+        }
     }
     for _ in 0..45 {
         let all: Vec<Id> = core.entries.iter().map(|(id, _)| *id).collect();
@@ -1525,7 +1704,19 @@ fn random_core(seed: u64) -> Core {
                 core.remove(by, seat, &last);
             }
             14 => drop(core.delete(by, dice.pick(&[one, two]))),
-            15 | 16 => relations.push(core.relate(by, one, rel, two)),
+            15 => relations.push(core.relate(by, one, rel, two)),
+            // What a person says of their computers, mostly as crag says it.
+            16 => {
+                let whose = [ANA, by][usize::from(seldom)];
+                let last = core.next.get(&ANA).map_or(any, |(id, _)| *id);
+                match dice.roll(3) {
+                    0 => drop(core.names(whose, other)),
+                    _ => {
+                        let whose = [dice.pick(&[BEN, CLEO]), by][usize::from(seldom)];
+                        core.leave_out(whose, dice.pick(&[last, last, last, one, any]));
+                    }
+                }
+            }
             17 if !relations.is_empty() => {
                 relations.push(core.correct(by, dice.pick(&relations), rel));
             }
@@ -1572,8 +1763,12 @@ fn random_cores_are_read_alike() {
     let files: Vec<Vec<u8>> = (0..100).map(|seed| random_core(seed).export()).collect();
     // They are worth comparing only when they hold enough of everything.
     let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out = 0;
     for file in &files {
         let reading = Reading::of(file);
+        let cuts = reading.cuts();
+        let said = reading.held.keys().filter(|id| cuts.takes_out(id));
+        out += usize::from(said.count() > 0);
         for held in reading.held.values() {
             *seen.entry(format!("{:?}", held.judged.state)).or_default() += 1;
         }
@@ -1584,5 +1779,6 @@ fn random_cores_are_read_alike() {
     }
     assert_eq!(seen.len(), 8, "{seen:?}");
     assert!(seen.values().all(|n| *n >= 40), "{seen:?}");
+    assert!(out >= 10, "the first computer is out in {out}");
     assert_agrees(&files);
 }

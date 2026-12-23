@@ -26,12 +26,14 @@ use crag_aws::Http;
 use crag_core::record::identity::{self as said, Claim};
 use crag_core::store::stamp;
 use crag_core::words::clip;
-use crag_crypto::ed25519::{SigningKey, VerifyingKey};
+use crag_crypto::ed25519::SigningKey;
+#[cfg(test)]
+use crag_crypto::ed25519::VerifyingKey;
 use crag_crypto::encoding::hex;
 use crag_crypto::PublicKey;
 use crag_principal::server::{
-    Core, Device, DeviceStore, Error, Grant, JoinGrant, Organisation, Person, Policies, Scope,
-    StoreError, Target, Verifier,
+    Core, Device, DeviceStore, Error, Grant, Organisation, Person, Policies, Scope, StoreError,
+    Target, Verifier,
 };
 use crag_principal::{Action, Kind, PrincipalChain, Vouch};
 use crag_record::Id;
@@ -52,7 +54,6 @@ struct SigningIn {
     /// Whom the operator trusts besides the members' own keys.
     trust: Organisation,
     rules: Policies,
-    passes: VerifyingKey,
     /// Signs whose a computer is, and nothing else.
     people: SigningKey,
 }
@@ -83,7 +84,6 @@ impl Identity {
             aws: Http::new(),
             trust: Organisation::from_toml(trust).context("CRAG_SERVE_TRUST")?,
             rules: Policies::from_cedar(rules).context("CRAG_SERVE_RULES")?,
-            passes: setup.key("passes")?.verifying_key(),
             people: setup.key("people")?,
         }))))
     }
@@ -244,7 +244,8 @@ pub(super) fn allows(caller: &Caller, path: &str) -> Answer<()> {
             StatusCode::FORBIDDEN,
             format!("what you signed in for does not allow {action}"),
         ),
-        None if is_open(path) => Ok(()),
+        // What anybody may ask without a token they may ask as well.
+        None if super::is_open(path) => Ok(()),
         None => refuse(
             StatusCode::FORBIDDEN,
             "this call takes the token of a member",
@@ -308,7 +309,8 @@ async fn token(
             policies: &checks.rules,
             devices: &asked.devices,
             aws: &checks.aws,
-            passes: &checks.passes,
+            // Nothing here makes one yet.
+            passes: None,
         };
         let now = SystemTime::now();
         let grant = checks.verifier.exchange(&target, &said.request, now);
@@ -517,15 +519,6 @@ fn asked_for(db: &Connection, id: &[u8; 32], seat: Option<Seat>) -> Answer<Optio
 }
 
 impl DeviceStore for Devices {
-    /// Joining enrolls a computer here, and nothing else does.
-    fn grant(&self, _: &[u8; 32]) -> Result<Option<JoinGrant>, StoreError> {
-        Ok(None)
-    }
-
-    fn enroll(&self, _: &[u8; 32], _: &Device) -> Result<bool, StoreError> {
-        Ok(false)
-    }
-
     fn device(&self, key: &PublicKey) -> Result<Option<Device>, StoreError> {
         let held = <&[u8; 32]>::try_from(key.as_bytes()).ok();
         let Some(held) = held.and_then(|key| self.by_key.get(key)) else {
@@ -691,7 +684,10 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
             token,
             grant: Some(grant),
             ..
-        } => belongs_to(tx, core, token, &grant.account, grant.login.as_deref())?,
+        } => {
+            let login = grant.login.as_deref();
+            belongs_to(tx, core, token, (&grant.account, login), grant.iat)?;
+        }
         // A new invite makes no owner until it is said again.
         Did::Invited { label } => {
             no_owner(label)?;
@@ -727,17 +723,25 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
 
 /// Keeps which account an account service says is behind a member.
 fn belongs(tx: &Transaction, core: i64, token: &[u8; 32], seat: &Seat) -> Answer<()> {
-    belongs_to(tx, core, token, &seat.account, seat.login.as_deref())
+    let whose = (seat.account.as_str(), seat.login.as_deref());
+    belongs_to(tx, core, token, whose, seat.iat)
 }
 
-/// The same for an account. When it was known before it stays the time at which it was.
+/// The same for an account, and what people call it. When it was known before it stays the
+/// time at which it was.
+///
+/// That time is when the account service signed it, by its own clock, which is also what
+/// says when somebody left. This server's could be ahead, and whoever joined right before
+/// they left would then have come after that.
 fn belongs_to(
     tx: &Transaction,
     core: i64,
     token: &[u8; 32],
-    account: &str,
-    login: Option<&str>,
+    (account, login): (&str, Option<&str>),
+    signed: Option<i64>,
 ) -> Answer<()> {
+    let signed = signed.and_then(|at| u64::try_from(at).ok()?.checked_mul(1_000_000));
+    let since = signed.map_or_else(stamp::utcnow_iso, stamp::iso_of_micros);
     tx.execute(
         "INSERT INTO member_accounts (token_hash, core, account, since, login)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -746,7 +750,7 @@ fn belongs_to(
                 login = COALESCE(excluded.login,
                                  CASE WHEN account = excluded.account THEN login END),
                 account = excluded.account",
-        params![token, core, account, stamp::utcnow_iso(), login],
+        params![token, core, account, since, login],
     )?;
     Ok(())
 }

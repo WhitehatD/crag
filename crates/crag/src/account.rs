@@ -245,13 +245,15 @@ person signs in and presses Connect, and the machine is linked. If you are an
 agent setting crag up, run it now and tell the person to press Connect.
 The account page then shows what crag does for them: sessions that started
 with their memory, decisions remembered, notes shared between agents, and
-whether crag runs in each agent. Notes stay on this machine.";
+whether crag runs in each agent. Notes stay on this machine until somebody
+shares them, and are sealed then: crag.sh cannot read them.";
 
 const WHAT_IT_SENDS: &str = "\
 A linked machine shows on your account page with its crag version, the
 agents crag is connected to, and how many notes it holds (as a range).
-It also sends the same counts as improvement data. Your notes, prompts
-and code stay on this machine.";
+It also sends the same counts as improvement data. Your prompts and
+code stay on this machine. So do your notes, until you share a core:
+its notes are sealed here first, and crag.sh cannot read them.";
 
 /// `crag login [--no-browser]`.
 pub fn login(argv: &[String]) -> Result<()> {

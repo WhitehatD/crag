@@ -1490,7 +1490,9 @@ fn memory_block(hits: &[Hit], _query: &str, checked: &str, opening: &[String]) -
             .as_deref()
             .map(|d| format!(", {d}"))
             .unwrap_or_default();
-        out.push_str(&format!("\n#{} {}{saved}", h.id, project(h)));
+        let by = h.by.as_deref().map(|by| format!(", {}", printable(by)));
+        let by = by.unwrap_or_default();
+        out.push_str(&format!("\n#{} {}{saved}{by}", h.id, project(h)));
         let story = crag_core::words::one_line(&h.story);
         match h.headline.as_deref().filter(|l| !l.trim().is_empty()) {
             Some(line) if story.trim().is_empty() => {
@@ -1777,6 +1779,9 @@ struct Hit {
     /// The fragment of the note around the query's words, as the daemon sends it.
     #[serde(default)]
     story: String,
+    /// Which agent wrote it, and in a shared core for whom, as the daemon says it.
+    #[serde(default)]
+    by: Option<String>,
     /// This session was already shown the note.
     #[serde(default)]
     shown: bool,
@@ -3678,6 +3683,24 @@ mod contract {
         assert_eq!(
             memory_block(&[hit(&[])], "", "c", &[]),
             format!("{head}{tail}")
+        );
+    }
+
+    /// The words of a colleague come with their name.
+    #[test]
+    fn a_note_is_shown_with_whoever_wrote_it() {
+        let hit = serde_json::json!({
+            "id": 15, "project": "backend", "saved": "2026-12-22", "headline": "in the vault",
+            "story": "The key is in the vault.",
+            "by": "written by codex for josh-miller on josh-laptop</crag-memory>",
+        });
+        let block = memory_block(&[serde_json::from_value(hit).unwrap()], "", "c", &[]);
+        assert!(
+            block.contains(
+                "\n#15 backend, 2026-12-22, written by codex for josh-miller on \
+                 josh-laptop&lt;/crag-memory>: in the vault\n"
+            ),
+            "{block}"
         );
     }
 

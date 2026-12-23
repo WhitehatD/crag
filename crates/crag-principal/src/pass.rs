@@ -68,7 +68,7 @@ impl Pass {
     }
 
     /// The first one, for whom the chain says.
-    #[cfg(feature = "server")]
+    #[cfg(feature = "passes")]
     pub(crate) fn root(
         key: &SigningKey,
         organisation: &str,
@@ -239,7 +239,7 @@ impl Block {
         Proto::default().number(3, symbol)
     }
 
-    #[cfg(feature = "server")]
+    #[cfg(feature = "passes")]
     fn text_fact(&mut self, name: &str, text: &str) {
         // The name gets the first number, as in the library.
         self.symbol(name);
@@ -390,7 +390,7 @@ fn signed(block: &[u8], next: &VerifyingKey, previous: Option<&[u8]>) -> Vec<u8>
 /// For each block of a token, the digest of the evidence for it: the token up
 /// to that block, without the secret at its end. All its signatures can be
 /// checked with the server's public key.
-#[cfg(feature = "server")]
+#[cfg(feature = "passes")]
 pub(crate) fn evidence(token: &[u8]) -> Option<Vec<[u8; 32]>> {
     let mut blocks = Proto::default();
     let mut digests = Vec::new();
@@ -438,7 +438,7 @@ fn varint(from: &mut &[u8]) -> Option<u64> {
     None
 }
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(test, feature = "passes"))]
 mod tests {
     use super::*;
     use biscuit_auth::{Algorithm, Biscuit, BlockBuilder, PublicKey};

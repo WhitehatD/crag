@@ -157,6 +157,7 @@ impl Here<'_> {
     fn remove_device(&self, name: &str) -> Result<(String, i32)> {
         let conn = self.open_to_sign()?;
         let each = devices::remove(&conn, self.install, name)?;
+        let is_out = each.iter().any(|(_, done)| done.is_ok());
         let (mut out, code) = said(each, |core, others: Vec<String>| {
             let mut out = format!(
                 "{name} is out of {core}. It gets no note from now on, and the core has a new \
@@ -170,10 +171,12 @@ impl Here<'_> {
             }
             out
         });
-        out.push_str(&format!(
-            "What {name} has already stays on it. If it was linked to crag.sh, disconnect it on \
-             your account page too.\n"
-        ));
+        if is_out {
+            out.push_str(&format!(
+                "What {name} has already stays on it. If it was linked to crag.sh, disconnect it \
+                 on your account page too.\n"
+            ));
+        }
         Ok((out, code))
     }
 
@@ -310,15 +313,18 @@ mod tests {
         assert!(writers.contains(hers), "{writers}");
         assert!(writers.contains("says it is person Emily Carter, machine emily-laptop"));
 
-        // The owner has agents told who is behind a note, and no more.
+        // Whoever reads a note in a shared core has to know whom to ask. The owner can
+        // have it otherwise.
         let authors = |words: &str| laptop.here().authors(&args(words));
+        let named =
+            "Agents are told which agent wrote a note in acme/backend, for whom, and on which \
+                    computer.\n";
         let silent =
             "Agents are told which agent wrote a note in acme/backend, and not for whom.\n";
-        assert_eq!(authors("acme/backend").unwrap(), silent);
-        assert!(authors("acme/backend people").unwrap().starts_with(
-            "Agents are told which agent wrote a note in acme/backend, for whom, and on which"
-        ));
+        assert_eq!(authors("acme/backend").unwrap(), named);
         assert!(authors("acme/backend agents").unwrap().starts_with(silent));
+        assert_eq!(authors("acme/backend").unwrap(), silent);
+        assert!(authors("acme/backend people").unwrap().starts_with(named));
         assert!(authors("acme/backend everybody").is_err());
 
         let new = said(&laptop, "new-key");
@@ -345,5 +351,6 @@ mod tests {
         let (text, code) = run(&desktop, "remove emily-desktop").unwrap();
         assert_eq!(code, 1);
         assert!(text.contains("emily-desktop is this computer"), "{text}");
+        assert!(!text.contains("has already stays on it"), "{text}");
     }
 }

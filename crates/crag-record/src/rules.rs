@@ -17,12 +17,14 @@
 //! 6. Its kind, its links and its words are in a form this version knows.
 //! 7. An owner lets keys in, and removes writers and the owners after it.
 //!
-//! [`cuts`] is the eighth rule, the removals. It needs all of them at once.
+//! [`cuts`] is the eighth rule: the removals, and what an owner says of a computer that
+//! made the core and is lost. It needs all of them at once.
 //!
 //! The answer depends on which entries a copy holds and never on the order they
 //! came in.
 
 use crate::{json, Header, Id, Kind, LetIn, Payload, Place, Role};
+use crag_crypto::encoding::{hex, unhex};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What an entry is worth. The numbers are the format's.
@@ -64,6 +66,9 @@ pub struct Linked {
     /// What the words of a `writer` entry say. `None` for any other kind, and
     /// for words that are not understood.
     pub let_in: Option<LetIn>,
+    /// Whether it is an identity that says which computers are one person's, or that one
+    /// is out ([`Out`]). Nobody erases that: the computer would be back.
+    pub stays: bool,
 }
 
 /// What [`judge`] finds. An entry that waits or is unadmitted has no seat.
@@ -212,6 +217,7 @@ fn allowed(h: &Header, payload: Option<&[u8]>, parents: &[&Linked], seat: &Seat)
     match words {
         Err(_) => State::NotUnderstood,
         Ok(Payload::Writer(LetIn::Added { .. })) if seat.role != Role::Owner => State::NotPermitted,
+        Ok(Payload::Deletion) if parents.iter().any(|p| p.stays) => State::NotPermitted,
         Ok(Payload::WriterRemoved(removed)) => {
             let shown = parents.iter().map(|p| p.shows(&removed.seat));
             match shown.collect::<Option<Vec<Seat>>>() {
@@ -245,6 +251,48 @@ pub struct Removal {
     pub seat: Id,
 }
 
+/// What an owner says, in a link `out` of its identity, of the computer that made the core
+/// when that one is theirs too and is lost or sold (section 2.4 of the format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Out {
+    /// The key that made the core.
+    pub key: [u8; 32],
+    /// The number of the first core key it does not get.
+    pub until: u32,
+    /// The last entry of its seat that the owner had.
+    pub last: Id,
+}
+
+impl Out {
+    /// The name of the link.
+    pub fn text(&self) -> String {
+        format!("ed25519:{} {} {}", hex(&self.key), self.until, self.last)
+    }
+
+    /// `None` for anything but what [`Out::text`] gives.
+    pub fn read(text: &str) -> Option<Out> {
+        let mut parts = text.strip_prefix("ed25519:")?.split(' ');
+        let out = Out {
+            key: unhex(parts.next()?).ok()?.try_into().ok()?,
+            until: parts.next()?.parse().ok()?,
+            last: parts.next()?.parse().ok()?,
+        };
+        (out.text() == text).then_some(out)
+    }
+}
+
+/// An [`Out`] that has effect when it is kept: section 3.3 of the format says what makes it
+/// one. Of each seat it is the first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaving {
+    /// The place of the identity it is in.
+    pub place: Place,
+    /// The rank of the seat that signed it.
+    pub rank: Place,
+    /// The last entry the creator's seat keeps.
+    pub last: Id,
+}
+
 /// What the eighth rule asks of the entries a copy holds.
 pub trait Chains {
     type Error;
@@ -266,23 +314,68 @@ pub trait Chains {
 pub struct Cuts {
     core: Id,
     last: BTreeMap<Id, BTreeSet<Id>>,
+    outs: BTreeSet<Id>,
 }
 
 /// Applies the removals of a core, those of the first owner first. One applies
 /// only if those before it leave it standing, so of two owners who remove each
 /// other the same one goes on every copy.
+///
+/// No removal can name the creator's seat. What ends that is an owner who is the same
+/// person and says that the computer is out, and it comes before every removal: whoever has
+/// that computer now could otherwise remove the owner first. When the creator's seat
+/// removed that owner as well, and neither knew of the other, nothing here shows which of
+/// the two computers was lost. Then neither goes on.
 pub fn cuts<C: Chains>(
     core: &Id,
+    mut outs: Vec<Leaving>,
     mut removals: Vec<Removal>,
     chains: &mut C,
 ) -> Result<Cuts, C::Error> {
     removals.sort_by_key(|r| (r.rank, r.place));
+    outs.sort_by_key(|o| (o.rank, o.place));
+    let mut taken: Vec<Leaving> = Vec::new();
+    let mut with_taken: Option<Cuts> = None;
+    for out in outs {
+        // The first is asked about in the core as it is with it. A later one is not: what
+        // the lost computer let in could otherwise say how long that one counts.
+        let keeps = match &with_taken {
+            Some(cuts) => cuts.keeps(&out.place.id, chains)?,
+            None => {
+                let alone = std::slice::from_ref(&out);
+                applied(core, alone, &[], &removals, chains)?.keeps(&out.place.id, chains)?
+            }
+        };
+        if keeps {
+            taken.push(out);
+            with_taken = Some(applied(core, &taken, &[], &removals, chains)?);
+        }
+    }
+    let by: Vec<Id> = taken.iter().map(|out| out.rank.id).collect();
+    applied(core, &taken, &by, &removals, chains)
+}
+
+/// The core with these computers of its creator's out, and every removal that is kept then.
+/// One by the creator of a seat in `either` applies all the same.
+fn applied<C: Chains>(
+    core: &Id,
+    outs: &[Leaving],
+    either: &[Id],
+    removals: &[Removal],
+    chains: &mut C,
+) -> Result<Cuts, C::Error> {
     let mut cuts = Cuts {
         core: *core,
         last: BTreeMap::new(),
+        outs: outs.iter().map(|out| out.place.id).collect(),
     };
+    if !outs.is_empty() {
+        let last = outs.iter().map(|out| out.last);
+        cuts.last.insert(*core, last.collect());
+    }
     for removal in removals {
-        if cuts.keeps(&removal.place.id, chains)? {
+        let is_mutual = removal.rank.id == *core && either.contains(&removal.seat);
+        if is_mutual || cuts.keeps(&removal.place.id, chains)? {
             let last = chains.last(&removal.place.id)?;
             cuts.last.entry(removal.seat).or_default().extend(last);
         }
@@ -326,6 +419,11 @@ impl Cuts {
     pub fn seats(&self) -> impl Iterator<Item = (&Id, &BTreeSet<Id>)> {
         self.last.iter()
     }
+
+    /// Whether this identity takes the computer that made the core out.
+    pub fn takes_out(&self, id: &Id) -> bool {
+        self.outs.contains(id)
+    }
 }
 
 /// The rules themselves are tested on whole cores in `tests/rules.rs`. Here is
@@ -358,6 +456,7 @@ mod tests {
             state: State::Counts,
             seat: Some(Seat { role, rank }),
             let_in: None,
+            stays: false,
         }
     }
 
@@ -431,7 +530,7 @@ mod tests {
             }
         }
         let [core, other] = [Id([1; 32]), Id([2; 32])];
-        let cuts = cuts(&core, vec![], &mut Own).unwrap();
+        let cuts = cuts(&core, vec![], vec![], &mut Own).unwrap();
         assert_eq!(cuts.keeps(&core, &mut Own), Ok(true));
         assert_eq!(cuts.keeps(&other, &mut Own), Ok(false));
     }
@@ -468,6 +567,33 @@ mod tests {
         assert_eq!(asked(Err("the disk is gone")), Err("the disk is gone"));
     }
 
+    /// Others read it with a program of their own, so it has one form.
+    #[test]
+    fn an_out_is_written_in_one_way() {
+        let out = Out {
+            key: [0xab; 32],
+            until: 4,
+            last: Id([7; 32]),
+        };
+        let text = out.text();
+        assert_eq!(
+            text,
+            format!("ed25519:{} 4 {}", "ab".repeat(32), "07".repeat(32))
+        );
+        assert_eq!(Out::read(&text), Some(out));
+        for other in [
+            text.replace(" 4 ", " +4 "),
+            text.replace(" 4 ", " 04 "),
+            text.replace(" 4 ", " 4294967296 "),
+            text.replace("abab", "ABab"),
+            format!("{text} "),
+            text.replace("ed25519", "p256"),
+            text[..text.len() - 2].to_string(),
+        ] {
+            assert_eq!(Out::read(&other), None, "{other}");
+        }
+    }
+
     #[test]
     fn a_removal_is_not_applied_on_a_guess() {
         struct Broken;
@@ -493,9 +619,9 @@ mod tests {
             id: seat,
         };
         let removal = Removal { place, rank, seat };
-        let none = cuts(&core, vec![], &mut Broken).unwrap();
+        let none = cuts(&core, vec![], vec![], &mut Broken).unwrap();
         assert_eq!(none.seats().count(), 0);
-        let failed = cuts(&core, vec![removal], &mut Broken);
+        let failed = cuts(&core, vec![], vec![removal], &mut Broken);
         assert_eq!(failed, Err("the disk is gone"));
     }
 }

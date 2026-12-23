@@ -52,7 +52,7 @@ mod team;
 
 use crate::auth::new_token;
 use crate::load::Gate;
-use crate::wire::{self, Event, ForMember, Page, Pushed, Wrapped};
+use crate::wire::{self, ForMember, Page, Pushed, Wrapped};
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, Request, State};
@@ -865,6 +865,12 @@ impl Server {
     }
 }
 
+/// Whether anybody may make this call, with a token or without. A core is made with a grant,
+/// or with nothing at all on an open server.
+fn is_open(path: &str) -> bool {
+    path == "/v2/cores" || public_log::is_open(path) || identity::is_open(path)
+}
+
 /// Lets a request in once it is known who is asking, before anything of its body
 /// is read, and logs it: method, path, status, time. Never a token, a body or an
 /// address.
@@ -922,9 +928,7 @@ async fn admitted(
         );
     };
     let path = req.uri().path();
-    // A core is made with a grant, or with nothing at all on an open server.
-    let is_open = path == "/v2/cores" || public_log::is_open(path) || identity::is_open(path);
-    if matches!(caller, Caller::Nobody) && !is_open {
+    if matches!(caller, Caller::Nobody) && !is_open(path) {
         return refuse(StatusCode::UNAUTHORIZED, "this call needs a token");
     }
     identity::allows(&caller, path)?;
@@ -1048,15 +1052,6 @@ CREATE TABLE forgotten (
     id   BLOB NOT NULL,
     PRIMARY KEY (core, id)
 ) WITHOUT ROWID;
-CREATE TABLE events (
-    id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    core   INTEGER NOT NULL,
-    at     TEXT NOT NULL,
-    actor  TEXT NOT NULL,
-    action TEXT NOT NULL,
-    detail TEXT
-);
-CREATE INDEX idx_events_core ON events (core, id);
 PRAGMA user_version = 2;
 ";
 
@@ -1161,15 +1156,6 @@ fn begin(db: &mut Connection) -> Answer<Transaction<'_>> {
     Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
-/// Write one line to a core's audit log.
-fn event(db: &Connection, core: i64, who: &str, action: &str, detail: Option<&str>) -> Answer<()> {
-    db.prepare_cached(
-        "INSERT INTO events (core, at, actor, action, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?
-    .execute(params![core, stamp::utcnow_iso(), who, action, detail])?;
-    Ok(())
-}
-
 /// A core, as its row has it.
 #[derive(Clone, Copy)]
 struct CoreRef<'a> {
@@ -1238,34 +1224,9 @@ enum Did<'a> {
     Deleted,
 }
 
-/// Writes what happened to a core to its audit log and says it to every part, in the
-/// transaction it happens in: what each keeps of it is kept with it, or none of it is.
+/// Says what happened to a core to every part, in the transaction it happens in: what each
+/// keeps of it is kept with it, or none of it is.
 fn tell(tx: &Transaction, told: &Told) -> Answer<()> {
-    let who = match told.by {
-        By::Member(member) => &member.label,
-        By::Admin(why) => why,
-    };
-    let line = match &told.did {
-        Did::Made { grant, .. } => Some(("created", grant.map(|grant| grant.account.clone()))),
-        Did::Invited { label } => Some(("invited", Some(label.to_string()))),
-        Did::Owns { label } => Some(("made an owner", Some(label.to_string()))),
-        Did::Joined { .. } => Some(("joined", None)),
-        Did::KeyAdded { key } => Some(("writer key added", Some(hex(&key[..4])))),
-        Did::Removed { label } => Some(("removed", Some(label.to_string()))),
-        Did::KeyChanged { epoch } => Some(("key changed", Some(epoch.to_string()))),
-        Did::Stored { entries, restores } => {
-            let ids: Vec<Id> = entries.iter().map(|entry| entry.id).collect();
-            (*restores && !ids.is_empty()).then(|| ("words restored", Some(few(&ids))))
-        }
-        Did::Dropped { ids } => Some(("words dropped", Some(few(ids)))),
-        Did::Deleted => {
-            let what = format!("{} {}", told.core.name, hex(told.core.id));
-            Some(("deleted the core", Some(what)))
-        }
-    };
-    if let Some((action, detail)) = line {
-        event(tx, told.core.n, who, action, detail.as_deref())?;
-    }
     // The feed and the account service name the account behind whoever did it. So they hear
     // of a new member once it is known whose that is, and of the end of a core before that
     // is forgotten. The feed also asks whose the core is, which the account part forgets.
@@ -1297,15 +1258,6 @@ impl Member {
         let (core, by) = (self.core(), By::Member(self));
         tell(tx, &Told { core, by, did })
     }
-}
-
-/// The start of each id, for the audit log: ten of them, and how many more.
-fn few(ids: &[Id]) -> String {
-    let mut named: Vec<String> = ids.iter().take(10).map(Id::short).collect();
-    if ids.len() > named.len() {
-        named.push(format!("and {} more", ids.len() - named.len()));
-    }
-    named.join(" ")
 }
 
 // --- Making a core
@@ -1681,10 +1633,10 @@ async fn join(
     }
     prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
     let seat = identity::seat_of(&s, b.account.as_deref(), &b.core, &b.key)?;
-    let needs_seat = account::covers(&s, &invited).await?.seats;
+    let yes = account::covers(&s, &invited).await?;
     s.on_db(move |db| {
         let tx = begin(db)?;
-        account::lets_in(&tx, &invited, seat.as_ref(), needs_seat)?;
+        account::lets_in(&tx, &invited, seat.as_ref(), yes)?;
         let invite: Option<(String, Option<[u8; 32]>)> = tx
             .query_row(
                 "SELECT expires_at, used_by FROM invites WHERE token_hash = ?1",
@@ -1833,7 +1785,12 @@ async fn rotate(
             .filter(|(token, _)| *token != owner.who.token)
         {
             if b.end.contains(label) {
+                let lacks_it = team::lacks_key(&tx, &owner, label, current)?;
                 end_member(&tx, owner.core(), By::Member(&owner), token, label)?;
+                // Then nobody has to wait for another one.
+                if lacks_it {
+                    team::is_done(&tx, core, label)?;
+                }
                 removed.push(label.clone());
             }
         }
@@ -2312,8 +2269,9 @@ async fn forgotten(
 
 // --- The log, and the end of a core
 
-/// A core's audit log, for its owner: who made it, invited, joined, removed,
-/// changed its key and dropped words, and when.
+/// A core's log, for its owner: who made it, invited, joined, removed, changed its key and
+/// dropped words, and when. It is the feed of the core without what every sync writes there
+/// ([`audit::log_of`]).
 async fn events(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
@@ -2322,31 +2280,16 @@ async fn events(
     let owner = caller.owner(&q.core()?)?.clone();
     let after = q.after()?;
     s.on_db(move |db| {
-        let mut stmt = db.prepare_cached(
-            "SELECT id, at, actor, action, detail FROM events
-              WHERE core = ?1 AND id > ?2 ORDER BY id LIMIT 1000",
-        )?;
-        let events = stmt.query_map([owner.core, after], |r| {
-            Ok(Event {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                actor: r.get(2)?,
-                action: r.get(3)?,
-                detail: r.get(4)?,
-            })
-        })?;
-        Ok(Json(wire::Events {
-            events: events.collect::<rusqlite::Result<_>>()?,
-        }))
+        let events = audit::log_of(db, owner.core(), after)?;
+        Ok(Json(wire::Events { events }))
     })
     .await
 }
 
 /// Everything a core holds, gone: entries, members, invites and the keys left
-/// for them. The audit log keeps one line saying who deleted it.
+/// for them. The feed keeps saying what happened to it.
 fn erase_core(tx: &Transaction, core: CoreRef, by: By) -> Answer<()> {
     audit::may_destroy(tx, core, None)?;
-    tx.execute("DELETE FROM events WHERE core = ?1", [core.n])?;
     let did = Did::Deleted;
     tell(tx, &Told { core, by, did })?;
     let core = core.n;
@@ -2398,7 +2341,8 @@ struct AccountIn {
 }
 
 /// Every core an account made, gone: what the account service calls when the
-/// account is deleted. Admin token only.
+/// account is deleted. Admin token only. What people called the account goes from the feed
+/// too, and the names of its own cores, which begin with that.
 async fn delete_account(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
@@ -2417,8 +2361,13 @@ async fn delete_account(
             .collect::<rusqlite::Result<_>>()?;
         let by = By::Admin("account deleted");
         for (n, id, name) in &cores {
-            let core = CoreRef { n: *n, id, name };
-            audit::forget_core(&tx, core)?;
+            let is_own = account::org_of(&tx, *n)?.is_none();
+            let called = if is_own { hex(id) } else { name.clone() };
+            let core = CoreRef {
+                n: *n,
+                id,
+                name: &called,
+            };
             if let Err(why) = erase_core(&tx, core, by) {
                 drop(tx);
                 audit::was_held(db, core, by, None)?;
@@ -2426,6 +2375,7 @@ async fn delete_account(
             }
             in_log.store(true, Ordering::Relaxed);
         }
+        audit::forget_account(&tx, &b.account)?;
         let what = crag_audit::Action::AccountDelete {
             account: b.account,
             cores: cores.len() as u64,
@@ -2921,8 +2871,9 @@ mod tests {
             let (status, log) = self.get("/v2/events", OWNER, &[]);
             assert_eq!(status, 200, "{log}");
             let log: wire::Events = serde_json::from_value(log).unwrap();
-            let line =
-                |e: Event| format!("{}: {} {}", e.actor, e.action, e.detail.unwrap_or_default());
+            let line = |e: wire::Event| {
+                format!("{}: {} {}", e.actor, e.action, e.detail.unwrap_or_default())
+            };
             let lines = log.events.into_iter().map(line);
             lines.map(|line| line.trim_end().to_string()).collect()
         }
@@ -3968,15 +3919,9 @@ mod tests {
             json!({ "ids": [ids[1].to_string()] })
         );
         let log = bed.log();
-        let short = [ids[1], ids[2]].map(|id| id.short());
-        assert!(
-            log.contains(&format!("ben: words dropped {}", short.join(" "))),
-            "{log:?}"
-        );
-        assert_eq!(
-            log.last(),
-            Some(&format!("laptop: words restored {}", short[1]))
-        );
+        let dropped = "ben: words dropped 2 notes".to_string();
+        assert!(log.contains(&dropped), "{log:?}");
+        assert_eq!(log.last().unwrap(), "laptop: words restored 1 note");
     }
 
     #[test]
@@ -4095,14 +4040,12 @@ mod tests {
                 "{table}"
             );
         }
-        let line: (i64, String, String, String) = bed
-            .db
-            .query_row("SELECT core, actor, action, detail FROM events", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .unwrap();
-        let what = format!("acme/backend {}", bed.ana.id);
-        assert_eq!(line, (1, "laptop".into(), "deleted the core".into(), what));
+        let last = "SELECT event FROM audit ORDER BY id DESC LIMIT 1";
+        let last: String = bed.db.query_row(last, [], |r| r.get(0)).unwrap();
+        let last: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(last["what"]["kind"], "core.delete");
+        assert_eq!(last["by"]["member"]["label"], "laptop");
+        assert_eq!(last["core"], "acme/backend");
         // It can be shared again, and that log starts with nothing.
         let share = bed.ana.share(OWNER, &bed.url);
         assert_eq!(bed.post("/v2/cores", ADMIN, &share).0, 200);
@@ -4158,10 +4101,9 @@ mod tests {
         // Without a core there is nothing to keep.
         make("DELETE FROM cores");
         let conn = open_db(&path).unwrap();
-        let events: i64 = conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(events, 0);
+        let events = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'events'";
+        let events: i64 = conn.query_row(events, [], |r| r.get(0)).unwrap();
+        assert_eq!(events, 0, "there is one log, and it is another one");
         drop(conn);
         assert!(open_db(&path).is_ok(), "and it opens again");
         make("PRAGMA user_version = 3");

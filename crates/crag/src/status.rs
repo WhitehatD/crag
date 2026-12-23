@@ -218,6 +218,18 @@ fn record_lines(conn: &rusqlite::Connection, install: &Install) -> String {
         let what = crate::core_cmd::twice_text(&twice);
         lines.push(format!("{core}: {what}"));
     }
+    match record::changed_notes(conn, 5) {
+        Ok(changed) if !changed.is_empty() => {
+            let ids: Vec<String> = changed.iter().map(|id| format!("#{id}")).collect();
+            lines.push(format!(
+                "!! the words of {} were changed after they were signed, so no agent is shown \
+                 them: run `crag core verify`",
+                ids.join(", ")
+            ));
+        }
+        Ok(_) => {}
+        Err(why) => lines.push(format!("cannot be read: {why:#}")),
+    }
     under("record", &lines)
 }
 
@@ -237,10 +249,13 @@ fn shared_lines(conn: &rusqlite::Connection) -> String {
             None => "never synced to the end".into(),
         };
         let label = crag_core::words::printable(&r.label);
-        format!("{} through {} as {label}, {how}", r.name, r.url)
+        let said = format!("{} through {} as {label}, {how}", r.name, r.url);
+        let trouble = record::server::trouble(conn, r.core).ok().flatten();
+        let trouble = trouble.map(|why| format!("  !! {}", crag_core::words::printable(&why)));
+        [Some(said), trouble]
     };
     let lines = match crate::sync::remotes(conn) {
-        Ok(remotes) => remotes.into_iter().map(line).collect(),
+        Ok(remotes) => remotes.into_iter().flat_map(line).flatten().collect(),
         Err(why) => vec![format!("cannot be read: {why:#}")],
     };
     under("shared", &lines)
@@ -377,6 +392,31 @@ mod tests {
             "          #3 cannot be signed: its story is not valid UTF-8"
         );
 
+        // Somebody wrote other words into the file.
+        let new = record::NewNote {
+            story: "the port is 9131",
+            project: Some("p"),
+            note_type: "decision",
+            ..Default::default()
+        };
+        let saved = record::save(&conn, &given, &new).unwrap();
+        assert_eq!(record_lines(&conn, &given).lines().count(), 2);
+        conn.execute_batch("DROP TRIGGER signed_note_unchanged")
+            .unwrap();
+        conn.execute(
+            "UPDATE insights SET content = 'the port is 80' WHERE id = ?1",
+            [saved.id],
+        )
+        .unwrap();
+        let lines = record_lines(&conn, &given);
+        let last = lines.lines().last().unwrap().trim_start();
+        assert!(
+            last.starts_with("!! the words of #4 were changed after they were signed"),
+            "{lines}"
+        );
+        conn.execute("DELETE FROM note_origin WHERE note_id = ?1", [saved.id])
+            .unwrap();
+
         // A key somebody else used as well.
         conn.execute("UPDATE record_writers SET elsewhere = 41", [])
             .unwrap();
@@ -415,6 +455,13 @@ mod tests {
                  `crag core join` with the same invite again\n"
             )
         );
+        // What the last sync could not do stands under its core until one can.
+        record::server::keep_trouble(&conn, 2, "1 note is here without its words").unwrap();
+        let lines = shared_lines(&conn);
+        let second = lines.lines().nth(1).unwrap();
+        assert_eq!(second.trim_start(), "!! 1 note is here without its words");
+        record::server::keep_trouble(&conn, 2, "").unwrap();
+        assert!(!shared_lines(&conn).contains("!!"));
     }
 
     /// Where a test's own ledger is, with its key.

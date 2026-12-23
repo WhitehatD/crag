@@ -204,7 +204,10 @@ fn kinds() -> Vec<(&'static str, Action, u32, &'static str)> {
     };
     let add = Action::MemberAdd { member: josh() };
     let owner = Action::MemberOwner { member: josh() };
-    let remove = Action::MemberRemove { member: josh() };
+    let remove = Action::MemberRemove {
+        member: josh(),
+        why: Some("left the company".into()),
+    };
     let key = Action::KeyChange { epoch: 4 };
     let pull = Action::Pull { entries: 12 };
     let delete = Action::EntriesDelete { entries: 2 };
@@ -268,6 +271,7 @@ fn event(what: Action) -> Event {
             label: "emily".into(),
             key: Some(key().parse().unwrap()),
             account: None,
+            login: None,
         },
         from: Some("203.0.113.9".parse().unwrap()),
         what,
@@ -325,6 +329,7 @@ fn every_kind_of_event_is_valid_in_the_version_it_names_and_in_the_newest() {
                 label,
                 key: None,
                 account: Some("acct-1".into()),
+                login: None,
             },
             chain(&[vouched(Kind::Person, "alice", CI, Method::Oidc)]),
             chain(&[ChainLink::self_asserted(Kind::Agent, "main")]),
@@ -497,6 +502,7 @@ fn an_event_says_which_computer_it_came_from() {
         label: "sarahs-laptop".into(),
         key,
         account: account.map(str::to_string),
+        login: None,
     };
     let read = || Action::Pull { entries: 4 };
     let told = from(laptop(Some(key_of_josh()), Some("acct-7")), read());
@@ -577,7 +583,8 @@ fn whoever_signed_in_with_a_proof_is_named() {
     assert_eq!(
         read(chain(&[alice, earlier])),
         json!({
-            "type_id": 1, "type": "User", "name": "00u1", "uid": "https://ci.example#00u1",
+            "type_id": 1, "type": "User", "name": "alice@acme.example",
+            "uid": "https://ci.example#00u1",
             "email_addr": "alice@acme.example",
         })
     );

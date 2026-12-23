@@ -209,11 +209,13 @@ fn a_sign_in_is_in_the_feed_and_an_admin_of_the_core_reads_it() {
     assert_eq!(
         seen,
         [
-            text("josh-laptop", "account"),
+            text("a7-login", "account"),
             text("laptop", "key"),
             text("laptop", "key"),
         ]
     );
+    // It names the person, and beside them the computer they used.
+    assert_eq!(events[0]["src_endpoint"]["name"], "josh-laptop");
     for event in &events {
         let rules = event["unmapped"]["policies"].as_array().unwrap();
         assert!(!rules.is_empty(), "which rules allowed it: {event}");
@@ -661,7 +663,7 @@ fn an_accounts_members_are_found_by_when_it_got_them() {
             params![token, core, label],
         )
         .unwrap();
-        assert!(belongs_to(&tx, core, &token, "josh", None).is_ok());
+        assert!(belongs_to(&tx, core, &token, ("josh", None), None).is_ok());
     }
     let later = stamp::now_micros() + 1;
     let found = |core, account: &str, before| {
@@ -672,10 +674,10 @@ fn an_accounts_members_are_found_by_when_it_got_them() {
     assert_eq!(found(1, "josh", start), []);
     assert_eq!(found(1, "sarah", later), []);
     // Signing in says it again, and that is no later than it was.
-    assert!(belongs_to(&tx, 1, &[1; 32], "josh", Some("josh-m")).is_ok());
+    assert!(belongs_to(&tx, 1, &[1; 32], ("josh", Some("josh-m")), None).is_ok());
     assert_eq!(found(1, "josh", later).len(), 1);
     // A computer that changes hands is somebody else's from then on.
-    assert!(belongs_to(&tx, 1, &[1; 32], "sarah", None).is_ok());
+    assert!(belongs_to(&tx, 1, &[1; 32], ("sarah", None), None).is_ok());
     assert_eq!(found(1, "josh", stamp::now_micros() + 1), []);
     let login = "SELECT login FROM member_accounts WHERE account = 'sarah'";
     let login: Option<String> = tx.query_row(login, [], |r| r.get(0)).unwrap();
@@ -695,6 +697,15 @@ fn whoever_signed_in_may_do_what_was_granted_and_no_more() {
     }
     let owns = acting(&[Action::Read, Action::Append, Action::Admin]);
     assert_eq!(may(&owns, "/v2/rotate"), Ok(()));
+    // What anybody may ask without a token at all they may ask with theirs.
+    for path in [
+        "/v2/log/about",
+        "/v2/log/checkpoint",
+        "/v2/challenge",
+        "/v2/token",
+    ] {
+        assert_eq!(may(&reads, path), Ok(()), "{path}");
+    }
     // A token of its own is asked by each call.
     assert_eq!(may(&Caller::Admin, "/v2/push"), Ok(()));
 }

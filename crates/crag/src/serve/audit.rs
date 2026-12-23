@@ -6,7 +6,11 @@
 //! first, in the Open Cybersecurity Schema Framework, at most 1,000. The `Link` header
 //! says where to read on, also when there is nothing new. A core's owner reads that
 //! core, and the admin the whole server, one core or one organization. An event says
-//! from which of the core's computers it came. This server keeps no network addresses.
+//! from which of the core's computers it came, and whose that is by the name the account
+//! service has for them. This server keeps no network addresses.
+//!
+//! It is the one log there is. What `GET /v2/events` gives a core's owner is made from it, so
+//! what is deleted here is gone from there as well.
 //!
 //! A legal hold is placed by the admin: `POST /v1/admin/holds { core, on, reason, by }`,
 //! `GET /v1/admin/holds?core=`, `POST /v1/admin/holds/release { id, by }`. While one is
@@ -97,7 +101,9 @@ pub(super) fn tables(tx: &Transaction) -> rusqlite::Result<()> {
              core_id TEXT NOT NULL,
              hold    TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_holds_core ON holds (core_id);",
+         CREATE INDEX IF NOT EXISTS idx_holds_core ON holds (core_id);
+         -- What an owner reads was a log of its own once, which nothing ever deleted.
+         DROP TABLE IF EXISTS events;",
     )
 }
 
@@ -128,6 +134,7 @@ pub(super) fn actor(by: By) -> Actor {
                 label: member.label.clone(),
                 key: None,
                 account: None,
+                login: None,
             },
         },
     }
@@ -223,6 +230,10 @@ pub(super) fn heard(tx: &Transaction, told: &Told) -> Answer<()> {
         },
         Did::Removed { label: member } => Action::MemberRemove {
             member: label(member),
+            why: match told.by {
+                By::Admin(why) => Some(why.into()),
+                By::Member(_) => None,
+            },
         },
         Did::KeyChanged { epoch } => Action::KeyChange {
             epoch: u64::from(*epoch),
@@ -477,11 +488,149 @@ fn shorten(db: &Connection, before: u64) -> Answer<()> {
     Ok(())
 }
 
-/// The events of a core that belonged to nobody but an account that is deleted. What
-/// is left is that the core was deleted, which is written after this.
-pub(super) fn forget_core(tx: &Transaction, core: CoreRef) -> Answer<()> {
-    if account::org_of(tx, core.n)?.is_none() {
-        tx.execute("DELETE FROM audit WHERE core_id = ?1", [hex(core.id)])?;
+/// Takes an account that is deleted out of the feed: every event of a core that was its own
+/// and no organization's, also of one it deleted before, and what people called it wherever
+/// it did something. Its id stays, which says nobody's name.
+pub(super) fn forget_account(tx: &Transaction, account: &str) -> Answer<()> {
+    // The last event stays, so that a collector that stands at it reads on.
+    tx.execute(
+        "DELETE FROM audit WHERE org IS NULL AND id < (SELECT MAX(id) FROM audit) AND core_id IN
+            (SELECT core_id FROM audit
+              WHERE org IS NULL AND json_extract(event, '$.what.kind') = 'core.create'
+                AND json_extract(event, '$.what.account') = ?1)",
+        [account],
+    )?;
+    let sql = "UPDATE member_accounts SET login = NULL WHERE account = ?1";
+    tx.execute(sql, [account])?;
+    let rows: Vec<(i64, String)> = tx
+        .prepare("SELECT id, event FROM audit WHERE instr(event, ?1) > 0")?
+        .query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, event) in rows {
+        let mut event: Value = serde_json::from_str(&event).map_err(failed)?;
+        if no_names(&mut event["by"], account) {
+            let event = event.to_string();
+            tx.execute(
+                "UPDATE audit SET event = ?2 WHERE id = ?1",
+                params![id, event],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Drops what is said of this account besides its id, in the chain of whoever signed in.
+/// Says whether there was anything.
+fn no_names(of: &mut Value, account: &str) -> bool {
+    match of {
+        Value::Array(all) => {
+            let gone = all.iter_mut().map(|one| no_names(one, account));
+            gone.fold(false, |any, one| any | one)
+        }
+        Value::Object(all) => {
+            let is_it = all.get("subject").and_then(Value::as_str) == Some(account);
+            let own = is_it && all.remove("attributes").is_some();
+            let more = all.values_mut().map(|one| no_names(one, account));
+            more.fold(own, |any, one| any | one)
+        }
+        _ => false,
+    }
+}
+
+// --- The log of a core
+
+/// What an owner reads of a core since it was last put here, after event `after`, the oldest
+/// first: what happened to its members, its keys and its words. That a computer synced is
+/// for the feed.
+pub(super) fn log_of(db: &Connection, core: CoreRef, after: i64) -> Answer<Vec<wire::Event>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, event FROM audit
+          WHERE core_id = ?1 AND json_extract(event, '$.refused') IS NULL
+            AND id > MAX(?2, COALESCE((SELECT MAX(id) FROM audit
+                      WHERE core_id = ?1 AND json_extract(event, '$.refused') IS NULL
+                        AND json_extract(event, '$.what.kind') = 'core.delete'), 0))
+            AND (json_extract(event, '$.what.kind') NOT IN ('core.push', 'core.pull', 'sign_in')
+                 OR json_extract(event, '$.what.with') = 'invite')
+          ORDER BY id LIMIT 1000",
+    )?;
+    let rows = stmt.query_map(params![hex(core.id), after], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut log = Vec::new();
+    for row in rows {
+        let (id, event): (i64, String) = row?;
+        let event: Event = serde_json::from_str(&event).map_err(failed)?;
+        log.push(line(id, event));
+    }
+    Ok(log)
+}
+
+fn line(id: i64, event: Event) -> wire::Event {
+    let counted = |n: u64| crag_core::words::many(usize::try_from(n).unwrap_or(usize::MAX), "note");
+    let mut actor = match event.by {
+        Actor::Member { label, .. } => label,
+        Actor::Granted { label, .. } => label.unwrap_or_else(|| "somebody who signed in".into()),
+        Actor::Admin => "admin".into(),
+        Actor::Service(name) => name,
+        Actor::Unknown | Actor::Other(_) => "unknown".into(),
+    };
+    let (action, detail) = match event.what {
+        Action::CoreCreate { account } => ("created".into(), account),
+        Action::MemberAdd { member } => ("invited".into(), Some(member)),
+        Action::MemberOwner { member } => ("made an owner".into(), Some(member)),
+        Action::SignIn { .. } => ("joined".into(), None),
+        Action::WriterAdd { key } => {
+            let key = key.as_bytes().get(..4).map(hex);
+            ("writer key added".into(), key)
+        }
+        Action::MemberRemove { member, why } => {
+            actor = why.unwrap_or(actor);
+            ("removed".into(), Some(member))
+        }
+        Action::KeyChange { epoch } => ("key changed".into(), Some(epoch.to_string())),
+        Action::EntriesRestore { entries, .. } => ("words restored".into(), Some(counted(entries))),
+        Action::EntriesDelete { entries } => ("words dropped".into(), Some(counted(entries))),
+        what => {
+            let what = serde_json::to_value(what).unwrap_or_default();
+            (what["kind"].as_str().unwrap_or("unknown").to_string(), None)
+        }
+    };
+    wire::Event {
+        id,
+        at: stamp::iso_of_micros(event.at.saturating_mul(1000)),
+        actor,
+        action,
+        detail,
+    }
+}
+
+/// Puts what people call an account beside its id in some events, as the account service
+/// said it last. It is not kept with the event: a name can change, and has to be forgotten
+/// when the account is.
+fn with_logins(db: &Connection, rows: &mut [(i64, String)]) -> Answer<()> {
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
+    let sql = "SELECT login FROM member_accounts WHERE account = ?1 AND login IS NOT NULL LIMIT 1";
+    let mut find = db.prepare_cached(sql)?;
+    for (_, event) in rows {
+        let Ok(mut said) = serde_json::from_str::<Value>(event) else {
+            continue;
+        };
+        let Some(member) = said.pointer_mut("/by/member") else {
+            continue;
+        };
+        let Some(account) = member["account"].as_str().map(String::from) else {
+            continue;
+        };
+        let login = match known.get(&account) {
+            Some(login) => login.clone(),
+            None => {
+                let login = find.query_row([&account], |r| r.get(0)).optional()?;
+                known.insert(account, login.clone());
+                login
+            }
+        };
+        if let Some(login) = login {
+            member["login"] = login.into();
+            *event = said.to_string();
+        }
     }
     Ok(())
 }
@@ -564,7 +713,8 @@ async fn feed(
             })?;
             let given = params![after.id(), core.or(q.org), most as i64];
             let rows = stmt.query_map(given, |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let rows: Vec<(i64, String)> = rows.collect::<rusqlite::Result<_>>()?;
+            let mut rows: Vec<(i64, String)> = rows.collect::<rusqlite::Result<_>>()?;
+            with_logins(db, &mut rows)?;
             page(after, rows, reader).map_err(|why| match why {
                 crag_audit::Error::Cursor => bad(format!(
                     "{why}. To read all of it again, ask without a cursor"
@@ -1294,6 +1444,10 @@ pub(super) mod tests {
         let office = Office::new("gone");
         let own = Ledger::new(7, "sarah/notes");
         assert_eq!(office.make(&own, "her own token", "sarah", None, 0).0, 200);
+        let called = "UPDATE member_accounts SET login = 'sarah-lopez' WHERE account = 'sarah'";
+        assert!(office.bed.db.execute(called, []).unwrap() > 0);
+        let everything = || feed(&office, ADMIN, "").text;
+        assert!(everything().contains("sarah-lopez"));
         let account = json!({ "account": "sarah" });
         let done = office.bed.post("/v1/admin/delete-account", ADMIN, &account);
         assert_eq!(done.1["deleted"], json!(["acme/backend", "sarah/notes"]));
@@ -1317,6 +1471,7 @@ pub(super) mod tests {
             (&gone["user"]["uid"], &gone["unmapped"]["cores"]),
             (&json!("sarah"), &json!(2))
         );
+        assert!(!everything().contains("sarah-lopez"));
     }
 
     #[test]

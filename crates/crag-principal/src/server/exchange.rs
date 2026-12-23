@@ -3,9 +3,13 @@
 
 use super::policy::{Core, Policies};
 use super::{DeviceStore, Error, Organisation, Verified, Verifier};
-use crate::{Action, Kind, Pass, PrincipalChain, Proof, TokenRequest, Vouch};
+#[cfg(feature = "passes")]
+use crate::Pass;
+use crate::{Action, Kind, PrincipalChain, Proof, TokenRequest, Vouch};
 use crag_aws::Transport;
-use crag_crypto::ed25519::{SigningKey, VerifyingKey};
+#[cfg(feature = "passes")]
+use crag_crypto::ed25519::SigningKey;
+use crag_crypto::ed25519::VerifyingKey;
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
@@ -23,8 +27,9 @@ pub struct Target<'a> {
     pub devices: &'a dyn DeviceStore,
     /// [`crag_aws::Http`], one for the server.
     pub aws: &'a dyn Transport,
-    /// The public half of the key that [`Grant::pass`] signs with.
-    pub passes: &'a VerifyingKey,
+    /// The public half of the key that `Grant::pass` signs with. `None` for a server that
+    /// takes no passes, as every one without the feature `passes`.
+    pub passes: Option<&'a VerifyingKey>,
 }
 
 /// What a client gets. The server signs it, or keeps it as a session.
@@ -49,7 +54,7 @@ impl Verifier {
     /// The type of each token decides how it is checked: as
     /// [`verify`](Self::verify), [`verify_aws`](Self::verify_aws),
     /// [`verify_certificate`](Self::verify_certificate) or
-    /// [`verify_device`](Self::verify_device) does, or as a [`Pass`]. An
+    /// [`verify_device`](Self::verify_device) does, or as a [`Pass`](crate::Pass). An
     /// enrolled device and a pass are for one core, and are refused for any
     /// other whatever the rules say.
     ///
@@ -119,7 +124,7 @@ impl Verifier {
         &self,
         target: &Target<'_>,
         proof: &Proof,
-        rights: &[Action],
+        #[cfg_attr(not(feature = "passes"), allow(unused_variables))] rights: &[Action],
         now: SystemTime,
     ) -> Result<Verified, Error> {
         let organisation = target.organisation;
@@ -130,7 +135,11 @@ impl Verifier {
             Proof::Device(login) => {
                 self.verify_device_for(target.devices, login, Some(target.core), now)
             }
-            Proof::Pass(pass) => self.verify_pass(target.passes, pass, target.core, rights, now),
+            #[cfg(feature = "passes")]
+            Proof::Pass(pass) if let Some(key) = target.passes => {
+                self.verify_pass(key, pass, target.core, rights, now)
+            }
+            Proof::Pass(_) => Err(Error::Request("this server takes no passes")),
         }
     }
 }
@@ -141,6 +150,7 @@ fn vouched_kinds(chain: &PrincipalChain) -> BTreeSet<Kind> {
     vouched.map(|link| link.kind).collect()
 }
 
+#[cfg(feature = "passes")]
 impl Grant {
     /// A pass that allows as much as this grant and ends with it, for its
     /// holder to [`narrow`](Pass::narrow) and give to the agents it starts.

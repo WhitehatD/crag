@@ -45,6 +45,18 @@
 # as cores.db. A list that is put back to an earlier day would contradict what
 # devices were shown, so the server stops it and says so in its log; notes go
 # on syncing. To start another list, move the three away.
+#
+# The other files in /data belong into that backup too:
+#   people.key          signs whose a computer is. Without it every device is told
+#                       that the server has another key, and believes nothing it
+#                       says of people until somebody runs `crag core take-list`
+#   destroyed.key       signs the records of keys that were destroyed. A record
+#                       from before is checked with the old one
+#   company-<n>.token   opens the key in a company's Vault. Without it the company
+#                       has to give this server another one
+#   admin.token         the admin token, when none is given above
+# Somebody who has the backup has all of these, so they can pose as this server.
+# They still cannot read a note.
 
 FROM rust:1.99.1-bookworm AS build
 WORKDIR /src

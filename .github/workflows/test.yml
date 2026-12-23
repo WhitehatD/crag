@@ -87,7 +87,8 @@ jobs:
         run: cargo clippy -p crag --no-default-features --features server --all-targets --locked -- -D warnings
 
       # Checking who signs in, a company's key and the audit feed are some nine
-      # megabytes that a device has no use for.
+      # megabytes that a device has no use for. The released program has them, so that
+      # there is one. Whoever builds one for a device alone gets none of it.
       - name: A program without the server has nothing in it that only a server needs
         if: runner.os == 'Linux'
         run: |

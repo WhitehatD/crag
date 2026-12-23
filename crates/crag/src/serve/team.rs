@@ -14,7 +14,7 @@ use super::{
     bad, begin, drop_keys, end_member, epoch, failed, refuse, registered, within_quota, Answer,
     Asked, By, Caller, CoreRef, Did, Member, Refusal, Server, Told, ROTATE_ROOM,
 };
-use crate::wire::team::{self as said, Fetched, Out, Package, Stand, Without};
+use crate::wire::team::{self as said, Again, Fetched, Out, Package, Stand, Without};
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -27,9 +27,13 @@ use crag_mls::{AuthenticationService, Commit, Member as Device, Op, Posted};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-/// How long after a member said that it cannot go on it may say so again. Each time
-/// costs the team two keys.
+/// How long after a member said that it cannot go on an owner hears it again. Each time
+/// costs the team two keys. What is said sooner is kept until then.
 const LOST_AGAIN: i64 = 86_400;
+
+fn seconds() -> i64 {
+    (stamp::now_micros() / 1_000_000) as i64
+}
 
 /// Run at every start, on a file from before as well.
 pub(super) fn tables(tx: &Transaction) -> rusqlite::Result<()> {
@@ -48,8 +52,10 @@ pub(super) fn tables(tx: &Transaction) -> rusqlite::Result<()> {
              key   BLOB    NOT NULL,
              PRIMARY KEY (core, label, key)
          ) WITHOUT ROWID;
-         -- Who said that their device cannot go on with the team, and whether an owner
-         -- has still to take it out. `at` is in seconds since the epoch.
+         -- Who said that their device cannot go on with the team, and at what time an
+         -- owner was last to hear of it, in seconds since the epoch. `open` is 1 while an
+         -- owner has still to take it out, 0 when that is done, and 2 when it was said
+         -- again since.
          CREATE TABLE IF NOT EXISTS team_lost (
              core INTEGER NOT NULL,
              key  BLOB    NOT NULL,
@@ -288,20 +294,30 @@ async fn fetch(
         let news = as_device(&tx, &member, &team, &b.member, |session| {
             session.fetch(&tx, b.at)
         })?;
+        let mut heard_at = None;
         if b.lost && news.epoch.is_some() {
-            let now = (stamp::now_micros() / 1_000_000) as i64;
-            tx.execute(
+            let now = seconds();
+            let (is_open, at): (i64, i64) = tx.query_row(
                 "INSERT INTO team_lost (core, key, open, at) VALUES (?1, ?2, 1, ?3)
-                 ON CONFLICT (core, key) DO UPDATE SET open = 1, at = excluded.at
-                  WHERE at <= excluded.at - ?4",
+                 ON CONFLICT (core, key) DO UPDATE
+                    SET open = CASE WHEN at <= excluded.at - ?4 THEN 1
+                                    WHEN open = 0 THEN 2 ELSE open END,
+                        at = CASE WHEN at <= excluded.at - ?4 THEN excluded.at ELSE at END
+                 RETURNING open, at",
                 params![member.core, b.member.key.as_bytes(), now, LOST_AGAIN],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            heard_at = (is_open == 2).then_some(at + LOST_AGAIN);
         }
         let before = "SELECT before FROM team_cores WHERE core = ?1 AND ?2";
         let before = tx.query_row(before, params![member.core, b.before], |r| r.get(0));
         let before = before.optional()?.flatten();
         tx.commit()?;
-        Ok(Json(Fetched { news, before }))
+        Ok(Json(Fetched {
+            news,
+            before,
+            heard_at,
+        }))
     })
     .await
 }
@@ -392,8 +408,9 @@ fn taken(
         Op::Add(device) if device.name != owner.label => drop_keys(tx, core, &device.name)?,
         Op::Add(_) => {}
         Op::Remove(device) => {
-            let sql = "UPDATE team_lost SET open = 0 WHERE core = ?1 AND key = ?2";
-            tx.execute(sql, params![core, device.key.as_bytes()])?;
+            let sql = "UPDATE team_lost SET open = 0, at = ?3
+                        WHERE core = ?1 AND key = ?2 AND open != 0";
+            tx.execute(sql, params![core, device.key.as_bytes(), seconds()])?;
         }
         Op::Renew(_) => {}
     }
@@ -458,7 +475,36 @@ pub(super) fn stand(db: &Connection, member: &Member) -> Answer<Option<Stand>> {
         return Ok(None);
     };
     let waits = member.is_owner && !waits(db, member)?.is_empty();
-    Ok(Some(Stand { first, waits }))
+    let is_held = "SELECT 1 FROM team_out WHERE core = ?1";
+    let is_owned = "SELECT 1 FROM members WHERE core = ?1 AND owner AND revoked_at IS NULL";
+    let asks = |sql: &str| db.prepare_cached(sql)?.exists([member.core]);
+    Ok(Some(Stand {
+        first,
+        waits,
+        is_held: asks(is_held)?,
+        has_no_owner: !asks(is_owned)?,
+    }))
+}
+
+/// Whether a member has not got the key the core is at: it is not on the team, and that key
+/// was not left for it.
+pub(super) fn lacks_key(
+    db: &Connection,
+    owner: &Member,
+    label: &str,
+    current: u32,
+) -> Answer<bool> {
+    let sql = "SELECT MAX(epoch) FROM key_envelopes WHERE core = ?1 AND label = ?2";
+    let has: Option<u32> = db.query_row(sql, params![owner.core, label], |r| r.get(0))?;
+    let team = on_it(db, owner.core, &owner.id)?;
+    Ok(has < Some(current) && !team.iter().any(|device| device.name == label))
+}
+
+/// The core has a key that whoever had this label has not got.
+pub(super) fn is_done(tx: &Transaction, core: i64, label: &str) -> Answer<()> {
+    let sql = "DELETE FROM team_out WHERE core = ?1 AND label = ?2";
+    tx.execute(sql, params![core, label])?;
+    Ok(())
 }
 
 /// The labels of those who are on the team.
@@ -489,10 +535,22 @@ fn waits(db: &Connection, owner: &Member) -> Answer<Out> {
         .collect::<Answer<Vec<Device>>>()?;
     members.sort();
 
-    let mut stmt = db.prepare_cached("SELECT key FROM team_lost WHERE core = ?1 AND open")?;
-    let lost = stmt.query_map([core], |r| r.get(0))?;
-    let lost = lost.collect::<rusqlite::Result<Vec<Vec<u8>>>>()?;
-    let is_lost = |device: &&Device| lost.iter().any(|key| key == device.key.as_bytes());
+    let mut stmt =
+        db.prepare_cached("SELECT key, open, at FROM team_lost WHERE core = ?1 AND open != 0")?;
+    let said = stmt.query_map([core], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let said = said.collect::<rusqlite::Result<Vec<(Vec<u8>, i64, i64)>>>()?;
+    let (mut lost, mut again) = (Vec::new(), Vec::new());
+    for device in &inside {
+        let of = said.iter().find(|(key, ..)| key == device.key.as_bytes());
+        match of {
+            Some((_, 2, at)) if at + LOST_AGAIN > seconds() => again.push(Again {
+                label: device.name.clone(),
+                at: at + LOST_AGAIN,
+            }),
+            Some(_) => lost.push(device.clone()),
+            None => {}
+        }
+    }
 
     let mut ready = mls::waiting(db, &team)?;
     let lives = "SELECT 1 FROM member_keys k JOIN members m ON m.token_hash = k.token_hash
@@ -531,7 +589,8 @@ fn waits(db: &Connection, owner: &Member) -> Answer<Out> {
     }
     Ok(Out {
         members,
-        lost: inside.iter().filter(is_lost).cloned().collect(),
+        lost,
+        again,
         ready: live,
         without,
     })
@@ -800,7 +859,15 @@ pub(super) mod tests {
                 "also when the answer is lost"
             );
         }
-        let stand = |first, waits| Some(Stand { first, waits });
+        let stand = |first, waits| {
+            let (is_held, has_no_owner) = (false, false);
+            Some(Stand {
+                first,
+                waits,
+                is_held,
+                has_no_owner,
+            })
+        };
         assert_eq!(keys_of(&bed, OWNER).team, stand(0, true));
         assert_eq!(keys_of(&bed, "ben").team, stand(0, false));
         ana.changes(Op::Renew(ana.keys.member())).unwrap();
@@ -1142,10 +1209,16 @@ pub(super) mod tests {
             assert_eq!(bed.get("/v2/keys", "ben", &[]).0, 200);
         };
         again();
-        says().unwrap();
+        assert_eq!(waits_for(&bed).again.len(), 0);
+        let heard = says().unwrap().heard_at.unwrap();
         assert_eq!(waits_for(&bed).lost, []);
+        let later = waits_for(&bed).again;
+        assert_eq!((later[0].label.as_str(), later[0].at), ("ben", heard));
+        // It is not forgotten: once it is time the owner hears it, and nobody has to say
+        // it a second time.
         let sql = "UPDATE team_lost SET at = at - ?1";
         bed.db.execute(sql, [LOST_AGAIN]).unwrap();
+        assert_eq!(waits_for(&bed).lost, [bens.keys.member()]);
         says().unwrap();
         assert_eq!(waits_for(&bed).lost, [bens.keys.member()]);
         again();

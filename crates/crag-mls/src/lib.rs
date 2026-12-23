@@ -358,6 +358,11 @@ pub enum Error {
     Server(#[from] ServerError),
     #[error("not valid: {0}")]
     Invalid(String),
+    /// What somebody left to be let in with is not good by this device's clock. One of the
+    /// two clocks is wrong by days. The device can follow once they agree, so nothing of
+    /// the core has to be made again for it.
+    #[error("the clock of this device and that of one that was let in are days apart")]
+    Clock,
     #[error("the saved keys: {0}")]
     Storage(#[from] std::io::Error),
     #[error(transparent)]

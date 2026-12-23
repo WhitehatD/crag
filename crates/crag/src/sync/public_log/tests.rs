@@ -357,6 +357,15 @@ const LISTED: &str = "http://list.example";
 
 /// Checks the list of a machine's core with a server that says this of it.
 fn told(m: &Machine, says: impl Fn(&Prove) -> Proven + Send) -> Result<Checked> {
+    asked(m, says, |r| check(&m.conn, r))
+}
+
+/// What comes of `ask` while a server says this of the list.
+fn asked<T>(
+    m: &Machine,
+    says: impl Fn(&Prove) -> Proven + Send,
+    ask: impl FnOnce(&Remote) -> T,
+) -> T {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let r = Remote {
@@ -385,7 +394,7 @@ fn told(m: &Machine, says: impl Fn(&Prove) -> Proven + Send) -> Result<Checked> 
                 .write_all(&[head.as_bytes(), &said].concat())
                 .unwrap();
         });
-        let done = check(&m.conn, &r);
+        let done = ask(&r);
         // Nobody asks any more.
         drop(TcpStream::connect(addr).unwrap());
         done
@@ -554,6 +563,66 @@ fn a_list_that_was_changed_is_caught_and_both_states_are_kept() {
     assert!(about(&laptop.conn, &r).unwrap().is_none());
 }
 
+/// A server can show two people two lists for as long as nobody compares them. Two who
+/// send each other a line find out.
+#[test]
+fn two_people_who_are_shown_two_lists_find_out() {
+    let (_bed, laptop, codes) = shares("two-lists");
+    let mut keeper = Keeper::new(1);
+    keeper.add(&codes, THEN);
+    told(&laptop, |ask| keeper.says(ask)).unwrap();
+    keeper.add(&[[7; 32]], THEN + 60);
+    let mut other = Keeper::new(1);
+    other.add(&[&[[9; 32]], &codes[1..]].concat(), THEN + 1);
+    let compare = |state: &str, key: &str| {
+        let ask = |r: &Remote| {
+            let line = Shown {
+                url: r.url.clone(),
+                key: key.into(),
+                checkpoint: state.into(),
+            };
+            let line = base64url(&serde_json::to_vec(&line).unwrap());
+            compared(&laptop.conn, r, &format!("{SHOWN}{line}")).unwrap()
+        };
+        let (text, is_one) = asked(&laptop, |ask| keeper.says(ask), ask);
+        (flat(&text), is_one)
+    };
+    // The colleague saw it earlier, or later, than this computer.
+    let key = &keeper.about.key;
+    for (_, state) in &keeper.states {
+        let (text, is_one) = compare(state, key);
+        assert!(
+            is_one && text.starts_with("You are both shown one list."),
+            "{text}"
+        );
+    }
+    let (text, is_one) = compare(&other.states[0].1, key);
+    assert!(
+        !is_one && text.starts_with("These are two lists."),
+        "{text}"
+    );
+    let (text, is_one) = compare(&other.states[0].1, &Keeper::new(2).about.key);
+    assert!(
+        !is_one && text.contains("They have different keys."),
+        "{text}"
+    );
+    // And the line as the command makes it.
+    let bed = with_list("compared", "", Arc::default());
+    let [emily, josh] = {
+        let emily = bed.owner();
+        let josh = bed.member(&emily, "josh");
+        [emily, josh]
+    };
+    emily.save("s", "a note");
+    settled(&emily);
+    josh.synced();
+    let line = shown(&emily.conn, emily.core()).unwrap();
+    let (text, is_one) = super::compare(&josh.conn, josh.core(), &line).unwrap();
+    assert!(is_one, "{text}");
+    let refused = why(super::compare(&josh.conn, josh.core(), &line[..40]));
+    assert!(refused.contains("the line is damaged"), "{refused}");
+}
+
 /// Each of these is something a server could try to have a device believe.
 #[test]
 fn nothing_is_taken_that_does_not_hold() {
@@ -690,11 +759,15 @@ fn another_list_is_taken_only_when_a_person_says_so() {
     let other = Keeper::new(5).about.key;
     let sql = "UPDATE public_logs SET key = ?1";
     laptop.conn.execute(sql, [&other]).unwrap();
-    let refused = why(laptop.sync());
+    let refused = laptop.synced().list.wrong.unwrap();
     assert!(
         refused.contains("keeps another public list now"),
         "{refused}"
     );
+    // That is no reason to keep somebody in, or to let nobody save.
+    laptop.invite("josh").unwrap();
+    laptop.remove("josh").unwrap();
+    assert!(laptop.synced().list.wrong.is_some());
     // A page on the server's list is then not believed here.
     let (said, code) = proof::check_page(&before, Some(&laptop.conn)).unwrap();
     assert!(
@@ -971,6 +1044,14 @@ fn a_core_can_be_shown_as_it_was_on_a_date() {
     let (_, [all, later]) = export("2025-03-20").unwrap();
     let (_, wrong) = check(&all, &proofs).unwrap();
     assert_eq!(wrong, ["1 entry in the file has no proof"]);
+    // The newest entry is left out, and the proof beside it is as it was.
+    let cut: Vec<&str> = all.lines().collect();
+    let cut = cut[..cut.len() - 1].join("\n") + "\n";
+    let (_, wrong) = check(&cut, &later).unwrap();
+    assert_eq!(
+        wrong,
+        ["1 entry that the proof beside it is about is not in the file: it was cut"]
+    );
     let lines: Vec<&str> = later.lines().collect();
     assert_eq!(lines.len(), 4, "whose it is, the list, and two proofs");
     assert_eq!(check(&all, &lines[..3].join("\n")).unwrap().1.len(), 1);

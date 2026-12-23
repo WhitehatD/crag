@@ -25,6 +25,11 @@ use std::collections::HashMap;
 /// keeps a turn's time to the second.
 const AROUND: u64 = 15_000_000;
 
+/// How new an entry can be for the hook that records it live to be still to come. An agent
+/// writes an answer down a moment before it says that its turn has ended. What the hook does
+/// not bring by then a later import does.
+const COMING: u64 = 60_000_000;
+
 /// A stretch of time in a session, in microseconds since the epoch.
 type Stretch = (u64, u64);
 
@@ -264,7 +269,8 @@ fn added(
                 w
             }
         };
-        if seen_live.is_some_and(|w| within(w, at)) {
+        let is_coming = at > crate::store::stamp::now_micros().saturating_sub(COMING);
+        if seen_live.is_some_and(|w| within(w, at) || is_coming) {
             out.live += 1;
             continue;
         }
@@ -308,7 +314,16 @@ fn added(
             stretch.map(|s| s.1 as i64),
         ])?;
     }
-    if let Some(d) = done {
+    // Of a session that is running now there is more to come, and some of it was left out.
+    let is_running = |d: &Done| {
+        let since = crate::store::stamp::now_micros().saturating_sub(2 * COMING);
+        let sql = "SELECT 1 FROM observations
+                    WHERE harness = ?1 AND seen_at > ?2 AND import_id IS NULL
+                      AND (?3 IS NULL OR session_id = ?3)";
+        let given = params![d.agent, iso_of_micros(since), d.session];
+        tx.prepare_cached(sql)?.exists(given)
+    };
+    if let Some(d) = done.filter(|d| !is_running(d).unwrap_or(false)) {
         tx.execute(
             "INSERT INTO import_sources (harness, source, stamp, import_id)
              VALUES (?1, ?2, ?3, ?4)
@@ -591,6 +606,44 @@ mod tests {
                 "after crag"
             ]
         );
+    }
+
+    /// The hook that brings an answer of a session that is running comes a moment after the
+    /// agent wrote it down. An import in between leaves it to the hook, and reads the file
+    /// again another time.
+    #[test]
+    fn an_import_while_a_session_runs_leaves_its_last_words_to_the_hook() {
+        let conn = ledger();
+        let ago =
+            |seconds: u64| iso_of_micros(crate::store::stamp::now_micros() - seconds * 1_000_000);
+        record_at(&conn, &said("s", "the question"), &ago(30)).unwrap();
+        let (id, _) = begin(&conn).unwrap();
+        let entries = [
+            entry("1", "s", &ago(5000), "before crag"),
+            entry("2", "s", &ago(30), "the question"),
+            entry("3", "s", &ago(2), "the answer"),
+            entry("4", "another", &ago(2), "of a session crag did not see"),
+        ];
+        let done = |session: &str| Done {
+            agent: "codex".into(),
+            source: session.into(),
+            stamp: "1:1".into(),
+            session: Some(session.into()),
+        };
+        let add = |entries: &[Entry], session: &str| {
+            add(&conn, id, session, entries, Some(&done(session)), &|_| None).unwrap()
+        };
+        assert_eq!(add(&entries[..3], "s").added, 1);
+        assert_eq!(add(&entries[3..], "another").added, 1);
+        // The hook brings it. The next import has nothing twice, and finds the file unread.
+        record_at(&conn, &said("s", "the answer"), &ago(1)).unwrap();
+        let (_, sources) = begin(&conn).unwrap();
+        let read: Vec<&str> = sources.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(read, ["another"]);
+        assert_eq!(add(&entries[..3], "s").added, 0);
+        let answers = "SELECT COUNT(*) FROM observations WHERE text = 'the answer'";
+        let answers: i64 = conn.query_row(answers, [], |r| r.get(0)).unwrap();
+        assert_eq!(answers, 1);
     }
 
     #[test]

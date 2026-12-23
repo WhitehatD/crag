@@ -251,15 +251,16 @@ impl<'c> Slots<'c> {
             .prepare_cached("SELECT created_at, content FROM insights WHERE id = ?1")?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let said = crate::recall::sentences::flat_body(&content);
+        let said = crate::words::clip(&said, SAID_CHARS);
         Ok(Quoted {
             id,
             saved: saved.unwrap_or_default(),
-            said: crate::words::clip(&said, SAID_CHARS),
+            said: record::as_signed(self.conn, id, said)?,
         })
     }
 
     fn same(&self, id: i64) -> Result<Same> {
-        Ok(self
+        let mut same = self
             .conn
             .prepare_cached("SELECT id, created_at, headline FROM insights WHERE id = ?1")?
             .query_row([id], |r| {
@@ -268,7 +269,10 @@ impl<'c> Slots<'c> {
                     saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     headline: r.get(2)?,
                 })
-            })?)
+            })?;
+        let signed = |headline| record::as_signed(self.conn, id, headline);
+        same.headline = same.headline.map(signed).transpose()?;
+        Ok(same)
     }
 }
 

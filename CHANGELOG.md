@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every note is signed by the computer it was saved on. `crag core show` says
+  what stands on each subject, now or on a date, `crag core note` who wrote a
+  note, and `crag core verify` checks all of it.
+- A core can be shared between your computers and with a team, through crag.sh or
+  a server of your own (`crag serve`). Notes are sealed before they leave and
+  the server cannot read them. `crag core` and `crag device` say how.
+- What looks like a key or a password in a note is replaced before it is
+  stored, and the agent is told.
+
 - `crag init` finds the sessions your agents kept before crag was attached,
   says how many and how far back they go, and asks once about each agent
   whether to bring them in. It covers every agent crag connects: Claude Code,

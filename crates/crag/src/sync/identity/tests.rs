@@ -193,6 +193,10 @@ fn between_two_sign_ins_a_sync_asks_nobody() {
     let last = last.unwrap().unwrap();
     let key = laptop.remote().key.unwrap();
     assert!(!last.is_due(&key) && last.is_due(&[0; 32]));
+    // A clock that was a year ahead when it was written keeps nobody waiting for a year.
+    let mut wrong = last;
+    wrong.next_at = stamp::iso_of_micros(stamp::now_micros() + 365 * 86_400_000_000);
+    assert!(wrong.is_due(&key));
 }
 
 /// A company runs a server that signs nobody in. Everything else works, and it is not
@@ -231,6 +235,15 @@ fn a_server_that_changes_its_key_is_not_believed() {
         why.contains("vouches with another key than before"),
         "{why}"
     );
+    // The one who runs it had lost the key, and told her so. She says that this one is it.
+    let remote = laptop.remote();
+    identity::take_server_key(&laptop.conn, laptop.core(), &remote.url).unwrap();
+    service.linked(|| laptop.synced());
+    let last = identity::sign_in_of(&laptop.conn, laptop.core(), &remote.url);
+    let last = last.unwrap().unwrap();
+    assert!(last.server_key.is_some_and(|key| key != [7; 32]));
+    assert_eq!((last.links.len(), last.why), (1, None));
+    assert_eq!(devices::trouble(&laptop.conn, &remote).unwrap(), None);
 }
 
 /// A member signs what it likes as its identity. Only what it can show counts.
@@ -258,8 +271,9 @@ fn a_member_cannot_say_that_a_server_vouches_for_it() {
     let hers = links(&laptop).remove(0);
     for link in [forged, hers] {
         let texts = serde_json::to_string(&[identity::as_texts(&link)]).unwrap();
-        let sql = "UPDATE core_sign_ins SET links = ?1, next_at = '9999'";
-        josh.conn.execute(sql, [texts]).unwrap();
+        let sql = "UPDATE core_sign_ins SET links = ?1, next_at = ?2";
+        let later = stamp::iso_of_micros(stamp::now_micros() + 12 * 3_600_000_000);
+        josh.conn.execute(sql, [texts, later]).unwrap();
         josh.synced();
         laptop.synced();
         let shown = seen(&laptop, "josh");

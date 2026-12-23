@@ -3,7 +3,7 @@
 //! relate, and that one is deleted. Also who may write there, and what a server
 //! that passes the core on is shown and given.
 
-use super::accept::{hands_over, put, words, Came};
+use super::accept::{hands_over, left_out, put, words, Came};
 use super::enter::{enter, Entered, Scope, PARENTS};
 use super::key::{Install, Key};
 use super::{core_id, core_name, header_of, heads_to_save_over, note_of, number, place, rest_of};
@@ -62,14 +62,40 @@ pub struct Saved {
     pub closes: bool,
     /// Why it could not be signed yet, unless it only waits for its session.
     pub unsigned: Option<String>,
+    /// What looked like a key or a password in it and was replaced, by kind.
+    pub hidden: Vec<&'static str>,
 }
 
-/// Saves a note, and signs it unless its session is still to come.
+/// Saves a note, and signs it unless its session is still to come. What looks like a key or
+/// a password in it is replaced first ([`crate::read::redact::hide`]): a signed note goes to
+/// everybody who has its core, and no word of it can be changed.
 ///
 /// A save never fails because of the record. When the note cannot be signed it is
 /// kept with the notes it was saved over, and is signed at that place later. When
 /// not even its place can be read, its date gives it one.
 pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved> {
+    let mut hidden = Vec::new();
+    let mut hide = |text: &str| {
+        let (text, found) = crate::read::redact::hide(text);
+        for kind in found {
+            if !hidden.contains(&kind) {
+                hidden.push(kind);
+            }
+        }
+        text
+    };
+    let story = hide(new.story);
+    let headline = new.headline.map(&mut hide);
+    let tags = new.tags.map(&mut hide);
+    // A subject is a key others name the note by. One with a secret in it is none.
+    let subject = new.subject.filter(|subject| hide(subject) == *subject);
+    let new = &NewNote {
+        story: &story,
+        headline: headline.as_deref(),
+        tags: tags.as_deref(),
+        subject,
+        ..new.clone()
+    };
     within(conn, |conn| {
         // `personal` is where a note goes when its file names no other core.
         let named = new.named.filter(|named| named.name != cores::PERSONAL);
@@ -127,6 +153,7 @@ pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved
                 Vec::new()
             },
             unsigned,
+            hidden,
         })
     })
 }
@@ -705,6 +732,7 @@ fn start_again(conn: &Connection, core: i64) -> Result<()> {
         "UPDATE note_refs SET entry = NULL
           WHERE entry IN (SELECT n FROM record_entries WHERE core = ?1)",
         "DELETE FROM record_waiting WHERE n IN (SELECT n FROM record_entries WHERE core = ?1)",
+        "DELETE FROM record_outs WHERE core = ?1",
         "DELETE FROM note_left WHERE entry IN (SELECT n FROM record_entries WHERE core = ?1)",
         "DELETE FROM record_entries WHERE core = ?1",
         "DELETE FROM record_seats WHERE core = ?1",
@@ -993,13 +1021,13 @@ pub fn remove(
             .into_iter()
             .partition(|(.., made)| *made);
         if let ([(maker, ..)], []) = (&made[..], &seats[..]) {
-            let mut out = identity::left_out(conn, core)?.into_iter();
+            let mut out = left_out(conn, core)?.into_iter();
             if out.any(|(seat, ..)| seat == *maker) {
                 return Ok(0);
             }
             ensure!(
                 last.is_empty(),
-                "{label} made {name}: what it signed counts, all of it"
+                "{label} made {name}: what this computer has of it counts, and no less"
             );
             ensure!(
                 identity::leave_out(conn, install, core, epoch)?,

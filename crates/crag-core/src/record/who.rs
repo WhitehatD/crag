@@ -4,7 +4,8 @@
 use super::accept::words;
 use super::identity::{self, Identity};
 use super::write::is_failure;
-use super::{core_name, header_of, id_of, may_write, note_named, rest_of, state_of, view, Install};
+use super::{core_id, core_name, header_of, id_of, may_write, note_named, number, rest_of};
+use super::{state_of, view, Install};
 use anyhow::{bail, Context, Result};
 use crag_crypto::encoding::hex;
 use crag_record::{json, Header, Id, Kind, Late, LetIn, Link, Payload, State};
@@ -259,8 +260,8 @@ pub struct WriterSeen {
     pub unproven: Vec<Link>,
     pub person: Person,
     pub is_removed: bool,
-    /// It made the core, and another computer of the same person took it off the core's
-    /// team: it gets nothing any more, and what it signs still counts for whoever has it.
+    /// It made the core, and another computer of the same person took it out. No removal
+    /// can name it, and it has ended like one that was removed.
     pub is_out: bool,
     /// A removal of it waits for an entry that is not here, and does not apply
     /// until that comes.
@@ -309,7 +310,10 @@ pub struct Writers {
 /// Who may write in a core, and who else tried.
 pub fn writers(conn: &Connection, core: i64) -> Result<Writers> {
     let ending = removals_waiting(conn, core)?;
-    let out = identity::left_out(conn, core)?;
+    let first = core_id(conn, core)?
+        .map(|id| number(conn, &id))
+        .transpose()?;
+    let maker = first.flatten();
     let mut seats = Vec::new();
     for (seat, identity, person) in people(conn, core)? {
         let n = seat.n;
@@ -338,8 +342,8 @@ pub fn writers(conn: &Connection, core: i64) -> Result<Writers> {
             says: identity.own,
             unproven: identity.unproven,
             person,
-            is_removed: seat.is_removed,
-            is_out: !seat.is_removed && out.iter().any(|(seat, ..)| *seat == n),
+            is_removed: seat.is_removed && maker != Some(n),
+            is_out: seat.is_removed && maker == Some(n),
             removal_waits: ending.contains(&id_of(conn, n)?),
             twice,
         });

@@ -347,6 +347,7 @@ pub fn latest_handoff(
         for row in rows {
             let (id, note_type, created_at, content) = row?;
             if is_session_record(&note_type, &content) {
+                let content = crate::record::as_signed(conn, id, content)?;
                 return Ok(Some((id, project.clone(), created_at, content)));
             }
         }

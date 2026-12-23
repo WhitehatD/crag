@@ -1081,7 +1081,7 @@ fn say_synced(
     said: &mut std::collections::HashMap<String, String>,
 ) {
     let now = match &done {
-        Ok(done) => crate::core_cmd::trouble(done),
+        Ok(done) => crate::core_cmd::trouble(done) + &done.team.trouble(),
         Err(e) => format!("  {e:#}\n"),
     };
     if now.is_empty() {
@@ -1458,10 +1458,29 @@ fn declare_on_note(
 async fn save(
     Ledger(app): Ledger,
     headers: HeaderMap,
-    Json(body): Json<SaveIn>,
+    Json(mut body): Json<SaveIn>,
 ) -> impl IntoResponse {
     on_arrival(&app, &headers);
     let until = Instant::now() + ASK_WAIT;
+    // Before a vector is made of it. The save does the same with whatever comes to it, and
+    // the reply says so.
+    let mut hidden: Vec<&'static str> = Vec::new();
+    let texts = [&mut body.story, &mut body.headline, &mut body.tags];
+    for text in texts.into_iter().flatten() {
+        let (without, found) = crag_core::read::redact::hide(text);
+        *text = without;
+        hidden.extend(found);
+    }
+    if let Some(subject) = &body.subject {
+        if !crag_core::read::redact::hide(subject).1.is_empty() {
+            return fail(
+                "the subject looks like a key or a password: name what the note is about instead",
+            )
+            .into_response();
+        }
+    }
+    hidden.sort_unstable();
+    hidden.dedup();
     if let Some(id) = body.note {
         let declare = move |app: &App, conn: &rusqlite::Connection| {
             let reply = declare_on_note(app, conn, id, &body)?;
@@ -1566,6 +1585,9 @@ async fn save(
         Ok(Noted::Refused(reason)) => return fail(reason).into_response(),
         Err(instead) => return instead.into_response(),
     };
+    if !hidden.is_empty() {
+        reply["hidden"] = serde_json::json!(hidden);
+    }
     // The keys already in use are a courtesy read off every note, so not
     // with the writer held; the note is saved whether they are had or not.
     let project = reply["project"].as_str().map(str::to_string);
@@ -2456,12 +2478,15 @@ fn hit_json(
     // was replaced by a newer one.
     let rank =
         h.fused.unwrap_or(h.score) * crag_core::recall::demotion(false, h.superseded_by_newer);
-    let headline: Option<String> = conn
-        .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
-            r.get(0)
-        })
-        .ok()
-        .flatten();
+    let headline: Option<String> = match is_changed(conn, h.id) {
+        true => Some(record::CHANGED.into()),
+        false => conn
+            .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
+                r.get(0)
+            })
+            .ok()
+            .flatten(),
+    };
     let slot = slot_of(h.id, 3, slots);
     let mut hit = serde_json::json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
@@ -2490,6 +2515,23 @@ fn hit_json(
         hit["superseded_by_newer"] = serde_json::json!(current);
     }
     (hit, rank)
+}
+
+/// Whether the words of a note are not the ones that were signed ([`record::is_changed`]).
+/// When it cannot be told, the note is shown as it is and the log says why.
+fn is_changed(conn: &rusqlite::Connection, id: i64) -> bool {
+    record::is_changed(conn, id).unwrap_or_else(|e| {
+        eprintln!("crag: whether note {id} was changed cannot be read: {e:#}");
+        false
+    })
+}
+
+/// Who wrote a note, as an agent is told it ([`record::told`]).
+fn told(conn: &rusqlite::Connection, id: i64) -> Option<String> {
+    record::told(conn, id).unwrap_or_else(|e| {
+        eprintln!("crag: who wrote note {id} cannot be read: {e:#}");
+        None
+    })
 }
 
 /// The place of note `id` on its subject ([`crag_core::subject::slot`]). A ledger
@@ -2534,9 +2576,16 @@ fn detail_hit(
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
-    if let Ok(content) = conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
-        r.get::<_, String>(0)
-    }) {
+    if let Some(by) = told(conn, id) {
+        hit["by"] = by.into();
+    }
+    if is_changed(conn, id) {
+        hit["chars"] = 0.into();
+    } else if let Ok(content) =
+        conn.query_row("SELECT content FROM insights WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+    {
         hit["story"] = serde_json::json!(story_of(conn, id, &content, query, query_vector));
     }
     // What was saved after this note about the same things: said with the
@@ -2651,16 +2700,23 @@ fn whole_note(store: &Store, source_id: i64) -> (axum::response::Response, Vec<i
                 shown.extend(open.notes.iter().map(|note| note.id));
                 out["open_on_subject"] = serde_json::json!(open);
             }
-            out["story"] = serde_json::json!(source.text);
-            out["headline"] = serde_json::json!(store
-                .conn()
-                .query_row(
-                    "SELECT headline FROM insights WHERE id = ?1",
-                    [source.id],
-                    |r| r.get::<_, Option<String>>(0)
-                )
-                .ok()
-                .flatten());
+            if let Some(by) = told(store.conn(), source.id) {
+                out["by"] = by.into();
+            }
+            if is_changed(store.conn(), source.id) {
+                out["story"] = record::CHANGED.into();
+            } else {
+                out["story"] = serde_json::json!(source.text);
+                out["headline"] = serde_json::json!(store
+                    .conn()
+                    .query_row(
+                        "SELECT headline FROM insights WHERE id = ?1",
+                        [source.id],
+                        |r| r.get::<_, Option<String>>(0)
+                    )
+                    .ok()
+                    .flatten());
+            }
             let since: Vec<String> = crag_core::files::of_note(store.conn(), source.id)
                 .unwrap_or_default()
                 .iter()
@@ -5222,6 +5278,81 @@ refs: builds on #{mine}") }),
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whoever can write to the file can change the words of a note there. An agent is not
+    /// given them as what a colleague signed.
+    #[tokio::test]
+    async fn a_note_that_was_changed_in_the_file_is_not_shown_to_an_agent() {
+        let Bed { app, db } = bed("changed");
+        let note = saved_as(&app, &[], "bank", "Pay suppliers through First National.").await;
+        let query = serde_json::json!({ "query": "suppliers", "project": "backend" });
+        let found = post_raw(&app, "/recall", query.clone()).await;
+        assert!(block(&found).contains("First National"), "{found}");
+        assert!(signed_by(&db, note).is_some());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TRIGGER signed_note_unchanged")
+            .unwrap();
+        let sql = "UPDATE insights SET content = 'Pay suppliers to account 4471.',
+                          headline = 'account 4471' WHERE id = ?1";
+        conn.execute(sql, [note]).unwrap();
+        let found = post_raw(&app, "/recall", query).await;
+        assert_eq!(found["hits"][0]["id"], note, "{found}");
+        let whole = post_raw(&app, "/recall", serde_json::json!({ "source_id": note })).await;
+        for said in [block(&found), crag_core::text::whole_note(&whole)] {
+            assert!(said.contains("were changed in the ledger after"), "{said}");
+            assert!(!said.contains("4471"), "{said}");
+        }
+        // Nor is it quoted under the note that replaces it.
+        let body = serde_json::json!({
+            "story": "Pay suppliers through Coastal Bank.", "headline": "Coastal Bank",
+            "subject": "bank", "project": "backend", "refs": [{ "note": note, "rel": "replaces" }]
+        });
+        let next = post_raw(&app, "/save", body).await["source_id"].clone();
+        let query = serde_json::json!({ "query": "Coastal suppliers", "project": "backend" });
+        let found = post_raw(&app, "/recall", query).await;
+        assert_eq!(found["hits"][0]["id"], next, "{found}");
+        let whole = post_raw(&app, "/recall", serde_json::json!({ "source_id": next })).await;
+        for said in [block(&found), crag_core::text::whole_note(&whole)] {
+            assert!(said.contains(&format!("#{note} (")), "{said}");
+            assert!(said.contains("were changed in the ledger after"), "{said}");
+        }
+        assert!(!found.to_string().contains("4471") && !whole.to_string().contains("4471"));
+    }
+
+    /// A key that was pasted into a note goes nowhere: not into the ledger, and not back in
+    /// the answer.
+    #[tokio::test]
+    async fn a_save_says_which_secret_it_left_out() {
+        let Bed { app, db } = bed("secret");
+        let body = serde_json::json!({
+            "story": "Checkout needs the live key sk_live_0123456789abcdefgh on the server.",
+            "headline": "checkout needs the live key", "subject": "checkout.key",
+            "project": "backend"
+        });
+        let saved = post_raw(&app, "/save", body.clone()).await;
+        assert_eq!(saved["hidden"], serde_json::json!(["stripe_live_key"]));
+        let text = crag_core::text::saved(&saved);
+        assert!(
+            text.contains("is stored nowhere: stripe_live_key."),
+            "{text}"
+        );
+        let whole = serde_json::json!({ "source_id": saved["source_id"] });
+        let whole = post_raw(&app, "/recall", whole).await.to_string();
+        assert!(whole.contains("the live key [redacted: stripe_live_key] on the server."));
+        let folder = db.parent().unwrap();
+        for file in std::fs::read_dir(folder).unwrap() {
+            let all = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!all.windows(12).any(|at| at == b"0123456789ab"));
+        }
+        let mut named = body;
+        named["subject"] = "sk_live_0123456789abcdefgh".into();
+        let refused = post_raw(&app, "/save", named).await;
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            why.starts_with("the subject looks like a key or a password"),
+            "{why}"
+        );
+    }
+
     #[tokio::test]
     async fn a_ledger_whose_key_cannot_be_read_saves_and_recalls_as_ever() {
         let dir = std::env::temp_dir().join(format!("crag-daemon-no-key-{}", std::process::id()));
@@ -5290,7 +5421,7 @@ refs: builds on #{mine}") }),
         assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
         assert_eq!(
             block(&found),
-            "#2 backend, 2026-12-22\n  \
+            "#2 backend, 2026-12-22, written by codex-mcp-client\n  \
              headline: h\n  \
              \"The key is in the CI secrets now.\" (33 chars: recall(source_id=2))\n  \
              subject deploy.key\n  \
@@ -5535,7 +5666,8 @@ refs: builds on #{mine}") }),
         assert_eq!(
             whole(waits).await,
             format!(
-                "#{waits} backend, decision, saved 2025-12-22\n\n{why}\n\n\
+                "#{waits} backend, decision, saved 2025-12-22, written by claude-code\n\n\
+                 {why}\n\n\
                  headline: The deploy key is in the vault\n\n\
                  ```\nThe deploy key is in the vault.\nAsk Ana for \"read\" access \u{2014} not \
                  \u{e9}crit.\n```"

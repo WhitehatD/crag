@@ -209,16 +209,16 @@ Three of its links are not about the writer alone:
   one without the other is a claim.
 - `["shows", "people"]` or `["shows", "agents"]` from an owner says what agents are
   told of who wrote a note: the person and the computer as well, or the agent
-  alone. They are told of people when an owner says `people` and none says `agents`.
+  alone. In a core that is shared they are told of people unless an owner says `agents`,
+  and in any other when an owner says `people` and none says `agents`.
 - `["out", "ed25519:<64 hex> <number> <64 hex>"]` from an owner takes the computer that
-  made the core off its team (5.4), which no removal can do (3.2). It names the key that
-  made the core, the number of the first core key that one does not get, and the last
-  entry of its seat that the owner had. It has effect when an identity that counts in the
-  creator's seat has ever said `device` of a key of this owner's seat, so only another
-  computer of the same person can say it. Once said it stays, whatever that key says
-  later. A seat the creator's made with an entry that is not reached from the one named,
-  by following `prev` back, is not on the team either. No rule of section 3 reads it: what
-  the creator's seat signs still counts.
+  made the core out, which no removal can do (3.2). It names the key that made the core,
+  the number of the first core key that one does not get (5.4), and the last entry of its
+  seat that the owner had. Section 3.3 says when it has effect.
+
+An identity with a link `device` or `out` that nobody vouches for is not erased: a
+deletion of it is not permitted. Whoever could erase it could bring a computer back that
+was taken out.
 
 A link that the core's server vouches for has as its proof canonical JSON with these
 keys, and as its proof kind how the server knows it: `account` for the account
@@ -432,10 +432,11 @@ disagreeing. It is also why a removed owner cannot undo the removal by writing
 entries that look older: the right to remove goes by rank, which was fixed
 when the seat was made.
 
-If the creator's key is stolen, the core cannot be repaired from inside. Make
-a new core and move the notes. If the creator's computer is only lost, another
-computer of the same person can take it off the core's team (`out`, 2.4). The server
-then takes nothing from it and gives it nothing, and it has no later key.
+If the creator's key is stolen and nobody notices, the core cannot be repaired from
+inside. Make a new core and move the notes. When the creator has another computer in the
+core, that one can take the lost or stolen one out (`out`, 2.4). It ends the creator's
+seat as a removal ends any other (3.3), its server knows it no more, and it gets no later
+key.
 
 ### 3.3 Removal, and what "after removal" proves
 
@@ -450,6 +451,28 @@ Removals are taken in order of the signer's rank, then place. One is applied
 only if it is itself still kept by the removals applied before it. An entry is
 kept when its seat has no applied removal, or is reached as above from what
 one of them names, and when the entry that made its seat is kept too.
+
+**The computer that made the core** is taken out by a link `out` (2.4) in the identity of
+an owner. The link has effect when all of this holds:
+
+- The identity passes rules 1 to 7, and is of an owner's seat that is not the creator's.
+- An identity of the creator's seat that passes them names, in a link `device`, a key of
+  that owner's seat. So only another computer of the same person can say it. A key is of
+  the seat that the first entry which let it in, by place, gave it.
+- The link names the key that made the core, and its last entry is here, passes rules 1
+  to 5 and is of the creator's seat.
+
+Of each seat only the first such link counts, by place. They are taken before any
+removal, in the order of their seats' ranks, and end the creator's seat after the last
+entry they name. The first is applied when it is kept in the core with itself applied and
+the removals after it, and a later one when it is kept with those before it. A removal
+the creator's seat signed after that last entry is therefore not applied, and neither is
+one by whoever it let in since.
+
+There is one exception. When the creator's seat removed the very seat that takes it out,
+and signed that after the entry the link names, each of two computers says that the other
+is lost, and nothing in the record shows which of them is right. That removal is applied
+too, and neither of the two goes on. Another owner can, and otherwise it takes a new core.
 
 What this proves, and what it cannot:
 
@@ -837,11 +860,12 @@ trust, SHA-256 and Ed25519. Nothing here needs crag's code.
 5. The entry whose id is the core id is the genesis. Its writer is the owner.
 6. For every other entry, look up what it links to, and apply rules 1 to 7 of
    3.1.
-7. Apply the removals (3.3), then find the heads of each subject (4).
+7. Apply the links `out` and the removals (3.3), then find the heads of each subject
+   (4).
 8. Look for two entries with one writer and one seq. That key is forked: it was
    copied, restored from a backup or stolen (3.4).
 
-[`tests/verify_core.py`](tests/verify_core.py) does steps 2 to 8 in about 230
+[`tests/verify_core.py`](tests/verify_core.py) does steps 2 to 8 in about 270
 lines of Python, which are short enough to read before trusting them. It shares
 no code with crag and refuses what crag refuses of a file alone, one without its
 first entry included. If the two disagree about

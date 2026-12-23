@@ -727,6 +727,15 @@ fn a_note_waits_for_its_session_and_says_when_it_was_signed_late() {
     assert_eq!(words_of(&m, known).entered, None);
     ago(waiting, SESSION_WAIT.as_secs() + 1);
     assert_eq!(enter(Scope::Held), 1);
+    // A clock that was a year ahead for a moment holds nothing up for a year.
+    let ahead = m.save_unsigned("w", "saved under a wrong date", &[]);
+    m.conn.execute(forget, [ahead]).unwrap();
+    assert!(waits_for_a_session(&m.conn).unwrap());
+    let at = stamp::iso_of_micros(stamp::now_micros() + 365 * 86_400_000_000);
+    let sql = "UPDATE insights SET created_at = ?2 WHERE id = ?1";
+    m.conn.execute(sql, params![ahead, at]).unwrap();
+    assert!(!waits_for_a_session(&m.conn).unwrap());
+    assert_eq!(enter(Scope::Held), 1);
     let words = words_of(&m, waiting);
     assert_eq!((words.entered, words.saved_at), (None, None));
     assert_eq!(words.chain, [link("agent", "codex")]);

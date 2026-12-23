@@ -20,7 +20,7 @@ use openmls_traits::types::Ciphersuite;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 /// The exporter's label. The context is what the caller calls the core: its id.
@@ -61,9 +61,13 @@ const SETS: usize = 8;
 /// who asks at the same time and comes second. A set is for one core.
 const ONE_TIME: usize = 2;
 
-/// How far a clock may be behind the one that made a key package. OpenMLS
-/// adds it before the start.
-const CLOCK_SKEW: Duration = Duration::from_secs(3600);
+/// How far a clock may be behind the one that made a key package, which is good from this
+/// long before it was made. Every member checks that by its own clock when somebody is
+/// added, and one that finds a package is not good yet cannot follow. A computer whose
+/// battery is empty, or that runs two systems, is hours off, and two days are enough for
+/// one that has the wrong date by a day. It costs nothing: what is good for a year is not
+/// kept for less because it began earlier.
+const CLOCK_SKEW: Duration = Duration::from_secs(48 * 3600);
 
 /// The random bytes a group's identifier starts with. The core's name follows.
 const ID_RANDOM: usize = 16;
@@ -162,7 +166,7 @@ impl OpenMls {
     fn new_key_package(&self, lifetime: Duration) -> Result<Package, Error> {
         let provider = Provider::default();
         let package = KeyPackage::builder()
-            .key_package_lifetime(Lifetime::new(lifetime.as_secs()))
+            .key_package_lifetime(good_for(lifetime))
             .leaf_node_capabilities(Capabilities::for_provider(provider.crypto()))
             .build(self.suite, &provider, &self.signing(), self.credential())
             .map_err(invalid)?
@@ -363,7 +367,7 @@ impl GroupKeys for OpenMls {
             .ciphersuite(self.suite)
             .use_ratchet_tree_extension(true)
             .with_capabilities(Capabilities::for_provider(provider.crypto()))
-            .lifetime(Lifetime::new(LIFETIME.as_secs()))
+            .lifetime(good_for(LIFETIME))
             .build(&provider, &self.signing(), self.credential())
             .map_err(invalid)?;
         let key = core_key(group.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
@@ -391,7 +395,7 @@ impl GroupKeys for OpenMls {
         };
         let package = package
             .validate(state.provider.crypto(), ProtocolVersion::Mls10)
-            .map_err(invalid)?;
+            .map_err(checked)?;
         if added_member(&package)? != *member {
             return Err(Error::Refused);
         }
@@ -610,7 +614,7 @@ impl GroupKeys for OpenMls {
             return Err(Error::OutOfOrder { at, follows });
         }
         let processed =
-            on_one_thread(|| group.process_message(provider, message))?.map_err(invalid)?;
+            on_one_thread(|| group.process_message(provider, message))?.map_err(checked)?;
         let Sender::Member(by) = *processed.sender() else {
             return Err(invalid("not from a member"));
         };
@@ -818,6 +822,27 @@ fn to_file(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, Error> {
     bytes.push(FORMAT);
     bytes.extend_from_slice(&packed);
     Ok(bytes)
+}
+
+/// From [`CLOCK_SKEW`] ago until so long from now.
+fn good_for(lifetime: Duration) -> Lifetime {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_secs();
+    Lifetime::init(
+        now.saturating_sub(CLOCK_SKEW.as_secs()),
+        now + lifetime.as_secs(),
+    )
+}
+
+/// What went wrong with a message or a key package. That one is not good by this device's
+/// clock is said apart: nothing is wrong with whoever made it, and another try does not
+/// help. OpenMLS passes that on inside errors that show only its text.
+fn checked(why: impl Display) -> Error {
+    let why = why.to_string();
+    match why.contains("Lifetime is in the ") {
+        true => Error::Clock,
+        false => Error::Invalid(why),
+    }
 }
 
 fn invalid(why: impl Display) -> Error {
@@ -1210,14 +1235,14 @@ mod tests {
 
         let expired = package(&ben, Duration::ZERO);
         let again = emily.keys.add_member(CORE, 2, &ben.keys.member(), &expired);
-        assert!(matches!(again, Err(Error::Invalid(_))));
+        assert!(matches!(again, Err(Error::Clock)));
 
         let dan = device("dan");
         let commit = add(&emily, &dan, LIFETIME);
         join(&dan, &commit).unwrap();
         follow(&ben, &commit).unwrap();
 
-        assert!(matches!(follow(&megan, &late), Err(Error::Invalid(_))));
+        assert!(matches!(follow(&megan, &late), Err(Error::Clock)));
         let removal = emily
             .keys
             .remove_member(CORE, 3, &megan.keys.member())
@@ -1306,7 +1331,7 @@ mod tests {
         let (emily, ben) = (device("emily"), device("ben"));
         let leaves = |set: &[u8], left| ben.keys.key_packages(CORE, set, left).unwrap();
         let first = leaves(b"", 0).unwrap();
-        older(&ben, CURRENT - CLOCK_SKEW);
+        older(&ben, CURRENT - USED_UP);
         emily.keys.create(CORE).unwrap();
         join(&ben, &add_with(&emily, &ben, &first.one_time[0])).unwrap();
         let again = KeyPackages {
@@ -1316,8 +1341,51 @@ mod tests {
         assert_eq!(leaves(b"", 0), Some(again));
         // The set is as old as it was.
         assert_eq!(leaves(&first.set, 1), None);
-        older(&ben, CLOCK_SKEW);
+        older(&ben, USED_UP);
         assert!(leaves(&first.set, 1).is_some());
+    }
+
+    /// A key package made by a clock that is `ahead` of this one.
+    fn made_ahead(device: &Device, ahead: Duration) -> Vec<u8> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let from = (now + ahead).as_secs() - CLOCK_SKEW.as_secs();
+        let provider = Provider::default();
+        let package = KeyPackage::builder()
+            .key_package_lifetime(Lifetime::init(from, (now + ahead + LIFETIME).as_secs()))
+            .leaf_node_capabilities(Capabilities::for_provider(provider.crypto()))
+            .build(
+                device.keys.suite,
+                &provider,
+                &device.keys.signing(),
+                device.keys.credential(),
+            )
+            .unwrap();
+        to_bytes(MlsMessageOut::from(package.into_key_package())).unwrap()
+    }
+
+    /// One computer in the team is hours slow, or the one that comes is hours fast. Nobody
+    /// is left behind for that. Where the clocks are days apart it is said that they are.
+    #[test]
+    fn a_clock_that_is_hours_off_leaves_nobody_behind() {
+        let hours = |n: u64| Duration::from_secs(n * 3600);
+        let (emily, ben) = two();
+        let cat = device("cat");
+        let added = add_with(&emily, &cat, &made_ahead(&cat, hours(30)));
+        follow(&ben, &added).unwrap();
+        assert_eq!(ben.keys.members(CORE).unwrap().len(), 3);
+
+        let dan = device("dan");
+        let fast = made_ahead(&dan, hours(50));
+        emily.keys.process(CORE, &added, &all).unwrap();
+        let refused = emily
+            .keys
+            .add_member(CORE, added.epoch, &dan.keys.member(), &fast);
+        assert!(matches!(refused, Err(Error::Clock)), "{refused:?}");
+        let old = made_ahead(&dan, hours(0));
+        assert!(emily
+            .keys
+            .add_member(CORE, added.epoch, &dan.keys.member(), &old)
+            .is_ok());
     }
 
     #[test]

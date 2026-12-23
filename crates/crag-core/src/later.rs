@@ -214,7 +214,12 @@ pub fn earlier(
             story: window(&body, query, chars),
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    rows.map(|earlier| {
+        let mut earlier = earlier?;
+        earlier.story = crate::record::as_signed(conn, earlier.id, earlier.story)?;
+        Ok(earlier)
+    })
+    .collect()
 }
 
 #[cfg(test)]

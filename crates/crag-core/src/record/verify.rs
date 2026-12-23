@@ -9,7 +9,7 @@ use super::accept::{self, End};
 use super::file::{take_in, Imported, Meant};
 use super::write::is_failure;
 use super::{begin, core_id, core_name, entry_of, id_of, number, one_moment, rest_of};
-use super::{state_of, who};
+use super::{server, state_of, who};
 use crate::private_file;
 use crate::store::schema;
 use anyhow::{bail, ensure, Context, Result};
@@ -23,6 +23,15 @@ use std::path::{Path, PathBuf};
 
 /// The most damaged entries that are named.
 const NAMED: usize = 20;
+
+/// An entry that is not here and that another one points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// The start of its id.
+    pub id: String,
+    /// The label of its writer, and the number it has among theirs, when that is known.
+    pub of: Option<(String, u32)>,
+}
 
 /// What a full check found. Only [`Verified::damage`] is a failure. The rest is
 /// what is worth knowing about a core in which everything verifies.
@@ -48,6 +57,8 @@ pub struct Verified {
     pub not_permitted: usize,
     pub not_understood: usize,
     pub waiting: usize,
+    /// The entries they wait for, the first few.
+    pub missing: Vec<Missing>,
     /// The seats a waiting entry ends once what it waits for comes, by label.
     pub removals_waiting: Vec<String>,
     /// Each key that signed two entries with one number: the first characters
@@ -105,22 +116,47 @@ pub fn verify(conn: &Connection, core: i64) -> Result<Verified> {
         [core],
         |r| r.get(0),
     )?;
-    done.wordless = conn.query_row(
-        "SELECT COUNT(*) FROM record_entries e
-          WHERE e.core = ?1 AND e.kind = 3 AND e.payload IS NULL
-            AND NOT EXISTS (SELECT 1 FROM record_entries d
-                             WHERE d.about = e.n AND d.kind = 5 AND d.state = 0)
-            AND NOT EXISTS (SELECT 1 FROM note_origin o
-                             WHERE o.entry = e.n AND o.deletion_owed IS NOT NULL)
-            AND NOT EXISTS (SELECT 1 FROM note_left l
-                             WHERE l.entry = e.n AND l.deletion_owed IS NOT NULL)",
-        [core],
-        |r| r.get(0),
-    )?;
+    done.wordless = server::wordless(conn, core)?;
+    done.missing = missing(conn, core)?;
     for (key, label, fork) in who::forks(conn, core)? {
         done.forks.push((key, label.unwrap_or_default(), fork));
     }
     Ok(done)
+}
+
+/// What entries of a core wait for that is not here. Where the next entry of the same
+/// writer is here, it says whose the missing one is.
+fn missing(conn: &Connection, core: i64) -> Result<Vec<Missing>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT w.on_id FROM record_waiting w JOIN record_entries e ON e.n = w.n
+          WHERE e.core = ?1 AND NOT EXISTS (SELECT 1 FROM record_entries h WHERE h.id = w.on_id)
+          ORDER BY w.on_id LIMIT ?2",
+    )?;
+    let ids = stmt.query_map((core, NAMED as i64), |r| r.get::<_, [u8; 32]>(0))?;
+    let mut found = Vec::new();
+    for id in ids {
+        let id = id?;
+        // Bytes 83 to 114 of a header are the id of the entry its writer signed before it.
+        let next: Option<([u8; 32], u32)> = conn
+            .prepare_cached(
+                "SELECT k.key, e.seq FROM record_waiting w JOIN record_entries e ON e.n = w.n
+                   JOIN record_writers k ON k.w = e.writer
+                  WHERE w.on_id = ?1 AND substr(e.header, 83, 32) = ?1 AND e.seq > 0
+                  ORDER BY e.n LIMIT 1",
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let of = match next {
+            Some((key, seq)) => {
+                let seat = who::seat_with(conn, core, &key)?;
+                seat.map(|seat| (seat.label, seq - 1))
+            }
+            None => None,
+        };
+        let id = Id(id).short();
+        found.push(Missing { id, of });
+    }
+    Ok(found)
 }
 
 /// What the entries say about keys and seats, to compare with what the ledger

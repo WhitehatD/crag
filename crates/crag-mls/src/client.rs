@@ -253,7 +253,7 @@ impl<D: DeliveryService + ?Sized, A: AuthenticationService + ?Sized> Client<'_, 
                     // again whether to go on.
                     Err(Error::Pending | Error::OutOfOrder { .. }) => continue,
                     // The key package will not do, and will not next time.
-                    Err(error @ (Error::Refused | Error::Invalid(_))) => {
+                    Err(error @ (Error::Refused | Error::Invalid(_) | Error::Clock)) => {
                         self.keys.give_up(core, &op)?;
                         return Err(error);
                     }

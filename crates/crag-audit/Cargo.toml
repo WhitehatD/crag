@@ -24,7 +24,7 @@ crag-keys = { path = "../crag-keys" }
 # The rest of a company's server, for `tests/together.rs`.
 crag-aws = { path = "../crag-aws" }
 crag-mls = { path = "../crag-mls", features = ["server"] }
-crag-principal = { path = "../crag-principal", features = ["server"] }
+crag-principal = { path = "../crag-principal", features = ["passes"] }
 crag-tlog = { path = "../crag-tlog", features = ["log"] }
 # An audit log as a server would have it.
 rusqlite.workspace = true

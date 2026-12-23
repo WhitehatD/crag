@@ -7,15 +7,17 @@
 //!
 //! The usual entry costs one read for each link. A removal reads the entries of
 //! the seat it ends as well, and only the removal of an owner reads what every
-//! seat that has ended wrote.
+//! seat that has ended wrote. So does what takes the computer that made the core
+//! out, which no removal can name.
 //!
 //! A ledger holds several cores, and an entry can name any id. It is only ever
 //! judged by entries of its own core: one of another core is as good as missing.
 
+use super::identity::{self, SaidOut};
 use super::{core_id, header_of, links, number, state_of, view};
 use crate::store::stamp;
 use anyhow::{Context, Result};
-use crag_record::{cuts, id_of, json, judge, stands_over, Chains, Entry, Header, Id, Kind};
+use crag_record::{cuts, id_of, json, judge, stands_over, Chains, Cuts, Entry, Header, Id, Kind};
 use crag_record::{LetIn, Linked, Payload, Place, Removal, Removed, Role, Seat, State};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap};
@@ -179,8 +181,20 @@ fn known(conn: &Connection, n: i64, header: &Header, e: &Entry, on_server: u8) -
         view::keep_words(conn, n, header, body, None)?;
         judge_again(conn, n)?;
         take_effect(conn, n)?;
+        // Who took whom out is in the words of an identity.
+        if header.known() == Some(Kind::Identity) {
+            let state = state(conn, n)?;
+            if state != State::Waits && changes_outs(conn, n, &judged(conn, n)?, state)? {
+                remove(conn, core_of(conn, n)?)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn core_of(conn: &Connection, n: i64) -> Result<i64> {
+    let sql = "SELECT core FROM record_entries WHERE n = ?1";
+    Ok(conn.prepare_cached(sql)?.query_row([n], |r| r.get(0))?)
 }
 
 /// The row of a key in a core, made when there is none.
@@ -311,7 +325,35 @@ fn settle_one(conn: &Connection, n: i64) -> Result<Id> {
         }
         _ => take_effect(conn, n)?,
     }
+    if changes_outs(conn, n, &found, state)? {
+        remove(conn, found.core)?;
+    }
     Ok(*id)
+}
+
+/// Whether an entry in this state can change who has taken the computer that made the core
+/// out. It says so, or it is what one that says so names, or that computer says in it whose
+/// others are, or it removes somebody after it was out: all but the first can come later.
+fn changes_outs(conn: &Connection, n: i64, found: &Found, state: State) -> Result<bool> {
+    let kind = found.header.known();
+    let passed = matches!(state, State::Counts | State::AfterRemoval);
+    if kind == Some(Kind::Identity) && passed && identity::keep_out(conn, n)? {
+        return Ok(true);
+    }
+    let Some(seat) = found.seat else {
+        return Ok(false);
+    };
+    if !identity::has_outs(conn, found.core)? {
+        return Ok(false);
+    }
+    let is_the_makers = match kind {
+        Some(Kind::Identity | Kind::WriterRemoved) if passed => {
+            let id = core_id(conn, found.core)?;
+            id.map(|id| number(conn, &id)).transpose()?.flatten() == Some(seat)
+        }
+        _ => false,
+    };
+    Ok(is_the_makers || identity::is_awaited(conn, found.core, &found.id)?)
 }
 
 /// Remembers the entry that let a key in. Of several, the first in the order of
@@ -446,7 +488,7 @@ fn link(conn: &Connection, core: i64, id: &Id) -> Result<Option<Link>> {
     );
     let row: Option<Row> = conn
         .prepare_cached(
-            "SELECT e.n, e.header, e.state, CASE WHEN e.kind = 1 THEN e.payload END,
+            "SELECT e.n, e.header, e.state, CASE WHEN e.kind IN (1, 6) THEN e.payload END,
                     e.seat, made.id, made.height, s.owner
                FROM record_entries e
                LEFT JOIN record_entries made ON made.n = e.seat
@@ -483,6 +525,8 @@ fn link(conn: &Connection, core: i64, id: &Id) -> Result<Option<Link>> {
             }),
             _ => None,
         },
+        stays: header.known() == Some(Kind::Identity)
+            && payload.as_deref().is_some_and(identity::stays),
         let_in: payload.and_then(|payload| let_in(&header, &payload)),
         header,
     };
@@ -611,15 +655,73 @@ pub(super) struct End {
     pub last: Vec<i64>,
 }
 
+/// The removals of a core that rules 1 to 7 let through, what takes the computer that made
+/// it out, and what all of them together do.
+struct Ended {
+    cuts: Cuts,
+    removals: Vec<(Removal, u32)>,
+    outs: Vec<SaidOut>,
+}
+
+fn ended(conn: &Connection, core: i64) -> Result<Ended> {
+    let genesis = core_id(conn, core)?.context("the core has no first entry yet")?;
+    let (removals, outs) = (removals(conn, core)?, identity::said_out(conn, core)?);
+    let list = removals.iter().map(|(removal, _)| removal.clone());
+    let leaving = outs.iter().map(|out| out.leaving.clone());
+    let cuts = cuts(
+        &genesis,
+        leaving.collect(),
+        list.collect(),
+        &mut Stored(conn),
+    )?;
+    Ok(Ended {
+        cuts,
+        removals,
+        outs,
+    })
+}
+
+/// What ends a seat besides a removal that counts: for the entry that made the seat, the
+/// number of the first core key it does not get and the entry that says so. It is the
+/// computer that made the core, taken out by another one of the same person, and that one,
+/// when the computer had removed it and neither knew of the other.
+pub(super) fn left_out(conn: &Connection, core: i64) -> Result<Vec<(i64, u32, i64)>> {
+    if !identity::has_outs(conn, core)? {
+        return Ok(Vec::new());
+    }
+    let Ended {
+        cuts,
+        removals,
+        outs,
+    } = ended(conn, core)?;
+    let genesis = core_id(conn, core)?.context("the core has no first entry yet")?;
+    let mut found = Vec::new();
+    for out in outs
+        .iter()
+        .filter(|out| cuts.takes_out(&out.leaving.place.id))
+    {
+        found.push((out.maker, out.until, out.n));
+        let by_it =
+            |removal: &Removal| removal.rank.id == genesis && removal.seat == out.leaving.rank.id;
+        for (removal, epoch) in removals.iter().filter(|(removal, _)| by_it(removal)) {
+            let n = number(conn, &removal.place.id)?.context("a removal is missing")?;
+            found.push((out.seat, *epoch, n));
+        }
+    }
+    Ok(found)
+}
+
 /// What the removals of a core that rules 1 to 7 let through do, all of them
 /// together: to each seat that is cut or was, and the highest epoch one of them
 /// that applies asks for.
 pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
     let genesis = core_id(conn, core)?.context("the core has no first entry yet")?;
-    let removals = removals(conn, core)?;
+    let Ended {
+        cuts,
+        removals,
+        outs,
+    } = ended(conn, core)?;
     let mut chains = Stored(conn);
-    let list = removals.iter().map(|(removal, _)| removal.clone());
-    let cuts = cuts(&genesis, list.collect(), &mut chains)?;
     let ended: HashMap<&Id, &BTreeSet<Id>> = cuts.seats().collect();
 
     let seats: Vec<(i64, [u8; 32], bool)> = conn
@@ -647,7 +749,10 @@ pub(super) fn ends(conn: &Connection, core: i64) -> Result<(Vec<End>, u32)> {
             });
         }
     }
-    let mut floor = 0;
+    let taken = outs
+        .iter()
+        .filter(|out| cuts.takes_out(&out.leaving.place.id));
+    let mut floor = taken.map(|out| out.until).max().unwrap_or(0);
     for (removal, epoch) in &removals {
         if cuts.keeps(&removal.place.id, &mut chains)? {
             floor = floor.max(*epoch);

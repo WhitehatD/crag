@@ -7,6 +7,10 @@
 //! whose word they are wherever it shows one. What it holds the server to then is one
 //! list that only grows, with times that never go back.
 //!
+//! What no device can see alone is a server that shows two people two lists, each of which
+//! only grows. Witnesses are there to stop that, as long as the server does not run them
+//! itself. Two people in a core can look themselves ([`compare`]).
+//!
 //! [`proof`] makes something of it for people who have neither the core nor crag.
 
 pub mod proof;
@@ -23,12 +27,13 @@ use crag_core::clock::local_minute;
 use crag_core::record::public_log::{self as kept, Kept, List, Proof, Seen};
 use crag_core::record::{self, Install};
 use crag_core::store::stamp;
-use crag_core::words::{grouped, many};
+use crag_core::words::{grouped, many, printable};
+use crag_crypto::encoding::{base64url, unbase64url};
 use crag_tlog::note::VerifierKey;
 use crag_tlog::{verify_consistency, Bundle, Checkpoint, Cosigned, Hash, Policy, Tree, WitnessKey};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How far the times of a list may be ahead of this machine's clock, in seconds.
 const AHEAD: u64 = 3600;
@@ -45,6 +50,9 @@ pub struct Checked {
     quorum: usize,
     /// Why it was not asked or not taken this time.
     late: Option<String>,
+    /// What is false or was changed in it. A person has to look into that, and no sync
+    /// stops for it: a server could keep somebody in by showing another list.
+    pub wrong: Option<String>,
 }
 
 impl Checked {
@@ -87,10 +95,7 @@ fn are(n: usize) -> &'static str {
     }
 }
 
-/// A server as people are shown it.
-fn host(url: &str) -> &str {
-    url.split_once("://").map_or(url, |(_, host)| host)
-}
+use super::host;
 
 /// A time of a list, by this machine's clock.
 fn minute(seconds: u64) -> String {
@@ -338,10 +343,23 @@ struct Fresh {
     entries: Vec<(i64, u64)>,
 }
 
+/// [`check`], with what is wrong with the list as something to say. An error is one of this
+/// ledger.
+pub fn checked(conn: &Connection, r: &Remote) -> Result<Checked> {
+    match check(conn, r) {
+        Err(why) if why.chain().any(|cause| cause.is::<rusqlite::Error>()) => Err(why),
+        Err(why) => Ok(Checked {
+            wrong: Some(format!("{why:#}")),
+            ..Checked::default()
+        }),
+        done => done,
+    }
+}
+
 /// Checks the list after the entries went, and keeps the proofs that are new. It is
 /// asked outside a transaction. That a list is late is no error, and that it does not
 /// hold is one.
-pub fn check(conn: &Connection, r: &Remote) -> Result<Checked> {
+fn check(conn: &Connection, r: &Remote) -> Result<Checked> {
     let mut done = Checked {
         host: host(&r.url).to_string(),
         ..Checked::default()
@@ -565,6 +583,116 @@ fn store(conn: &Connection, list: &List, rule: &Rule, said: &Said) -> Result<Opt
     Ok(Some(proven))
 }
 
+// --- Two people, one list
+
+/// The last state of a list this machine was shown, as its server signed it, for somebody
+/// else in the core to compare with theirs. There is no secret in it.
+#[derive(Serialize, Deserialize)]
+struct Shown {
+    url: String,
+    key: String,
+    checkpoint: String,
+}
+
+const SHOWN: &str = "crag-list:";
+
+/// The line somebody else in the core compares with what they are shown.
+pub fn shown(conn: &Connection, core: i64) -> Result<String> {
+    let r = super::shared(conn, core)?;
+    check(conn, &r)?;
+    let list = known_list(conn, &r)?;
+    let checkpoint = list.checkpoint.with_context(|| {
+        format!(
+            "the public list of {} has nothing on it yet: try again in a minute",
+            host(&r.url)
+        )
+    })?;
+    let shown = serde_json::to_vec(&Shown {
+        url: r.url,
+        key: list.key,
+        checkpoint,
+    })?;
+    Ok(format!("{SHOWN}{}", base64url(&shown)))
+}
+
+/// Whether the state of the list in a line of [`shown`] is a part of the list this machine
+/// is shown. The server is asked for a proof of that, and one that shows two people two
+/// lists cannot give it. False when they are two.
+pub fn compare(conn: &Connection, core: i64, line: &str) -> Result<(String, bool)> {
+    compared(conn, &super::shared(conn, core)?, line)
+}
+
+fn compared(conn: &Connection, r: &Remote, line: &str) -> Result<(String, bool)> {
+    let text = line.trim().strip_prefix(SHOWN);
+    let text = text.context("that is not a line of `crag core compare-list`")?;
+    let theirs = unbase64url(text).ok();
+    let theirs = theirs.and_then(|text| serde_json::from_slice::<Shown>(&text).ok());
+    let theirs = theirs.context("the line is damaged: copy all of it")?;
+    let host = host(&r.url);
+    ensure!(
+        theirs.url == r.url,
+        "that line is about the list of {}, and {} is shared through {host}",
+        printable(&theirs.url),
+        r.name
+    );
+    let ours = known_list(conn, r)?;
+    let two = |why: &str| {
+        let text = format!(
+            "These are two lists. {why} Somebody who runs {host} shows the two of you different \
+             things, or one of you took another list with `crag core take-list`. Keep both \
+             lines: the server signed each of them."
+        );
+        Ok((wrapped(0, &text), false))
+    };
+    if theirs.key != ours.key {
+        return two("They have different keys.");
+    }
+    let trusted = Trusted::new(&ours.key, &Rule::of(&ours)?)?;
+    let theirs = Checkpoint::open(theirs.checkpoint.as_bytes(), &trusted.key);
+    let theirs = theirs
+        .context("the server did not sign what is in that line")?
+        .tree;
+    // What this machine was shown goes on to the same state as what they were.
+    let ask = |seen: u64| -> Result<(Tree, Vec<Hash>)> {
+        let ask = Prove {
+            core: r.id.0,
+            codes: Vec::new(),
+            seen,
+        };
+        let said: Proven = r.post(PROOFS, &ask)?;
+        let note = said.checkpoint.context("the server shows no list now")?;
+        Ok((trusted.state(&note)?.tree, hashes(&said.grew)))
+    };
+    let own = match &ours.checkpoint {
+        Some(note) => Checkpoint::open(note.as_bytes(), &trusted.key)?.tree,
+        None => Tree::empty(),
+    };
+    for _ in 0..5 {
+        let (last, grew) = ask(own.size)?;
+        if verify_consistency(&grew, &own, &last).is_err() {
+            return two("What the server says now does not follow from what this computer saw.");
+        }
+        if last.size < theirs.size {
+            return two("Theirs is longer than all the server shows this computer now.");
+        }
+        let (again, grew) = ask(theirs.size)?;
+        if again != last {
+            // Something came on the list in between.
+            continue;
+        }
+        if verify_consistency(&grew, &theirs, &last).is_err() {
+            return two("What they were shown is not in the list this computer is shown.");
+        }
+        let text = format!(
+            "You are both shown one list. What they saw, {}, is the start of what {host} shows \
+             this computer.",
+            many(usize::try_from(theirs.size).unwrap_or(usize::MAX), "code")
+        );
+        return Ok((wrapped(0, &text), true));
+    }
+    bail!("the list changes too quickly to compare: try again")
+}
+
 // --- What is kept, checked again
 
 /// Checks a proof as it is kept against the entries as they are now, without a
@@ -592,6 +720,8 @@ fn holds(proof: &Kept) -> Result<State> {
 struct Sum {
     entries: HashSet<i64>,
     witnessed: HashSet<i64>,
+    /// The names of the witnesses whose signatures were counted.
+    names: BTreeSet<String>,
     first: u64,
     last: u64,
 }
@@ -603,7 +733,8 @@ pub fn verified(conn: &Connection, _install: &Install, core: i64) -> Result<(Str
     let mut lists: BTreeMap<i64, (List, Sum)> = BTreeMap::new();
     let mut broken = Vec::new();
     kept::proofs(conn, core, |proof| {
-        if let Err(why) = holds(&proof) {
+        let signed = holds(&proof);
+        if let Err(why) = &signed {
             broken.push(format!(
                 "the proof that {} {} on the public list of {} by {}: {why:#}",
                 many(proof.entries.len(), "entry"),
@@ -636,6 +767,8 @@ pub fn verified(conn: &Connection, _install: &Install, core: i64) -> Result<(Str
             )
         });
         sum.last = sum.last.max(time);
+        let by = signed.iter().flat_map(|state| &state.cosigned.cosignatures);
+        sum.names.extend(by.map(|by| printable(&by.witness)));
         match witnesses {
             0 => sum.entries.extend(numbers),
             _ => {
@@ -678,6 +811,14 @@ pub fn verified(conn: &Connection, _install: &Install, core: i64) -> Result<(Str
                 grouped(by)
             ),
         });
+        if !sum.names.is_empty() {
+            let names: Vec<&str> = sum.names.iter().map(String::as_str).collect();
+            say(format!(
+                "The witnesses are {}. {host} named them, and nothing here shows who runs them. \
+                 They stop it from showing two people two lists only when it does not.",
+                names.join(", ")
+            ));
+        }
         if list.broken.is_some() {
             say(format!(
                 "The public list of {host} was changed later: that server signed two states of it \

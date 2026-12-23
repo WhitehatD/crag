@@ -2,16 +2,20 @@
 //! who left the company, and what happened that it wants to know. crag.sh is one. A
 //! server a company runs itself has none, and every core on it is covered.
 //!
-//! What it calls is in `src/api/cores.ts` and `src/core/cores.ts` of crag.sh: the
-//! words of each call are fixed there.
+//! Without the first call below, and `POST /v1/machine/core-seat`, which each computer asks
+//! ([`identity::Seat`]), an account service cannot work with this server: nothing passes
+//! without the one, and without the other nobody knows whose a computer is. What each says is
+//! fixed here and in [`identity`], and `whole.rs` of `sync` has a service that answers as they
+//! say. The other calls are in `src/api/cores.ts` and `src/core/cores.ts` of crag.sh.
 //!
 //! - `GET /v1/cores/covered/<core id>` of the account service, before entries are taken
 //!   or given and before somebody joins: `{ "covered": true }`, or `false` with the
 //!   `error` a person is shown. Entries go nowhere without a yes. The last one stands for
 //!   a day when nobody answers, so that those who pay do not stop because of a fault that
 //!   is not theirs. With `"seats": true` the service says that it signs whose a computer
-//!   is ([`identity::Seat`]), and then nobody joins a company's core without that. It
-//!   signs that for nobody who is not in the company: this server takes its word.
+//!   is ([`identity::Seat`]), and then nobody joins a company's core without that. Nor does
+//!   anybody while it does not answer: they may have left. It signs that for nobody who is
+//!   not in the company: this server takes its word.
 //! - `POST /v1/cores/events` of the account service, for each core of an organization:
 //!   who made it, invited, removed and deleted. It is sent until it is taken.
 //! - `POST /v1/admin/revoke-account { account, org, before }` of this server: somebody
@@ -94,11 +98,13 @@ struct Plan {
 }
 
 /// What it says of a core that has a plan.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Yes {
     /// It has `POST /v1/machine/core-seat`, so every computer that is linked to an account
     /// can show whose it is.
     pub(super) seats: bool,
+    /// It is the last yes there was, because nobody answers now.
+    pub(super) is_old: bool,
 }
 
 impl Accounts {
@@ -321,17 +327,29 @@ pub(super) fn is_welcome(tx: &Transaction, core: i64, name: &str, seat: &Seat) -
 
 /// Refuses an invite to a core of an organization that somebody uses who has left it, or
 /// of whom nobody says who they are although the account service would ([`Yes::seats`]):
-/// an invite they never opened is as good after they left as before.
+/// an invite they never opened is as good after they left as before. While that service does
+/// not answer nobody can say it. Then a core that is shared goes on, and nobody new comes in.
 pub(super) fn lets_in(
     tx: &Transaction,
     invited: &Member,
     seat: Option<&Seat>,
-    needs_seat: bool,
+    yes: Yes,
 ) -> Answer<()> {
     if let Some(seat) = seat {
         return is_welcome(tx, invited.core, &invited.name, seat);
     }
-    if needs_seat && org_of(tx, invited.core)?.is_some() {
+    let is_a_companys = org_of(tx, invited.core)?.is_some();
+    if yes.is_old && is_a_companys {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "{} belongs to a company, and nobody can say now whose this computer is. Try \
+                 again in a few minutes. The invite is as good as before",
+                invited.name
+            ),
+        );
+    }
+    if yes.seats && is_a_companys {
         return refuse(
             StatusCode::FORBIDDEN,
             format!(
@@ -358,6 +376,10 @@ struct Revoke {
 /// A computer can have joined without anybody saying whose it is. Then this server
 /// cannot say that they are out, and does not (409, with the labels in `unknown`): an
 /// owner has to look, and the account service goes on asking until then.
+///
+/// The same goes for a server that has no core of the organization and some of which it
+/// cannot say whose they are, because they were made with its admin token: theirs can be
+/// among them (409, with the names in `unknown_cores`).
 ///
 /// `without_owner` names the cores that have no owner any more: nobody can invite there
 /// or give it a new key, so somebody has to share it anew.
@@ -417,13 +439,31 @@ async fn revoke_account(
             };
             audit::write(&tx, None, Some(&b.org), Actor::Admin, what, None)?;
         }
+        let nobodys = "SELECT c.name FROM cores c LEFT JOIN core_orgs o ON o.core = c.n
+                        WHERE o.core IS NULL AND c.account IS NULL ORDER BY c.n LIMIT 100";
+        let nobodys: Vec<String> = match cores.is_empty() {
+            true => tx
+                .prepare(nobodys)?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+            false => Vec::new(),
+        };
         tx.commit()?;
-        let is_done = unknown.is_empty();
+        let is_done = unknown.is_empty() && nobodys.is_empty();
         let mut said = json!({
             "ok": is_done, "removed": removed, "without_owner": ownerless, "unknown": unknown,
         });
         if is_done {
             return Ok((StatusCode::OK, Json(said)));
+        }
+        if !nobodys.is_empty() {
+            said["error"] = "this server has no core of that organization, and does not know \
+                             whose some are, because they were made with its admin token. \
+                             Somebody has to look whether they are theirs. A core that is \
+                             shared with `crag login` says whose it is"
+                .into();
+            said["unknown_cores"] = nobodys.into();
+            return Ok((StatusCode::CONFLICT, Json(said)));
         }
         said["error"] = "this server does not know whose some computers are, and they can be \
                          theirs. An owner can look with `crag core writers`, and remove one with \
@@ -461,13 +501,17 @@ fn no_plan<T>(no: String) -> Answer<T> {
 /// With one, nothing passes without its yes: when it does not answer, the last yes
 /// stands for a day, and after that nothing passes until it does.
 pub(super) async fn covers(s: &Server, member: &Member) -> Answer<Yes> {
+    let said_now = |seats| Yes {
+        seats,
+        is_old: false,
+    };
     let Some(service) = &s.parts.account.0 else {
-        return Ok(Yes::default());
+        return Ok(said_now(false));
     };
     match service.said(&member.id) {
         Some(Plan {
             no: None, seats, ..
-        }) => return Ok(Yes { seats }),
+        }) => return Ok(said_now(seats)),
         Some(Plan { no: Some(no), .. }) => return no_plan(no),
         None => {}
     }
@@ -488,7 +532,7 @@ pub(super) async fn covers(s: &Server, member: &Member) -> Answer<Yes> {
                 s.on_db(move |db| Ok(db.execute(sql, params![core, now])?))
                     .await?;
             }
-            Ok(Yes { seats })
+            Ok(said_now(seats))
         }
         Ok(Covered { error, .. }) => {
             let no = error.filter(|no| !no.trim().is_empty());
@@ -508,7 +552,10 @@ pub(super) async fn covers(s: &Server, member: &Member) -> Answer<Yes> {
                 Ok(db.prepare_cached(sql)?.exists(params![core, since])?)
             };
             if s.on_db(had).await? {
-                return Ok(Yes::default());
+                return Ok(Yes {
+                    seats: false,
+                    is_old: true,
+                });
             }
             refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1038,6 +1085,8 @@ mod tests {
         let office = Office::new("leaves");
         let bed = &office.bed;
         let start = moment();
+        // Whoever says whose a computer is gives the time in seconds.
+        std::thread::sleep(Duration::from_millis(1100));
         let people = [
             ("josh", 2, "josh"),
             ("josh-desktop", 3, "josh"),
@@ -1050,7 +1099,8 @@ mod tests {
         let sealed = office.says("Prices include tax.");
 
         // Somebody was taken back since they left: what they got after that stands.
-        let none = revoke(&office, ADMIN, "josh", &start);
+        let start = start.as_str();
+        let none = revoke(&office, ADMIN, "josh", start);
         assert_eq!((none.0, &none.1["removed"]), (200, &json!([])));
         assert_eq!(office.pulls("josh").0, 200);
 
@@ -1181,6 +1231,16 @@ mod tests {
             why(&refused).ends_with("run `crag login` first"),
             "{refused:?}"
         );
+        // Nor while it does not answer, whatever it said last. Those who are in go on.
+        crag.says(500, "{}");
+        let refused = bed.join(&open, "tablet", &tablet);
+        assert_eq!(refused.0, 503);
+        assert!(
+            why(&refused).contains("nobody can say now whose this computer is"),
+            "{refused:?}"
+        );
+        assert_eq!(office.pulls(OWNER).0, 200);
+        crag.says(200, r#"{"covered":true,"seats":true}"#);
         // They are back, and crag.sh says so.
         std::thread::sleep(Duration::from_millis(1100));
         let back = Some(seat_of(&office, &tablet, "josh", 0));
@@ -1199,7 +1259,10 @@ mod tests {
             who: Who::the_operator(),
         };
         let mut db = Connection::open(bed.dir.join("cores.db")).unwrap();
-        assert!(lets_in(&db.transaction().unwrap(), &of, None, true).is_ok());
+        for (seats, is_old) in [(true, false), (false, true)] {
+            let yes = Yes { seats, is_old };
+            assert!(lets_in(&db.transaction().unwrap(), &of, None, yes).is_ok());
+        }
     }
 
     /// Whoever made a core can leave as well. The others go on, and somebody has to be
@@ -1244,6 +1307,48 @@ mod tests {
         assert_eq!(revoke(&office, ADMIN, "josh", &before_him).0, 200);
         // The owner has looked.
         assert_eq!(office.bed.rotate(OWNER, 1, &["laptop"]).0, 200);
+        assert_eq!(revoke(&office, ADMIN, "josh", &moment()).0, 200);
+    }
+
+    /// The two times that are compared are both of the account service's clock. A server
+    /// that is ahead of it would take somebody for one who came after they had left.
+    #[test]
+    fn a_server_with_a_fast_clock_lets_nobody_stay() {
+        let office = Office::new("fast-clock");
+        let key = office.bed.key(2);
+        let token = "invite josh";
+        assert_eq!(office.bed.invite("josh", token, 1).0, 200);
+        let seat = seat_of(&office, &key, "josh", 60);
+        assert_eq!(office.bed.join_as(token, "josh", &key, Some(seat)).0, 200);
+        // They left half a minute ago by crag.sh's clock, after they had joined by it, and
+        // this server is a minute ahead.
+        let left = stamp::iso_of_micros(stamp::now_micros() - 30_000_000);
+        let gone = revoke(&office, ADMIN, "josh", &left);
+        assert_eq!(
+            (gone.0, &gone.1["removed"]),
+            (200, &json!([{ "core": "acme/backend", "label": "josh" }]))
+        );
+        assert_eq!(office.pulls("josh").0, 401);
+    }
+
+    /// A core that was made with the admin token belongs to nobody this server can name.
+    /// Then it does not say that somebody is out of everything.
+    #[test]
+    fn cores_of_nobody_known_are_named_when_somebody_leaves() {
+        let office = Office::new("nobodys");
+        let bed = &office.bed;
+        bed.db.execute("DELETE FROM core_orgs", []).unwrap();
+        bed.db
+            .execute("UPDATE cores SET account = NULL", [])
+            .unwrap();
+        let gone = revoke(&office, ADMIN, "josh", &moment());
+        assert_eq!(gone.0, 409);
+        assert_eq!(gone.1["unknown_cores"], json!(["acme/backend"]));
+        assert!(why(&gone).contains("made with its admin token"));
+        // One whose account is known and is no organization's is theirs, and no question.
+        bed.db
+            .execute("UPDATE cores SET account = 'sarah'", [])
+            .unwrap();
         assert_eq!(revoke(&office, ADMIN, "josh", &moment()).0, 200);
     }
 

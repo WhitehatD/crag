@@ -118,7 +118,7 @@ impl Server {
             policies: &Policies::from_cedar("")?,
             devices: &self.devices,
             aws: &Aws,
-            passes: &self.passes.verifying_key(),
+            passes: Some(&self.passes.verifying_key()),
         };
         self.verifier.exchange(&target, &request, now)
     }
@@ -463,6 +463,7 @@ fn one_key_and_one_core_id_go_through_every_module() {
         label: "emily-laptop".into(),
         key: Some(emily.key.public_key()),
         account: None,
+        login: None,
     };
     server.log(member, &[], Did::EntriesDelete { entries: 1 });
 

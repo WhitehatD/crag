@@ -131,6 +131,7 @@ const MIGRATIONS: &[Migration] = &[
     (70, "public_log", crate::record::public_log::tables),
     (71, "identity", crate::record::identity::tables),
     (72, "team", crate::record::team::tables),
+    (73, "outs", crate::record::identity::outs_table),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -1952,6 +1953,7 @@ mod tests {
                 "core_said",
                 "core_sign_ins",
                 "core_teams",
+                "core_trouble",
                 "cores",
                 "corroborations",
                 "extractions",
@@ -1983,6 +1985,7 @@ mod tests {
                 "passages_fts",
                 "public_logs",
                 "record_entries",
+                "record_outs",
                 "record_proofs",
                 "record_seats",
                 "record_waiting",
@@ -2730,7 +2733,7 @@ mod tests {
                 },
             ),
             ("everything, and no names", |c| {
-                ran_without_names(c, &[62, 63, 64, 70, 71, 72]);
+                ran_without_names(c, &[62, 63, 64, 70, 71, 72, 73]);
             }),
             // Those cut from the record's first version.
             ("the keys", |c| {

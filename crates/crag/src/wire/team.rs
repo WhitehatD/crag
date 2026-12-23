@@ -49,6 +49,13 @@ pub struct Stand {
     pub first: u32,
     /// To an owner: something waits for it, and [`OUT`] says what.
     pub waits: bool,
+    /// Whoever keeps the accounts took somebody out, and the core has no key yet that they
+    /// have not got. Nobody but an owner can give it one.
+    #[serde(default)]
+    pub is_held: bool,
+    /// Nobody owns the core any more, so nobody ever will.
+    #[serde(default)]
+    pub has_no_owner: bool,
 }
 
 /// Makes a core's team, with the owner who asks alone on it, or makes it again. A new
@@ -89,6 +96,10 @@ pub struct Fetched {
     /// [`Start::before`], when it was asked for and there is any.
     #[serde(with = "bytes::option")]
     pub before: Option<Vec<u8>>,
+    /// To a device that is lost and was let in again a short time ago: when an owner hears
+    /// of it, in seconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +151,10 @@ pub struct Out {
     pub members: Vec<Member>,
     /// Who is on the team and said that they cannot go on ([`Fetch::lost`]).
     pub lost: Vec<Member>,
+    /// Who said so again soon after they were let in, and when they are among the lost, in
+    /// seconds since the epoch. There is nothing to do for them until then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub again: Vec<Again>,
     /// Who is not on the team and left what they can be let in with.
     pub ready: Vec<Member>,
     /// Who is not on the team, or is the owner, and has not every key of the core here.
@@ -147,9 +162,20 @@ pub struct Out {
 }
 
 impl Out {
+    /// Whether there is nothing for an owner to do.
     pub fn is_empty(&self) -> bool {
-        *self == Out::default()
+        let nobody = |all: &[Member]| all.is_empty();
+        nobody(&self.members)
+            && nobody(&self.lost)
+            && nobody(&self.ready)
+            && self.without.is_empty()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Again {
+    pub label: String,
+    pub at: i64,
 }
 
 /// Whoever is not on the team gets the core's keys wrapped, by their label.

@@ -4,8 +4,7 @@
 //!
 //! crag-mls has the team's keys. Nothing of its types is named here.
 
-use super::accept::words;
-use super::identity::left_out;
+use super::accept::{left_out, words};
 use super::write::end;
 use super::{core_id, file_of, header_of, within, Install};
 use crate::cores;
@@ -103,7 +102,7 @@ pub fn seats(conn: &Connection, core: i64) -> Result<Vec<Seat>> {
 
 /// For the entry that made each seat that ended, the key number the removals of it ask
 /// for and the last of them. The one seat no removal can name ends as its person says on
-/// another computer.
+/// another computer. A seat that ended with the entry that made it is not here.
 fn removals(conn: &Connection, core: i64) -> Result<HashMap<i64, (u32, i64)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT n FROM record_entries WHERE core = ?1 AND kind = 2 AND state = 0 ORDER BY n",

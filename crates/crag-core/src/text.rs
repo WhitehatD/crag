@@ -510,6 +510,15 @@ pub fn saved(v: &Value) -> String {
     } else {
         format!("Added to #{id} in {project}{core}.")
     }];
+    let hidden = v["hidden"].as_array().into_iter().flatten();
+    let hidden: Vec<&str> = hidden.filter_map(Value::as_str).collect();
+    if !hidden.is_empty() {
+        parts.push(format!(
+            "What looked like a key or a password in it was replaced and is stored nowhere: {}. \
+             Say where it is kept instead.",
+            hidden.join(", ")
+        ));
+    }
     if let Some(name) = v["wanted"]["core"].as_str() {
         parts.push(format!("Its core {name} {}.", s(&v["wanted"], "why")));
     }

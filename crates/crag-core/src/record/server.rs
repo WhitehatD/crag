@@ -4,10 +4,10 @@
 //! it has received, and which words the server dropped.
 
 use super::accept::{take, Taken};
-use super::{core_id, view};
+use super::{core_id, identity, number, view, who};
 use anyhow::{Context, Result};
 use crag_record::seal::{open, Envelope, Form};
-use crag_record::{Header, Id, Kind};
+use crag_record::{Entry, Header, Id, Kind};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// What `on_server` says of an entry the server has: whole, without the words
@@ -37,8 +37,49 @@ pub fn accept_sealed(
         (Form::Whole, Some(_)) => WHOLE,
     };
     let header = Header::from_bytes(&entry.header)?;
+    if is_too_late(conn, core, &sealed.id, &header, &entry)? {
+        let why = "it takes out who had taken out its writer by then";
+        return Ok((Taken::Refused(why.into()), None));
+    }
     let taken = take(conn, core, &sealed.id, &header, &entry, on_server)?;
     Ok((taken, header.known()))
+}
+
+/// Whether an entry is the answer of somebody who is out to whoever took them out: the
+/// computer that made the core removes the one that did it, or the other way round.
+///
+/// Of two that say it of each other the record believes neither, because nothing in it
+/// shows who was first. A server that is honest shows that: it takes nothing from somebody
+/// who is out. So what comes from one second comes from one that is not, and it would only
+/// take the right one out as well.
+fn is_too_late(
+    conn: &Connection,
+    core: i64,
+    id: &Id,
+    header: &Header,
+    entry: &Entry,
+) -> Result<bool> {
+    let takes_out = match header.known() {
+        Some(Kind::WriterRemoved) => true,
+        Some(Kind::Identity) => {
+            let words = entry.body.as_ref().map(|body| &body.payload[..]);
+            words.is_some_and(identity::is_out)
+        }
+        _ => false,
+    };
+    if !takes_out || number(conn, id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(seat) = who::seat_with(conn, core, &header.writer)?.filter(|seat| seat.is_removed)
+    else {
+        return Ok(false);
+    };
+    let maker = core_id(conn, core)?
+        .map(|id| number(conn, &id))
+        .transpose()?;
+    let is_maker = maker.flatten() == Some(seat.n);
+    // A removal by anybody else who is out is judged by the order of the owners.
+    Ok(is_maker || header.known() == Some(Kind::Identity))
 }
 
 /// Whether the server has the entry with this id whole, as far as is known.
@@ -143,6 +184,44 @@ pub fn is_let_in(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<bool> {
 pub fn waiting(conn: &Connection, core: i64) -> Result<usize> {
     let sql = "SELECT COUNT(*) FROM record_entries WHERE core = ?1 AND state = 1";
     Ok(conn.query_row(sql, [core], |r| r.get(0))?)
+}
+
+/// How many notes of a core have no words here although no deletion that counts, and none
+/// that is still to be signed, says why.
+pub fn wordless(conn: &Connection, core: i64) -> Result<usize> {
+    let sql = "SELECT COUNT(*) FROM record_entries e
+          WHERE e.core = ?1 AND e.kind = 3 AND e.payload IS NULL
+            AND NOT EXISTS (SELECT 1 FROM record_entries d
+                             WHERE d.about = e.n AND d.kind = 5 AND d.state = 0)
+            AND NOT EXISTS (SELECT 1 FROM note_origin o
+                             WHERE o.entry = e.n AND o.deletion_owed IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM note_left l
+                             WHERE l.entry = e.n AND l.deletion_owed IS NOT NULL)";
+    Ok(conn.query_row(sql, [core], |r| r.get(0))?)
+}
+
+/// Keeps what a person should know of the last sync of a core, for `crag status`. Nothing
+/// is kept when there is nothing.
+pub fn keep_trouble(conn: &Connection, core: i64, why: &str) -> Result<()> {
+    if why == trouble(conn, core)?.unwrap_or_default() {
+        return Ok(());
+    }
+    if why.is_empty() {
+        conn.execute("DELETE FROM core_trouble WHERE core = ?1", [core])?;
+    } else {
+        // A core that was left meanwhile has none.
+        conn.execute(
+            "INSERT OR REPLACE INTO core_trouble (core, why)
+             SELECT core, ?2 FROM core_remotes WHERE core = ?1",
+            params![core, why],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn trouble(conn: &Connection, core: i64) -> Result<Option<String>> {
+    let sql = "SELECT why FROM core_trouble WHERE core = ?1";
+    Ok(conn.query_row(sql, [core], |r| r.get(0)).optional()?)
 }
 
 /// Whether the first entry of a core is here.

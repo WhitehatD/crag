@@ -17,8 +17,9 @@
 //!
 //! An owner's identity can have two more links. `shows`, with the name `people` or
 //! `agents`, is what agents are told of who wrote a note ([`shows_people`]). `out` takes
-//! the computer that made the core off its team ([`leave_out`]): no removal can name that
-//! one's seat, and computers are lost.
+//! the computer that made the core out ([`leave_out`]): no removal can name that one's
+//! seat, and computers are lost. What it signs from then on does not count
+//! ([`super::accept`]).
 //!
 //! crag-principal has the chain a server grants. Nothing of its types is named here:
 //! the record has a form of its own for a chain, [`Link`], and whoever signs in
@@ -33,7 +34,7 @@ use crag_crypto::ed25519::{SigningKey, VerifyingKey};
 use crag_crypto::encoding::{hex, unhex};
 use crag_crypto::{Domain, PublicKey};
 use crag_record::json::{self, Object, Value};
-use crag_record::{Id, LetIn, Link, Payload, Role, Vouched};
+use crag_record::{Id, Leaving, LetIn, Link, Out, Payload, Place, Role, Vouched};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,6 +66,35 @@ pub(crate) fn tables(conn: &Connection) -> Result<()> {
              PRIMARY KEY (core_id, kind, name)
          ) WITHOUT ROWID;",
     )?;
+    Ok(())
+}
+
+/// Migration 73.
+pub(crate) fn outs_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "-- The identities in which an owner takes the computer that made the core out, and
+         -- the last entry of that one which each keeps. An entry that comes later can be it.
+         CREATE TABLE IF NOT EXISTS record_outs (
+             n    INTEGER PRIMARY KEY,
+             core INTEGER NOT NULL,
+             seat INTEGER NOT NULL,
+             last BLOB    NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS record_outs_last ON record_outs (last);
+         -- What a person should know of the last sync of a shared core.
+         CREATE TABLE IF NOT EXISTS core_trouble (
+             core INTEGER PRIMARY KEY,
+             why  TEXT    NOT NULL
+         );",
+    )?;
+    let sql = "SELECT n FROM record_entries WHERE kind = 6 AND state IN (0, 3)";
+    let all = conn
+        .prepare(sql)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for n in all {
+        keep_out(conn, n)?;
+    }
     Ok(())
 }
 
@@ -235,40 +265,13 @@ pub fn is_owners(conn: &Connection, core: i64, key: &[u8; 32]) -> Result<bool> {
 
 // --- The computer that made a core
 
-/// What an owner says of the computer that made a core, when that is theirs too and is
-/// lost or sold.
-struct Out {
-    /// The key that made the core.
-    key: [u8; 32],
-    /// The number of the first core key it does not get.
-    until: u32,
-    /// The last entry of it that the owner had. Whom it lets in after that is let in by
-    /// whoever has the computer now.
-    last: Id,
-}
-
-impl Out {
-    fn text(&self) -> String {
-        format!("{} {} {}", key_text(&self.key), self.until, self.last)
-    }
-
-    fn read(text: &str) -> Option<Out> {
-        let mut parts = text.split(' ');
-        let out = Out {
-            key: key_in(parts.next()?)?,
-            until: parts.next()?.parse().ok()?,
-            last: parts.next()?.parse().ok()?,
-        };
-        parts.next().is_none().then_some(out)
-    }
-}
-
-/// Every link of one kind that this seat ever signed in an identity that counts, with
-/// the number of the entry it is in.
+/// Every link of one kind that this seat ever signed in an identity that passes rules 1 to
+/// 7, with the number of the entry it is in. Whether the seat has ended since is not asked:
+/// that follows from this.
 fn ever_said(conn: &Connection, core: i64, seat: i64, kind: &str) -> Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT n, payload FROM record_entries
-          WHERE kind = 6 AND state = 0 AND payload IS NOT NULL AND seat = ?2
+          WHERE kind = 6 AND state IN (0, 3) AND payload IS NOT NULL AND seat = ?2
             AND writer IN (SELECT w FROM record_writers WHERE core = ?1)
           ORDER BY n",
     )?;
@@ -287,17 +290,17 @@ fn ever_said(conn: &Connection, core: i64, seat: i64, kind: &str) -> Result<Vec<
 fn ever_named(conn: &Connection, core: i64, seat: i64, other: i64) -> Result<bool> {
     let keys = who::keys_of(conn, core, other)?;
     let said = ever_said(conn, core, seat, DEVICE)?;
-    let mut said = said.iter().filter_map(|(_, key)| key_in(key));
-    Ok(said.any(|said| keys.iter().any(|key| key.key == said)))
+    let mut said = said.iter();
+    Ok(said.any(|(_, said)| keys.iter().any(|key| key_text(&key.key) == *said)))
 }
 
-/// Takes the computer that made a core off its team, from another one of the same person:
-/// core key number `epoch` and the later ones are not for it. Says whether that is done.
+/// Takes the computer that made a core out, from another one of the same person: core key
+/// number `epoch` and the later ones are not for it, and what it signs after what is here
+/// of it does not count. Says whether that is done.
 ///
-/// No removal can name the seat of whoever made a core (section 3.2 of the format), so
-/// what that computer signs still counts for whoever gets it. Nobody does, once its server
-/// knows it no more. The word of an owner is enough for this when the computer itself had
-/// said that the owner's is the same person's. Nobody else can say it.
+/// No removal can name the seat of whoever made a core (section 3.2 of the format). The
+/// word of an owner is enough for this when the computer itself had said that the owner's
+/// is the same person's (section 3.3). Nobody else can say it.
 pub(super) fn leave_out(
     conn: &Connection,
     install: &Install,
@@ -333,48 +336,138 @@ pub(super) fn leave_out(
     })
 }
 
-/// The seats that are off a core's team although no removal ends them: that of the
-/// computer that made the core, and those it made after it was out. Each with the number
-/// of the first core key it does not get, and the entry that says so.
-pub(super) fn left_out(conn: &Connection, core: i64) -> Result<Vec<(i64, u32, i64)>> {
-    let mut seats = who::seats(conn, core)?.into_iter();
-    let Some(maker) = seats.next() else {
-        return Ok(Vec::new());
+/// An identity that takes the computer that made the core out, as far as rules 1 to 7 and
+/// what that computer said allow it. Whether it is kept follows from all of them
+/// ([`crag_record::cuts`]).
+pub(super) struct SaidOut {
+    /// The entry it is in, the seat that signed it, and that of the computer.
+    pub n: i64,
+    pub seat: i64,
+    pub maker: i64,
+    /// The number of the first core key that one does not get.
+    pub until: u32,
+    pub leaving: Leaving,
+}
+
+/// Every one of them in a core, the first of each seat.
+pub(super) fn said_out(conn: &Connection, core: i64) -> Result<Vec<SaidOut>> {
+    type Row = (i64, i64, u32, [u8; 32], u32, [u8; 32]);
+    let mut stmt = conn.prepare_cached(
+        "SELECT o.n, o.seat, e.height, e.id, m.height, m.id
+           FROM record_outs o JOIN record_entries e ON e.n = o.n
+           JOIN record_entries m ON m.n = o.seat
+          WHERE o.core = ?1 ORDER BY e.height, e.id",
+    )?;
+    let rows = stmt.query_map([core], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<Row>>>()?;
+    let mut found: Vec<SaidOut> = Vec::new();
+    let Some(id) = core_id(conn, core)?.filter(|_| !rows.is_empty()) else {
+        return Ok(found);
     };
-    let mut found = Vec::new();
-    for owner in seats.filter(|seat| seat.is_owner) {
-        for (n, said) in ever_said(conn, core, owner.n, OUT)? {
-            let Some(out) = Out::read(&said) else {
-                continue;
-            };
-            let of = who::seat_with(conn, core, &out.key)?;
-            let is_maker = of.is_some_and(|seat| seat.n == maker.n);
-            if !is_maker || !ever_named(conn, core, maker.n, owner.n)? {
-                continue;
-            }
-            found.push((maker.n, out.until, n));
-            let made = made_after(conn, core, maker.n, &out.last)?.into_iter();
-            found.extend(made.map(|seat| (seat, 0, n)));
+    let Some(maker) = super::number(conn, &id)? else {
+        return Ok(found);
+    };
+    let key = super::header_of(conn, maker)?.writer;
+    for (n, seat, height, id, made, seat_id) in rows {
+        if found.iter().any(|said| said.seat == seat) {
+            continue;
         }
+        let words = "SELECT payload FROM record_entries WHERE n = ?1";
+        let words: Option<Vec<u8>> = conn.prepare_cached(words)?.query_row([n], |r| r.get(0))?;
+        let links = words.map(|words| who::links_in(&words)).transpose()?;
+        let own = links.iter().flatten().filter(|link| link.vouched.is_none());
+        let mut outs = own
+            .filter(|link| link.kind == OUT)
+            .filter_map(|link| Out::read(&link.name));
+        let Some(out) = outs.find(|out| out.key == key) else {
+            continue;
+        };
+        let its = "SELECT 1 FROM record_entries WHERE id = ?1 AND core = ?2 AND seat = ?3";
+        let is_here = conn
+            .prepare_cached(its)?
+            .exists(params![out.last.0, core, maker])?;
+        if !is_here || !ever_named(conn, core, maker, seat)? {
+            continue;
+        }
+        let place = |height, id| Place { height, id: Id(id) };
+        found.push(SaidOut {
+            n,
+            seat,
+            maker,
+            until: out.until,
+            leaving: Leaving {
+                place: place(height, id),
+                rank: place(made, seat_id),
+                last: out.last,
+            },
+        });
     }
     Ok(found)
 }
 
-/// The seats the holder of a seat made, but for those it had made when it signed `last`.
-fn made_after(conn: &Connection, core: i64, seat: i64, last: &Id) -> Result<Vec<i64>> {
-    // Bytes 83 to 114 of a header are the id of the entry its writer signed before it.
-    let mut stmt = conn.prepare_cached(
-        "WITH RECURSIVE until(id, header) AS (
-             SELECT id, header FROM record_entries WHERE id = ?3
-             UNION ALL
-             SELECT e.id, e.header FROM until u
-               JOIN record_entries e ON e.id = substr(u.header, 83, 32))
-         SELECT s.n FROM record_seats s JOIN record_entries e ON e.n = s.n
-          WHERE s.core = ?1 AND e.seat = ?2 AND e.n != ?2
-            AND e.id NOT IN (SELECT id FROM until)",
-    )?;
-    let made = stmt.query_map(params![core, seat, last.0], |r| r.get(0))?;
-    Ok(made.collect::<rusqlite::Result<_>>()?)
+/// Remembers an identity that passed rules 1 to 7 when it takes the computer that made the
+/// core out. Says whether it does.
+pub(super) fn keep_out(conn: &Connection, n: i64) -> Result<bool> {
+    let row: Option<(i64, i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT e.core, e.seat, e.payload FROM record_entries e
+               JOIN record_seats s ON s.n = e.seat
+              WHERE e.n = ?1 AND e.payload IS NOT NULL AND s.owner = 1",
+        )?
+        .query_row([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((core, seat, words)) = row else {
+        return Ok(false);
+    };
+    let links = who::links_in(&words)?;
+    let mut own = links.iter().filter(|link| link.vouched.is_none());
+    let out = own.find_map(|link| Out::read(&link.name).filter(|_| link.kind == OUT));
+    if let Some(out) = &out {
+        conn.execute(
+            "INSERT OR REPLACE INTO record_outs (n, core, seat, last) VALUES (?1, ?2, ?3, ?4)",
+            params![n, core, seat, out.last.0],
+        )?;
+    }
+    Ok(out.is_some())
+}
+
+fn has_own(words: &[u8], kinds: &[&str]) -> bool {
+    let links = who::links_in(words).unwrap_or_default();
+    let mut own = links.iter().filter(|link| link.vouched.is_none());
+    own.any(|link| kinds.contains(&link.kind.as_str()))
+}
+
+/// Whether the words of an identity take the computer that made the core out, whoever says
+/// so.
+pub(super) fn is_out(words: &[u8]) -> bool {
+    has_own(words, &[OUT])
+}
+
+/// Whether an identity is one that nobody erases ([`crag_record::Linked::stays`]).
+pub(super) fn stays(words: &[u8]) -> bool {
+    has_own(words, &[OUT, DEVICE])
+}
+
+/// Whether this entry is what an identity that takes a computer out waits for, or can make
+/// one count: the computer said whose it is.
+pub(super) fn is_awaited(conn: &Connection, core: i64, id: &Id) -> Result<bool> {
+    let sql = "SELECT 1 FROM record_outs WHERE last = ?1 AND core = ?2";
+    Ok(conn.prepare_cached(sql)?.exists(params![id.0, core])?)
+}
+
+/// Whether anybody took the computer that made a core out, or tried to.
+pub(super) fn has_outs(conn: &Connection, core: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM record_outs WHERE core = ?1";
+    Ok(conn.prepare_cached(sql)?.exists([core])?)
 }
 
 /// What came of giving this ledger a new key.
@@ -570,7 +663,8 @@ pub fn signed_in(conn: &Connection, core: i64, reply: SignedIn) -> Result<()> {
     let pinned = before.as_ref().and_then(|before| before.server_key);
     anyhow::ensure!(
         pinned.is_none_or(|pinned| pinned == reply.server_key),
-        "{} vouches with another key than before, and is not believed: the first was {}",
+        "{} vouches with another key than before, and is not believed: the first was {}. \
+         `crag core take-list` takes the new one, once whoever runs that server has said why",
         reply.url,
         hex(&pinned.unwrap_or_default()[..4])
     );
@@ -637,6 +731,17 @@ pub fn ask_again(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Believes whichever key the server of a core vouches with next, in place of the first one
+/// this ledger saw. A person asks for that who was told why it is another one: a server
+/// that was put back from a backup without its keys, say. What the one before vouched for is
+/// not believed any more, and the server says it again.
+pub fn take_server_key(conn: &Connection, core: i64, url: &str) -> Result<()> {
+    let sql = "UPDATE core_sign_ins SET server_key = NULL, links = '[]', next_at = '', why = NULL
+                WHERE core = ?1 AND url = ?2";
+    conn.execute(sql, params![core, url])?;
+    Ok(())
+}
+
 /// What is kept of the last sign-in to the server of a core.
 pub struct LastSignIn {
     pub server_key: Option<[u8; 32]>,
@@ -647,9 +752,14 @@ pub struct LastSignIn {
 }
 
 impl LastSignIn {
-    /// Whether it is time to sign in again, or with this key for the first time.
+    /// Whether it is time to sign in again, or with this key for the first time. A time
+    /// further off than anybody waits was set by a clock that was ahead then.
     pub fn is_due(&self, key: &[u8; 32]) -> bool {
-        self.key.as_ref() != Some(key) || self.next_at <= stamp::utcnow_iso()
+        const LONGEST: u64 = 25 * 3600 * 1_000_000;
+        let now = stamp::now_micros();
+        self.key.as_ref() != Some(key)
+            || self.next_at <= stamp::iso_of_micros(now)
+            || self.next_at > stamp::iso_of_micros(now + LONGEST)
     }
 }
 
@@ -732,6 +842,53 @@ fn vouched_for(conn: &Connection, core: i64) -> Result<Vec<Link>> {
         }
     }
     Ok(good)
+}
+
+/// The name of a computer that the newest identity of a key gives, and the one before it
+/// gave, when they are not the same: `(label of the seat, before, now)`. A computer is given
+/// another name now and then. Or somebody copied its ledger and its key to another one, and
+/// signs with them there.
+pub fn renamed(
+    conn: &Connection,
+    core: i64,
+    entry: &Id,
+) -> Result<Option<(String, String, String)>> {
+    let row: Option<(i64, u32, i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT writer, seq, seat, payload FROM record_entries
+              WHERE id = ?1 AND core = ?2 AND kind = 6 AND state = 0 AND payload IS NOT NULL",
+        )?
+        .query_row(params![entry.0, core], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((writer, seq, seat, words)) = row else {
+        return Ok(None);
+    };
+    let before: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT payload FROM record_entries
+              WHERE writer = ?1 AND kind = 6 AND state = 0 AND payload IS NOT NULL AND seq < ?2
+              ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row(params![writer, seq], |r| r.get(0))
+        .optional()?;
+    let machine = |words: &[u8]| -> Result<Option<String>> {
+        let mut links = who::links_in(words)?.into_iter();
+        let own = links.find(|link| link.kind == MACHINE && link.vouched.is_none());
+        Ok(own.map(|link| link.name))
+    };
+    let (Some(before), Some(now)) = (
+        before.map(|words| machine(&words)).transpose()?.flatten(),
+        machine(&words)?,
+    ) else {
+        return Ok(None);
+    };
+    let label = "SELECT label FROM record_seats WHERE n = ?1";
+    let label = conn
+        .prepare_cached(label)?
+        .query_row([seat], |r| r.get(0))?;
+    Ok((before != now).then_some((label, before, now)))
 }
 
 /// The keys this ledger believes when they vouch for somebody in a core, each with the
@@ -852,11 +1009,13 @@ pub fn show_people(conn: &Connection, core: &Id, people: bool) -> Result<()> {
     within(conn, |conn| say_only(conn, &core.0, SHOWS, Some(name)))
 }
 
-/// Whether the owners of a core ask for the people behind its notes to be named to
-/// agents. Every owner who says something about it has to say yes, and one has to:
-/// each of them can end it, and no one else has a word in it.
+/// Whether the people behind the notes of a core are named to agents. They are in a shared
+/// one: whoever reads a note there has to know whom to ask. An owner can say no for all of
+/// them, and one no is enough. In a core nobody shares it takes an owner who asks for it.
+/// No one else has a word in it.
 pub fn shows_people(conn: &Connection, core: i64) -> Result<bool> {
-    let mut asked = false;
+    let shared = "SELECT 1 FROM cores WHERE n = ?1 AND shared = 1";
+    let mut asked = conn.prepare_cached(shared)?.exists([core])?;
     for seat in who::seats(conn, core)? {
         if !seat.is_owner || seat.is_removed {
             continue;

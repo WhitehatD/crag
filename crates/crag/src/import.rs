@@ -454,8 +454,8 @@ fn bring(url: &str, places: &Places, agents: &[Harness]) -> Result<()> {
         return Ok(());
     }
     println!(
-        "Brought in {} entries in {}. They are found by their words now. Finding them by\nmeaning comes over the next hours: the daemon works through them slowly, to keep\nthis machine cool. `crag import --undo` takes them back.",
-        grouped(total.added),
+        "Brought in {} in {}. They are found by their words now. Finding them by\nmeaning comes over the next hours: the daemon works through them slowly, to keep\nthis machine cool. `crag import --undo` takes them back.",
+        crag_core::words::many(total.added, "entry"),
         seconds(started.elapsed())
     );
     Ok(())

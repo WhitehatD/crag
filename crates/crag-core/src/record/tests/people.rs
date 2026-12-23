@@ -175,6 +175,22 @@ fn an_agent_is_told_which_agent_wrote_a_note_and_nobody_else() {
     assert_eq!(agent_reads(&ana, note).as_deref(), Some("written by codex"));
 }
 
+/// In a core others are in, the note of somebody else is worth asking about. So whose it is
+/// is told, until an owner says that it is not to be.
+#[test]
+fn in_a_shared_core_an_agent_is_told_whose_a_note_is() {
+    let (ana, ben) = two("ben-laptop");
+    call_me(&ben.conn, Some("Ben Walsh")).unwrap();
+    let note = ben.save("s", "the first", &[]);
+    ana.pull(&ben);
+    ana.conn.execute("UPDATE cores SET shared = 1", []).unwrap();
+    let said = "written by codex for Ben Walsh on ben-laptop";
+    assert_eq!(agent_reads(&ana, note).as_deref(), Some(said));
+    show_people(&ana.conn, &ana.id(), false).unwrap();
+    ana.open();
+    assert_eq!(agent_reads(&ana, note).as_deref(), Some("written by codex"));
+}
+
 #[test]
 fn only_owners_decide_and_one_no_is_enough() {
     let (ana, ben) = two("ben");

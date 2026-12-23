@@ -207,8 +207,8 @@ fn as_admin(server: &str, method: &str, path: &str, body: Option<Value>) -> Stri
     }
 }
 
-/// The feed of the company: the code of each event, who it is by, and whose account that
-/// is.
+/// The feed of the company: the code of each event, the computer it came from, or who it is
+/// by when that is none, and whose account that is.
 struct Feed {
     text: String,
     events: Vec<(String, String, String)>,
@@ -220,10 +220,19 @@ impl Feed {
         let read = |line: &str| {
             let event: Value = serde_json::from_str(line).unwrap();
             let text = |at: &str| event.pointer(at).and_then(Value::as_str).unwrap_or("-");
+            let (computer, who) = (text("/src_endpoint/name"), text("/actor/user/name"));
+            let account = text("/unmapped/actor_account");
+            // It is the person who is named, for the events of an account.
+            match account {
+                "a-1" => assert_eq!(who, "emily-carter", "{line}"),
+                "a-2" => assert_eq!(who, "josh-miller", "{line}"),
+                _ => {}
+            }
+            let by = if computer == "-" { who } else { computer };
             (
                 text("/metadata/event_code").to_string(),
-                text("/actor/user/name").to_string(),
-                text("/unmapped/actor_account").to_string(),
+                by.to_string(),
+                account.to_string(),
             )
         };
         let events = text.lines().map(read).collect();
@@ -421,8 +430,8 @@ fn a_companys_team_from_its_first_note_to_the_day_somebody_leaves() {
     let told = record::told(&desktop.m.conn, at_emilys).unwrap();
     assert_eq!(
         told.as_deref(),
-        Some("written by codex"),
-        "agents hear no more"
+        Some("written by codex for josh-miller on josh-laptop"),
+        "her agents know whom to ask"
     );
 
     // --- What the server has of it
@@ -501,10 +510,10 @@ fn a_companys_team_from_its_first_note_to_the_day_somebody_leaves() {
     way.leads_to(&start(&theirs));
     for of in everybody {
         record::identity::ask_again(&of.m.conn).unwrap();
-        let refused = why(story.sync(of));
+        let wrong = story.sync(of).unwrap().list.wrong.unwrap();
         assert!(
-            refused.contains("keeps another public list now, with another key"),
-            "{refused}"
+            wrong.contains("keeps another public list now, with another key"),
+            "{wrong}"
         );
         let trouble = devices::trouble(&of.m.conn, &of.m.remote()).unwrap();
         let trouble = trouble.unwrap();

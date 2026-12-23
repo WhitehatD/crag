@@ -56,15 +56,25 @@ pub struct Followed {
     /// Whose invite more than one machine used. None of them is let in.
     pub twice: Vec<String>,
     /// Who needs the core's new key, and this ledger has no secret of theirs to pass it
-    /// on with.
+    /// on with, nor has any other computer of an owner.
     pub without: Vec<String>,
+    /// The same, when another computer of an owner may have it, and which those are.
+    pub later: Vec<String>,
+    pub others: Vec<String>,
+    /// Who could not be let in, and why. They go on with the keys their invite came with.
+    pub outside: Vec<(String, String)>,
+    /// Who cannot follow the team and was let in again a short time ago, and when it is
+    /// done once more.
+    pub again: Vec<(String, String)>,
+    /// The numbers of keys that came with an invite and were not the team's.
+    pub false_keys: Vec<u32>,
 }
 
 impl Followed {
     /// What `crag core sync` says of it, in whole lines. Empty when there is nothing to
     /// say.
     pub fn text(&self) -> String {
-        let says = [
+        let news = [
             (
                 &self.came,
                 "{} is on the team now, and can open every note.",
@@ -73,6 +83,13 @@ impl Followed {
                 &self.left,
                 "{} is off the team, and cannot open what is saved from now on.",
             ),
+        ];
+        about_each(&news) + &self.trouble()
+    }
+
+    /// The part of it that somebody has to do something about.
+    pub fn trouble(&self) -> String {
+        let says = [
             (
                 &self.twice,
                 "More than one machine used the invite of {}, so none of them is let into the \
@@ -83,15 +100,52 @@ impl Followed {
                 "This ledger cannot pass the new key on to {}: remove {} and invite again.",
             ),
         ];
-        let mut out = String::new();
-        for (labels, what) in says {
-            for label in labels {
-                let line = what.replace("{}", &printable(label));
-                out.push_str(&crate::core_cmd::wrapped(2, &line));
-            }
+        let mut out = about_each(&says);
+        let mut say = |line: String| out.push_str(&crate::core_cmd::wrapped(2, &line));
+        let others: Vec<String> = self.others.iter().map(|one| printable(one)).collect();
+        for label in &self.later {
+            say(format!(
+                "{} gets the new key when {} syncs: the invite was made there.",
+                printable(label),
+                others.join(" or ")
+            ));
+        }
+        for (label, why) in &self.outside {
+            let label = printable(label);
+            say(format!(
+                "{label} could not be let into the team: {why}. {label} can open what is there, \
+                 with the keys the invite came with."
+            ));
+        }
+        for (label, at) in &self.again {
+            let label = printable(label);
+            say(format!(
+                "{label} cannot follow the team again, a short time after it was let back in. \
+                 That is done once a day, next after {at}. Is the clock of {label} right?"
+            ));
+        }
+        for number in &self.false_keys {
+            say(format!(
+                "Key {number} was not the team's: the server or somebody who saw the invite had \
+                 put another one in its place. This computer has the right one now. Whoever made \
+                 the other can read what this computer sent with it, and the others cannot: save \
+                 it again."
+            ));
         }
         out
     }
+}
+
+/// A line for each of these labels, which goes where its text has `{}`.
+fn about_each(says: &[(&Vec<String>, &str)]) -> String {
+    let mut out = String::new();
+    for (labels, what) in says {
+        for label in *labels {
+            let line = what.replace("{}", &printable(label));
+            out.push_str(&crate::core_cmd::wrapped(2, &line));
+        }
+    }
+    out
 }
 
 /// What the server said of a core's keys at the start of a sync.
@@ -149,7 +203,8 @@ pub(super) fn follow(
             "the server goes back to a team of {} from before the one it has",
             r.name
         );
-        if work.is_settled(said)? {
+        let is_held = said.team.is_some_and(|team| team.is_held);
+        if work.is_settled(said)? && !is_held {
             if r.is_owner {
                 work.done.team.twice = work.used_twice(&work.members(0)?);
             }
@@ -158,6 +213,12 @@ pub(super) fn follow(
     }
     let before = work.labels()?;
     let mut place = work.catch_up()?;
+    if let (Place::Late(at, why), true) = (&place, r.is_owner) {
+        // Another computer of an owner can take this one out and let it in again. This one
+        // must not make the team anew: everybody else follows it as it is.
+        work.line(*at).says_it_is_lost()?;
+        bail!("{why}");
+    }
     if r.is_owner {
         // This ledger never had a key of this team, and one of its keys is on it. So
         // another computer has a copy of the ledger, and made the team. Both have a
@@ -169,11 +230,19 @@ pub(super) fn follow(
             place = work.catch_up()?;
         }
         place = work.keep(said, place)?;
-    } else if let Place::Stuck(0, why) = &place {
+    } else if let Place::Stuck(0, why) | Place::Late(0, why) = &place {
         // An owner takes this device out and lets it in again. Until then it goes on
         // with the keys it has.
-        work.line(0).says_it_is_lost()?;
-        ensure!(work.keys.contains_key(&said.epoch), "{why}");
+        let heard_at = work.line(0).says_it_is_lost()?;
+        let heard_at = heard_at.map(|at| {
+            let at = local_time(at);
+            format!(". That was done a short time ago, so it is done again after {at}")
+        });
+        ensure!(
+            work.keys.contains_key(&said.epoch),
+            "{why}{}",
+            heard_at.unwrap_or_default()
+        );
     }
     if let (Some(before), Some(after)) = (before, work.labels()?) {
         // Added to what an earlier look of the same sync found.
@@ -183,7 +252,31 @@ pub(super) fn follow(
         let left = gone.filter(|label| !after.contains(label));
         work.done.team.left.extend(left);
     }
-    work.number_to_seal_with(&place, said)
+    let number = work.number_to_seal_with(&place, said)?;
+    // An owner has just done what there was to do about it.
+    if let Some(team) = said.team.filter(|team| team.is_held && !r.is_owner) {
+        let name = &r.name;
+        match team.has_no_owner {
+            false => bail!(
+                "somebody was taken out of {name}, and it has no new key yet. What you save here \
+                 stays on this computer until a computer of its owner has synced"
+            ),
+            true => bail!(
+                "whoever owned {name} was taken out of it, and nobody else can give it a new key. \
+                 What you save here stays on this computer. Somebody has to share a new core and \
+                 move the notes there"
+            ),
+        }
+    }
+    Ok(number)
+}
+
+/// A time in seconds since the epoch, by this machine's clock.
+fn local_time(at: i64) -> String {
+    let micros = u64::try_from(at)
+        .unwrap_or_default()
+        .saturating_mul(1_000_000);
+    crag_core::clock::local_minute(&crag_core::store::stamp::iso_of_micros(micros))
 }
 
 /// Forgets the places this ledger has on the team of a core. What it could read with them
@@ -194,6 +287,11 @@ pub(super) fn forget(conn: &Connection, core: i64) {
     if let Ok(folder) = team::folder(conn, core) {
         let _ = std::fs::remove_dir_all(folder);
     }
+}
+
+/// Whether this ledger is on a team of the core, or ever was.
+pub(super) fn was_on(conn: &Connection, core: i64) -> Result<bool> {
+    Ok(taken(conn, core)?.is_some())
 }
 
 /// The team whose keys are all in this ledger, by the number of its first one.
@@ -283,6 +381,8 @@ enum Place {
     Off,
     /// The key of this number is on it, and what this ledger has for it does not go on.
     Stuck(usize, String),
+    /// The same because of the date. It goes on when the clocks agree.
+    Late(usize, String),
 }
 
 /// A change an owner's device is about to make.
@@ -496,6 +596,7 @@ impl Work<'_> {
                     self.read()?;
                     is_fresh = true;
                 }
+                Err(Error::Clock) => return Ok(Place::Late(at, self.is_off())),
                 Err(
                     why @ (Error::Refused
                     | Error::Credential { .. }
@@ -535,18 +636,42 @@ impl Work<'_> {
         }
     }
 
+    /// Why a device cannot follow whose clock is not right, or that of somebody who came.
+    fn is_off(&self) -> String {
+        let now = i64::try_from(crag_core::store::stamp::now().as_secs()).unwrap_or(i64::MAX);
+        format!(
+            "this computer cannot follow the team of {} because of the date. Its clock says {}. \
+             Set it right if that is wrong, and sync again. If it is right, the clock of a \
+             computer that was just let in is wrong",
+            self.r.name,
+            local_time(now)
+        )
+    }
+
     /// Takes the team's keys into the ledger, and with them those from before the team.
     /// Says whether there were any new ones.
+    ///
+    /// Until this ledger is on the team it has keys that were wrapped with the secret of an
+    /// invite. Others can have read that, and with the server's help put another key in
+    /// the place of one. So each is compared with the team's own, which nobody else can
+    /// make, and gives way to it. The secret is of no more use then, and goes.
     fn take(&mut self, at: usize, before: Option<Vec<u8>>) -> Result<bool> {
         let Some(last) = self.own[at].at(&self.name)? else {
             return Ok(false);
         };
         let place = self.own[at].keys()?;
         let mut new = Keys::new();
+        let mut is_false = Vec::new();
         for epoch in 0..=last {
             let number = self.number(epoch)?;
-            if !self.keys.contains_key(&number) {
-                new.insert(number, *place.core_key(&self.name, epoch)?.expose());
+            let known = self.keys.get(&number);
+            if known.is_some() && self.is_whole {
+                continue;
+            }
+            let key = *place.core_key(&self.name, epoch)?.expose();
+            if known != Some(&key) {
+                is_false.extend(known.map(|_| number));
+                new.insert(number, key);
             }
         }
         if self.is_whole && new.is_empty() {
@@ -555,12 +680,23 @@ impl Work<'_> {
         if let Some(sealed) = before {
             let first = place.core_key(&self.name, 0)?;
             let before = open_before(&self.name, first.expose(), &sealed)?;
-            let missing = |(number, _): &(u32, _)| !self.keys.contains_key(number);
+            // Whoever had the team's first key can seal this anew, also after they were
+            // removed. So nothing in it is taken for a key that came with the team or later.
+            let missing =
+                |(number, _): &(u32, _)| *number < self.first && !self.keys.contains_key(number);
             new.extend(before.into_iter().filter(missing));
         }
         let (core, change) = (self.r.core, record::begin(self.conn)?);
         for (number, key) in &new {
+            if is_false.contains(number) {
+                let sql = "DELETE FROM core_keys WHERE core = ?1 AND epoch = ?2";
+                change.execute(sql, params![core, number])?;
+            }
             keep_key(&change, core, *number, key)?;
+        }
+        if taken(&change, core)?.is_none() {
+            let sql = "UPDATE core_remotes SET member = ?2 WHERE core = ?1";
+            change.execute(sql, params![core, hex(&random()?)])?;
         }
         raise_floor(&change, core, self.number(last)?)?;
         change.execute(
@@ -569,6 +705,7 @@ impl Work<'_> {
         )?;
         change.commit()?;
         self.is_whole = true;
+        self.done.team.false_keys.extend(is_false);
         self.done.new_keys += new.len();
         let is_new = !new.is_empty();
         self.keys.append(&mut new);
@@ -646,6 +783,7 @@ impl Work<'_> {
         for _ in 0..20 + 4 * self.seats.len() {
             let (at, epoch) = match place {
                 Place::On(at, epoch) => (at, epoch),
+                Place::Late(_, why) => bail!(why),
                 // Another device of this owner is on the team, and lets this one in.
                 Place::Off if !self.is_urgent(said, &out)? => break,
                 // Nobody else could take this one out and let it in again.
@@ -843,7 +981,16 @@ impl Work<'_> {
             }
             (Err(Error::Overtaken), _) => Ok(false),
             // Its device has to sync first, or the server knows that it is out.
-            (Err(Error::NoKeyPackage | Error::Refused | Error::Invalid(_)), Op::Add(member)) => {
+            (Err(Error::NoKeyPackage | Error::Refused), Op::Add(member)) => {
+                passed.push(member.clone());
+                Ok(false)
+            }
+            (Err(why @ (Error::Invalid(_) | Error::Clock)), Op::Add(member)) => {
+                let why = match why {
+                    Error::Clock => "its clock or that of this computer is wrong by days".into(),
+                    why => format!("what its computer left for that is {why}"),
+                };
+                self.done.team.outside.push((member.name.clone(), why));
                 passed.push(member.clone());
                 Ok(false)
             }
@@ -867,7 +1014,7 @@ impl Work<'_> {
             r: self.r,
             sealer: super::sits(self.conn, self.install, self.r.core)?,
             epoch: number,
-            epoch_key: *key.with_context(|| no_key(self.r, number))?,
+            epoch_key: *key.ok_or_else(|| no_key(self.r, number))?,
             until: Some(last),
         };
         match sending.push(self.done) {
@@ -891,6 +1038,12 @@ impl Work<'_> {
     /// Leaves the keys somebody is missing who is not on the team, each wrapped for them.
     fn pass_on(&mut self, out: &Out) -> Result<()> {
         let (mut envelopes, mut end, mut without) = (Vec::new(), Vec::new(), Vec::new());
+        // Another computer of an owner that may have made the invite.
+        let others = self.seats.iter().filter(|seat| {
+            let is_live = seat.until.is_none() && !seat.is_invite;
+            seat.is_owner && is_live && seat.label != self.r.label
+        });
+        let others: BTreeSet<String> = others.map(|seat| seat.label.clone()).collect();
         for Without { label, has } in &out.without {
             let own = *label == self.r.label;
             let secret = match own {
@@ -916,7 +1069,14 @@ impl Work<'_> {
                 });
             }
         }
-        self.done.team.without = without;
+        let again = out.again.iter();
+        let again = again.map(|again| (again.label.clone(), local_time(again.at)));
+        self.done.team.again = again.collect();
+        self.done.team.others = others.into_iter().collect();
+        (self.done.team.without, self.done.team.later) = match self.done.team.others.is_empty() {
+            true => (without, Vec::new()),
+            false => (Vec::new(), without),
+        };
         while !envelopes.is_empty() || !end.is_empty() {
             let rest = envelopes.split_off(envelopes.len().min(ENVELOPES));
             let body = Rotate {
@@ -1141,10 +1301,11 @@ impl Line<'_> {
         }
     }
 
-    /// Tells an owner that this device is on the team and cannot go on.
-    fn says_it_is_lost(&self) -> Result<()> {
-        let _: Fetched = self.r.post(wire::FETCH, &self.fetches(None, true))?;
-        Ok(())
+    /// Tells an owner that this device is on the team and cannot go on. When it said so a
+    /// short time ago it gives the time from which an owner hears it again.
+    fn says_it_is_lost(&self) -> Result<Option<i64>> {
+        let fetched: Fetched = self.r.post(wire::FETCH, &self.fetches(None, true))?;
+        Ok(fetched.heard_at)
     }
 
     /// Whether the server has this key on the team.
@@ -1401,6 +1562,11 @@ mod tests {
             left: vec!["Josh".into()],
             twice: vec!["Megan".into()],
             without: vec!["Tyler".into()],
+            later: vec!["Sarah".into()],
+            others: vec!["laptop".into(), "tower".into()],
+            outside: vec![("Ben".into(), "its clock is wrong by days".into())],
+            again: vec![("Ann".into(), "2027-01-02 10:00".into())],
+            false_keys: vec![3],
         };
         assert_eq!(
             followed.text(),
@@ -1408,7 +1574,15 @@ mod tests {
                Josh is off the team, and cannot open what is saved from now on.\n  \
                More than one machine used the invite of Megan, so none of them is let into the \
              team:\n  remove Megan and invite again.\n  \
-               This ledger cannot pass the new key on to Tyler: remove Tyler and invite again.\n"
+               This ledger cannot pass the new key on to Tyler: remove Tyler and invite again.\n  \
+               Sarah gets the new key when laptop or tower syncs: the invite was made there.\n  \
+               Ben could not be let into the team: its clock is wrong by days. Ben can open what \
+             is\n  there, with the keys the invite came with.\n  \
+               Ann cannot follow the team again, a short time after it was let back in. That is \
+             done once\n  a day, next after 2027-01-02 10:00. Is the clock of Ann right?\n  \
+               Key 3 was not the team's: the server or somebody who saw the invite had put another \
+             one in\n  its place. This computer has the right one now. Whoever made the other can \
+             read what this\n  computer sent with it, and the others cannot: save it again.\n"
         );
     }
 

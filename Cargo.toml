@@ -19,7 +19,6 @@ rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
-caseless = "0.2"
 toml = "0.8"
 # For editing a TOML file crag does NOT own the rest of (Codex's
 # ~/.codex/config.toml, which also holds other MCP servers, comments and

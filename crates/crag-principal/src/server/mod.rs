@@ -51,8 +51,9 @@
 //! | a key of its own | [`DeviceLogin`](crate::DeviceLogin) | [`Verifier::verify_device`], after [`Verifier::enroll`] |
 //!
 //! [`Verifier::exchange`] is all of these in one: it takes a
-//! [`TokenRequest`](crate::TokenRequest) with any of them, or with a
-//! [`Pass`](crate::Pass), asks the core's [`Policies`] and returns a [`Grant`].
+//! [`TokenRequest`](crate::TokenRequest) with any of them, asks the core's [`Policies`] and
+//! returns a [`Grant`]. With the feature `passes` it also takes a [`Pass`](crate::Pass), and
+//! a grant can be made into one.
 //!
 //! The caller passes the time. The only network access is through [`Fetch`],
 //! and only to an issuer the organisation trusts, and through the
@@ -67,6 +68,7 @@ mod exchange;
 mod fetch;
 mod keys;
 mod once;
+#[cfg(feature = "passes")]
 mod pass;
 mod platforms;
 mod policy;

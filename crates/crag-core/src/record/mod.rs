@@ -24,6 +24,7 @@
 //! - [`identity`], [`team`] and [`public_log`] keep what a core's server has to do
 //!   with who this ledger is, who holds the core's keys, and proving when an entry
 //!   was there.
+//! - [`past`] is a core as it was at a time.
 //! - [`Install`] is who writes: the ledger's key, the person, the machine.
 //!   [`writers`] and [`about`] say who wrote.
 //!
@@ -35,6 +36,7 @@ mod enter;
 mod file;
 pub mod identity;
 mod key;
+pub mod past;
 mod place;
 pub mod public_log;
 pub mod server;
@@ -53,7 +55,7 @@ pub use enter::{Entered, Moved, Scope, Wanted, SESSION_WAIT};
 pub use file::{export, export_some, import, Imported, Meant};
 pub use identity::is_owner;
 pub use key::{file_of, Install, Seen};
-pub use verify::{verify, verify_file, Verified};
+pub use verify::{verify, verify_file, Missing, Verified};
 pub use view::forget_vectors;
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
 pub use who::{told, About, Person, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
@@ -176,6 +178,61 @@ pub fn entry_of(conn: &Connection, n: i64) -> Result<Entry> {
         signature,
         body: body_of(conn, n)?,
     })
+}
+
+/// Whether the words this ledger has for a note are not the ones that were signed, or
+/// nobody signed them. Somebody changed the file then, and nothing of it is shown to an
+/// agent as what the note says.
+pub fn is_changed(conn: &Connection, id: i64) -> Result<bool> {
+    let row: Option<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT o.entry, e.core FROM note_origin o JOIN record_entries e ON e.n = o.entry
+              WHERE o.note_id = ?1 AND e.payload IS NOT NULL",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((n, core)) = row else {
+        return Ok(false);
+    };
+    let Some(core) = core_id(conn, core)? else {
+        return Ok(false);
+    };
+    match entry_of(conn, n) {
+        Ok(entry) => Ok(entry.check(&core).is_err()),
+        Err(why) if write::is_failure(&why) => Err(why),
+        Err(_) => Ok(true),
+    }
+}
+
+/// What an agent is given in the place of the words of a note that [`is_changed`].
+pub const CHANGED: &str = "the words of this note were changed in the ledger after they were \
+                           signed, so they are not shown: tell the person to run `crag core verify`";
+
+/// The words of note `id` as an agent may be given them: these, or [`CHANGED`]. Everything
+/// that puts a note, or a quote of one, in front of an agent asks this.
+pub fn as_signed(conn: &Connection, id: i64, words: String) -> Result<String> {
+    Ok(match is_changed(conn, id)? {
+        true => CHANGED.into(),
+        false => words,
+    })
+}
+
+/// The first notes of the ledger that [`is_changed`] says it of, at most `limit`.
+pub fn changed_notes(conn: &Connection, limit: usize) -> Result<Vec<i64>> {
+    let mut stmt =
+        conn.prepare("SELECT note_id FROM note_origin WHERE entry IS NOT NULL ORDER BY note_id")?;
+    let mut rows = stmt.query([])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        if is_changed(conn, id)? {
+            found.push(id);
+            if found.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn body_of(conn: &Connection, n: i64) -> Result<Option<Body>> {
@@ -314,7 +371,7 @@ fn note_of(conn: &Connection, n: i64) -> Result<Option<i64>> {
 }
 
 /// The number of the note the entry with this id stands for, when it has a row.
-fn note_named(conn: &Connection, id: &Id) -> Result<Option<i64>> {
+pub fn note_named(conn: &Connection, id: &Id) -> Result<Option<i64>> {
     match number(conn, id)? {
         Some(n) => note_of(conn, n),
         None => Ok(None),

@@ -54,6 +54,11 @@ FORM = {
     "identity": (dict(chain=links), {}, False),
 }
 
+def own_links(e):
+    """What an identity says that nobody else vouches for."""
+    chain = (e["says"] or {}).get("chain", []) if e["kind"] == "identity" and not e["why"] else []
+    return [link for link in chain if len(link) == 2]
+
 def understood(e):
     says, (must, may, strict) = e["says"], FORM[e["kind"]]
     if not must.keys() <= says.keys() or strict and says.keys() - must.keys() - may.keys(): return False
@@ -148,6 +153,8 @@ def judge(e, seen):
             need(made or x["seat"][1] == seat, "a removal that links to another seat")
             shown.append((x["says"]["role"], x["place"]) if made else (x["role"], x["seat"]))
         need(e["role"] == "owner" and all(role == "writer" or e["seat"] < rank for role, rank in shown), "may not remove this seat")
+    if e["kind"] == "deletion":
+        need(not any(kind in ("device", "out") for i in ids for kind, _ in own_links(seen[i])), "may not erase whose a computer is")
 
 # --- A whole file
 
@@ -184,23 +191,50 @@ def verify(path):
     for e in seen.values():
         if left[e["id"]]: e["why"] = "waits for an entry this file does not have"
 
-    # A removed seat keeps the entries that lead to the last ones a removal names (6.3).
-    kept = {}
-    def counts(e):
+    # Whose each key is: the seat of the first entry that let it in.
+    passed = sorted((e for e in judged if not e["why"]), key=lambda e: e["place"])
+    maker, holds = "ed25519:" + seen[core]["writer"].hex(), {"ed25519:" + seen[core]["writer"].hex(): core}
+    for e in passed:
+        if e["kind"] == "writer": holds.setdefault("ed25519:" + e["says"]["key"], e["id"] if e["says"]["how"] == "added" else e["seat"][1])
+
+    # The first `out` of each owner's seat that the creator's seat ever named as a computer of the same person (3.3).
+    named = {holds.get(name) for e in passed if e["seat"][1] == core for kind, name in own_links(e) if kind == "device"}
+    outs = {}
+    for e in passed:
+        for kind, name in own_links(e):
+            said = re.fullmatch(maker + " (0|[1-9][0-9]{0,9}) ([0-9a-f]{64})", name)
+            if kind == "out" and said and int(said[1]) < 2**32 and e["role"] == "owner" and e["seat"][1] in named - {core}:
+                last = bytes.fromhex(said[2])
+                if last in seen and seen[last]["seat"] and seen[last]["seat"][1] == core: outs.setdefault(e["seat"], (e, last))
+
+    # A removed seat keeps the entries that lead to the last ones a removal names (3.3).
+    def reached(seat, last):
+        ids = set()
+        for at in last:
+            while at in seen and seen[at]["seat"][1] == seat and at not in ids: ids.add(at); at = seen[at]["prev"]
+        return ids
+    def counts(e, kept):
         if e["why"]: return False
         while True:
             seat = e["seat"][1]
             if seat in kept and e["id"] not in kept[seat]: return False
             if seat == core: return True
             e = seen[seat]
-    for r in sorted((e for e in judged if e["kind"] == "writer_removed" and not e["why"]), key=lambda e: (e["seat"], e["place"])):
-        if counts(r):
-            seat = bytes.fromhex(r["says"]["seat"]); ids = kept.setdefault(seat, set())
-            for at in r["parents"]:
-                while seen[at]["seat"][1] == seat and at not in ids: ids.add(at); at = seen[at]["prev"]
+    removals = sorted((e for e in passed if e["kind"] == "writer_removed"), key=lambda e: (e["seat"], e["place"]))
+    def applied(taken, either):
+        kept = {core: reached(core, [last for _, last in taken])} if taken else {}
+        for r in removals:
+            seat = bytes.fromhex(r["says"]["seat"])
+            if counts(r, kept) or r["seat"][1] == core and seat in either:
+                kept.setdefault(seat, set()).update(reached(seat, r["parents"]))
+        return kept
+    taken = []
+    for out in (outs[seat] for seat in sorted(outs)):
+        if counts(out[0], applied(taken or [out], ())): taken.append(out)
+    kept = applied(taken, {e["seat"][1] for e, _ in taken})
 
     # What the entries that count say about each other (6.5, 6.6).
-    counted = sorted((e for e in seen.values() if counts(e)), key=lambda e: e["place"])
+    counted = sorted((e for e in seen.values() if counts(e, kept)), key=lambda e: e["place"])
     deleted = {e["parents"][0] for e in counted if e["kind"] == "deletion"}
     notes = {e["id"]: e for e in counted if e["kind"] == "note" and e["id"] not in deleted}
     said, by = {}, {}
@@ -228,7 +262,7 @@ def verify(path):
 
     print(f"{len(seen)} entries verify. Not counted: {len(seen) - len(counted)}. Deleted: {len(deleted)}.")
     for e in seen.values():
-        if not counts(e): print(f"  {e['id'].hex()[:8]} ({e['kind']}) does not count: {e['why'] or 'its writer had been removed'}")
+        if not counts(e, kept): print(f"  {e['id'].hex()[:8]} ({e['kind']}) does not count: {e['why'] or 'its writer had been removed'}")
     for key, seq in sorted(forks.items()): print(f"  {key.hex()[:8]} signed two entries numbered {seq}")
     for subject in sorted({s for s in live.values() if s[1] is not None}):
         same = [i for i in live if live[i] == subject]

@@ -89,14 +89,21 @@ fn failed(error: StoreError) -> Error {
 ///
 /// A store may be that of one core. The same key can then be enrolled in
 /// several.
+///
+/// The first two are for a server that enrolls devices with [`Verifier::enroll`]. One that
+/// has a way of its own to let them in writes neither, and takes no join token.
 pub trait DeviceStore {
     /// The grant stored under a join token's id.
-    fn grant(&self, token: &[u8; 32]) -> Result<Option<JoinGrant>, StoreError>;
+    fn grant(&self, _token: &[u8; 32]) -> Result<Option<JoinGrant>, StoreError> {
+        Ok(None)
+    }
 
     /// In one transaction, deletes the grant and adds the device. When the
     /// grant is gone, or a device with this key is there, it does neither and
     /// returns `false`. This is what makes a join token work once.
-    fn enroll(&self, token: &[u8; 32], device: &Device) -> Result<bool, StoreError>;
+    fn enroll(&self, _token: &[u8; 32], _device: &Device) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 
     fn device(&self, key: &PublicKey) -> Result<Option<Device>, StoreError>;
 }

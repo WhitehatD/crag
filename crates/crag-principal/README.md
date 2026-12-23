@@ -15,6 +15,7 @@ It has two sides:
 | Device | `PrincipalChain` and its links; what the device signs with its key to get in (`Enrollment`, `DeviceLogin`, `CertificateLogin`); `TokenRequest`, which asks for rights in a core; `Pass`, for sub-agents | the crate as it is |
 | Device with an AWS role | `AwsLogin` | `features = ["aws"]` |
 | Server | `server`: `Verifier` and its `exchange`, `Organisation`, `Policies`, `DeviceStore`, and chains as token claims | `features = ["server"]` |
+| Server that gives agents passes | the same, `Grant::pass`, and `exchange` for one | `features = ["passes"]` |
 
 The server's side brings Cedar, biscuit-auth, ureq, rustls, webpki, toml and
 url. A device must not turn it on. This prints nothing when a program is clean:
@@ -636,7 +637,7 @@ already has serde_json, `crag-crypto` and ureq.
 | Device: reading, sending and narrowing a pass | 33 KB. With biscuit-auth it would be 0.9 MB, which is why the crate writes a block itself. |
 | Server: checking tokens, logins and certificates | 0.7 MB more |
 | Server: the rules | 6.8 MB more, all of it Cedar |
-| Server: passes and the exchange | 1.1 MB more |
+| Server: passes (`passes`) and the exchange | 1.1 MB more |
 
 A program that reads chains both from text and from a `serde_json::Value` pays
 45 KB for the second way. Pick one.

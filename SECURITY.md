@@ -36,11 +36,12 @@ crag runs on a developer's machine, as the user who installed it.
   user account is the boundary.
 - **crag keeps what sessions saw.** The hooks record every prompt, the
   agent's replies and each tool call with its output, by folder, and agents
-  save notes. All of it stays in the ledger on this machine. Before anything
-  is stored, lines that look like credentials (cloud keys, API tokens,
-  private keys, passwords in URLs) are replaced, but a secret the scrubber
-  does not recognise is kept as it was typed or printed. Treat the ledger
-  like your shell history.
+  save notes. All of it stays in the ledger on this machine, except the notes
+  of a core you share. Before anything is stored, what looks like a credential
+  (cloud keys, API tokens, private keys, passwords in URLs) is replaced: in what
+  a session saw the whole line, in a note the value alone, before the note is
+  signed. A secret the scrubber does not recognise is kept as it was typed or
+  printed. Treat the ledger like your shell history.
 - **Earlier sessions come in only with your yes.** `crag init` counts them and
   asks once about each agent, and `crag import` does it when you run it. It
   reads the files where your agents keep their sessions, never writes there,
@@ -62,13 +63,40 @@ crag runs on a developer's machine, as the user who installed it.
   own permission model is the boundary, not crag.
 - **The hooks are bounded.** Each hook answers within the time its harness
   gives it; with the daemon down they return at once and say nothing.
-- **What leaves the machine.** Nothing from the ledger: no note, prompt,
-  file, command or path. Three things use the network:
+- **Every note is signed**, with a key that is made on this machine, kept in
+  `<ledger>.key`, readable by the user who runs crag, and sent nowhere. A note
+  whose words were changed in the ledger afterwards is not given to an agent,
+  and `crag core verify` names it. Whoever can read that file can sign as this
+  machine: `crag device new-key` ends an old key. What a signature proves, and
+  what it does not, is in `crates/crag-record/README.md`.
+- **What is shared is sealed first.** The notes of a core you share
+  (`crag core share`, `crag login` with a team) are sealed on this machine with
+  a key the members' machines agree on over MLS (RFC 9420), and the server never
+  has it. Sessions are never shared. The server does see the names of the core
+  and its members, their public keys, who sent an entry and when, how long it
+  is, and which entries it follows. It can keep entries back or stop, and what
+  it can say falsely is limited to that: a machine takes no key, member or note
+  on a server's word. Somebody who is taken out keeps what they could read, and
+  can open nothing that is saved after the core has its next key, which a
+  machine of an owner makes when it syncs. Until then the others send nothing.
+- **The public list.** A server with an address keeps one: a code for each
+  entry it takes in, never whose it is or what it says. Each machine checks that
+  its list only grows. That two people are shown the same one they can check
+  themselves (`crag core compare-list`), and witnesses can sign it. `crag core
+  verify` names them, and nothing in the list shows who runs them.
+- **`crag serve` is the server**, in the same program. Nothing starts it but
+  the command. It listens on `127.0.0.1` unless it is told otherwise, asks every
+  caller for a token, and speaks plain HTTP: put it behind something that ends
+  TLS. It never needs a key that opens a note.
+- **What leaves the machine.** Of the ledger only the notes of a core you share,
+  sealed: no prompt, file, command or path that a session saw. Besides that,
+  three things use the network:
   - the first start downloads the embedding model
     (`BAAI/bge-small-en-v1.5`) into `~/.crag/models`; with no network, recall
     falls back to full-text search;
   - **usage counts** (hook timings, error counts, how many notes and
-    passages were delivered), once a day to `api.crag.sh`. `crag init` shows
+    passages were delivered), each hour the counts of the day so far, to
+    `api.crag.sh`. `crag init` shows
     what is sent and turns them on unless you decline; `crag telemetry off`,
     `CRAG_TELEMETRY=off` or `DO_NOT_TRACK` turn them off, and they are never
     sent from CI. `crag telemetry show` prints a report exactly as it would
@@ -90,7 +118,8 @@ crag runs on a developer's machine, as the user who installed it.
 
 ## Scope
 
-In scope: the binary (daemon, MCP bridge, hooks, CLI), what `crag init`
+In scope: the binary (daemon, MCP bridge, hooks, CLI, `crag serve`), the
+signed record and its rules (`crates/crag-record`), what `crag init`
 writes into a harness's configuration (including the plugin module OpenCode
 runs, `crates/crag/src/opencode/crag.js`), the installers, and the release
 pipeline (`.github/workflows/release.yml`).

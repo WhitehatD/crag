@@ -179,7 +179,7 @@ impl World {
             policies,
             devices: &self.devices,
             aws: &self.aws,
-            passes: &self.passes.verifying_key(),
+            passes: Some(&self.passes.verifying_key()),
         };
         self.server.exchange(&target, &request, at(now))
     }

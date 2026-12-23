@@ -73,6 +73,7 @@ fn a_note_is_saved_with_all_there_is_to_know_and_signed_at_once() {
         was_open: vec![],
         closes: true,
         unsigned: None,
+        hidden: vec![],
     };
     assert_eq!(saved, expected);
     let words = words_of(&m, id);
@@ -625,4 +626,49 @@ fn a_deletion_that_is_owed_is_signed_with_everything_else() {
     let deletions = "SELECT COUNT(*) FROM record_entries WHERE kind = ?1 AND state = 0";
     assert_eq!(m.one::<i64>(deletions, 5), 1);
     assert_verifies(&m);
+}
+
+/// A note goes to everybody who has its core, and nobody can change a signed one.
+#[test]
+fn a_key_in_a_note_is_replaced_before_it_is_signed() {
+    let m = Machine::new("laptop", 1);
+    let new = NewNote {
+        story: "Checkout needs the key sk_live_0123456789abcdefgh, and password = blue-lobster-42",
+        headline: Some("the live key is sk_live_0123456789abcdefgh"),
+        subject: Some("checkout.key"),
+        tags: Some("Bearer abcdefghijklmnopqrstuvwxyz"),
+        note_type: "decision",
+        session: Some("s1"),
+        ..NewNote::default()
+    };
+    let saved = save(&m.conn, &m.install, &new).unwrap();
+    assert_eq!(saved.unsigned, None);
+    assert_eq!(
+        saved.hidden,
+        [
+            "stripe_live_key",
+            "generic_password_assign",
+            "bearer_token_inline"
+        ]
+    );
+    let text: String = m.one(
+        "SELECT content || headline || tags || subject FROM insights WHERE id = ?1",
+        saved.id,
+    );
+    assert!(text.contains("Checkout needs the key [redacted: stripe_live_key]"));
+    assert!(text.ends_with("checkout.key"));
+    let mut all = Vec::new();
+    export(&m.conn, 1, &mut all).unwrap();
+    let all = String::from_utf8(all).unwrap() + &text;
+    for secret in ["0123456789a", "blue-lobster", "abcdefghijkl"] {
+        assert!(!all.contains(secret), "{secret}");
+    }
+    // A subject that is one itself names nothing.
+    let new = NewNote {
+        subject: Some("sk_live_0123456789abcdefgh"),
+        ..new
+    };
+    let saved = save(&m.conn, &m.install, &new).unwrap();
+    let subject: Option<String> = m.one("SELECT subject FROM insights WHERE id = ?1", saved.id);
+    assert_eq!(subject, None);
 }
