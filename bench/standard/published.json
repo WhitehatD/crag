@@ -29,7 +29,13 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://github.com/aliyun/hologres-openmemory-locomo-benchmark"
+     "source": "https://github.com/aliyun/hologres-openmemory-locomo-benchmark",
+     "questions": 1540,
+     "missing": [
+      "answering model",
+      "judge"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "memoon",
@@ -39,7 +45,13 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://harnessrouter.ai/memory/locomo"
+     "source": "https://harnessrouter.ai/memory/locomo",
+     "questions": 1540,
+     "missing": [
+      "answering model",
+      "judge"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "omega",
@@ -55,7 +67,13 @@
        "98.6",
        "the other of its two judges"
       ]
-     ]
+     ],
+     "questions": 1986,
+     "missing": [
+      "answering model",
+      "judge"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "byterover",
@@ -64,8 +82,10 @@
      "answered": "Gemini 3.1 Pro",
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
-     "run": "self-reported, on 1,536 questions",
-     "source": "https://github.com/campfirein/brv-bench"
+     "run": "self-reported; it names its models only in the command that repeats the run",
+     "source": "https://github.com/campfirein/brv-bench",
+     "questions": 1536,
+     "checked": "December 23, 2026"
     },
     {
      "id": "sawm",
@@ -85,7 +105,9 @@
        "about 92",
        "with a strict gpt-4o judge"
       ]
-     ]
+     ],
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "contextstream",
@@ -95,17 +117,42 @@
      "graded": "gpt-4o-mini, the majority of three gradings",
      "grader": "gpt-4o-mini",
      "run": "self-reported",
-     "source": "https://contextstream.io/benchmarks"
+     "source": "https://contextstream.io/benchmarks",
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "meminfinity",
      "name": "Mem-infinity-4B",
      "score": 95.0,
-     "answered": "not stated",
-     "graded": "not stated",
-     "grader": "not stated",
+     "answered": "DeepSeek-V4.1-Flash",
+     "graded": "the Mem0 paper's prompt, gpt-4o-mini",
+     "grader": "gpt-4o-mini",
      "run": "self-reported",
-     "source": "https://arxiv.org/abs/2612.05129"
+     "source": "https://arxiv.org/abs/2612.05129",
+     "questions": null,
+     "missing": [
+      "number of questions"
+     ],
+     "checked": "December 23, 2026"
+    },
+    {
+     "id": "livemem",
+     "name": "livemem",
+     "score": 95.0,
+     "answered": "Gemini Flash and Claude Haiku 4.5",
+     "graded": "gpt-4o-mini",
+     "grader": "gpt-4o-mini",
+     "run": "self-reported",
+     "source": "https://todofor.ai/blog/agent-memory-benchmarks-livemem",
+     "also": [
+      [
+       "94.7",
+       "the same answers, the judge not named"
+      ]
+     ],
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "zep",
@@ -127,29 +174,15 @@
        "in the Mem0 paper",
        "https://arxiv.org/abs/2504.19413"
       ]
-     ]
-    },
-    {
-     "id": "livemem",
-     "name": "livemem",
-     "score": 94.7,
-     "answered": "Gemini Flash and Claude Haiku 4.5",
-     "graded": "not stated",
-     "grader": null,
-     "run": "self-reported",
-     "source": "https://todofor.ai/blog/agent-memory-benchmarks-livemem",
-     "also": [
-      [
-       "95.0",
-       "the same answers, graded by its maker with gpt-4o-mini"
-      ]
-     ]
+     ],
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "everos",
      "name": "EverOS",
      "score": 94.7,
-     "answered": "gpt-5.4-mini with qwen3-235b",
+     "answered": "gpt-4.1-mini",
      "graded": "gpt-4o-mini, the majority of three gradings",
      "grader": "gpt-4o-mini",
      "run": "self-reported",
@@ -159,7 +192,9 @@
        "95.8",
        "against corrected answers"
       ]
-     ]
+     ],
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "synap",
@@ -169,7 +204,9 @@
      "graded": "gpt-5-mini",
      "grader": "gpt-5-mini",
      "run": "self-reported",
-     "source": "https://www.maximem.ai/evals"
+     "source": "https://www.maximem.ai/evals",
+     "questions": 1540,
+     "checked": "December 23, 2026"
     },
     {
      "id": "supermemory",
@@ -179,7 +216,8 @@
      "graded": "gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "self-reported",
-     "source": "https://supermemory.ai/research"
+     "source": "https://supermemory.ai/research",
+     "questions": 1540
     },
     {
      "id": "mem0",
@@ -201,6 +239,11 @@
        "in the Mem0 paper",
        "https://arxiv.org/abs/2504.19413"
       ]
+     ],
+     "questions": 1540,
+     "missing": [
+      "answering model",
+      "judge"
      ]
     },
     {
@@ -218,6 +261,11 @@
        "in its paper",
        "https://arxiv.org/abs/2512.12818"
       ]
+     ],
+     "questions": 1540,
+     "missing": [
+      "answering model",
+      "judge"
      ]
     },
     {
@@ -228,7 +276,8 @@
      "graded": "GPT-4.1",
      "grader": "GPT-4.1",
      "run": "self-reported",
-     "source": "https://github.com/Backboard-io/Backboard-Locomo-Benchmark"
+     "source": "https://github.com/Backboard-io/Backboard-Locomo-Benchmark",
+     "questions": 1540
     },
     {
      "id": "honcho",
@@ -238,7 +287,8 @@
      "graded": "gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "self-reported",
-     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho"
+     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho",
+     "questions": 1540
     },
     {
      "id": "letta",
@@ -248,7 +298,11 @@
      "graded": "not stated",
      "grader": null,
      "run": "self-reported",
-     "source": "https://www.letta.com/blog/benchmarking-ai-agent-memory/"
+     "source": "https://www.letta.com/blog/benchmarking-ai-agent-memory/",
+     "questions": 1540,
+     "missing": [
+      "judge"
+     ]
     },
     {
      "id": "langmem",
@@ -258,7 +312,8 @@
      "graded": "the Mem0 paper's judge",
      "grader": null,
      "run": "the Mem0 paper",
-     "source": "https://arxiv.org/abs/2504.19413"
+     "source": "https://arxiv.org/abs/2504.19413",
+     "questions": 1540
     }
    ],
    "not_a_memory": [
@@ -303,7 +358,9 @@
        "98.8",
        "with GPT-6.2 Astra grading"
       ]
-     ]
+     ],
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "sawm",
@@ -323,7 +380,8 @@
        "98.2 and 98.4",
        "with half the context"
       ]
-     ]
+     ],
+     "questions": 500
     },
     {
      "id": "recallium",
@@ -339,7 +397,9 @@
        "90.2",
        "with gpt-4o answering"
       ]
-     ]
+     ],
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "titan",
@@ -355,7 +415,8 @@
        "97.8",
        "with GPT-6.2 Sol grading, its own headline"
       ]
-     ]
+     ],
+     "questions": 500
     },
     {
      "id": "augmem",
@@ -365,7 +426,8 @@
      "graded": "LongMemEval's own judge, gpt-4o",
      "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://github.com/augmentation-ai/augmem/tree/main/bench/longmemeval-s-20261212"
+     "source": "https://github.com/augmentation-ai/augmem/tree/main/bench/longmemeval-s-20261212",
+     "questions": 500
     },
     {
      "id": "memoon",
@@ -375,17 +437,24 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://harnessrouter.ai/memory/longmemeval"
+     "source": "https://harnessrouter.ai/memory/longmemeval",
+     "questions": 500,
+     "missing": [
+      "answering model",
+      "judge"
+     ]
     },
     {
      "id": "fluctlight",
      "name": "FluctlightDB",
      "score": 97.4,
-     "answered": "not stated",
-     "graded": "its own judge, model not checked",
-     "grader": "not stated",
+     "answered": "gpt-4o and GPT-5",
+     "graded": "LongMemEval's prompts, gpt-4o",
+     "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://arxiv.org/abs/2608.12365"
+     "source": "https://arxiv.org/abs/2608.12365",
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "contextstream",
@@ -395,7 +464,9 @@
      "graded": "LongMemEval's own judge, gpt-4o",
      "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://contextstream.io/benchmarks"
+     "source": "https://contextstream.io/benchmarks",
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "loom",
@@ -415,7 +486,9 @@
        "97.6",
        "with Claude Opus 5.5 grading"
       ]
-     ]
+     ],
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "exabase",
@@ -424,8 +497,10 @@
      "answered": "Gemini 3 Flash",
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
-     "run": "self-reported",
-     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-longmemeval-benchmark"
+     "run": "self-reported; the variant follows from its 115,000 tokens a question",
+     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-longmemeval-benchmark",
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "graphon",
@@ -435,7 +510,13 @@
      "graded": "LongMemEval's prompts, model not stated",
      "grader": null,
      "run": "self-reported",
-     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027"
+     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027",
+     "questions": 500,
+     "missing": [
+      "answering model",
+      "judge"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "aimemorybook",
@@ -445,7 +526,8 @@
      "graded": "OmniMemEval's judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/longmemeval.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/longmemeval.md",
+     "questions": 500
     },
     {
      "id": "synap",
@@ -461,27 +543,37 @@
        "95.0",
        "its published answers, graded by us with LongMemEval's judge"
       ]
-     ]
+     ],
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "agentzero",
      "name": "Agent Zero Memory",
      "score": 95.6,
      "answered": "gpt-5.5",
-     "graded": "LongMemEval's own judge",
+     "graded": "\"the official LLM judge\", model not stated",
      "grader": null,
      "run": "self-reported",
-     "source": "https://arxiv.org/abs/2608.29606"
+     "source": "https://arxiv.org/abs/2608.29606",
+     "questions": 500,
+     "missing": [
+      "variant",
+      "judge's model"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "chronos",
      "name": "Chronos",
      "score": 95.6,
      "answered": "Claude Opus 4.6",
-     "graded": "LongMemEval's own judge",
-     "grader": null,
+     "graded": "LongMemEval's own judge, gpt-4o",
+     "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://arxiv.org/abs/2603.16862"
+     "source": "https://arxiv.org/abs/2603.16862",
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "mastra",
@@ -491,7 +583,9 @@
      "graded": "gpt-4o",
      "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://mastra.ai/research/observational-memory"
+     "source": "https://mastra.ai/research/observational-memory",
+     "questions": 500,
+     "checked": "December 23, 2026"
     },
     {
      "id": "hindsight",
@@ -508,7 +602,8 @@
        "in its paper",
        "https://arxiv.org/abs/2512.12818"
       ]
-     ]
+     ],
+     "questions": 500
     },
     {
      "id": "mem0",
@@ -525,6 +620,11 @@
        "400 of its answers, graded again by the maker of another memory",
        "https://dev.to/vbcherepanov/i-graded-my-memory-server-next-to-mem0s-published-answers-its-a-tie-and-here-is-how-mem0-gets-6n6"
       ]
+     ],
+     "questions": 500,
+     "missing": [
+      "answering model",
+      "judge"
      ]
     },
     {
@@ -535,7 +635,8 @@
      "graded": "LongMemEval's own judge, gpt-4o",
      "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://supermemory.ai/research"
+     "source": "https://supermemory.ai/research",
+     "questions": 500
     },
     {
      "id": "honcho",
@@ -545,7 +646,8 @@
      "graded": "LongMemEval's own judge, gpt-4o",
      "grader": "gpt-4o",
      "run": "self-reported",
-     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho"
+     "source": "https://plasticlabs.ai/blog/research/Benchmarking-Honcho",
+     "questions": 500
     },
     {
      "id": "zep",
@@ -562,7 +664,9 @@
        "in its paper, on gpt-4o",
        "https://arxiv.org/abs/2501.13956"
       ]
-     ]
+     ],
+     "questions": 500,
+     "checked": "December 23, 2026"
     }
    ],
    "not_a_memory": [
@@ -614,7 +718,9 @@
        "88.6",
        "with gpt-5.6-luna answering"
       ]
-     ]
+     ],
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "pastdev",
@@ -624,7 +730,9 @@
      "graded": "gpt-5.6-luna",
      "grader": "gpt-5.6-luna",
      "run": "self-reported",
-     "source": "https://past.dev/benchmarks/beam"
+     "source": "https://past.dev/benchmarks/beam",
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "lobu",
@@ -634,7 +742,9 @@
      "graded": "gpt-5.6-luna, ExaBase's prompts",
      "grader": "gpt-5.6-luna",
      "run": "self-reported",
-     "source": "https://github.com/lobu-ai/agent-memory-benchmark/blob/HEAD/docs/beam-100k.md"
+     "source": "https://github.com/lobu-ai/agent-memory-benchmark/blob/HEAD/docs/beam-100k.md",
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "jelly",
@@ -644,7 +754,9 @@
      "graded": "gpt-5.6-luna, ExaBase's prompts",
      "grader": "gpt-5.6-luna",
      "run": "self-reported",
-     "source": "https://github.com/SmartJellyAi/memory-benchmarks"
+     "source": "https://github.com/SmartJellyAi/memory-benchmarks",
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "augmem",
@@ -654,7 +766,13 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://augmentationai.com/benchmarks/"
+     "source": "https://augmentationai.com/benchmarks/",
+     "questions": 400,
+     "missing": [
+      "answering model",
+      "judge"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "omega",
@@ -664,7 +782,12 @@
      "graded": "a stand-in judge, model not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://futureagi.com/blog/omega-benchmarks-methodology-configs-and-caveats/"
+     "source": "https://futureagi.com/blog/omega-benchmarks-methodology-configs-and-caveats/",
+     "questions": 400,
+     "missing": [
+      "answering model",
+      "judge"
+     ]
     },
     {
      "id": "memoon",
@@ -674,7 +797,12 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://harnessrouter.ai/memory/beam-100k"
+     "source": "https://harnessrouter.ai/memory/beam-100k",
+     "questions": 400,
+     "missing": [
+      "answering model",
+      "judge"
+     ]
     },
     {
      "id": "mastra",
@@ -684,7 +812,9 @@
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
      "run": "self-reported",
-     "source": "https://mastra.ai/research/observational-memory-beam"
+     "source": "https://mastra.ai/research/observational-memory-beam",
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "graphon",
@@ -694,7 +824,12 @@
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
      "run": "self-reported",
-     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027"
+     "source": "https://graphon.ai/blog/ai-memory-benchmarks-2027",
+     "questions": 400,
+     "missing": [
+      "answering model"
+     ],
+     "checked": "December 23, 2026"
     },
     {
      "id": "cognee",
@@ -704,7 +839,12 @@
      "graded": "not stated",
      "grader": "not stated",
      "run": "self-reported",
-     "source": "https://www.cognee.ai/ai-memory-benchmarks"
+     "source": "https://www.cognee.ai/ai-memory-benchmarks",
+     "questions": 400,
+     "missing": [
+      "answering model",
+      "judge"
+     ]
     },
     {
      "id": "exabase",
@@ -714,7 +854,9 @@
      "graded": "Gemini 3 Flash",
      "grader": "Gemini 3 Flash",
      "run": "self-reported",
-     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-beam-benchmark"
+     "source": "https://exabase.io/research/exabase-achieves-state-of-the-art-on-beam-benchmark",
+     "questions": 400,
+     "checked": "December 23, 2026"
     },
     {
      "id": "maasv",
@@ -724,7 +866,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "counterparts",
@@ -734,7 +877,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "aimemorybook",
@@ -744,7 +888,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "excellent",
@@ -754,7 +899,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "threadatlas",
@@ -764,7 +910,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "cachly",
@@ -774,7 +921,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "lcmx",
@@ -784,7 +932,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by its maker with OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "mem0",
@@ -794,7 +943,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "hindsight",
@@ -804,7 +954,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "letta",
@@ -814,7 +965,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "zep",
@@ -824,7 +976,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "memos",
@@ -834,7 +987,8 @@
      "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
      "grader": "gpt-4o-mini",
      "run": "run by OmniMemEval",
-     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md"
+     "source": "https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md",
+     "questions": 400
     },
     {
      "id": "supermemory",
@@ -851,11 +1005,13 @@
        "its own figure",
        "https://supermemory.ai/research/"
       ]
-     ]
+     ],
+     "questions": 400
     }
    ],
    "not_a_memory": [],
    "note": "The rows with ExaBase's prompts (past.dev, SAWM Basira, Lobu, Jelly) hand the answering model hints from the test's own data, says Jelly's maker. Do not rank them in one column with OmniMemEval's rows without saying so."
   }
- ]
+ ],
+ "rule": "A row without \"missing\" states the test's variant, the number of questions, the answering model and the judge, and has a place in the ranking. The others stand in a second list. \"checked\" is the day the source was read for this; a row without it was sorted by what the list of December 22 says."
 }

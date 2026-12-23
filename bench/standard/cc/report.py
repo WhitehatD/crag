@@ -66,7 +66,9 @@ def one(test):
     grades = {m: {k: r["grade"] for k, r in last(f"{T.OUT}/grades/{test}.{m}.official.jsonl").items()} for m in NAMES}
     for m, g in grades.items():
         a = last(f"{T.OUT}/answers/{test}.{m}.jsonl")
-        if not g:
+        if len(g) < len(qs):  # a part of a test is not a score: it is counted here and stands in no table
+            if g:
+                out["unfinished"] = {**out.get("unfinished", {}), m: len(g)}
             continue
         judges = {r["judge"] for r in last(f"{T.OUT}/grades/{test}.{m}.official.jsonl").values()}
         assert judges == {T.JUDGED[test]} and all(r["models"] == [m] and r["route"] == ["anthropic/login"] for r in a.values()), (judges, m)
@@ -77,7 +79,7 @@ def one(test):
             row["right_with_sonnet_now_wrong"] = sorted(k for k in g if not g[k] and off[k])
             row["wrong"] = sorted(k for k in g if not g[k])
         out["models"][m] = row
-    if all(grades.values()):
+    if len(out["models"]) == len(NAMES):
         x, y = grades.values()
         out["opus_5_6_beside_5_5"] = beside(y, x)
         if test == "lme":
@@ -95,11 +97,11 @@ def whole():
 
 
 def above(test, least):
-    """The published scores at or above `least`, from ../published.json: (with the same judge as crag's, with another one)."""
-    want = {"lme": "longmemeval", "beam": "beam", "locomo": "locomo"}[test]
-    t = next(t for t in json.load(open(PUBLISHED, encoding="utf-8"))["tests"] if t["id"] == want)
-    rows = [(r["score"], f"[{r['name']}]({r['source']})", r["answered"], r["graded"], "; ".join(f"{x[0]} {x[1]}" for x in r.get("also") or []), r["grader"] == t["crag"]["grader"]) for r in t["rows"] if r["score"] >= least]
-    return [r[:5] for r in rows if r[5]], [r[:5] for r in rows if not r[5]]
+    """The published scores at or above `least`, from ../published.json: (those that state all four things, those that leave one out)."""
+    t = next(t for t in json.load(open(PUBLISHED, encoding="utf-8"))["tests"] if t["id"] == {"lme": "longmemeval"}.get(test, test))
+    row = lambda r: (r["score"], f"[{r['name']}]({r['source']})", f"{r['questions']:,}" if r["questions"] else "not stated", r["answered"], r["graded"], "; ".join(f"{x[0]} {x[1]}" for x in r.get("also") or []), ", ".join(r.get("missing") or []))
+    rows = [row(r) for r in t["rows"] if r["score"] >= least]
+    return [r for r in rows if not r[6]], [r for r in rows if r[6]]
 
 
 def page(test, d, doc):
@@ -122,12 +124,15 @@ def page(test, d, doc):
         L += [f"- The judge is not fully steady. The same published Sonnet answers graded a second time gave {show(x)}: {x['better']} went up and {x['worse']} went down. The published figure stays the first grading."]
     L += ["", "## By kind of question", "", "| Kind | Sonnet 5.5 | " + " | ".join(NAMES[m].replace("Claude ", "") for m in d["models"]) + " |", "|---|" + "---:|" * (1 + len(d["models"]))]
     L += [f"| {k} | {v} | " + " | ".join(str(x["by_kind"].get(k, "")) for x in d["models"].values()) + " |" for k, v in p["by_kind"].items()]
-    same, other = above(test, min([p["score"], *(x["score"] for x in d["models"].values())]))
-    ours = [(p["score"], "**crag**", "Claude Sonnet 5.5", "as above", "")] + [(x["score"], "**crag**", NAMES[m], "as above", "") for m, x in d["models"].items()]
-    L += ["", "## Published scores at or above crag's lowest figure here", "", "The other makers report their own scores. We did not grade their answers.", "", "With the same grading model as crag:", ""]
-    head = [f"| Memory | {unit} | Answered by | Graded by | The same memory in other settings |", "|---|---:|---|---|---|"]
-    L += head + [f"| {w} | {s} | {a} | {g} | {also} |" for s, w, a, g, also in sorted(same + ours, key=lambda r: -r[0])]
-    L += ["", "With another judge, or where the grading model is not named. These cannot be ranked against crag's:", "", *head] + [f"| {w} | {s} | {a} | {g} | {also} |" for s, w, a, g, also in other]
+    ranked, rest = above(test, min([p["score"], *(x["score"] for x in d["models"].values())]))
+    judge = d["judge"].removesuffix("-2024-08-06").removesuffix("-2024-07-18")
+    ours = [(p["score"], "**crag**", f"{d['questions']:,}", "Claude Sonnet 5.5", judge, "", "")] + [(x["score"], "**crag**", f"{d['questions']:,}", NAMES[m], judge, "", "") for m, x in d["models"].items()]
+    L += ["", "## Published scores at or above crag's lowest figure here", "", "The other makers report their own scores. We did not grade their answers.", "", "### They state the variant, the number of questions, the answering model and the judge", "",
+          "Only rows with the same judge can be compared closely.", "", f"| Memory | {unit} | Questions | Answered by | Graded by | The same memory in other settings |", "|---|---:|---:|---|---|---|"]
+    L += [f"| {w} | {s} | {n} | {a} | {g} | {also} |" for s, w, n, a, g, also, _ in sorted(ranked + ours, key=lambda r: -r[0])]
+    if rest:
+        L += ["", "### Something is not stated", "", "No place in the ranking.", "", f"| Memory | {unit} | Not stated | Answered by | Graded by | The same memory in other settings |", "|---|---:|---|---|---|---|"]
+        L += [f"| {w} | {s} | {no} | {a} | {g} | {also} |" for s, w, n, a, g, also, no in rest]
     return L
 
 

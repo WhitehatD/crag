@@ -1,11 +1,11 @@
 {
- "written": "2026-12-23 02:21",
+ "written": "2026-12-23 02:37",
  "contexts": "handed over by crag d9e3487 in the published runs of December 21, 2026, given again word for word in the same answer prompts",
  "answers": "one fresh session of the interactive Claude Code a question, on the owner's own sign-in: no tools, no memory, the model's default effort. The program adds about 1,000 tokens of its own to each question",
  "judging_cost_usd": {
   "lme": 1.0436,
   "beam": 0.459,
-  "locomo": 0.2177,
+  "locomo": 0.2321,
   "blind": 0.0749
  },
  "void_sessions": 42,
@@ -419,6 +419,9 @@
     "better": 1,
     "worse": 5,
     "p": 0.219
+   },
+   "unfinished": {
+    "claude-opus-5-5": 207
    }
   }
  }
