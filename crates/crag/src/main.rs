@@ -77,7 +77,8 @@ USAGE:
                                             What a harness runs at each moment
     crag tidy      [--db <path>]            Put what has gathered in its place. A
                                             session starts it by itself
-    crag index     [--db <path>]            The same, waited for and to the end
+    crag index     [--db <path>]            The same, waited for and to the end. In a
+                                            project it reads the pages of that too
     crag unpack    <new file> [--db <path>] A copy of the ledger that crag 1.0
                                             can read, with everything in it
     crag core      <command> [--db <path>]
@@ -104,7 +105,8 @@ USAGE:
                                             Folders crag leaves alone, with everything
                                             in them. `crag keep-out -h` says more
     crag pause     [30m|2h|1d]              Record nothing and hand over no notes for
-                                            a while, or until `crag resume`
+                                            a while, or until `crag resume`. `crag pause
+                                            pages`: no pages of your projects, only notes
     crag resume                             End the pause
     crag forget    [last|session <number>|folder <folder>|note <number>] [--notes] [--yes]
                                             Erase a session, a folder or a note from

@@ -47,10 +47,16 @@ USAGE:
     crag pause          Until you run `crag resume`
     crag pause 30m      For 30 minutes. 2h and 1d work too
     crag resume         Go on now
+    crag pause pages    Hand over no pages of your projects, only notes, until
+                        `crag resume pages`
 
 In a pause crag records nothing, no agent gets notes, and nothing is sent. That holds at
 once, also for sessions that are open. The answer to something you asked in the pause is
 not recorded either, however late it comes.
+
+`crag pause pages` turns off one part alone: with a prompt your agents get the page of
+your project that it is about (docs, rules, notes in Markdown). What crag read of these
+pages is erased. The pages themselves are your files, and stay.
 ";
 
 /// Where a command is given.
@@ -184,13 +190,14 @@ fn left(here: &Here, folder: &Folder) -> String {
 }
 
 fn look(here: &Here, folder: &Folder) -> Result<(usize, Vec<Note>)> {
-    if !here.db.exists() {
+    let Some(conn) = ledger(here)? else {
         return Ok((0, Vec::new()));
-    }
-    let conn = rusqlite::Connection::open(&here.db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(60))?;
-    crag_core::store::schema::ensure(&conn)?;
+    };
     forget::leave_alone(&conn, &here.crag_home, folder, true)?;
+    // What was read of its pages can be read again any time, so nobody is asked.
+    let rules = keep::load(&here.crag_home);
+    let may = rules.places();
+    crag_core::pages::take_out(&conn, &|folder| !may.may(Path::new(folder)))?;
     forget::held(&conn, &here.crag_home, folder)
 }
 
@@ -340,6 +347,11 @@ fn reset(here: &Here, yes: bool) -> Result<String> {
 
 /// `crag pause [30m|2h|1d]`
 pub fn pause(args: &[String], here: &Here, now: u64) -> Result<String> {
+    if let [word] = args {
+        if word == "pages" {
+            return no_pages(here);
+        }
+    }
     let until = match args {
         [] => None,
         time => Some(now + micros(&time.join(" "))?),
@@ -356,6 +368,38 @@ pub fn pause(args: &[String], here: &Here, now: u64) -> Result<String> {
         "{ends}Until then it records nothing, and no agent gets notes. That holds at once, also\n\
          for sessions that are open.\n"
     ))
+}
+
+/// `crag pause pages`
+fn no_pages(here: &Here) -> Result<String> {
+    let is_new = crag_core::pages::turn(&here.crag_home, false)?;
+    // `crag tidy` does this as well, should somebody hold the ledger now.
+    let erased = ledger(here).and_then(|conn| match conn {
+        Some(conn) => crag_core::pages::clear(&conn),
+        None => Ok(()),
+    });
+    let mut out = String::from(match is_new {
+        true => {
+            "Your agents get no pages with a prompt any more, only notes. That holds at once.\n"
+        }
+        false => "Pages were turned off already.\n",
+    });
+    if let Err(e) = erased {
+        out += &format!("What crag read of them is erased later: {e:#}\n");
+    }
+    out += "On again: crag resume pages\n";
+    Ok(out)
+}
+
+/// The ledger, when there is one.
+fn ledger(here: &Here) -> Result<Option<rusqlite::Connection>> {
+    if !here.db.exists() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open(&here.db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(60))?;
+    crag_core::store::schema::ensure(&conn)?;
+    Ok(Some(conn))
 }
 
 /// A time like `30m` or `2 hours`, in microseconds.
@@ -389,6 +433,16 @@ fn micros(time: &str) -> Result<u64> {
 
 /// `crag resume`
 pub fn resume(args: &[String], here: &Here, now: u64) -> Result<String> {
+    if let [word] = args {
+        if word == "pages" {
+            return Ok(match crag_core::pages::turn(&here.crag_home, true)? {
+                true => "Your agents get the pages a prompt is about again. Those of a project are read\n\
+                         after the next prompt there, which takes a minute or more.\n"
+                    .into(),
+                false => "Pages were not turned off.\n".into(),
+            });
+        }
+    }
     ensure!(args.is_empty(), "crag resume takes nothing more");
     let since = keep::change(&here.crag_home, |kept| kept.end_pause(now))?;
     let runs = keep::load(&here.crag_home).runs();

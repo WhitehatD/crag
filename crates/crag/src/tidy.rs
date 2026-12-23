@@ -49,6 +49,8 @@ pub(crate) const JOBS: &[Job] = &[
     ("the shared cores", sync_cores),
     ("copies an import left", left_copies),
     ("reports", reports),
+    // It can take a whole run, so what is quickly done comes before it.
+    ("the pages of the projects", pages),
 ];
 
 /// A forget that was cut off, by the power for one, ends here.
@@ -155,6 +157,45 @@ fn reports(w: &Work) -> Result<bool> {
         crate::telemetry::send_due(&here, stamp::now_micros());
     }
     Ok(false)
+}
+
+/// A few pages of the projects somebody works in, read so that a prompt finds the one it
+/// is about ([`crag_core::pages`]). What else gathers meanwhile has its turn between two
+/// pieces, as this may go on for a whole run. Nothing in a pause.
+fn pages(w: &Work) -> Result<bool> {
+    let crag_home = w.home.join(".crag");
+    if crag_core::pages::are_off(&crag_home) {
+        crag_core::pages::clear(w.conn)?;
+        return Ok(false);
+    }
+    let rules = crag_core::keep::load(&crag_home);
+    if rules.runs().is_err() {
+        return Ok(false);
+    }
+    if notes::gathered(w.conn)? || seen::gathered(w.conn)? {
+        read_notes(w)?;
+        read_said(w)?;
+        fold_seen(w)?;
+    }
+    if is_time_for(w.conn, "pages taken out", HOUR)? {
+        crag_core::pages::sweep(w.conn, &rules)?;
+    }
+    let in_project = crate::harness::Harness::ALL.map(|h| h.dialect().pages_at);
+    let moved = crate::status::known_folders(w.home);
+    let outside = |top: &Path| {
+        crate::harness::with_folders(moved.clone(), || {
+            crate::harness::memory::folders(w.home, top)
+        })
+    };
+    let work = crag_core::pages::Work {
+        rules: &|| crag_core::keep::load(&crag_home),
+        outside: &outside,
+        in_project: &in_project.concat(),
+        hands: hands(),
+        reader: &index::page_reader,
+    };
+    // It holds the writer's place for a thousandth of its time, so nobody has to be let in.
+    crag_core::pages::step(w.conn, &work)
 }
 
 /// Whether the job named `name` was last begun `every` ago or longer; from now
@@ -265,7 +306,10 @@ pub(crate) fn due(conn: &Connection) -> Result<bool> {
         return Ok(false);
     };
     let rested = since_last(Path::new(db)).unwrap_or(HOUR);
-    Ok(rested >= HOUR || (rested >= REST && (notes::gathered(conn)? || seen::gathered(conn)?)))
+    let gathered = || -> Result<bool> {
+        Ok(notes::gathered(conn)? || seen::gathered(conn)? || crag_core::pages::waits(conn)?)
+    };
+    Ok(rested >= HOUR || (rested >= REST && gathered()?))
 }
 
 /// The file beside the ledger that one run at a time holds a lock on.
@@ -510,18 +554,22 @@ pub(crate) fn command(db: &Path, install: &Install) -> Result<()> {
     };
     beat(db);
     idle_priority();
+    crate::harness::look_around(&crate::home_dir());
     let o = open::open(db, open::Who::Bridge)?;
     finish_run(turn, &o.conn, db, install, Deadline::within(LONGEST))
 }
 
 /// `crag index`: all that `crag tidy` does, waited for and to the end: every note
-/// read by the encoder, and all that was seen packed.
+/// read by the encoder, all that was seen packed, and the pages of the projects read,
+/// also of the one it is run in.
 pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
     let turn = wait_for_turn(db, HOUR)?;
     beat(db);
     idle_priority();
+    crate::harness::look_around(&crate::home_dir());
     let o = open::open(db, open::Who::Bridge)?;
     index::settle(&o.conn)?;
+    see_to_this_project(&o.conn, db)?;
     let waiting = notes::unread_count(&o.conn)?;
     println!("{waiting} notes to read at idle priority");
     let started = Instant::now();
@@ -538,7 +586,29 @@ pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
         println!("  {done} read, {} s", started.elapsed().as_secs());
     }
     println!("done: {done} notes in {} s", started.elapsed().as_secs());
-    finish_run(turn, &o.conn, db, install, Deadline::never())
+    finish_run(turn, &o.conn, db, install, Deadline::never())?;
+    let pages = crate::status::page_line(&o.conn, &crate::crag_home());
+    println!("pages: {pages}");
+    Ok(())
+}
+
+/// A person who runs `crag index` in a project wants its pages read, as after a prompt
+/// there. Whether crag may is asked when they are looked at.
+fn see_to_this_project(conn: &Connection, db: &Path) -> Result<()> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
+    let roots = crate::standing::roots_file(db);
+    let roots = crag_core::store::DeviceRoots::load(roots.as_deref());
+    let incoming = crate::harness::Incoming {
+        cwd: Some(cwd.clone()),
+        ..Default::default()
+    };
+    let here = crate::standing::standing(&incoming, conn, &roots);
+    match here.and_then(|here| crate::calls::pages::place(&here, Some(&cwd))) {
+        Some(place) => crag_core::pages::stood(conn, &place, true),
+        None => Ok(()),
+    }
 }
 
 /// Run every job, keep how it went, and let go of the turn.

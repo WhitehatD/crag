@@ -41,6 +41,7 @@
 
 use crate::calls::asks;
 use crate::calls::moments::{self, Authors, Delivered, Sighting};
+use crate::calls::pages;
 use crate::calls::recall::{recall, Recall};
 use crate::calls::{Caller, Ledger, Refused};
 use crate::harness::{self, Event, Harness, Incoming};
@@ -267,6 +268,13 @@ struct Run {
     /// What was put in front of the agent.
     delivered: Option<Delivered>,
     recalled: bool,
+    /// Whose pages the session is given, and whether they have to be looked at again.
+    place: Option<crag_core::pages::Place>,
+    look_again: bool,
+    /// The prompt, as a network reads it meanwhile.
+    ahead: Option<pages::Reading>,
+    /// crag's own folder.
+    crag_home: PathBuf,
     /// Whether it is [`late`]: nobody waits for it.
     is_late: bool,
     /// The moment as the rules are asked about it.
@@ -317,6 +325,10 @@ impl Run {
             saved: None,
             delivered: None,
             recalled: false,
+            place: None,
+            look_again: false,
+            ahead: None,
+            crag_home: PathBuf::new(),
             is_late: false,
             about: About::default(),
         }
@@ -337,11 +349,15 @@ impl Run {
             captures,
             crag_home,
         } = given;
+        self.crag_home = crag_home.to_path_buf();
         // Before everything else, for a payload that cannot be read as well.
         let read = self.understand(raw);
         if let Some(says) = self.left_alone(crag_home, db, install) {
             say(&says);
             return;
+        }
+        if self.event == Event::Prompt && self.speaks().dialect().prompt_context && !self.is_late {
+            self.ahead = pages::read_ahead(crag_home, self.typed());
         }
         let mut ledger = None;
         let out = self.guarded(|run| {
@@ -668,26 +684,52 @@ impl Run {
         )
     }
 
+    /// What a person typed of the prompt: nothing of a notice of the harness itself.
+    fn typed(&self) -> &str {
+        let query = self.incoming.prompt.as_deref().unwrap_or_default();
+        match keep::is_notice(query) {
+            true => "",
+            false => harness::typed(self.speaks(), query),
+        }
+    }
+
     /// The prompt hook: the remembered statements about this checkout that bear
     /// on the prompt, or nothing. The first prompt of a session also says where
     /// the last one here stopped, when it goes on with that.
     fn prompt(&mut self, conn: &Connection, roots: &DeviceRoots) -> Result<String> {
         self.did.prompted = true;
+        let typed = self.typed().to_string();
+        self.did.typed = Some(typed.clone());
+        let typed = typed.as_str();
+        let ahead = self.ahead.take();
         let query = self.incoming.prompt.as_deref().unwrap_or_default();
-        let typed = match keep::is_notice(query) {
-            true => "",
-            false => harness::typed(self.speaks(), query),
-        };
-        self.did.typed = Some(typed.to_string());
         let Some(here) = &self.standing else {
             // Not in a repository. Nothing to say, and saying so would be noise.
             return Ok(String::new());
         };
         self.first = self.now.prompts == 0 && is_first_prompt(conn, here)?;
+        // A person's question in a project is what has its pages read, also where a
+        // harness gives them with a recall.
+        let is_asked = !typed.trim().is_empty() && here.identified();
+        self.place = is_asked
+            .then(|| pages::place(here, self.incoming.cwd.as_deref()))
+            .flatten();
         // A harness that drops what a prompt hook prints is told nothing there.
         if !self.speaks().dialect().prompt_context {
             return Ok(String::new());
         }
+        // The pages of the project are looked for beside everything else, by what was typed
+        // alone.
+        let page = self.place.clone().and_then(|place| {
+            let ask = pages::Ask {
+                crag_home: self.crag_home.clone(),
+                place,
+                prompt: typed.to_string(),
+                had: pages::Had::Session(here.session_id.clone()),
+                ahead,
+            };
+            pages::begin(conn, ask)
+        });
         // What git is asked for it is answered while the notes are looked for.
         let opening = match self.first {
             true => self.opening(conn, here, typed)?,
@@ -759,17 +801,27 @@ impl Run {
             checked: &checked,
         });
         let first_with_memory = self.first && !(block.shown.is_empty() && opening.is_empty());
-        let gave = !(block.shown.is_empty() && block.given.is_empty());
+        // The notes are there whatever comes of this.
+        let page = page.map(|page| page.end(conn)).unwrap_or_default();
+        let mut given = block.given;
+        given.extend(page.quoted);
+        let gave = !(block.shown.is_empty() && given.is_empty());
         if here.identified() && (gave || first_with_memory) {
             self.delivered = Some(Delivered {
                 session_id: here.session_id.clone(),
                 notes: block.shown,
-                else_given: block.given,
+                else_given: given,
                 moment: Some("prompt".into()),
                 first_with_memory,
             });
         }
-        Ok(block.text)
+        self.look_again = page.look;
+        let said = [block.text, say::pages(&page.text)];
+        Ok(said
+            .into_iter()
+            .filter(|said| !said.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     /// Whether what was `said` elsewhere may be put in front of the session: it was
@@ -1065,6 +1117,7 @@ impl Run {
             if self.recalled {
                 usage::add(conn, &usage::today(), "recall\thook", 1)?;
             }
+            self.see_to_pages(conn, crag_home)?;
             if is_quiet {
                 return Ok(false);
             }
@@ -1079,6 +1132,23 @@ impl Run {
             }
         }
         Ok(due)
+    }
+
+    /// Has `crag tidy` see to the pages of the project: a person works there, or an agent
+    /// wrote one.
+    fn see_to_pages(&self, conn: &Connection, crag_home: &Path) -> Result<()> {
+        let tool = self.incoming.tool.as_deref().unwrap_or_default();
+        let writes = self.event == Event::PostTool && crag_core::files::EDIT_TOOLS.contains(&tool);
+        if (self.place.is_none() && !writes) || crag_core::pages::are_off(crag_home) {
+            return Ok(());
+        }
+        if let Some(place) = &self.place {
+            crag_core::pages::stood(conn, place, self.look_again)?;
+        }
+        for file in self.incoming.touched.iter().filter(|_| writes) {
+            crag_core::pages::wrote(conn, file)?;
+        }
+        Ok(())
     }
 
     /// Who wrote what was said, from the harness's own transcript. At a prompt it
@@ -1537,5 +1607,7 @@ fn capture_unknown(
 
 #[cfg(test)]
 mod left_alone;
+#[cfg(test)]
+mod pages_tests;
 #[cfg(test)]
 mod tests;

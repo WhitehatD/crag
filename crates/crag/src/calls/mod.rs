@@ -17,6 +17,7 @@
 pub(crate) mod asks;
 pub(crate) mod first;
 pub(crate) mod moments;
+pub(crate) mod pages;
 pub(crate) mod past;
 pub(crate) mod recall;
 pub(crate) mod save;
