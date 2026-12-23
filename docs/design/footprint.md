@@ -912,8 +912,29 @@ build in turn; "resumed" are returns after a break inside one session, where a r
 - **A first prompt takes longer**, once a session: 38 ms against 23 in the middle on Linux (45 against 33 at p95), with a
   transcript of 20 MB and two checkouts of 1,500 files. On the owner's Windows laptop, busy with other work, some
   200 ms more in a large repository. Every other prompt is as it was.
-- **The program grows by 0.1 MB**: 8,072,416 bytes on Linux x64. On Windows x64 it has 8,461,312, 72,704 more than the
-  limit; before it there were 35,840 to spare. Something has to go there before this ships.
+- **The program grew by 0.1 MB, over the limit on Linux and Windows x64**, so the core is now built at "z" as the app is.
+  No time measured moved for it: a first and a later prompt, a tool hook and a recall, 80 rounds by turns on a made-up
+  ledger of 46 MB. Every program is smaller than before the change:
+
+  | Bytes | Before | With it | And the core at "z" |
+  |---|---|---|---|
+  | Linux x64 | 8,352,480 | 8,440,160 | 8,270,368 |
+  | Windows x64 | 8,352,768 | 8,462,336 | 8,239,104 |
+  | Linux arm64 | 7,644,112 | | 7,534,432 |
+  | macOS arm64 | 7,431,968 | | 7,233,776 |
+
+- **That an agent does better with it is not shown.** Of the 30 returns 28 were run again, one session each before and
+  after, with crag's hooks alone (no tools), in rebuilt copies of the folders. A blind judge marked every reply 1 to 5
+  against what the owner did next, three times, and the middle counts. Three returns had nothing to be marked against.
+
+  | | n | Mark before | After | Difference | Right (3 or more) |
+  |---|---|---|---|---|---|
+  | all | 25 | 2.68 | 2.88 | +0.20 (-0.12 to +0.56) | 13, now 15 |
+  | new sessions | 16 | 2.94 | 3.25 | +0.31 (-0.12 to +0.88) | 11, now 13 |
+  | resumed | 9 | 2.22 | 2.22 | 0 (-0.33 to +0.33) | 2, now 2 |
+
+  Seven got a better mark, four a worse one. The agents looked around as much as before: one call more in the middle,
+  and no fewer tokens. So the first prompt says more, and nothing here says that it saves an agent the asking.
 - Cursor, Grok Build and Copilot drop what a prompt hook prints. There only `recall(session)` has it.
 
 ## The steps
