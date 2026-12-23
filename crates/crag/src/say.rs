@@ -35,7 +35,8 @@ pub(crate) struct Asks {
     pub(crate) said: usize,
 }
 
-/// More notes than a prompt shows: one may be another project's. Of each it shows a
+/// More notes than a prompt shows: one may be another project's, or named in it by a number
+/// ([`crate::calls::unasked`]). Of each it shows a
 /// line, so nothing is asked of git or of other notes, and of what was said it
 /// quotes one passage, which is never of this very session.
 pub(crate) const PROMPT_ASKS: Asks = Asks {
@@ -44,7 +45,8 @@ pub(crate) const PROMPT_ASKS: Asks = Asks {
     said: 1,
 };
 
-/// The most notes a prompt puts in front of the agent, best first. On 351 real
+/// The most notes a prompt puts in front of the agent, best first; with most prompts comes
+/// none, once it is known what the notes mean. On 351 real
 /// prompts the note the agent then used is the first for 20%, among the first
 /// three for 37% and among the first five for 44%; each one after the fifth adds
 /// 2 to 3 points for some 27 tokens.
@@ -114,7 +116,8 @@ pub(crate) struct Prompt<'a> {
 ///
 /// A note this session was shown keeps its place and is not said again, unless the
 /// prompt names it ([`Hit::named`]), and no lower one takes the place: what ranks
-/// sixth is right for 3 prompts in 100. What was said and was quoted to it before is
+/// sixth is right for 3 prompts in 100. Where there is a floor under what is said, whoever looked for
+/// the notes has filled the places with others that are over it. What was said and was quoted to it before is
 /// taken out by the hook, by the same rule.
 pub(crate) fn prompt(p: &Prompt) -> Block {
     let mut lines = p.opening.to_vec();

@@ -168,6 +168,7 @@ const MIGRATIONS: &[Migration] = &[
     (81, "left_alone", left_alone),
     (82, "project_folders", project_folders),
     (83, "pages", crate::pages::ensure),
+    (84, "meant", meant),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -1701,6 +1702,13 @@ fn project_folders(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What each note means ([`crate::index::meant`]), and what the last reply of a session
+/// does ([`crate::session::Meant`]).
+fn meant(conn: &Connection) -> Result<()> {
+    crate::index::meant::ensure(conn)?;
+    add_column_if_missing(conn, "session_now", "meant", "BLOB")
+}
+
 /// One vector for each note, from a model an older crag found notes by. Nothing
 /// reads or fills it now.
 fn embeddings(conn: &Connection) -> Result<()> {
@@ -1776,9 +1784,9 @@ pub fn is_current(conn: &Connection) -> Result<bool> {
     Ok(MIGRATIONS.iter().all(|m| had.has(m.0, m.1)))
 }
 
-/// Migrations that only make new tables, which takes about a thousandth of a second. A
+/// Migrations that only make new tables or columns, which takes about a thousandth of a second. A
 /// hook does these itself, so that nothing of a session is lost after an update.
-const QUICK: [&str; 1] = ["pages"];
+const QUICK: [&str; 2] = ["pages", "meant"];
 
 /// Gives the ledger what it lacks when that is nothing but [`QUICK`]. Whether it lacks
 /// nothing now.
@@ -2225,6 +2233,7 @@ mod tests {
                 "note_files",
                 "note_left",
                 "note_list",
+                "note_meant",
                 "note_new",
                 "note_origin",
                 "note_part",

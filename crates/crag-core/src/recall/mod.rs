@@ -8,12 +8,14 @@
 pub mod markup;
 pub mod sentences;
 
-use crate::index::notes::{search, Ask};
+use crate::index::notes::{search, Ask, Found};
 use crate::record::NewNote;
 use crate::store::stamp::utcnow_iso;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
+
+pub use crag_find::unasked::choose;
 
 /// Inserts the row of a note, with every text it has, and the row that says where
 /// it came from. Returns its number. [`crate::record::save`] is how a note is
@@ -164,6 +166,21 @@ pub fn recall(conn: &Connection, ask: &Ask, limit: usize) -> Result<Vec<Hit>> {
     }
     older_handoffs(conn, &mut hits)?;
     Ok(hits)
+}
+
+/// A note that was found, as [`recall`] gives it.
+pub fn hit_of(conn: &Connection, found: &Found) -> Result<Option<Hit>> {
+    let Some(note) = by_id(conn, found.id)? else {
+        return Ok(None);
+    };
+    let mut hit = [Hit {
+        score: found.score,
+        stood_in_for: found.stood_in_for,
+        ..note
+    }];
+    older_handoffs(conn, &mut hit)?;
+    let [hit] = hit;
+    Ok(Some(hit))
 }
 
 /// Note `id` as a [`Hit`], when it is a live note.

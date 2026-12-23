@@ -8,7 +8,7 @@
 //! dies. When that file was last written says when one last ran.
 
 use anyhow::{Context, Result};
-use crag_core::index::{self, notes, seen};
+use crag_core::index::{self, meant, notes, seen};
 use crag_core::moving::{stage, Stage};
 use crag_core::record::{self, Install, Scope};
 use crag_core::store::{open, stamp};
@@ -49,7 +49,8 @@ pub(crate) const JOBS: &[Job] = &[
     ("the shared cores", sync_cores),
     ("copies an import left", left_copies),
     ("reports", reports),
-    // It can take a whole run, so what is quickly done comes before it.
+    // Each of these can take a whole run, so what is quickly done comes before them.
+    ("reading what the notes mean", read_meant),
     ("the pages of the projects", pages),
 ];
 
@@ -91,6 +92,33 @@ fn hands() -> usize {
 
 fn read_notes(w: &Work) -> Result<bool> {
     Ok(index::read_some(w.conn, w.encoder, NOTES_AT_ONCE, hands())? > 0)
+}
+
+/// Notes the network reads in one piece: about a second.
+const MEANT_AT_ONCE: usize = 16;
+
+/// What the notes mean, for the prompts that are held against that. The first time that is
+/// every note there is, some minutes for a few thousand, so what else gathers has its turn
+/// between two pieces. What the last replies meant of sessions that are over goes.
+fn read_meant(w: &Work) -> Result<bool> {
+    if is_time_for(w.conn, "replies let go", HOUR)? {
+        crag_core::session::let_go(w.conn, stamp::now().as_secs() as i64)?;
+    }
+    if !meant::waits(w.conn)? {
+        return Ok(false);
+    }
+    gathered_meanwhile(w)?;
+    Ok(meant::read_some(w.conn, MEANT_AT_ONCE, hands())? > 0)
+}
+
+/// What gathered while a long job was at work.
+fn gathered_meanwhile(w: &Work) -> Result<()> {
+    if notes::gathered(w.conn)? || seen::gathered(w.conn)? {
+        read_notes(w)?;
+        read_said(w)?;
+        fold_seen(w)?;
+    }
+    Ok(())
 }
 
 fn read_said(w: &Work) -> Result<bool> {
@@ -172,11 +200,7 @@ fn pages(w: &Work) -> Result<bool> {
     if rules.runs().is_err() {
         return Ok(false);
     }
-    if notes::gathered(w.conn)? || seen::gathered(w.conn)? {
-        read_notes(w)?;
-        read_said(w)?;
-        fold_seen(w)?;
-    }
+    gathered_meanwhile(w)?;
     if is_time_for(w.conn, "pages taken out", HOUR)? {
         crag_core::pages::sweep(w.conn, &rules)?;
     }
@@ -307,7 +331,10 @@ pub(crate) fn due(conn: &Connection) -> Result<bool> {
     };
     let rested = since_last(Path::new(db)).unwrap_or(HOUR);
     let gathered = || -> Result<bool> {
-        Ok(notes::gathered(conn)? || seen::gathered(conn)? || crag_core::pages::waits(conn)?)
+        Ok(notes::gathered(conn)?
+            || seen::gathered(conn)?
+            || meant::waits(conn)?
+            || crag_core::pages::waits(conn)?)
     };
     Ok(rested >= HOUR || (rested >= REST && gathered()?))
 }
@@ -411,27 +438,25 @@ pub(crate) fn start(db: &Path) -> Result<()> {
     if Turn::take(db)?.is_none() {
         return Ok(());
     }
-    detached(
-        &["tidy".as_ref(), "--db".as_ref(), db.as_os_str()],
-        db,
-        None,
-    )
+    let args = ["tidy".as_ref(), "--db".as_ref(), db.as_os_str()];
+    detached(&args, db, None)
 }
 
 /// A hook that could not write for as long as it may take hands what it was told to
 /// a process that can wait: `crag hook` once more, with `args`, `said` on its input,
 /// and `at` as the time it is. That one says nothing, and ends once it has written.
 pub(crate) fn hand_over(args: &[&std::ffi::OsStr], db: &Path, at: &str, said: &[u8]) -> Result<()> {
-    detached(args, db, Some((at, said)))
+    detached(args, db, Some((Some(at), said)))
 }
 
 /// This program with `args`, on its own: it outlives whoever starts it, holds
-/// none of the pipes its harness waits on, and stands in no folder of the user's.
+/// none of the pipes its harness waits on, and stands in no folder of the user's. What it
+/// is `told` is on its input, with the time that it is to take for now, if any.
 #[cfg(not(test))]
 pub(crate) fn detached(
     args: &[&std::ffi::OsStr],
     db: &Path,
-    told: Option<(&str, &[u8])>,
+    told: Option<(Option<&str>, &[u8])>,
 ) -> Result<()> {
     use std::process::{Command, Stdio};
     // One this process started before has ended by now, or will: it is asked
@@ -451,7 +476,8 @@ pub(crate) fn detached(
         command.current_dir(dir);
     }
     if let Some((at, _)) = told {
-        command.env("CRAG_REPLAY_AT", at).stdin(Stdio::piped());
+        command.stdin(Stdio::piped());
+        command.envs(at.map(|at| ("CRAG_REPLAY_AT", at)));
     }
     let mut child = apart(&mut command)?;
     if let (Some((_, said)), Some(mut input)) = (told, child.stdin.take()) {
@@ -463,7 +489,11 @@ pub(crate) fn detached(
 
 /// A test never starts this program: it is the tests themselves.
 #[cfg(test)]
-pub(crate) fn detached(_: &[&std::ffi::OsStr], _: &Path, _: Option<(&str, &[u8])>) -> Result<()> {
+pub(crate) fn detached(
+    _: &[&std::ffi::OsStr],
+    _: &Path,
+    _: Option<(Option<&str>, &[u8])>,
+) -> Result<()> {
     Ok(())
 }
 
@@ -586,9 +616,32 @@ pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
         println!("  {done} read, {} s", started.elapsed().as_secs());
     }
     println!("done: {done} notes in {} s", started.elapsed().as_secs());
+    read_all_meant(&o.conn, db)?;
     finish_run(turn, &o.conn, db, install, Deadline::never())?;
     let pages = crate::status::page_line(&o.conn, &crate::crag_home());
     println!("pages: {pages}");
+    Ok(())
+}
+
+/// What every note means, for [`index`], with how far it is every few seconds.
+fn read_all_meant(conn: &Connection, db: &Path) -> Result<()> {
+    let (mut done, mut said) = (0, Instant::now());
+    loop {
+        let read = meant::read_some(conn, MEANT_AT_ONCE, hands())?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+        open::empty_log(conn, db, open::Who::Bridge);
+        beat(db);
+        if said.elapsed() > Duration::from_secs(5) {
+            said = Instant::now();
+            println!("  read what {done} notes mean");
+        }
+    }
+    if done > 0 {
+        println!("done: read what {done} notes mean");
+    }
     Ok(())
 }
 

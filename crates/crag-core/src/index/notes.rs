@@ -11,10 +11,11 @@
 //! Whether a note still stands is not kept here. That is asked of
 //! [`crate::subject`], once a question has ranked them.
 
+use super::meant::{self, Nearness};
 use super::{asked_for, at_one_moment, together};
 use crate::recall::sentences::flat_body;
 use anyhow::Result;
-use crag_find::{best, lists, rank, Doc, Index, Note, Ranked};
+use crag_find::{best, lists, rank, unasked, Doc, Index, Note, Ranked};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
@@ -29,7 +30,7 @@ const GROWTH: usize = 8;
 
 /// Which rows of `insights` are notes with something to be found by. One that
 /// was replaced is among them: the words of all notes say how rare a word is.
-const HAS_WORDS: &str = "origin = 'ledger' AND content != ''
+pub(super) const HAS_WORDS: &str = "origin = 'ledger' AND content != ''
     AND COALESCE(status, '') NOT IN ('archived', 'deleted')";
 
 /// The index's tables, and the triggers that mark what changed. Idempotent.
@@ -94,7 +95,7 @@ pub fn ensure(conn: &Connection) -> Result<()> {
 
 /// What a note is found by, as the ledger has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Text {
+pub(super) struct Text {
     saved: Option<String>,
     project: String,
     subject: String,
@@ -103,7 +104,7 @@ struct Text {
     content: String,
 }
 
-fn text(conn: &Connection, note: i64) -> Result<Option<Text>> {
+pub(super) fn text(conn: &Connection, note: i64) -> Result<Option<Text>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT created_at, COALESCE(project, ''), COALESCE(subject, ''),
                 COALESCE(headline, ''), COALESCE(tags, ''), content
@@ -130,16 +131,30 @@ fn text(conn: &Connection, note: i64) -> Result<Option<Text>> {
 impl Text {
     fn doc(&self, number: u32, project: u16, encoder: Option<&Encoder>) -> Doc {
         let saved = self.saved.as_deref().and_then(crate::clock::unix_seconds);
+        let body = flat_body(&self.content);
         let note = Note {
             number,
             saved_at: saved.unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32,
             project,
+            ..self.note(&body)
+        };
+        Doc::of(&note, encoder)
+    }
+
+    /// What it says, under no number and of no project.
+    fn note<'a>(&'a self, body: &'a str) -> Note<'a> {
+        Note {
             subject: &self.subject,
             headline: &self.headline,
             tags: &self.tags,
-            body: &flat_body(&self.content),
-        };
-        Doc::of(&note, encoder)
+            body,
+            ..Default::default()
+        }
+    }
+
+    /// All it says as one text, for the network that reads what it means.
+    pub(super) fn whole(&self) -> String {
+        self.note(&flat_body(&self.content)).whole()
     }
 }
 
@@ -184,6 +199,7 @@ pub(super) fn settle(conn: &Connection) -> Result<usize> {
             };
             let project = project(conn, &text.project)?;
             put(conn, &text.doc(number, project, None), false)?;
+            meant::wait_for(conn, number)?;
         }
         conn.execute("DELETE FROM note_changed", [])?;
         if any_gone {
@@ -202,7 +218,10 @@ pub(super) fn settle(conn: &Connection) -> Result<usize> {
 /// Whatever moves a note from one place of the index to another does it here
 /// too: a copy left behind in the free space would outlive the note, and the
 /// numbers of its words with it.
-fn overwriting<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+pub(crate) fn overwriting<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     let set = |to: i64| conn.query_row(&format!("PRAGMA secure_delete = {to}"), [], |_| Ok(()));
     let was = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
     set(1)?;
@@ -211,9 +230,10 @@ fn overwriting<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -
     done
 }
 
-/// Take `notes`, in order, out of the index: from those that wait, and from
-/// the facts and every list of the parts they are in.
+/// Take `notes`, in order, out of the index: from those that wait, from
+/// the facts and every list of the parts they are in, and what each means.
 fn forget(conn: &Connection, notes: &[i64]) -> Result<()> {
+    meant::forget(conn, notes)?;
     for id in notes {
         conn.prepare_cached("DELETE FROM note_new WHERE note = ?1")?
             .execute([id])?;
@@ -507,6 +527,11 @@ pub struct Ask<'a> {
     pub record: Option<&'a str>,
     /// The projects asked from.
     pub here: &'a [String],
+    /// Projects no folder is known for, where a note of one is to count as one of no
+    /// project ([`crate::store::DeviceRoots::nowhere`]).
+    pub nowhere: &'a [String],
+    /// Notes that give up their place to the next one: who asks has them.
+    pub without: &'a [i64],
     /// The notes as they rank, an older value of a subject beside its newest:
     /// what plain search would give, for a comparison.
     pub as_ranked: bool,
@@ -524,39 +549,81 @@ pub struct Found {
     pub stood_in_for: Option<i64>,
 }
 
+impl From<crag_find::Shown> for Found {
+    fn from(shown: crag_find::Shown) -> Found {
+        Found {
+            id: i64::from(shown.number),
+            score: shown.score,
+            stood_in_for: shown.stands_for.map(i64::from),
+        }
+    }
+}
+
+/// Which note answers for one that was found, in one search.
+struct Stands<'c> {
+    slots: crate::subject::Slots<'c>,
+    speaks: HashMap<crate::subject::Key, i64>,
+}
+
+impl<'c> Stands<'c> {
+    fn new(conn: &'c Connection) -> Result<Stands<'c>> {
+        Ok(Stands {
+            slots: crate::subject::Slots::new(conn)?,
+            speaks: HashMap::new(),
+        })
+    }
+
+    fn for_note(&mut self, number: u32, ask: &Ask) -> Result<Option<u32>> {
+        let current = self.slots.current(i64::from(number))?;
+        if ask.as_ranked {
+            return Ok(current.map(|_| number));
+        }
+        let current = current.filter(|id| !ask.without.contains(id));
+        // Of an open subject the answer that was found first speaks for it: the
+        // others are named under it. A key in another project, or another core,
+        // is another subject.
+        if let Some((current, key)) = current.zip(self.slots.key(i64::from(number))?) {
+            if *self.speaks.entry(key).or_insert(current) != current {
+                return Ok(None);
+            }
+        }
+        Ok(current.and_then(|n| u32::try_from(n).ok()))
+    }
+}
+
 /// The best `most` notes about what is asked that stand, best first.
 pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
-        let mut slots = crate::subject::Slots::new(conn)?;
-        let mut speaks: HashMap<crate::subject::Key, i64> = HashMap::new();
-        let stands = |number: u32| -> Result<Option<u32>> {
-            let current = slots.current(i64::from(number))?;
-            if ask.as_ranked {
-                return Ok(current.map(|_| number));
-            }
-            // Of an open subject the answer that was found first speaks for it: the
-            // others are named under it. A key in another project, or another core,
-            // is another subject.
-            if let Some((current, key)) = current.zip(slots.key(i64::from(number))?) {
-                if *speaks.entry(key).or_insert(current) != current {
-                    return Ok(None);
-                }
-            }
-            Ok(current.and_then(|n| u32::try_from(n).ok()))
-        };
-        let shown = best(ranked(conn, ask)?, most, stands)?;
-        let found = shown.into_iter().map(|s| Found {
-            id: i64::from(s.number),
-            score: s.score,
-            stood_in_for: s.stands_for.map(i64::from),
-        });
-        Ok(found.collect())
+        let mut stands = Stands::new(conn)?;
+        let stands = |number| stands.for_note(number, ask);
+        let shown = best(ranked(conn, ask, None)?, most, stands)?;
+        Ok(shown.into_iter().map(Found::from).collect())
+    })
+}
+
+/// The notes worth saying at a prompt that asked for none, best first
+/// ([`crag_find::unasked`]): the score of each is how far it is over the floor. The
+/// first `at_least` come whatever that is, below nought too, for a caller that has
+/// another reason to say one.
+pub fn likely(
+    conn: &Connection,
+    ask: &Ask,
+    near: &Nearness,
+    at_least: usize,
+) -> Result<Vec<Found>> {
+    at_one_moment(conn, |conn| {
+        let mut stands = Stands::new(conn)?;
+        let ranked = ranked(conn, ask, Some(near))?.enumerate();
+        let counts = ranked.take_while(|(i, (_, over))| *over >= 0.0 || *i < at_least);
+        let counts = counts.map(|(_, note)| note);
+        let shown = unasked::best(counts, usize::MAX, |number| stands.for_note(number, ask))?;
+        Ok(shown.into_iter().map(Found::from).collect())
     })
 }
 
 /// Every note about what is asked with its score, best first, whether or not
-/// it still stands.
-fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
+/// it still stands: by what each means as well, where `near` says how near it is.
+fn ranked(conn: &Connection, ask: &Ask, near: Option<&Nearness>) -> Result<Ranked> {
     let mut projects = Projects::known(conn)?;
     let changed = changed(conn)?;
     let marked = |n: i64| changed.binary_search(&n).is_ok();
@@ -587,6 +654,7 @@ fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
         }
     }
     let here: Vec<u16> = ask.here.iter().map(|p| projects.of(p)).collect();
+    let nowhere: Vec<u16> = ask.nowhere.iter().map(|p| projects.of(p)).collect();
     let facts: Vec<&[u8]> = parts.iter().map(|p| p.1.as_slice()).collect();
     let new: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
     let now = crate::store::stamp::now().as_secs();
@@ -596,6 +664,7 @@ fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
         with_reply: ask.with_reply,
         record: ask.record,
         here: &here,
+        nowhere: &nowhere,
         now: u32::try_from(now).unwrap_or(u32::MAX),
         during: ask.during,
     };
@@ -605,13 +674,20 @@ fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
     };
     let mut list =
         conn.prepare_cached("SELECT notes FROM note_list WHERE part = ?1 AND term = ?2")?;
-    rank(&ask, &index, |part, term, read| {
+    let lists = |part: usize, term: u32, read: &mut dyn FnMut(&[u8])| {
         let mut rows = list.query(params![parts[part].0, term])?;
         if let Some(r) = rows.next()? {
             read(r.get_ref(0)?.as_blob()?);
         }
         Ok(())
-    })
+    };
+    match near {
+        None => rank(&ask, &index, lists),
+        // What is kept of a marked note is what it meant before.
+        Some(near) => unasked::likely(&ask, &index, lists, |note| {
+            near.of(note).filter(|_| !marked(i64::from(note)))
+        }),
+    }
 }
 
 /// The numbers projects go by. One the index has not met is given a number for

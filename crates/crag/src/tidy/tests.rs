@@ -109,6 +109,9 @@ fn it_is_due_when_something_gathered_and_the_last_run_is_a_while_ago_or_an_hour_
     let encoder = notes::Encoder::open();
     while index::read_some(&conn, &encoder, 8, 1).unwrap() > 0 {}
     rested(&db, Duration::from_secs(120));
+    let is_read = !cfg!(feature = "vectors");
+    assert_eq!(due(&conn).unwrap(), !is_read, "what it means waits too");
+    while meant::read_some(&conn, 8, 1).unwrap() > 0 {}
     assert!(!due(&conn).unwrap());
     for n in 0..=seen::WAITING {
         observe::record(&conn, &message("codex", "s", &format!("line {n}"))).unwrap();

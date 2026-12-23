@@ -58,6 +58,67 @@ pub struct Now {
     /// When it was last heard of, in seconds since 1970.
     pub at: i64,
     pub state: State,
+    /// What its last reply means, once that was read.
+    pub meant: Option<Meant>,
+}
+
+/// What a reply means, as one vector ([`crate::index::meant::vector_of`]), so that the
+/// next prompt need not wait for it to be read. It is made of what was said in private, so
+/// it lies in the row of its session and nowhere else, only that of the last reply is
+/// kept, and it goes with the row. It says which reply it is of: [`write`] keeps none that
+/// is of another one than the row has, so nobody who changes or erases the reply has to
+/// think of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meant {
+    of: u64,
+    pub vector: Vec<u8>,
+}
+
+impl Meant {
+    pub fn new(reply: &str, vector: Vec<u8>) -> Meant {
+        Meant {
+            of: given::hash(reply.bytes()),
+            vector,
+        }
+    }
+
+    fn is_of(&self, reply: &str) -> bool {
+        !reply.is_empty() && self.of == given::hash(reply.bytes())
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        [&self.of.to_le_bytes(), self.vector.as_slice()].concat()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Meant> {
+        let (of, vector) = bytes.split_first_chunk()?;
+        Some(Meant {
+            of: u64::from_le_bytes(*of),
+            vector: vector.into(),
+        })
+    }
+}
+
+/// How long what the last reply meant is kept of a session that was not heard of any more,
+/// in seconds. One that is taken up later has it again with its next reply.
+const MEANT_STAYS: i64 = 3 * 86_400;
+
+/// Takes out what the last reply meant of every session that is over that long. Writes.
+pub fn let_go(conn: &Connection, now: i64) -> Result<()> {
+    let old = "SELECT 1 FROM session_now WHERE meant IS NOT NULL AND at < ?1";
+    let before = now - MEANT_STAYS;
+    if !conn.prepare_cached(old)?.exists([before])? {
+        return Ok(());
+    }
+    crate::store::together(conn, |conn| {
+        crate::index::notes::overwriting(conn, |conn| {
+            conn.execute(
+                "UPDATE session_now SET meant = NULL WHERE meant IS NOT NULL AND at < ?1",
+                [before],
+            )?;
+            Ok(())
+        })
+    })
 }
 
 /// What the row holds besides. A field an older crag did not write is empty.
@@ -91,6 +152,18 @@ pub struct State {
     /// end that no hook is told of is found there.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub transcript: String,
+    /// When its context was last folded: replaced by a summary, so that nothing it was
+    /// given before is in front of the agent any more. In microseconds since 1970; 0 when
+    /// nobody saw that.
+    #[serde(skip_serializing_if = "is_nought")]
+    pub folded: u64,
+    /// How far its transcript was looked through for that, in bytes.
+    #[serde(skip_serializing_if = "is_nought")]
+    pub looked: u64,
+}
+
+fn is_nought(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A run that goes on by itself: another agent, a command nobody waits for.
@@ -148,6 +221,9 @@ pub struct Did {
     pub started: Option<(Started, String)>,
     /// The runs that were heard to end.
     pub ended: Vec<String>,
+    /// When its context was last folded ([`State::folded`]), if that was seen, and how far
+    /// its transcript was looked through.
+    pub folded: Option<(u64, u64)>,
 }
 
 impl State {
@@ -183,6 +259,10 @@ impl State {
             self.transcript.clone_from(transcript);
         }
         self.started.retain(|s| !did.ended.contains(&s.id));
+        if let Some((folded, looked)) = did.folded {
+            self.folded = self.folded.max(folded);
+            self.looked = looked;
+        }
     }
 
     /// Take what session `id` was last asked and last answered from its record.
@@ -264,14 +344,17 @@ pub fn before(conn: &Connection, folder: &str, id: &str) -> Result<Option<Now>> 
 
 fn one(conn: &Connection, which: &str, of: &[&dyn rusqlite::ToSql]) -> Result<Option<Now>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT session, folder, at, state FROM session_now WHERE {which}"
+        "SELECT session, folder, at, state, meant FROM session_now WHERE {which}"
     ))?;
     let row = stmt.query_row(of, |r| {
+        let state: State = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
+        let meant = r.get_ref(4)?.as_blob_or_null()?.and_then(Meant::from_bytes);
         Ok(Now {
             session: r.get(0)?,
             folder: r.get(1)?,
             at: r.get(2)?,
-            state: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            meant: meant.filter(|meant| meant.is_of(&state.reply)),
+            state,
         })
     });
     Ok(row.optional()?)
@@ -279,12 +362,28 @@ fn one(conn: &Connection, which: &str, of: &[&dyn rusqlite::ToSql]) -> Result<Op
 
 pub fn write(conn: &Connection, now: &Now) -> Result<()> {
     let state = serde_json::to_string(&now.state)?;
+    let meant = now.meant.as_ref().filter(|m| m.is_of(&now.state.reply));
+    let meant = meant.map(Meant::to_bytes);
     conn.prepare_cached(
-        "INSERT INTO session_now (session, folder, at, state) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (session) DO UPDATE SET folder = ?2, at = ?3, state = ?4",
+        "INSERT INTO session_now (session, folder, at, state, meant) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (session) DO UPDATE SET folder = ?2, at = ?3, state = ?4, meant = ?5",
     )?
-    .execute(params![now.session, now.folder, now.at, state])?;
+    .execute(params![now.session, now.folder, now.at, state, meant])?;
     Ok(())
+}
+
+/// Keeps what the last reply of session `id` means, if that is still its last one. A
+/// session that was forgotten meanwhile has no row, and nothing is kept of it. Whether
+/// it was. Writes.
+pub fn keep_meant(conn: &Connection, id: &str, meant: Meant) -> Result<bool> {
+    crate::store::together(conn, |conn| {
+        let Some(mut now) = read(conn, id)?.filter(|now| meant.is_of(&now.state.reply)) else {
+            return Ok(false);
+        };
+        now.meant = Some(meant);
+        write(conn, &now)?;
+        Ok(true)
+    })
 }
 
 /// `did` happened in session `id`, which stands in `folder`: its row as it is
@@ -321,6 +420,7 @@ mod tests {
                 files: vec![("p".into(), "src/kettle.rs".into())],
                 ..Default::default()
             },
+            meant: None,
         }
     }
 
@@ -334,6 +434,49 @@ mod tests {
         assert_eq!(read(&conn, "z").unwrap(), None);
         assert_eq!(before(&conn, "/w", "b").unwrap(), Some(at("c", "/w", 3)));
         assert_eq!(before(&conn, "/elsewhere", "b").unwrap(), None);
+    }
+
+    #[test]
+    fn what_a_reply_meant_goes_with_the_reply_whoever_changes_that() {
+        let conn = ledger();
+        let vector = |n: u8| vec![n; 384];
+        let kept = |id| read(&conn, id).unwrap().and_then(|now| now.meant);
+        let raw = "SELECT COUNT(*) FROM session_now WHERE meant IS NOT NULL";
+        let raw = || conn.query_row(raw, [], |r| r.get::<_, i64>(0)).unwrap();
+        let replied = |reply: &str, at| {
+            let what = Did {
+                replied: Some(reply.into()),
+                ..Default::default()
+            };
+            did(&conn, "s", "/w", at, &what).unwrap();
+        };
+        let meant = |reply: &str, n| Meant::new(reply, vector(n));
+        assert!(!keep_meant(&conn, "s", meant("Shall I?", 1)).unwrap());
+        assert_eq!(read(&conn, "s").unwrap(), None, "no row is made for it");
+        replied("Shall I?", 1);
+        assert!(!keep_meant(&conn, "s", meant("Another", 1)).unwrap());
+        assert!(keep_meant(&conn, "s", meant("Shall I?", 1)).unwrap());
+        assert_eq!(kept("s").unwrap().vector, vector(1));
+        // What else happens leaves it.
+        did(&conn, "s", "/w", 2, &Did::default()).unwrap();
+        assert_eq!(kept("s").unwrap().vector, vector(1));
+        replied("Done.", 3);
+        assert_eq!((kept("s"), raw()), (None, 0));
+        // Somebody who erases the reply and writes the row as it was read.
+        assert!(keep_meant(&conn, "s", meant("Done.", 2)).unwrap());
+        let mut now = read(&conn, "s").unwrap().unwrap();
+        now.state.reply = String::new();
+        write(&conn, &now).unwrap();
+        assert_eq!((kept("s"), raw()), (None, 0));
+        // One that is over.
+        replied("Done.", 4);
+        assert!(keep_meant(&conn, "s", meant("Done.", 2)).unwrap());
+        let_go(&conn, 4 + MEANT_STAYS).unwrap();
+        assert_eq!(raw(), 1);
+        let_go(&conn, 5 + MEANT_STAYS).unwrap();
+        assert_eq!((kept("s"), raw()), (None, 0));
+        let now = read(&conn, "s").unwrap().unwrap();
+        assert_eq!(now.state.reply, "Done.", "the rest of the row stays");
     }
 
     #[test]
@@ -478,6 +621,7 @@ mod tests {
         )
         .unwrap();
         ensure(&conn).unwrap();
+        crate::store::schema::add_column_if_missing(&conn, "session_now", "meant", "BLOB").unwrap();
         let last = before(&conn, "D:/w/shop", "new").unwrap().unwrap();
         assert_eq!(last.session, "old");
         assert_eq!(

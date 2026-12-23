@@ -2,7 +2,7 @@
 //! a ranking (`tools/encoder/judge.py`, `fit.py`) without a ledger a question.
 //!
 //! ```text
-//! judge <notes.jsonl> <docs> <threads> [--near <vectors> together|ahead] [--signs] < questions.jsonl
+//! judge <notes.jsonl> <docs> <threads> [--near <vectors> together|ahead|unasked] [--signs] < questions.jsonl
 //! ```
 //!
 //! A note is `{id, at, project, subject, headline, tags, body}`. The notes as
@@ -20,6 +20,12 @@
 //! `ahead`, with the reply alone, which is what `with_reply` has below the prompt.
 //! Their vectors are kept in the file `vectors` like the notes in `docs`. With
 //! `--signs` a third number of each row is then how near the note is.
+//!
+//! `unasked` gives what a prompt is given though it asks for no note
+//! (`crag_find::unasked`), read as with `ahead`: at most five notes over the floor, three of them of a
+//! project not in `here`. The questions of one `session` come in their order, and none
+//! is given a note that is in `held` or that an earlier one was given, unless `folded`
+//! says that the session has lost those since.
 
 // A program around the crate, not a part of it: it has files, threads and a clock.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -27,10 +33,11 @@
 use crag_find::lists::{part, Part, MOST};
 use crag_find::vectors::{Question, Vector, Vectors, NOTE, SIZE};
 use crag_find::{
-    best, rank, rank_near, signs, Ask, Doc, Encoder, Index, Note, AHEAD, SIGNS, TOGETHER,
+    best, rank, rank_near, signs, unasked, Ask, Doc, Encoder, Index, Note, Shown, AHEAD, SIGNS,
+    TOGETHER,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,14 +66,18 @@ fn main() {
     };
     let with_signs = argv.iter().any(|a| a == "--signs");
     let near = argv.iter().position(|a| a == "--near").map(|i| {
-        let ahead = match argv[i + 2].as_str() {
-            "ahead" => true,
-            "together" => false,
-            other => panic!("{other}: together or ahead"),
+        let how = match argv[i + 2].as_str() {
+            "ahead" => How::Ahead,
+            "together" => How::Together,
+            "unasked" => How::Unasked,
+            other => panic!("{other}: together, ahead or unasked"),
         };
         let threads = argv[2].parse().unwrap();
-        (Vectors::open(), meant(&notes, &argv[i + 1], threads), ahead)
+        (Vectors::open(), meant(&notes, &argv[i + 1], threads), how)
     });
+    let of = |n: &Value| (n["id"].as_u64().unwrap() as u32, n["project"].clone());
+    let project_of: HashMap<u32, Value> = notes.iter().map(of).collect();
+    let mut given: HashMap<String, HashSet<u32>> = HashMap::new();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut last: Option<(u64, Vec<Part>)> = None;
     for line in std::io::stdin().lock().lines() {
@@ -107,10 +118,11 @@ fn main() {
             with_reply: q["with_reply"].as_str(),
             record: q["record"].as_str().filter(|r| !r.trim().is_empty()),
             here: &here,
+            nowhere: &[],
             now: q["now"].as_u64().unwrap() as u32,
             during: &[],
         };
-        let gone: std::collections::HashSet<u32> = numbers("gone").into_iter().collect();
+        let gone: HashSet<u32> = numbers("gone").into_iter().collect();
         let later: HashMap<u32, u32> = q["later"]
             .as_array()
             .into_iter()
@@ -121,8 +133,8 @@ fn main() {
             })
             .collect();
         let newest = |n: u32| later.get(&n).copied().unwrap_or(n);
-        let how_near = near.as_ref().map(|(net, meant, ahead)| {
-            let asked = if *ahead {
+        let how_near = near.as_ref().map(|(net, meant, how)| {
+            let asked = if *how != How::Together {
                 let below = |t: &'_ str| Some(t.strip_prefix(ask.prompt)?.trim().to_string());
                 let reply = ask.with_reply.and_then(below).filter(|r| !r.is_empty());
                 Question::ahead(net, ask.prompt, reply.as_deref())
@@ -132,8 +144,36 @@ fn main() {
             move |n: u32| meant.get(&n).map(|v| asked.near(v))
         });
         let ranked = match (&how_near, &near) {
-            (Some(how_near), Some((_, _, ahead))) => {
-                let weights = if *ahead { &AHEAD } else { &TOGETHER };
+            (Some(how_near), Some((_, _, How::Unasked))) => {
+                let had = given.entry(q["session"].to_string()).or_default();
+                if q["folded"] == true {
+                    had.clear();
+                }
+                // What it holds is said with each question: it can lose that.
+                let held = numbers("held");
+                let likely = unasked::likely(&ask, &index, lists, how_near).unwrap();
+                let likely = likely.take_while(|n| n.1 >= 0.0);
+                let likely = likely.filter(|n| !gone.contains(&n.0));
+                let stands = |n| Ok::<_, Infallible>(Some(newest(n)));
+                let found = unasked::best(likely, usize::MAX, stands).unwrap();
+                let look = |n: Shown| {
+                    let project = &project_of[&n.number];
+                    let is_here = project == "" || q["here"].as_array().unwrap().contains(project);
+                    let has = held.contains(&n.number) || had.contains(&n.number);
+                    let is_new = n.score >= 0.0 && !has;
+                    Ok::<_, Infallible>(is_new.then_some((n.number, !is_here)))
+                };
+                let said = unasked::choose(found, 5, 3, look).unwrap();
+                had.extend(&said);
+                writeln!(out, "{}", json!({"q": q["q"], "ids": said})).unwrap();
+                continue;
+            }
+            (Some(how_near), Some((_, _, how))) => {
+                let weights = if *how == How::Ahead {
+                    &AHEAD
+                } else {
+                    &TOGETHER
+                };
                 rank_near(&ask, &index, lists, how_near, weights).unwrap()
             }
             _ => rank(&ask, &index, lists).unwrap(),
@@ -167,6 +207,14 @@ fn main() {
         }
         writeln!(out, "{line}").unwrap();
     }
+}
+
+/// The ways notes are ranked by what they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    Together,
+    Ahead,
+    Unasked,
 }
 
 fn note(n: &Value, project: u16) -> Note<'_> {

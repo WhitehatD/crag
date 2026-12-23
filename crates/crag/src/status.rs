@@ -472,6 +472,11 @@ fn at_work(conn: &rusqlite::Connection, db: &Path) -> String {
             crag_core::words::plural(unread as usize, "note")
         ));
     }
+    let unmeant = crag_core::index::meant::left(conn).unwrap_or(0);
+    if unread == 0 && unmeant > 0 {
+        let notes = crag_core::words::plural(unmeant, "note");
+        said.push_str(&format!("; what {notes} mean has yet to be read"));
+    }
     if !failure.is_empty() {
         said.push_str(&format!("\n          {failure}"));
     }

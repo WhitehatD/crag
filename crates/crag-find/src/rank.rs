@@ -6,7 +6,8 @@
 //! add up to, each times its [weight](WEIGHTS). A note that has no word of what
 //! is asked, nor a piece of one, is not found; beyond that there is no score below
 //! which one is left out. Which ones still stand, and how many are shown, is for
-//! the caller.
+//! the caller. What is said to somebody who asked for no note is weighed in
+//! [`unasked`](crate::unasked).
 
 use crate::{lists, maths::ln_1p, wordpiece, words, Doc, HEAVIEST};
 use std::cmp::Ordering;
@@ -22,6 +23,9 @@ pub struct Ask<'a> {
     pub record: Option<&'a str>,
     /// The numbers of the projects asked from.
     pub here: &'a [u16],
+    /// The numbers of projects nobody knows a folder for. Nobody can work in one, so a
+    /// note filed under such a name counts as one of no project.
+    pub nowhere: &'a [u16],
     /// The time, in seconds since 1970.
     pub now: u32,
     /// The first and the last second of each stretch of time the question names
@@ -43,7 +47,7 @@ pub const SIGNS: usize = 11;
 
 /// Each of the prompt, and of the prompt with the reply.
 const LABELS: [usize; 2] = [0, 2];
-const WORDS: [usize; 2] = [1, 3];
+pub(crate) const WORDS: [usize; 2] = [1, 3];
 const RECORD: usize = 4;
 const AGE: usize = 5;
 const HERE: usize = 6;
@@ -341,7 +345,8 @@ fn standing(d: &Doc, ask: &Ask) -> [f32; SIGNS] {
     // is then as if saved now.
     s[AGE] = ln_1p(ask.now.saturating_sub(d.saved_at) as f32 / 86_400.0);
     s[HERE] = f32::from(u8::from(d.project != 0 && ask.here.contains(&d.project)));
-    s[NOWHERE] = f32::from(u8::from(d.project == 0));
+    let is_nowhere = d.project == 0 || (s[HERE] == 0.0 && ask.nowhere.contains(&d.project));
+    s[NOWHERE] = f32::from(u8::from(is_nowhere));
     s
 }
 
@@ -424,7 +429,7 @@ pub fn rank_near<E>(
 
 /// The notes of `found` with their scores: what their signs are worth, and
 /// what `more` says of the note in that place.
-fn ranked(
+pub(crate) fn ranked(
     ask: &Ask,
     index: &Index,
     found: &Found,
@@ -465,6 +470,16 @@ pub struct Shown {
 pub fn best<E>(
     ranked: impl IntoIterator<Item = (u32, f32)>,
     most: usize,
+    current: impl FnMut(u32) -> Result<Option<u32>, E>,
+) -> Result<Vec<Shown>, E> {
+    best_less(FOLLOWED, ranked, most, current)
+}
+
+/// [`best`], with what the older note's place is worth `less`.
+pub(crate) fn best_less<E>(
+    less: f32,
+    ranked: impl IntoIterator<Item = (u32, f32)>,
+    most: usize,
     mut current: impl FnMut(u32) -> Result<Option<u32>, E>,
 ) -> Result<Vec<Shown>, E> {
     let mut out: Vec<Shown> = Vec::new();
@@ -487,7 +502,7 @@ pub fn best<E>(
                 Some(newest) if newest != number => {
                     wait.push_back(Shown {
                         number: newest,
-                        score: score - FOLLOWED,
+                        score: score - less,
                         stands_for: Some(number),
                     });
                     None
@@ -643,6 +658,7 @@ mod tests {
             with_reply: Some("when do we release the kettle?\nThe teapot went out on Tuesday."),
             record: Some("src kettle port"),
             here: &[1],
+            nowhere: &[],
             now: NOW,
             during: &[(NOW - 7 * DAY, NOW - 6 * DAY)],
         };
@@ -671,6 +687,24 @@ mod tests {
         assert_eq!(ask_of(&notes(), 2, 2, &ask)[0].0, 2);
         (ask.with_reply, ask.record) = (None, Some("nightly backups copy"));
         assert_eq!(ask_of(&notes(), 2, 2, &ask)[0].0, 5);
+    }
+
+    #[test]
+    fn a_project_nobody_has_a_folder_for_is_no_project_unless_it_is_asked_from() {
+        let score = |here: &[u16], nowhere: &[u16], number: u32| {
+            let ask = Ask {
+                prompt: "kettle",
+                here,
+                nowhere,
+                now: NOW,
+                ..Default::default()
+            };
+            let found = ask_of(&notes(), 3, 2, &ask);
+            found.into_iter().find(|n| n.0 == number).unwrap().1
+        };
+        let more = score(&[1], &[2], 3) - score(&[1], &[], 3);
+        assert!((more - WEIGHTS[NOWHERE]).abs() < 1e-4, "{more}");
+        assert_eq!(score(&[1], &[1, 2], 1), score(&[1], &[], 1));
     }
 
     #[test]

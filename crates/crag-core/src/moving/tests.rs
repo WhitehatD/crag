@@ -308,6 +308,9 @@ fn an_older_ledger_is_packed_and_comes_back_with_every_row() {
         assert_eq!(count(&again, &format!("SELECT COUNT(*) FROM {vectors}")), 0);
     }
     same(&before, &everything(&again));
+    let meant = "SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%meant%'";
+    assert!(count(&conn, meant) > 0);
+    assert_eq!(count(&again, meant), 0, "what the notes mean stays here");
     drop(again);
     // And it can be moved again.
     let conn = opened(&back);

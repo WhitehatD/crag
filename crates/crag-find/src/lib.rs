@@ -46,6 +46,7 @@ pub mod passages;
 mod rank;
 mod replaced;
 pub mod sentences;
+pub mod unasked;
 #[cfg(feature = "vectors")]
 pub mod vectors;
 pub mod when;

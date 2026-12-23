@@ -46,41 +46,54 @@ pub fn product(a: &Vector, b: &Vector) -> i32 {
 
 /// How near two are: 1 for the same.
 pub fn near(a: &Vector, b: &Vector) -> f32 {
-    let long = product(a, a) as f32 * product(b, b) as f32;
-    product(a, b) as f32 / long.sqrt().max(1e-9)
+    share(product(a, b), product(a, a), product(b, b))
+}
+
+/// `both` as a share of what it is at most, from the squares of the two lengths.
+fn share(both: i32, one: i32, other: i32) -> f32 {
+    both as f32 / (one as f32 * other as f32).sqrt().max(1e-9)
 }
 
 /// A question to notes as the network read it: the prompt, and what came before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Question {
-    pub prompt: Vector,
-    pub before: Vector,
+    prompt: Vector,
+    before: Vector,
+    /// The squares of their lengths. Every note is held against both.
+    long: [i32; 2],
 }
 
 impl Question {
+    /// Of what was read of each. Without anything before it the prompt stands in for that.
+    pub fn of(prompt: Vector, before: Option<Vector>) -> Question {
+        let before = before.unwrap_or(prompt);
+        Question {
+            prompt,
+            before,
+            long: [product(&prompt, &prompt), product(&before, &before)],
+        }
+    }
+
     /// Both read when the prompt comes, for the weights [`TOGETHER`](crate::TOGETHER).
     /// `with_reply` is the prompt with the reply under it, as in [`Ask`](crate::Ask).
     pub fn together(net: &Vectors, prompt: &str, with_reply: Option<&str>) -> Question {
-        let prompt = net.of(prompt, TOGETHER);
-        Question {
-            prompt,
-            before: with_reply.map_or(prompt, |t| net.of(t, TOGETHER)),
-        }
+        let before = with_reply.map(|t| net.of(t, TOGETHER));
+        Question::of(net.of(prompt, TOGETHER), before)
     }
 
     /// The reply alone, read ahead, for the weights [`AHEAD`](crate::AHEAD). A
     /// question without a reply has the prompt in its place, as elsewhere.
     pub fn ahead(net: &Vectors, prompt: &str, reply: Option<&str>) -> Question {
-        let prompt = net.of(prompt, PROMPT);
-        Question {
-            prompt,
-            before: reply.map_or(prompt, |t| net.of(t, NOTE)),
-        }
+        Question::of(net.of(prompt, PROMPT), reply.map(|t| net.of(t, NOTE)))
     }
 
     /// How near `note` is, for [`rank_near`](crate::rank_near).
     pub fn near(&self, note: &Vector) -> crate::Near {
-        [near(&self.prompt, note), near(&self.before, note)]
+        let long = product(note, note);
+        [
+            share(product(&self.prompt, note), self.long[0], long),
+            share(product(&self.before, note), self.long[1], long),
+        ]
     }
 }
 

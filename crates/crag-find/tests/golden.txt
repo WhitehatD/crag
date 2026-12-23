@@ -12,10 +12,18 @@ note 11: 193 terms, 9d945a84d9c2d7df
 note 12: 136 terms, 612e0aad36548533
 part: 1545 lists, facts ea6709af0230bc5a, lists efd482e529b38233
 asked 0: 8 found: 1 4023b108 11 bfa44061 9 bfac7ec0 3 bfb3fb88 8 c0039a54 all 9296a877d26594ed
+unasked 0: 8 found: 11 c0b274af 9 c0c1f36f 1 c0c630c7 12 c0ce04b1 8 c0e9e215 all 632d89c06d1cd436
 asked 1: 10 found: 8 3f6f4fdd 2 be90363a 3 bf6c6083 11 bf784898 5 bf8d829a all 78b5687fcae00730
+unasked 1: 10 found: 8 c03705da 11 c0aed0c9 2 c0b0b230 7 c0bb41ad 9 c0c0e4af all 674cfb4ff4aba8a4
 asked 2: 7 found: 8 40b269cb 1 bf625eb9 11 bf8c9e9a 3 bf8f7f71 9 bf91ff86 all 8b2890be2472ebfc
+unasked 2: 7 found: 8 4041922e 11 c0b04b26 7 c0bb1eea 9 c0bf86ca 3 c0eb7962 all 14aa9498117ed71d
 asked 3: 11 found: 3 be8f0578 4 bf671e36 11 bf9168e8 5 bf9c73f3 7 bfa8d946 all 65af6c77ce44599a
+unasked 3: 11 found: 11 c0b0c700 7 c0ba905b 9 c0c200bf 12 c0ce25f8 10 c0dc724d all ada2aee72195fdf9
 asked 4: 7 found: 4 3f5a2ea2 3 bf9a87c0 9 bfa54e24 7 bfaf196a 8 bfd5191a all baa46d3d989ddef0
+unasked 4: 7 found: 7 c0bb5d48 9 c0c2153d 8 c0d3877e 4 c0da30ca 10 c0db5a20 all 215b451122dc704b
 asked 5: 10 found: 9 40604a50 10 bf0495cc 1 bf37a5f7 11 bf558b60 3 bf80af6b all 015f97a37c5d3218
+unasked 5: 10 found: 9 bf3be980 10 c07d5f96 11 c0ad2e8c 7 c0bb42c3 12 c0cdf1c8 all a2480051ce0e024c
 asked 6: 10 found: 10 4095e14d 1 bf2a7215 11 bf366af4 5 bf885f66 3 bf91fa8a all 47cc7038ed6b9d25
+unasked 6: 10 found: 10 beafe4a0 11 c0abc5cb 7 c0bb146d 9 c0c1e5e2 12 c0cd3d10 all ff914057c9851e3c
 asked 7: 9 found: 1 401f6d4c 11 3e8991b4 3 be37ddcc 2 bee3f353 8 bf7394ad all 9cd49c4f8caa9203
+unasked 7: 9 found: 11 c09a2112 7 c0bb5d48 9 c0bd1dcb 12 c0beda62 1 c0c6d34c all 4ceacaf425eb2dfb
