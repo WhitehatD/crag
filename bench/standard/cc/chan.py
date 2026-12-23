@@ -7,8 +7,9 @@ it, how it was signed in, what it took. The driver itself (the pseudo-terminal, 
 How the text gets in ("way"):
   user     as the program's own prompt argument: it is the user's message, word for word, as the published runs sent it
   system   as the system prompt, with "Answer now." typed: for a text too long for a Windows command line (32,767 characters)
+  split    what the memory gave and how to answer as the system prompt (`system`), the question alone as the user's message: any length
 
-Fourteen sessions at once, fewer while the laptop is short of memory or busy, twenty when it has plenty left: place()."""
+Six sessions at once, fewer while the laptop is short of memory or busy, eight when it has plenty left: place()."""
 import contextlib, json, os, re, shutil, sys, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
@@ -28,11 +29,11 @@ SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|BASE_URL|BEDROCK|VERTEX|FOUNDRY"
 
 
 # ---- places ------------------------------------------------------------------------------------
-# USUAL sessions at once, MOST while the laptop has plenty left; only the load decides. One fewer for
+# Six sessions at once, eight while the laptop has plenty left; only the load decides (the lead, 22 December 2026, 23:52). One fewer for
 # every look at which memory is short or the processor has been over 90% for a minute, and one more for every look at which neither is.
 
 USUAL, MOST = 14, 20   # the owner, 23 December 2026, 03:01: faster, there is room
-FIRST, GIVEN_WAY = "D:/playground/crag-wt/lme-top/bench/standard/cc/out/busy.json", 8   # a run that goes first: while its file is fresh, eight places at most
+FIRST, GIVEN_WAY = "", 3   # this is the run that goes first: it gives way to none, and trial.py keeps out/busy.json fresh for the others
 
 
 def gives_way():
@@ -113,12 +114,12 @@ def record(path):
             "thinking": sum((u.get("output_tokens_details") or {}).get("thinking_tokens") or 0 for u in use.values()), "extra": sorted(set(extra)), "said": "".join(said).strip()}
 
 
-def ask(model, effort, text, way="user", day="", keep="", stop=None):
+def ask(model, effort, text, way="user", day="", keep="", stop=None, system=""):
     with place(stop):
-        return _ask(model, effort, text, way, day, keep)
+        return _ask(model, effort, text, way, day, keep, system)
 
 
-def _ask(model, effort, text, way, day, keep):
+def _ask(model, effort, text, way, day, keep, system=""):
     """The answer to `text`. `day`: the date the program tells the model, in place of today's (2023-05-30). `keep`: a file for the whole record."""
     home = f"{ROOT}/s/{uuid.uuid4().hex[:8]}"
     config, marks, cwd, sid = home + "/.claude", home + "/m", home + "/w", str(uuid.uuid4())
@@ -138,8 +139,8 @@ def _ask(model, effort, text, way, day, keep):
             raise RuntimeError(f"a key would reach the session: {bad}")
         command = [claude(CFG), "--session-id", sid, "--settings", home + "/harness.json", "--setting-sources", "user", "--strict-mcp-config", "--disable-slash-commands",
                    "--permission-mode", "dontAsk", "--tools", "", "--model", model, "--effort", effort]
-        if way == "user":
-            write(home + "/system.txt", CFG["channel"]["system"])
+        if way in ("user", "split"):
+            write(home + "/system.txt", system if way == "split" else CFG["channel"]["system"])
             command += ["--system-prompt-file", home + "/system.txt", "--", text]
         else:
             write(home + "/question.txt", text)
@@ -147,13 +148,13 @@ def _ask(model, effort, text, way, day, keep):
         began = time.time()
         t = start(command, cwd, env)
         mark = lambda e: read_json(f"{marks}/{e}")
-        if way != "user":
+        if way == "system":
             t.wait(lambda: mark("SessionStart") and re.search(r"^\s*❯", t.text(), re.M) and t.still(0.8), 90, "the prompt box")
             t.type("Answer now.")
         got = t.wait(lambda: mark("UserPromptSubmit"), 90, "the question to be taken")
         # the program turns a line separator into a new line (one question) and drops zero-width spaces (three): nothing one can see
         one = lambda x: x.replace(chr(0x2028), chr(10)).replace(chr(0x200b), "").strip()
-        if way == "user" and one(got["prompt"]) != one(text):
+        if way != "system" and one(got["prompt"]) != one(text):
             raise Ended("the question did not arrive as it was")
         taken = time.time()
         r = t.wait(lambda: mark("Stop") or mark("StopFailure"), CFG["channel"]["seconds"], "the answer")

@@ -4,6 +4,8 @@
   python -I official.py again lme                  every published Sonnet answer a second time: how steady is the judge itself?
   python -I official.py lme claude-opus-5-5        grade what is there and not graded yet; the same for beam and locomo
   python -I official.py blind claude-opus-5-6      the answers given without the memory (run.py --blind)
+  python -I official.py top claude-opus-5-6 --follow     the full run of PLAN.md; its first grading counts
+  python -I official.py trial                      every answer of trial.py without a grade, to out/trial/grades.jsonl; --follow: again every 20 seconds, until out/busy.json is gone
   ... --follow                                     and go on until every question of the test has its grade
 
 LongMemEval_S and LoCoMo: ../rejudge_official.py (gpt-4o-2024-08-06; gpt-4o-mini-2024-07-18). BEAM: ../rejudge_crag_beam_omni.py on
@@ -63,7 +65,7 @@ def spent():
 
 
 def grade(test, k, q, text):
-    if test in ("lme", "blind"):
+    if test in ("lme", "blind", "top"):
         x = R.lme_one({"question_id": k, "type": q["kind"], "question": q["question"], "omni": {"response": text}}, q["gold"], arms=("omni",))["omni"]
         return {"grade": int(x["correct"]), "said": x["judge_reply"], "judge": x["judge_model"]}
     if test == "locomo":
@@ -93,13 +95,39 @@ def batch(test, who, todo):
     print(time.strftime("%H:%M:%S"), test, who, len(todo), "graded" + (f", {bad} failed" if bad else ""), f"${spent() - before:.4f}", flush=True)
 
 
+def trial(follow):
+    """The answers of trial.py. A "hole" question has no answer left in its context, so it gets the judge's own question for those."""
+    import glob, trial as TR
+    m, path = T.meta(), TR.OUT + "/grades.jsonl"
+    while True:
+        busy = os.path.exists(TR.BUSY)
+        have = {(r["setting"], r["n"], r["test"], r["key"]) for r in T.rows(path)}
+        todo = [(r["setting"], n, r) for f in glob.glob(TR.OUT + "/*.r*.jsonl") for n in [int(f.rsplit(".r", 1)[1][:-6])] for r in T.rows(f) if (r["setting"], n, r["test"], r["key"]) not in have]
+
+        def one(s, n, r):
+            k, q, gone = r["key"], m[r["key"]], r["test"] == "hole"
+            x = R.lme_one({"question_id": k + "_abs" * gone, "type": q["type"], "question": q["question"], "omni": {"response": r["answer"]}}, TR.GONE if gone else q["answer"], arms=("omni",))["omni"]
+            TR.add(path, {"setting": s, "n": n, "test": r["test"], "key": k, "grade": int(x["correct"]), "judge": x["judge_model"]})
+        before = spent()
+        with cf.ThreadPoolExecutor(12) as ex:
+            list(ex.map(lambda t: one(*t), todo))
+        if todo:
+            TR.add(T.OUT + "/spent.jsonl", {"test": "trial", "answers": len(todo), "usd": round(spent() - before, 5), "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            print(time.strftime("%H:%M:%S"), "trial", len(todo), f"graded, ${spent() - before:.4f}", flush=True)
+        if not (follow and busy):
+            return
+        time.sleep(20)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("test", choices=[*T.TESTS, "check", "again", "blind"])
+    p.add_argument("test", choices=[*T.TESTS, "top", "check", "again", "blind", "trial"])
     p.add_argument("model", nargs="?")
     p.add_argument("--follow", action="store_true")
     a = p.parse_args()
     os.makedirs(T.OUT + "/grades", exist_ok=True)
+    if a.test == "trial":
+        return trial(a.follow)
     if a.test == "check":
         for test in T.TESTS:
             qs, off = T.questions(test), T.official(test)

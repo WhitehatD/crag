@@ -142,5 +142,21 @@
    "gpt4_f2262a51"
   ],
   "why": "crag's 23 wrong answers with Claude Sonnet 5.5 were read on December 22, 2026, before this list was made. They are not untouched either."
+ },
+ "read_later": {
+  "longmemeval_s_wrong_with_opus_5_6_on_2026_12_23": [
+   "370a8ff4",
+   "7405e8b1",
+   "8752c811",
+   "9ee3ecd6",
+   "ba358f49",
+   "d851d5ba",
+   "e3038f8c",
+   "eac54add",
+   "gpt4_2f8be40d",
+   "gpt4_a56e767c",
+   "gpt4_d6585ce8"
+  ],
+  "why": "The 11 wrong answers of Claude Opus 5.6 on crag's published contexts were read on December 23, 2026. 3 of them were untouched until then: 7405e8b1, 9ee3ecd6, gpt4_2f8be40d. Leaving these out takes away wrong answers and nothing else, so the figure for the untouched questions flatters. The one for the 400 questions outside the first 100 has to stand beside it."
  }
 }

@@ -2,7 +2,7 @@
 out = "../../standard/cc/out"
 
 [world]
-root = "V:/"                  # an empty folder with nothing above it: subst V: <out>/w
+root = "W:/"                  # an empty folder with nothing above it: subst W: <out>/w
 
 [claude]
 path = []
