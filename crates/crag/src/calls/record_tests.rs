@@ -222,7 +222,7 @@ fn an_open_subject_is_shown_with_every_answer_until_a_note_closes_it() {
         "{found}"
     );
     assert!(
-        found.contains("\n  or #2 (2026-12-22): The key is in the CI"),
+        found.contains("\n  or #2 (2026-12-22): h. The key is in the CI"),
         "{found}"
     );
     assert!(whole(&bed, 1).contains("\nopen: 2 answers, neither replaces the other (#2, #1)"));

@@ -3659,7 +3659,7 @@ mod catalog_tests {
         for (file, text, names_them) in [
             ("README.md", readme.clone(), true),
             ("npm/README.md", repository("npm/README.md"), true),
-            ("npm/package.json", repository("npm/package.json"), true),
+            ("npm/package.json", repository("npm/package.json"), false),
             ("CHANGELOG.md", unreleased.to_string(), false),
             (
                 "tests/install/README.md",
@@ -3701,9 +3701,11 @@ mod catalog_tests {
                 .lines()
                 .find(|l| l.starts_with(&format!("| {}", h.title())))
                 .unwrap_or_else(|| panic!("README.md has no row for {}", h.title()));
-            let ticks: Vec<bool> = row.split('|').skip(2).map(|c| c.contains('✓')).collect();
-            let gets = [d.prompt_context, d.tool_context, d.mcp_config.is_some()];
-            assert_eq!(ticks[..3], gets, "{row}");
+            let says: Vec<&str> = row.split('|').skip(2).map(str::trim).collect();
+            let gets = [d.prompt_context, d.tool_context].map(|is| if is { "yes" } else { "no" });
+            assert_eq!(says[..2], gets, "{row}");
+            // "Each of these agents can also save a note or search the memory."
+            assert!(d.mcp_config.is_some(), "{row}");
         }
     }
 }

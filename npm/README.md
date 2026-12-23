@@ -15,8 +15,9 @@ npx @whitehatd/crag init
 
 crag finds the agents on your computer and connects each one. Then work as you always
 do. The commands on this page start with `crag`. After an install with npm, write
-`npx @whitehatd/crag` in its place. `crag agents` shows every agent crag supports and
-what it gets.
+`npx @whitehatd/crag` in its place. It works with Claude
+Code, Codex, Grok Build (formerly Cursor), Gemini CLI, GitHub Copilot, Kiro, Devin, Qwen
+Code, Factory Droid and OpenCode. `crag agents` shows what each of them gets.
 
 `crag init` also asks whether to bring in the sessions your agents kept before crag.
 `crag import --undo` takes that back.
