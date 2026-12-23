@@ -70,15 +70,16 @@ crag runs on a developer's machine, as the user who installed it.
   machine: `crag device new-key` ends an old key. What a signature proves, and
   what it does not, is in `crates/crag-record/README.md`.
 - **What is shared is sealed first.** The notes of a core you share
-  (`crag core share`, `crag login` with a team) are sealed on this machine with
-  a key the members' machines agree on over MLS (RFC 9420), and the server never
-  has it. Sessions are never shared. The server does see the names of the core
-  and its members, their public keys, who sent an entry and when, how long it
-  is, and which entries it follows. It can keep entries back or stop, and what
-  it can say falsely is limited to that: a machine takes no key, member or note
-  on a server's word. Somebody who is taken out keeps what they could read, and
-  can open nothing that is saved after the core has its next key, which a
-  machine of an owner makes when it syncs. Until then the others send nothing.
+  (`crag core share`) are sealed on this machine with a key the members'
+  machines agree on over MLS (RFC 9420), and the server never has it. Sessions
+  are never shared. The server does see the names of the core and its members,
+  their public keys, who sent an entry and when, how long it is, and who fetched
+  it when. It does not see what a note is about or which others it follows
+  (`crates/crag-record/README.md`, 5.3). It can keep entries back, drop words or
+  stop, and no more: a machine takes no key, member or note on its word.
+  Somebody who is taken out keeps what they could read, and can open nothing
+  that is saved after the core has its next key. A machine of an owner makes
+  that key when it syncs, and until then the others send nothing.
 - **The public list.** A server with an address keeps one: a code for each
   entry it takes in, never whose it is or what it says. Each machine checks that
   its list only grows. That two people are shown the same one they can check
@@ -96,11 +97,10 @@ crag runs on a developer's machine, as the user who installed it.
     falls back to full-text search;
   - **usage counts** (hook timings, error counts, how many notes and
     passages were delivered), each hour the counts of the day so far, to
-    `api.crag.sh`. `crag init` shows
-    what is sent and turns them on unless you decline; `crag telemetry off`,
-    `CRAG_TELEMETRY=off` or `DO_NOT_TRACK` turn them off, and they are never
-    sent from CI. `crag telemetry show` prints a report exactly as it would
-    be sent;
+    `api.crag.sh`. `crag init` shows what is sent and turns them on unless you
+    decline; `crag telemetry off`, `CRAG_TELEMETRY=off` or `DO_NOT_TRACK` turn
+    them off, and they are never sent from CI. `crag telemetry show` prints a
+    report exactly as it would be sent;
   - only after `crag login`: an hourly heartbeat to your account (crag
     version, connected agents, the ledger's size band) and the same counts.
     `crag logout` stops both and revokes the machine's token.

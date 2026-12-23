@@ -426,6 +426,54 @@ fn assert_finds(m: &Machine, change: &str, expected: &str) {
         .unwrap();
 }
 
+/// Neither the note itself nor a quote of it under another one, whichever part of it was
+/// changed.
+#[test]
+fn an_agent_is_given_only_the_words_that_were_signed() {
+    let m = Machine::new("laptop", 1);
+    let first = m.number(m.save("s", "the first", &[]));
+    let second = m.number(m.save("s", "the second", &[]));
+    let gone = m.save("t", "a password", &[]);
+    m.delete(gone);
+    let waits = m.save_unsigned("u", "not signed yet", &[]);
+    for id in [first, second, m.number(gone), waits] {
+        assert!(!is_changed(&m.conn, id).unwrap(), "#{id}");
+    }
+    assert_eq!(changed_notes(&m.conn, 9).unwrap(), [] as [i64; 0]);
+    let on_subject = |id: i64| {
+        let mut slots = crate::subject::Slots::new(&m.conn).unwrap();
+        let slot = crate::subject::slot(id, 3, &mut slots).unwrap();
+        slot.unwrap()
+    };
+    assert_eq!(on_subject(second).earlier[0].said, "the first");
+    m.conn
+        .execute_batch("DROP TRIGGER signed_note_unchanged")
+        .unwrap();
+    let entry = "(SELECT entry FROM note_origin WHERE note_id = ?1)";
+    for change in [
+        "UPDATE insights SET content = 'another word' WHERE id = ?1".to_string(),
+        "UPDATE insights SET headline = 'another word' WHERE id = ?1".to_string(),
+        format!("UPDATE record_entries SET signature = zeroblob(64) WHERE n = {entry}"),
+    ] {
+        for id in [first, second] {
+            m.conn.execute_batch("SAVEPOINT change").unwrap();
+            assert_eq!(m.conn.execute(&change, [id]).unwrap(), 1);
+            assert_eq!(changed_notes(&m.conn, 9).unwrap(), [id], "{change}");
+            let words = as_signed(&m.conn, id, "another word".into());
+            assert_eq!(words.unwrap(), CHANGED);
+            if id == first {
+                assert_eq!(on_subject(second).earlier[0].said, CHANGED);
+            } else if change.contains("headline") {
+                let current = on_subject(first).current.unwrap();
+                assert_eq!(current.headline.as_deref(), Some(CHANGED));
+            }
+            m.conn
+                .execute_batch("ROLLBACK TO change; RELEASE change")
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn damage_is_found_wherever_it_is() {
     let (ana, _) = a_whole_core();

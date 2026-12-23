@@ -65,7 +65,7 @@ are the daemon's only calls.
   - `cargo test --workspace`
   - `cargo test --workspace --no-default-features`
 - A change to the server or to sync also passes clippy for `crates/crag` alone without default features, and with only the feature `server`: the program of a device and that of a server.
-- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and sign a ledger from before the record beside more transcripts than that.
+- CI (`.github/workflows/test.yml`) runs the first three on Linux, Windows and macOS. On Linux it also checks that `crag-record` builds for wasm, and runs `.github/e2e/small_machine.py`: save, export, check and import 5,000 notes with 64 MB of memory, a read-only disk and no home folder, and sign a ledger from before the record beside more transcripts than that. Then `.github/e2e/clocks.py`: a shared core whose computers have the wrong date, with real programs under `faketime`.
 
 ## Rules
 
