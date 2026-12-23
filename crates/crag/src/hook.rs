@@ -19,9 +19,11 @@
 //!   hook answers by doing nothing at all — not an error, not a warning.
 //! * **Answer first, then keep.** What was seen is written once the answer is
 //!   out, all of it in one short transaction, with everything slow done before
-//!   the writer's place is asked for. Where it cannot be written (a full disk, a
-//!   folder that is only to be read, a crowd that does not end) the answer was
-//!   given all the same, and the moment is counted as not kept.
+//!   the writer's place is asked for. Where somebody holds the ledger for longer
+//!   than a hook may take, as `crag forget` does, a process that nobody waits for
+//!   writes it afterwards and ends ([`late`]). Where it cannot be written at all (a
+//!   full disk, a folder that is only to be read) the answer was given all the same,
+//!   and the moment is counted as not kept.
 //! * **Never fail the session, never fail silently, never outstay.** Every path
 //!   here exits 0 whatever happens: a memory that breaks the tool it attaches to
 //!   is worse than no memory. But "nothing to say" and "crag is broken" must not
@@ -29,6 +31,10 @@
 //!   job prints exactly one line, `crag: <event> hook failed: <reason>.`, in the
 //!   shape its harness reads, and tallies it in `harness_sightings.errored`. And
 //!   whatever it waits for, it ends before its harness gives up on it.
+//!
+//! One question comes before all of this: whether crag was told to leave this
+//! moment alone ([`crag_core::keep`]). Then the hook opens no ledger, asks no
+//! daemon and counts nothing, and says so to the agent once in a session.
 //!
 //! What every moment prints is a deliberate change of what every agent sees:
 //! the golden tests in [`crate::say`] pin the words.
@@ -40,7 +46,9 @@ use crate::harness::{self, Event, Harness, Incoming};
 use crate::say;
 use crate::standing::*;
 use anyhow::Result;
+use crag_core::forget::{self, Saved};
 use crag_core::harness::Reading;
+use crag_core::keep::{self, Moment, Said as Words, Why};
 use crag_core::read::tool_log::{Touch, Touched};
 use crag_core::record::Install;
 use crag_core::session::{self, Did};
@@ -51,7 +59,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// Who signs in the ledger at a path: asked only by the one moment that signs, since
@@ -69,6 +77,7 @@ pub fn run(
     install: Signer,
     roots: Option<PathBuf>,
     captures: Option<&Path>,
+    crag_home: &Path,
 ) -> Result<()> {
     let mut run = Run::new(event, harness_name);
     give_up_after(run.patience, event, run.speaks());
@@ -76,6 +85,14 @@ pub fn run(
     // Stdin that is not UTF-8 reads as nothing, which `understand` reports as a
     // payload it could not read.
     let read = std::io::stdin().read_to_end(&mut raw);
+    let _ = TOLD.set(Told {
+        event,
+        harness: harness_name.map(str::to_string),
+        db: db.to_path_buf(),
+        roots: roots.clone(),
+        at: stamp::utcnow_iso(),
+        raw: raw.clone(),
+    });
     let raw = read.ok().and_then(|_| String::from_utf8(raw).ok());
     // The answer is out before anything is kept, so a panic there costs the
     // record and nothing else.
@@ -85,6 +102,7 @@ pub fn run(
             install,
             roots,
             captures,
+            crag_home,
         };
         run.whole(&raw.unwrap_or_default(), given, &|out| {
             if !ANSWERED.swap(true, Ordering::SeqCst) {
@@ -94,6 +112,78 @@ pub fn run(
     });
     let _ = std::panic::catch_unwind(whole);
     Ok(())
+}
+
+/// How long a hook that others wait for no longer may wait for the ledger: `crag
+/// forget` holds a large one for as long as it writes it anew.
+const LATE: Duration = Duration::from_secs(600);
+
+/// `crag hook --late`: writes down what a hook was told that could not, in the order
+/// they came ([`open::in_line`]). It prints nothing. Its clock stands at the moment the
+/// hook ran.
+pub fn late(
+    event: Event,
+    harness_name: Option<&str>,
+    db: &Path,
+    install: Signer,
+    roots: Option<PathBuf>,
+    crag_home: &Path,
+) -> Result<()> {
+    let mut run = Run::new(event, harness_name);
+    run.is_late = true;
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let given = Given {
+        db,
+        install,
+        roots,
+        captures: None,
+        crag_home,
+    };
+    run.whole(&raw, given, &|_| {});
+    Ok(())
+}
+
+/// What this hook was told, for the process that writes it down later.
+struct Told {
+    event: Event,
+    harness: Option<String>,
+    db: PathBuf,
+    roots: Option<PathBuf>,
+    at: String,
+    raw: Vec<u8>,
+}
+
+static TOLD: std::sync::OnceLock<Told> = std::sync::OnceLock::new();
+
+/// How far this process is with writing down what it was told.
+static KEEPING: AtomicU8 = AtomicU8::new(WAITS);
+const WAITS: u8 = 0;
+const WRITES: u8 = 1;
+const DONE: u8 = 2;
+
+/// Somebody else holds the ledger for longer than this hook may wait. Whether what it
+/// was told is written all the same, once the ledger is free.
+fn hand_over() -> bool {
+    let Some(told) = TOLD.get() else {
+        return false;
+    };
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "hook".as_ref(),
+        told.event.as_str().as_ref(),
+        "--late".as_ref(),
+        "--db".as_ref(),
+        told.db.as_os_str(),
+    ];
+    if let Some(harness) = &told.harness {
+        args.push("--harness".as_ref());
+        args.push(harness.as_ref());
+    }
+    if let Some(roots) = &told.roots {
+        args.push("--roots".as_ref());
+        args.push(roots.as_os_str());
+    }
+    crate::tidy::hand_over(&args, &told.db, &told.at, &told.raw).is_ok()
 }
 
 /// Put `out` in front of the harness. A closed stdout is its own business.
@@ -114,12 +204,21 @@ static ANSWERED: AtomicBool = AtomicBool::new(false);
 fn give_up_after(patience: Duration, event: Event, harness: Harness) {
     let watch = move || {
         std::thread::sleep(patience);
-        if !ANSWERED.swap(true, Ordering::SeqCst) {
+        let has_answered = ANSWERED.swap(true, Ordering::SeqCst);
+        if !has_answered {
             let why = format!("crag did not answer within {} s", seconds(patience));
             let line = failure_line(event, &why);
             print(&harness::render_context(harness, event, &line));
         }
-        usage::count_unkept(&crate::crag_home());
+        // One that is writing is done in a moment.
+        for _ in 0..20 {
+            if KEEPING.load(Ordering::SeqCst) == WRITES {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if KEEPING.load(Ordering::SeqCst) != DONE && !(has_answered && hand_over()) {
+            usage::count_unkept(&crate::crag_home());
+        }
         std::process::exit(0);
     };
     // Where no thread can be had the hook does its work all the same.
@@ -166,6 +265,21 @@ struct Run {
     /// What was put in front of the agent.
     delivered: Option<Delivered>,
     recalled: bool,
+    /// Whether it is [`late`]: nobody waits for it.
+    is_late: bool,
+    /// The moment as the rules are asked about it.
+    about: About,
+}
+
+/// What [`keep::Rules::may`] is asked with.
+#[derive(Default)]
+struct About {
+    family: Vec<String>,
+    places: Vec<PathBuf>,
+    arguments: Vec<String>,
+    text: String,
+    /// Whether a person wrote the prompt.
+    by_a_person: bool,
 }
 
 /// What a hook is started with, beside its payload.
@@ -174,6 +288,8 @@ struct Given<'a> {
     install: Signer<'a>,
     roots: Option<PathBuf>,
     captures: Option<&'a Path>,
+    /// crag's own folder, with the rules about what it leaves alone.
+    crag_home: &'a Path,
 }
 
 impl Run {
@@ -199,6 +315,8 @@ impl Run {
             saved: None,
             delivered: None,
             recalled: false,
+            is_late: false,
+            about: About::default(),
         }
     }
 
@@ -215,10 +333,17 @@ impl Run {
             install,
             roots,
             captures,
+            crag_home,
         } = given;
+        // Before everything else, for a payload that cannot be read as well.
+        let read = self.understand(raw);
+        if let Some(says) = self.left_alone(crag_home, db, install) {
+            say(&says);
+            return;
+        }
         let mut ledger = None;
         let out = self.guarded(|run| {
-            run.understand(raw)?;
+            read?;
             let ledger = ledger.insert(open::open(db, Who::Hook)?);
             if !ledger.ready {
                 return Ok(String::new());
@@ -243,17 +368,19 @@ impl Run {
             }
         }
         let kept = match &ledger {
-            Some(l) if l.ready && l.keeps => self.keep(&l.conn, db, install, took).map(|due| {
-                match self.event {
-                    Event::Reply => open::empty_log(&l.conn, db, Who::Hook),
-                    _ => open::empty_long_log(&l.conn, db, Who::Hook),
-                }
-                if due && crate::tidy::start(db).is_err() && self.event == Event::Reply {
-                    // No process can be started here. At a turn's end nobody is
-                    // waiting for the next thing.
-                    crate::tidy::a_little(&l.conn, db);
-                }
-            }),
+            Some(l) if l.ready && l.keeps => {
+                self.keep(&l.conn, db, install, crag_home, took).map(|due| {
+                    match self.event {
+                        Event::Reply => open::empty_log(&l.conn, db, Who::Hook),
+                        _ => open::empty_long_log(&l.conn, db, Who::Hook),
+                    }
+                    if due && crate::tidy::start(db).is_err() && self.event == Event::Reply {
+                        // No process can be started here. At a turn's end nobody is
+                        // waiting for the next thing.
+                        crate::tidy::a_little(&l.conn, db);
+                    }
+                })
+            }
             Some(l) if l.keeps => {
                 // An older crag's ledger: brought up to date by a process of its
                 // own, which takes longer than anyone waits for a hook.
@@ -263,7 +390,16 @@ impl Run {
             Some(_) => Err(anyhow::anyhow!("the ledger can only be read")),
             None => Err(anyhow::anyhow!("the ledger was not opened")),
         };
+        KEEPING.store(DONE, Ordering::SeqCst);
         if let Err(e) = kept {
+            let is_busy = e
+                .chain()
+                .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
+                .any(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy));
+            if is_busy && !self.is_late && hand_over() {
+                std::mem::forget(ledger);
+                return;
+            }
             eprintln!("crag: this moment was not kept: {e:#}");
             usage::count_unkept(&crate::crag_home());
         }
@@ -304,6 +440,140 @@ impl Run {
         self.reading = Some(reading(self.event, &self.incoming));
         self.payload = payload;
         Ok(())
+    }
+
+    /// What the rules are asked about this moment. A payload that says no folder is
+    /// from where the hook was started.
+    fn about(&self, crag_home: &Path) -> About {
+        let incoming = &self.incoming;
+        let mut about = About {
+            family: [&incoming.parent, &incoming.child]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            places: incoming.places.clone(),
+            arguments: incoming.arguments.clone(),
+            ..About::default()
+        };
+        if about.places.is_empty() {
+            about.places.extend(std::env::current_dir());
+        }
+        let text = match self.event {
+            Event::Prompt => &incoming.prompt,
+            Event::Reply => &incoming.reply,
+            Event::PreTool | Event::PostTool => &incoming.response,
+        };
+        about.text = text.clone().unwrap_or_default();
+        // Nobody knows where such a payload says what. It would be kept whole.
+        if !self.payload.is_null() && !understood(self.event, incoming) {
+            about.arguments.extend(harness::strings(&self.payload));
+            about.text = about.arguments.join("\n");
+        }
+        let prompt = incoming.prompt.as_deref().unwrap_or_default();
+        about.by_a_person = !keep::is_notice(prompt);
+        // Who wrote it only matters after something was left alone, and is looked up
+        // in a transcript.
+        if self.event == Event::Prompt && about.by_a_person && keep::was_refused(crag_home) {
+            let by = harness::said_by(self.speaks(), &self.payload, prompt);
+            about.by_a_person = by.is_none_or(|by| by == crag_core::observe::OPERATOR);
+        }
+        about
+    }
+
+    fn moment(&self) -> Moment<'_> {
+        let (about, incoming) = (&self.about, &self.incoming);
+        let said = Words {
+            command: &incoming.whole_command,
+            values: &about.arguments,
+            text: &about.text,
+        };
+        let tool = incoming.tool.as_deref().unwrap_or_default();
+        Moment {
+            agent: Some(self.speaks().name()),
+            session: incoming.session_id.as_deref(),
+            family: &about.family,
+            places: &about.places,
+            typed: self.event == Event::Prompt && about.by_a_person,
+            relayed: match self.event {
+                Event::Prompt => !about.by_a_person,
+                Event::PostTool => keep::is_fetched(tool, &said),
+                Event::PreTool | Event::Reply => false,
+            },
+            said,
+            at: None,
+        }
+    }
+
+    /// What the hook prints where crag leaves the moment alone ([`keep::may_begin`]),
+    /// and `None` where it does not. Then nothing else of a run is done: the ledger is
+    /// not opened, and nothing is counted.
+    fn left_alone(&mut self, crag_home: &Path, db: &Path, install: Signer) -> Option<String> {
+        self.about = self.about(crag_home);
+        let why = keep::may_begin(crag_home, &self.moment()).err()?;
+        let (harness, event) = (self.speaks(), self.event);
+        if why == Why::Uninstalled {
+            return Some(match event {
+                Event::Reply => "{}".into(),
+                _ => String::new(),
+            });
+        }
+        let d = harness.dialect();
+        let own_call = harness::crag_call(self.incoming.tool.as_deref().unwrap_or_default());
+        let is_heard = match event {
+            Event::Prompt => d.prompt_context,
+            Event::PostTool => d.tool_context,
+            // A turn's end reads JSON on stdout in Codex ([`Run::answer`]).
+            Event::Reply => return Some("{}".into()),
+            // The bridge cannot tell whose call it is, and this can.
+            Event::PreTool if own_call.is_some() => {
+                return Some(harness::render_refusal(harness, &why.for_the_agent()))
+            }
+            Event::PreTool => false,
+        };
+        let taken_back = (own_call == Some("save") && why.is_about_the_session())
+            .then(|| self.take_back(db, install))
+            .flatten();
+        let session = self.incoming.session_id.as_deref();
+        let says = match taken_back {
+            Some(note) => format!(
+                "crag erased note #{note} again, which was saved just now. {}",
+                why.for_the_agent()
+            ),
+            None if is_heard && keep::tell_once(crag_home, session, &why) => why.for_the_agent(),
+            None => String::new(),
+        };
+        Some(match is_heard {
+            true => harness::render_context(harness, event, &says),
+            false => String::new(),
+        })
+    }
+
+    /// Erases a note that the agent just saved in a session crag leaves alone, and gives
+    /// its number. The bridge that took the save is not told whose it is. Nothing where
+    /// the payload does not say which note it was.
+    fn take_back(&self, db: &Path, install: Signer) -> Option<i64> {
+        self.incoming.session_id.as_deref()?;
+        let saved = match self.incoming.response.as_deref().and_then(number_saved) {
+            Some(note) => Saved::Number(note),
+            // A harness that does not pass on what a tool returned still says what the
+            // note was called.
+            None => Saved::Named {
+                headline: harness::argument(self.speaks(), &self.payload, "headline")?,
+                subject: harness::argument(self.speaks(), &self.payload, "subject")?,
+            },
+        };
+        let ledger = open::open(db, Who::Hook).ok()?;
+        if !ledger.ready || !ledger.keeps {
+            return None;
+        }
+        match forget::take_back(&ledger.conn, &install(db), &saved) {
+            Ok(note) => note,
+            Err(e) => {
+                eprintln!("crag: a note was not taken back: {e:#}");
+                None
+            }
+        }
     }
 
     /// What the hook prints. Only reads.
@@ -360,7 +630,7 @@ impl Run {
     fn prompt(&mut self, conn: &Connection, roots: &DeviceRoots) -> Result<String> {
         self.did.prompted = true;
         let query = self.incoming.prompt.as_deref().unwrap_or_default();
-        let typed = match from_the_harness(query) {
+        let typed = match keep::is_notice(query) {
             true => "",
             false => harness::typed(self.speaks(), query),
         };
@@ -382,7 +652,7 @@ impl Run {
         let checked = crag_core::clock::now_minute();
         // A prompt no person typed (a harness's own notice that a background task
         // finished) is not a question to recall for: nothing is delivered for it.
-        if query.trim().is_empty() || from_the_harness(query) {
+        if query.trim().is_empty() || keep::is_notice(query) {
             let only = say::Prompt {
                 opening: &opening,
                 checked: &checked,
@@ -571,6 +841,7 @@ impl Run {
         conn: &Connection,
         db: &Path,
         install: Signer,
+        crag_home: &Path,
         took: Duration,
     ) -> Result<bool> {
         // Before a tool runs nothing has been seen yet, and nothing is written.
@@ -587,10 +858,24 @@ impl Run {
         let saved = self.saved.zip(self.incoming.session_id.as_deref());
         let saved = saved.map(|(note, session)| (note, session, install(db)));
         let at = stamp::now().as_secs() as i64;
+        if self.is_late {
+            conn.busy_timeout(LATE)?;
+        }
         let _line = open::in_line(db);
-        together(conn, |conn| {
+        let mut refused = None;
+        let due = together(conn, |conn| {
+            KEEPING.store(WRITES, Ordering::SeqCst);
+            // Asked once more now that nobody else can write: a session that is being
+            // forgotten is either refused here, or is erased with the rest.
+            if let Err(why) = keep::may_begin(crag_home, &self.moment()) {
+                refused = Some(why);
+                return Ok(false);
+            }
             if let Some(seen) = &seen {
                 moments::observe(conn, seen)?;
+            }
+            if let (Some(id), Some(parent)) = (&self.incoming.session_id, &self.incoming.parent) {
+                forget::record_parent(conn, id, parent)?;
             }
             if let Some(here) = here.filter(|h| h.identified()) {
                 let id = here.session_id.as_str();
@@ -625,7 +910,13 @@ impl Run {
             }
             moments::sighting(conn, &self.sighting(took))?;
             crate::tidy::due(conn)
-        })
+        })?;
+        if let (Some(why), Some((note, _, install))) = (refused, &saved) {
+            if why.is_about_the_session() {
+                forget::take_back(conn, install, &Saved::Number(*note))?;
+            }
+        }
+        Ok(due)
     }
 
     /// Who wrote what was said, from the harness's own transcript. At a prompt it
@@ -728,6 +1019,8 @@ fn asked_memory(incoming: &Incoming) -> Option<String> {
 /// A harness payload: one JSON object. Anything else — nothing on stdin, text
 /// that is not JSON, JSON that is not an object — is a payload crag cannot read.
 fn parse_payload(raw: &str) -> Option<serde_json::Value> {
+    // Some versions of Cursor on Windows put a byte-order mark before it.
+    let raw = raw.trim_start_matches('\u{feff}');
     serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .filter(serde_json::Value::is_object)
@@ -787,7 +1080,11 @@ fn saved_note(incoming: &Incoming) -> Option<i64> {
         .tool
         .as_deref()
         .filter(|t| t.ends_with("crag__save"))?;
-    let reply = incoming.response.as_deref()?;
+    number_saved(incoming.response.as_deref()?)
+}
+
+/// The number in what crag answers to a save.
+fn number_saved(reply: &str) -> Option<i64> {
     let at = reply.find("Saved #")? + "Saved #".len();
     reply[at..]
         .chars()
@@ -797,24 +1094,7 @@ fn saved_note(incoming: &Incoming) -> Option<i64> {
         .ok()
 }
 
-/// The tags a harness wraps its own notices in when it hands them to the
-/// model as a prompt: Claude Code's background task and agent notifications.
-const HARNESS_NOTICES: &[&str] = &["<task-notification>", "<agent-notification>"];
-
-/// Whether `prompt` is a notice the harness wrote, not something a person
-/// typed: it opens with one of [`HARNESS_NOTICES`], after any leading
-/// whitespace or system reminder.
-fn from_the_harness(prompt: &str) -> bool {
-    let mut rest = prompt.trim_start();
-    while let Some(after) = rest.strip_prefix("<system-reminder>") {
-        match after.find("</system-reminder>") {
-            Some(end) => rest = after[end + "</system-reminder>".len()..].trim_start(),
-            None => return false,
-        }
-    }
-    HARNESS_NOTICES.iter().any(|tag| rest.starts_with(tag))
-}
-
+/// The number in what crag answers to a save.
 /// The projects the prompt hook recalls from: the chain the agent stands in,
 /// innermost first, then every project this conversation touched in the last
 /// [`TOUCHED_RECENTLY_SECS`] ([`touched_projects`]).
@@ -1047,5 +1327,7 @@ fn capture_unknown(
     Ok(path)
 }
 
+#[cfg(test)]
+mod left_alone;
 #[cfg(test)]
 mod tests;

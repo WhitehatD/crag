@@ -38,6 +38,7 @@ pub(crate) type Job = (&'static str, fn(&Work) -> Result<bool>);
 /// design puts its work behind the function named here, not in this list.
 pub(crate) const JOBS: &[Job] = &[
     ("ending the old service", end_service),
+    ("finishing a forget", finish_forget),
     ("reading notes", read_notes),
     ("reading what was said", read_said),
     ("packing what was seen", fold_seen),
@@ -49,6 +50,16 @@ pub(crate) const JOBS: &[Job] = &[
     ("copies an import left", left_copies),
     ("reports", reports),
 ];
+
+/// A forget that was cut off, by the power for one, ends here.
+fn finish_forget(w: &Work) -> Result<bool> {
+    if crag_core::forget::is_owed(w.conn)? {
+        if let Some(why) = crag_core::forget::finish(w.conn)? {
+            anyhow::bail!("{why}");
+        }
+    }
+    Ok(false)
+}
 
 /// They can hold an agent's sign-in, and a `crag import` that was killed removed
 /// none.
@@ -136,12 +147,12 @@ fn sessions(w: &Work) -> Result<bool> {
     Ok(false)
 }
 
-/// The usage report and the account's heartbeat, with the same consent and the
-/// same contents ([`crate::telemetry`], [`crate::account`]), once an hour.
+/// The one usage report a day allows, when somebody said yes to it
+/// ([`crate::telemetry::send_due`]). Looked for once an hour.
 fn reports(w: &Work) -> Result<bool> {
     if is_time_for(w.conn, "reports", HOUR)? {
-        crate::telemetry::send_due(w.conn);
-        crate::account::report_due(w.conn);
+        let here = crate::telemetry::Here::of(w.home.to_path_buf(), w.db.to_path_buf());
+        crate::telemetry::send_due(&here, stamp::now_micros());
     }
     Ok(false)
 }
@@ -185,7 +196,7 @@ fn sign_notes(w: &Work) -> Result<bool> {
 /// Take in and send what the shared cores of this machine lack, when no session
 /// has for a while ([`crate::sync::InStep`]).
 fn sync_cores(w: &Work) -> Result<bool> {
-    crate::sync::if_behind(w.conn, w.db, w.install)?;
+    crate::sync::if_behind(w.conn, w.db, w.install, &w.home.join(".crag"))?;
     Ok(false)
 }
 
@@ -356,13 +367,24 @@ pub(crate) fn start(db: &Path) -> Result<()> {
     if Turn::take(db)?.is_none() {
         return Ok(());
     }
-    detached(&["tidy".as_ref(), "--db".as_ref(), db.as_os_str()], db)
+    detached(
+        &["tidy".as_ref(), "--db".as_ref(), db.as_os_str()],
+        db,
+        None,
+    )
+}
+
+/// A hook that could not write for as long as it may take hands what it was told to
+/// a process that can wait: `crag hook` once more, with `args`, `said` on its input,
+/// and `at` as the time it is. That one says nothing, and ends once it has written.
+pub(crate) fn hand_over(args: &[&std::ffi::OsStr], db: &Path, at: &str, said: &[u8]) -> Result<()> {
+    detached(args, db, Some((at, said)))
 }
 
 /// This program with `args`, on its own: it outlives whoever starts it, holds
 /// none of the pipes its harness waits on, and stands in no folder of the user's.
 #[cfg(not(test))]
-fn detached(args: &[&std::ffi::OsStr], db: &Path) -> Result<()> {
+fn detached(args: &[&std::ffi::OsStr], db: &Path, told: Option<(&str, &[u8])>) -> Result<()> {
     use std::process::{Command, Stdio};
     // One this process started before has ended by now, or will: it is asked
     // after so that the system can forget it.
@@ -380,13 +402,20 @@ fn detached(args: &[&std::ffi::OsStr], db: &Path) -> Result<()> {
     if let Some(dir) = db.parent().filter(|d| d.is_dir()) {
         command.current_dir(dir);
     }
-    *last = Some(apart(&mut command)?);
+    if let Some((at, _)) = told {
+        command.env("CRAG_REPLAY_AT", at).stdin(Stdio::piped());
+    }
+    let mut child = apart(&mut command)?;
+    if let (Some((_, said)), Some(mut input)) = (told, child.stdin.take()) {
+        input.write_all(said)?;
+    }
+    *last = Some(child);
     Ok(())
 }
 
 /// A test never starts this program: it is the tests themselves.
 #[cfg(test)]
-fn detached(_: &[&std::ffi::OsStr], _: &Path) -> Result<()> {
+fn detached(_: &[&std::ffi::OsStr], _: &Path, _: Option<(&str, &[u8])>) -> Result<()> {
     Ok(())
 }
 

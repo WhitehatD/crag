@@ -43,9 +43,11 @@ pub use places::{Os, Places};
 pub use store::Stores;
 pub use talk::Talk;
 
-use crate::observe::{scrub_lines, Observation, SUBJECT_CAP, TEXT_CAP};
+use crate::keep::{self, Moment, Past, Said};
+use crate::observe::{scrub_lines, Observation, Seen, OPERATOR, SUBJECT_CAP, TEXT_CAP};
 use anyhow::Result;
 use serde_json::Value;
+use std::path::PathBuf;
 
 /// The folder of a session whose agent recorded none.
 pub const NO_FOLDER: &str = "(no folder)";
@@ -95,6 +97,10 @@ pub struct Entry {
     pub record: Record,
     #[serde(flatten)]
     pub seen: Observation,
+    /// Every string in the arguments of a call. One can name a folder that crag was
+    /// told to leave alone, where the record of the call does not. Not kept.
+    #[serde(skip)]
+    pub arguments: Vec<String>,
 }
 
 impl Entry {
@@ -105,6 +111,48 @@ impl Entry {
         self.seen.text = scrub_lines(&self.seen.text, TEXT_CAP);
         self.seen.subject = self.seen.subject.map(|s| scrub_lines(&s, SUBJECT_CAP));
         self
+    }
+
+    /// Whether crag may have this one, by the rules that hold now
+    /// ([`crate::keep`]): not when it happened in a folder crag is kept out of, in a
+    /// pause, or in what was forgotten, nor what a session did after something of that.
+    /// The entries of a session are to come in the order they happened, those of its
+    /// subagents among them.
+    pub fn may(&self, past: &mut Past) -> bool {
+        let o = &self.seen;
+        let places = [PathBuf::from(&o.folder)];
+        let tool = o.tool.as_deref().unwrap_or_default();
+        let is_command = !tool.is_empty() && !self.arguments.is_empty();
+        let said = Said {
+            command: o
+                .subject
+                .as_deref()
+                .filter(|_| is_command)
+                .unwrap_or_default(),
+            values: &self.arguments,
+            text: &o.text,
+        };
+        let is_prompt = o.seen == Seen::Message;
+        // Without a word on who wrote it, it was a person.
+        let by_a_person = match o.said_by.as_deref() {
+            None | Some(OPERATOR | claude_code::COMMAND) => !keep::is_notice(&o.text),
+            Some(_) => false,
+        };
+        let at = crate::store::stamp::parse_iso_micros(&self.at);
+        past.may(&Moment {
+            agent: o.harness.as_deref(),
+            session: o.session_id.as_deref(),
+            places: &places,
+            typed: is_prompt && by_a_person,
+            relayed: match is_prompt {
+                true => !by_a_person,
+                false => o.seen == Seen::Tool && keep::is_fetched(tool, &said),
+            },
+            said,
+            at: Some(at.unwrap_or(0)),
+            ..Moment::default()
+        })
+        .is_ok()
     }
 }
 

@@ -36,9 +36,32 @@ pub fn take_out(
             conn.prepare_cached("DELETE FROM observations WHERE id = ?1")?
                 .execute([id])?;
         }
-        Ok(())
+        unused_folders(conn)
     })?;
     Ok(gone)
+}
+
+/// The names of folders nothing is left of go as well.
+fn unused_folders(conn: &Connection) -> Result<()> {
+    let mut used: HashSet<u32> = HashSet::new();
+    for part in parts(conn, Of::Rows)? {
+        let facts = facts_of(conn, part)?.unwrap_or_default();
+        used.extend(rows::facts(&facts).map(|fact| fact.place));
+    }
+    // A row that waits is in no part yet, and what was said in it can have the number.
+    let mut waits = conn.prepare_cached(
+        "SELECT 1 FROM observations WHERE folder = ?1 AND COALESCE(project, '') = ?2
+            AND COALESCE(harness, '') = ?3 LIMIT 1",
+    )?;
+    for place in rows::places(conn)? {
+        if !used.contains(&place.id)
+            && !waits.exists([&place.folder, &place.project, &place.harness])?
+        {
+            conn.prepare_cached("DELETE FROM seen_folder WHERE id = ?1")?
+                .execute([place.id])?;
+        }
+    }
+    Ok(())
 }
 
 /// The rows there are from `first` to `last` that `is_gone` says it of.

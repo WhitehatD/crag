@@ -101,6 +101,12 @@ pub fn first(
         rows += 1;
         size = laid.iter().map(Column::len).sum();
     }
+    let bytes = laid_down(columns, rows, laid);
+    Ok(Batch { rows, last, bytes })
+}
+
+fn laid_down(columns: &[&str], rows: usize, laid: Vec<Column>) -> Vec<u8> {
+    let size: usize = laid.iter().map(Column::len).sum();
     let mut bytes = Vec::with_capacity(size + 64 * laid.len());
     number(&mut bytes, columns.len() as u64);
     for c in columns {
@@ -114,7 +120,7 @@ pub fn first(
             bytes.extend_from_slice(&part);
         }
     }
-    Ok(Batch { rows, last, bytes })
+    bytes
 }
 
 /// Bytes being read.
@@ -180,15 +186,16 @@ impl<'a> Values<'a> {
     }
 }
 
-/// Put rows laid down by [`first`] back into `table`. Of two rows with one key
-/// the later stays. Returns how many there were.
-pub fn put(conn: &Connection, table: &str, bytes: &[u8]) -> Result<usize> {
+/// Rows laid down by [`first`]: the names of their columns, how many there are, and
+/// their values by column, the row numbers before the others.
+type Laid<'a> = (Vec<&'a str>, u64, Vec<Values<'a>>);
+
+fn read(bytes: &[u8]) -> Result<Laid<'_>> {
     let mut bytes = Reading(bytes);
-    let mut names = "rowid".to_string();
     let columns = bytes.number()?;
+    let mut names = Vec::new();
     for _ in 0..columns {
-        let name = std::str::from_utf8(bytes.part()?.0)?;
-        names.push_str(&format!(", \"{name}\""));
+        names.push(std::str::from_utf8(bytes.part()?.0)?);
     }
     let rows = bytes.number()?;
     let mut laid = Vec::new();
@@ -199,6 +206,58 @@ pub fn put(conn: &Connection, table: &str, bytes: &[u8]) -> Result<usize> {
             bytes: bytes.part()?,
             last: 0,
         });
+    }
+    Ok((names, rows, laid))
+}
+
+/// These rows without those `goes` says it of, and how many are left. It is given
+/// the values of `columns` as text. `None` when all of them stay.
+pub fn without(
+    bytes: &[u8],
+    columns: &[&str],
+    goes: &mut dyn FnMut(&[String]) -> bool,
+) -> Result<Option<(usize, Vec<u8>)>> {
+    let (names, rows, mut laid) = read(bytes)?;
+    // The row numbers come before the columns.
+    let at: Vec<Option<usize>> = columns
+        .iter()
+        .map(|c| names.iter().position(|n| n == c).map(|i| i + 1))
+        .collect();
+    let mut left: Vec<Column> = Vec::new();
+    left.resize_with(laid.len(), Column::default);
+    let mut stay = 0;
+    for _ in 0..rows {
+        let row: Vec<ValueRef> = laid.iter_mut().map(Values::next).collect::<Result<_>>()?;
+        let of: Vec<String> = at
+            .iter()
+            .map(|i| i.map_or_else(String::new, |i| as_text(row[i])))
+            .collect();
+        if !goes(&of) {
+            stay += 1;
+            for (column, value) in left.iter_mut().zip(row) {
+                column.add(value);
+            }
+        }
+    }
+    Ok((stay as u64 != rows).then(|| (stay, laid_down(&names, stay, left))))
+}
+
+fn as_text(value: ValueRef) -> String {
+    match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(n) => n.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// Put rows laid down by [`first`] back into `table`. Of two rows with one key
+/// the later stays. Returns how many there were.
+pub fn put(conn: &Connection, table: &str, bytes: &[u8]) -> Result<usize> {
+    let (columns, rows, mut laid) = read(bytes)?;
+    let mut names = "rowid".to_string();
+    for name in columns {
+        names.push_str(&format!(", \"{name}\""));
     }
     let marks = vec!["?"; laid.len()].join(", ");
     crate::store::together(conn, |conn| {

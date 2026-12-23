@@ -1,12 +1,14 @@
 //! `crag status`: what this machine's crag is doing, read without the agent.
 //!
 //! One screen, read-only: the binary, the ledger, its size and its schema
-//! version, what waits to be put in its place, what the memory holds and what
+//! version, whether crag records and what it leaves alone, whether usage counts
+//! are sent, what waits to be put in its place, what the memory holds and what
 //! relations agents declared on it, and per harness and moment how often the
 //! hooks ran, how often they failed and how long they took. Nothing runs
 //! between two calls, so there is nothing to ask but the files. Nothing here
 //! writes; a ledger that cannot be opened is said, and the rest still prints.
 
+use crate::telemetry::Here;
 use anyhow::Result;
 use crag_core::private_file::Guard;
 use crag_core::record::{self, Install};
@@ -14,24 +16,34 @@ use crag_core::store::open;
 use std::path::Path;
 use std::time::Duration;
 
-/// Print the status of the ledger at `db`, written by `install`.
-pub fn run(db: &Path, install: &Install) -> Result<i32> {
-    print!("{}", render(db, install));
+/// Print the status of this computer's ledger, written by `install`.
+pub fn run(here: &Here, install: &Install) -> Result<i32> {
+    print!("{}", render(here, install));
     Ok(0)
 }
 
-fn render(db: &Path, install: &Install) -> String {
+fn render(here: &Here, install: &Install) -> String {
+    let db = here.db.as_path();
     let mut out = String::new();
     out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
+    let folder = std::env::current_dir().unwrap_or_default();
+    let rules = |broken| {
+        let left_alone = crate::keep_cmd::status(&here.crag_home(), &folder, broken);
+        format!("{left_alone}counts    {}\n", crate::telemetry::line(here))
+    };
     if !db.exists() {
         out.push_str("          not there yet: the first session makes it\n");
+        out.push_str(&rules(Some(
+            "crag is not set up on this computer. `crag init` does that",
+        )));
         return out;
     }
     let ledger = match open::open(db, open::Who::Hook) {
         Ok(o) => o,
         Err(e) => {
             out.push_str(&format!("          it cannot be opened: {e:#}\n"));
+            out.push_str(&rules(Some("the ledger cannot be opened")));
             return out;
         }
     };
@@ -54,6 +66,8 @@ fn render(db: &Path, install: &Install) -> String {
             crag_core::words::plural(n as usize, "moment")
         )),
     }
+    let broken = (!ledger.keeps).then_some("the ledger can only be read");
+    out.push_str(&rules(broken));
     let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let version = crag_core::store::schema::user_version(conn).unwrap_or(0);
     let latest = crag_core::store::schema::latest();
@@ -69,6 +83,7 @@ fn render(db: &Path, install: &Install) -> String {
         out.push_str(&format!("moving    {line}\n"));
     }
     if ledger.ready {
+        out.push_str(&crate::forget_cmd::status(conn));
         out.push_str(&key_line(conn, install));
         out.push_str(&record_lines(conn, install));
         out.push_str(&shared_lines(conn));
@@ -270,14 +285,13 @@ fn under(name: &str, lines: &[String]) -> String {
 
 /// The connected agents and what their own settings say, as a report sends
 /// it: `{agent: {blocked: {code: count}}}`.
-pub(crate) fn agent_checks(conn: &rusqlite::Connection) -> serde_json::Value {
-    let home = crate::home_dir();
+pub(crate) fn agent_checks(conn: &rusqlite::Connection, home: &Path) -> serde_json::Value {
     let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
         .into_iter()
-        .filter(|h| h.is_present(&home) && hooked(*h, &home))
+        .filter(|h| h.is_present(home) && hooked(*h, home))
         .map(|h| (h.name(), recent_folders(conn, h.name())))
         .collect();
-    crate::gates::report(&home, &agents)
+    crate::gates::report(home, &agents)
 }
 
 /// Whether crag's hooks are written in `h`'s hook config.
@@ -350,7 +364,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("engine.db");
-        assert!(render(&db, &Install::default()).contains("not there yet"));
+        assert!(render(
+            &Here::of(db.parent().unwrap().to_path_buf(), db.clone()),
+            &Install::default()
+        )
+        .contains("not there yet"));
         assert!(!db.exists(), "looking makes nothing");
         let o = open::open(&db, open::Who::Bridge).unwrap();
         let note = record::NewNote {
@@ -360,7 +378,10 @@ mod tests {
         };
         crag_core::save_note(&o.conn, &note).unwrap();
         crag_core::index::settle(&o.conn).unwrap();
-        let said = render(&db, &Install::default());
+        let said = render(
+            &Here::of(db.parent().unwrap().to_path_buf(), db.clone()),
+            &Install::default(),
+        );
         assert!(
             said.contains("nothing between calls; never tidied yet; the encoder has yet to read 1"),
             "{said}"

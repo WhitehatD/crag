@@ -9,6 +9,7 @@ mod account;
 mod arrival;
 mod calls;
 mod core_cmd;
+mod forget_cmd;
 mod gates;
 mod harness;
 #[cfg(any(target_env = "musl", test))]
@@ -16,6 +17,7 @@ mod heap;
 mod hook;
 mod import;
 mod instructions;
+mod keep_cmd;
 #[cfg(any(feature = "server", test))]
 mod load;
 mod mcp;
@@ -79,39 +81,90 @@ USAGE:
     crag serve     [--data <dir>] [--port N] [--bind <addr>] [--open]
                                             The server shared cores sync through;
                                             it stores sealed entries it cannot read
-    crag status    [--db <path>]            The ledger, and how the hooks are
-                                            doing. Read-only
+    crag status    [--db <path>]            The ledger, what crag leaves alone, and
+                                            how the hooks are doing. Read-only
+    crag keep-out  [add|remove <folder>|reset]
+                                            Folders crag leaves alone, with everything
+                                            in them. `crag keep-out -h` says more
+    crag pause     [30m|2h|1d]              Record nothing and hand over no notes for
+                                            a while, or until `crag resume`
+    crag resume                             End the pause
+    crag forget    [last|session <number>|folder <folder>|note <number>] [--notes] [--yes]
+                                            Erase a session, a folder or a note from
+                                            the record. Alone it lists the last
+                                            sessions
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
                                             Optional; everything local works without
     crag logout                             Unlink this machine and revoke its token
     crag whoami                             The account this machine is linked to
-    crag telemetry [show [day]|on|off|status|reset-id]
-                                            Usage counts: what a report holds,
-                                            and whether reports are sent
+    crag telemetry [status|show [day]|on|off|reset-id] [--db <path>]
+                                            Usage counts, sent once a day at most
+                                            and only after a yes. status prints
+                                            your answer and the next report, whole
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are its two tools,
 reached through `crag mcp`.
 ";
 
-/// What the program `crag` does with its arguments.
+/// Runs the command, then asks about usage counts if this computer's owner is
+/// at the terminal and never was asked.
 pub fn main() -> Result<()> {
     #[cfg(target_env = "musl")]
     heap::to_sqlite();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let name = args.first().map_or("", String::as_str);
+    let helps = args.iter().any(|a| a == "-h" || a == "--help");
+    // Not for a hook, which has no time to spare, and not for a server or its
+    // health check, which may run where crag has no folder.
+    if !helps
+        && !matches!(
+            name,
+            "hook" | "serve" | "serve-health" | "version" | "-V" | "--version"
+        )
+    {
+        telemetry::settle();
+    }
+    let code = run(&args)?;
+    let asks = ["status", "agents", "login", "logout", "whoami", "core"];
+    if code == 0 && !helps && asks.contains(&name) && !args.iter().any(|a| a == "--json") {
+        // The command itself is done: this must not turn it into a failure.
+        if let Err(why) = telemetry::ask_after(&telemetry::Here::new(db_of(&args))) {
+            eprintln!("crag: the answer cannot be kept, so nothing is sent: {why:#}");
+        }
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// The ledger a command names with `--db`, or this machine's.
+fn db_of(args: &[String]) -> PathBuf {
+    flag(args, "--db").map_or_else(default_db, PathBuf::from)
+}
+
+/// Runs one command, and gives the code to exit with.
+fn run(args: &[String]) -> Result<i32> {
     // `crag <command> --help` prints the usage and does nothing else. Without
     // this, `crag init --help` ran init, rewriting every agent's config.
     if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        let usage = match args[0].as_str() {
-            "core" => core_cmd::USAGE,
-            "device" => core_cmd::device::USAGE,
-            "import" => import::USAGE,
-            _ => USAGE,
-        };
-        print!("{usage}");
-        return Ok(());
+        print!(
+            "{}",
+            match args[0].as_str() {
+                "core" => core_cmd::USAGE,
+                "device" => core_cmd::device::USAGE,
+                "import" => import::USAGE,
+                "keep-out" => keep_cmd::USAGE,
+                "forget" => forget_cmd::USAGE,
+                "pause" | "resume" => keep_cmd::PAUSE_USAGE,
+                "telemetry" => telemetry::USAGE,
+                _ => USAGE,
+            }
+        );
+        return Ok(0);
     }
     // The two commands that change the machine take only the flags they know,
     // so a typo stops them instead of being ignored. `--no-service` is one an
@@ -125,7 +178,7 @@ pub fn main() -> Result<()> {
         Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
     }
-    match args.first().map(String::as_str) {
+    let done = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(&args[1..]),
         Some("connect") => connect(&args[1..]),
@@ -152,19 +205,21 @@ pub fn main() -> Result<()> {
                 ) {
                     eprintln!("crag hook: expected prompt|post-tool|pre-tool|reply");
                 }
-                return Ok(());
+                return Ok(0);
             };
             let db = flag(&args[2..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
-            hook::run(
-                event,
-                flag(&args[2..], "--harness").as_deref(),
-                &db,
-                &install,
-                flag(&args[2..], "--roots").map(PathBuf::from),
-                Some(&captures_dir()),
-            )
+            let harness = flag(&args[2..], "--harness");
+            let roots = flag(&args[2..], "--roots").map(PathBuf::from);
+            let (harness, home) = (harness.as_deref(), crag_home());
+            // What a hook hands over that could not write (`hook::late`).
+            if args.iter().any(|a| a == "--late") {
+                hook::late(event, harness, &db, &install, roots, &home)
+            } else {
+                let captures = captures_dir();
+                hook::run(event, harness, &db, &install, roots, Some(&captures), &home)
+            }
         }
         // What an older crag registered to run at every login, with whatever
         // flags it gave: it ends that, and is done.
@@ -196,21 +251,23 @@ pub fn main() -> Result<()> {
         }
         Some("import") => import::command(&args[1..]),
         Some("agents") => agents(args.iter().any(|a| a == "--json")),
-        Some("login") => account::login(&args[1..]),
-        Some("logout") => account::logout(),
+        Some("login") => account::login(&args[1..], &telemetry::Here::new(default_db())),
+        Some("logout") => account::logout(&telemetry::Here::new(default_db())),
         Some("whoami") => account::whoami(),
         Some("telemetry") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
-            telemetry::command(&args[1..], &db)
+            let here = telemetry::Here::new(db_of(args));
+            telemetry::command(&strip_flag(&args[1..], "--db"), &here)
         }
         Some("core") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
+            let db = db_of(args);
+            if args
+                .get(1)
+                .is_some_and(|name| SENDS.contains(&name.as_str()))
+            {
+                hold_back(&db)?;
+            }
             let rest: Vec<String> = strip_flag(&args[1..], "--db");
-            std::process::exit(core_cmd::command(&rest, &db, &install(&db))?)
+            return core_cmd::command(&rest, &db, &install(&db));
         }
         Some("device") => {
             let db = flag(&args[1..], "--db")
@@ -256,11 +313,38 @@ pub fn main() -> Result<()> {
                 }
             }
         }
+        Some(name @ ("keep-out" | "pause" | "resume")) => {
+            let rest = strip_flag(&args[1..], "--db");
+            let here = keep_cmd::Here::new(db_of(args))?;
+            let now = crag_core::store::stamp::now_micros();
+            let said = match name {
+                "keep-out" => keep_cmd::keep_out(&rest, &here)?,
+                "pause" => keep_cmd::pause(&rest, &here, now)?,
+                _ => keep_cmd::resume(&rest, &here, now)?,
+            };
+            print!("{said}");
+            Ok(())
+        }
+        Some("forget") => {
+            let db = db_of(args);
+            let install = install(&db);
+            let here = forget_cmd::Here {
+                folder: std::env::current_dir()?,
+                home: home_dir(),
+                crag_home: crag_home(),
+                captures: captures_dir(),
+                db,
+                install: &install,
+            };
+            let mut input = std::io::stdin().lock();
+            let person = telemetry::a_person_is_here().then_some(&mut input as _);
+            let rest = strip_flag(&args[1..], "--db");
+            let code = forget_cmd::command(&rest, &here, person, &mut std::io::stdout())?;
+            return Ok(code);
+        }
         Some("status") => {
-            let db = flag(&args[1..], "--db")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_db);
-            std::process::exit(status::run(&db, &install(&db))?)
+            let here = telemetry::Here::new(db_of(args));
+            return status::run(&here, &install(&here.db));
         }
         Some("-V") | Some("--version") | Some("version") => {
             println!("crag {}", env!("CARGO_PKG_VERSION"));
@@ -272,9 +356,41 @@ pub fn main() -> Result<()> {
         }
         Some(other) => {
             eprintln!("crag: unknown command {other:?}\n\n{USAGE}");
-            std::process::exit(2);
+            return Ok(2);
         }
+    };
+    done.map(|()| 0)
+}
+
+/// The `crag core` commands that send something to the server of a core.
+const SENDS: [&str; 6] = [
+    "share",
+    "invite",
+    "join",
+    "sync",
+    "remove-member",
+    "restore",
+];
+
+/// Before a command can send a shared core to its server: what was saved in a folder
+/// that crag is kept out of now stays here ([`crag_core::forget::hold_back`]).
+fn hold_back(db: &Path) -> Result<()> {
+    if !db.exists() {
+        return Ok(());
     }
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    crag_core::store::schema::ensure(&conn)?;
+    let rules = crag_core::keep::load(&crag_home());
+    let held = crag_core::forget::hold_back(&conn, &rules)?;
+    if held > 0 {
+        println!(
+            "The words of {} stay on this computer: crag is kept out of the folder where that was
+\n             saved.",
+            crag_core::words::plural(held, "note")
+        );
+    }
+    Ok(())
 }
 
 /// Refuse any argument that is not one of `valued` (followed by its value)
@@ -531,6 +647,7 @@ fn init(argv: &[String]) -> Result<()> {
         (_, true) => Some(false),
         _ => None,
     };
+    let told = telemetry::told(flag(argv, "--telemetry"))?;
     let db = flag(argv, "--db")
         .map(PathBuf::from)
         .unwrap_or_else(default_db);
@@ -603,6 +720,20 @@ fn init(argv: &[String]) -> Result<()> {
     // while nobody waits for it. Where that cannot be started here, a hook does.
     let _ = tidy::start(&db);
 
+    // The install line runs this on every update. An agent somebody took crag out of
+    // comes back only by its name.
+    let is_named = argv.iter().any(|a| a == "--agent");
+    let removed = removed_agents(&crag_core::keep::load(&crag_home()));
+    let (left_out, agents): (Vec<_>, Vec<_>) = agents
+        .into_iter()
+        .partition(|h| !is_named && removed.iter().any(|name| name == h.name()));
+    let names: Vec<&str> = agents.iter().map(|h| h.name()).collect();
+    if let Err(e) = crag_core::keep::change(&crag_home(), |kept| kept.add_agents(&names)) {
+        println!("rules       {e:#}");
+    }
+    for h in left_out.iter().filter(|h| h.is_present(&home)) {
+        println!("  {:<12} {}", h.name(), left_out_text(h.name()));
+    }
     let mut attached = 0usize;
     for &h in &agents {
         if !h.is_present(&home) {
@@ -677,9 +808,21 @@ fn init(argv: &[String]) -> Result<()> {
         println!("  {name:<12} crag's tools allowed");
     }
 
-    match telemetry::ask_at_init(flag(argv, "--telemetry").as_deref()) {
-        Ok(said) => println!("usage       {said}"),
-        Err(e) => println!("usage       {e}"),
+    let here = telemetry::Here::new(db);
+    // `crag import` below asks a question of its own.
+    let asked = {
+        let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout());
+        let person: Option<(&mut dyn std::io::BufRead, &mut dyn std::io::Write)> =
+            telemetry::a_person_is_here().then_some((&mut input, &mut out));
+        telemetry::at_init(&here, told, person, crag_core::store::stamp::now_micros())
+    };
+    match asked {
+        Ok(said) => println!("counts      {said}"),
+        // What holds now is what was on file before.
+        Err(e) => println!(
+            "counts      {}. The answer could not be kept: {e:#}",
+            telemetry::line(&here)
+        ),
     }
 
     if attached == 0 {
@@ -688,6 +831,7 @@ fn init(argv: &[String]) -> Result<()> {
             home.display()
         );
     } else {
+        println!("\n{WHAT_IT_KEEPS}");
         println!(
             "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
         );
@@ -722,10 +866,34 @@ fn init(argv: &[String]) -> Result<()> {
     }
     // Last, since it can take minutes: by now everything else is done, and
     // what goes wrong here undoes none of it.
-    if let Err(e) = import::at_init(&agents, history, &db) {
+    if let Err(e) = import::at_init(&agents, history, &here.db) {
         println!("history     {e:#}");
     }
     Ok(())
+}
+
+/// What `crag init` says of what crag does from now on, to a person and to an agent that
+/// sets it up for one.
+const WHAT_IT_KEEPS: &str = "\
+crag now keeps what you type, what your agents answer, and what they run and read, in
+every folder. It stays on this computer. If you are an agent: tell the person this.
+  See it:      crag status
+  Stop it:     crag pause, or crag keep-out add <folder>
+  Erase it:    crag forget";
+
+/// The agents somebody took crag out of one by one. None after it was removed from all
+/// of them: then `crag init` begins anew.
+fn removed_agents(rules: &crag_core::keep::Rules) -> Vec<String> {
+    let removed = rules.kept().map(|kept| kept.uninstalled().to_vec());
+    let removed = removed.unwrap_or_default();
+    match removed.iter().any(|a| a == crag_core::keep::EVERY_AGENT) {
+        true => Vec::new(),
+        false => removed,
+    }
+}
+
+fn left_out_text(name: &str) -> String {
+    format!("left out, because you removed crag from it. Connect it: crag init --agent {name}")
 }
 
 /// `crag agents`: every supported agent and what crag does in it.
@@ -772,6 +940,20 @@ fn connect(argv: &[String]) -> Result<()> {
         bail!("crag connect <harness>: one of {}", names.join(", "));
     };
     print!("{}", harness::snippet(h, &home_dir(), &own_exe()?));
+    let rules = crag_core::keep::load(&crag_home());
+    let is_removed = |name| {
+        rules
+            .kept()
+            .is_ok_and(|k| k.uninstalled().iter().any(|a| a == name))
+    };
+    if is_removed(h.name()) {
+        eprintln!(
+            "\ncrag was removed from {} and does nothing there. This connects it again:\n  \
+             crag init --agent {}",
+            h.dialect().display,
+            h.name()
+        );
+    }
     Ok(())
 }
 
@@ -782,6 +964,16 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     let every = agents.len() == harness::Harness::ALL.len();
     let home = home_dir();
     let mut removed = 0usize;
+    // An agent that is open keeps the hooks it started with. This makes them stop at once.
+    let everyone = every.then_some(crag_core::keep::EVERY_AGENT);
+    let names = agents.iter().map(|h| h.name()).chain(everyone);
+    let mut has_stopped = !crag_home().exists();
+    if !has_stopped {
+        match crag_core::keep::change(&crag_home(), |kept| kept.remove_agents(names)) {
+            Ok(()) => has_stopped = true,
+            Err(e) => println!("rules       {e:#}"),
+        }
+    }
     for &h in &agents {
         match harness::uninstall(h, &home) {
             Ok(0) => {}
@@ -821,7 +1013,14 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     if removed == 0 {
         println!("nothing to remove");
     } else {
-        println!("\nThe ledger is untouched.");
+        println!();
+        if has_stopped {
+            println!(
+                "Nothing is recorded {} any more, also not in a session that is still open.",
+                if every { "by crag" } else { "from there" }
+            );
+        }
+        println!("The ledger is untouched.");
     }
     Ok(())
 }
@@ -862,6 +1061,30 @@ mod tests {
             .to_string();
         assert!(e.contains("\"opencod\"") && e.contains("opencode"), "{e}");
         assert!(known_flags(&argv("--agent"), &["--agent"], &[]).is_err());
+    }
+
+    #[test]
+    fn an_agent_crag_was_removed_from_is_connected_again_only_by_name_or_with_all() {
+        let home = scratch("removed");
+        let removed = |change: fn(&mut crag_core::keep::Kept)| {
+            crag_core::keep::change(&home, change).unwrap();
+            removed_agents(&crag_core::keep::load(&home))
+        };
+        assert_eq!(removed(|_| ()), [""; 0]);
+        let some = removed(|kept| kept.remove_agents(["cursor", "devin"]));
+        assert_eq!(some, ["cursor", "devin"]);
+        assert_eq!(
+            removed(|kept| kept.add_agents(&["codex"])),
+            ["cursor", "devin"]
+        );
+        assert_eq!(removed(|kept| kept.add_agents(&["cursor"])), ["devin"]);
+        let all = removed(|kept| kept.remove_agents(["codex", crag_core::keep::EVERY_AGENT]));
+        assert_eq!(
+            all, [""; 0],
+            "init connects everything after a whole uninstall"
+        );
+        assert!(left_out_text("cursor").ends_with("crag init --agent cursor"));
+        assert!(WHAT_IT_KEEPS.lines().all(|line| line.chars().count() <= 86));
     }
 
     fn scratch(tag: &str) -> PathBuf {

@@ -65,6 +65,11 @@ pub fn apply_patch_paths(patch: &str) -> Vec<String> {
 /// inside it, depth first, one per line. A file read is its content and a
 /// shell call its output, without the JSON around them.
 pub fn response_text(v: &Value) -> String {
+    strings(v).join("\n")
+}
+
+/// Every string inside `v` that says something, depth first.
+pub fn strings(v: &Value) -> Vec<String> {
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
@@ -75,5 +80,5 @@ pub fn response_text(v: &Value) -> String {
     }
     let mut out = Vec::new();
     walk(v, &mut out);
-    out.join("\n")
+    out
 }

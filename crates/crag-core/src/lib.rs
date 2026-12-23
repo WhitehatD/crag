@@ -43,6 +43,13 @@ pub mod refs;
 /// Where a note was saved: the tool and the session.
 pub mod origin;
 
+// Folders, a pause and sessions crag leaves alone: whether it may keep a moment.
+pub mod keep;
+
+// Erasing what was recorded of a session or a folder, and getting it out of the
+// files of the ledger.
+pub mod forget;
+
 /// Memory cores: the named memory each note belongs to, and `.crag/core`.
 pub mod cores;
 
@@ -90,8 +97,11 @@ pub mod private_file;
 // The local clock, for the minute a hook says it checked.
 pub mod clock;
 
-// Counts per day, what an opt-in usage report is made of.
+// Counts per day, what a usage report is made of.
 pub mod usage;
+
+// Whether a usage report may leave this computer, and when.
+pub mod choice;
 
 pub use deadline::Deadline;
 pub use index::notes::Ask;

@@ -808,9 +808,10 @@ const MERGED: &str = "full-text index merged";
 /// Brings the index of the notes up to what a change wrote, which takes the words
 /// it erased out of it, and takes the last traces of them out of the full-text
 /// index of an older crag, while a ledger still has it. That one only marks a word
-/// as deleted until its parts are merged, which writes all of it. So this is done
-/// once for everything a change erased, and once for whatever was marked before
-/// the record began.
+/// as deleted until its parts are merged, and merging all of them (`optimize`)
+/// keeps the mark, with the word, when an empty level is left above them. So it is
+/// made anew from the notes, once for everything a change erased, and once for
+/// whatever was marked before the record began.
 pub(super) fn merge_index(conn: &Connection) -> Result<()> {
     if has_table(conn, "note_changed")? {
         crate::index::settle(conn)?;
@@ -824,7 +825,7 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
     if merged {
         return Ok(());
     }
-    conn.execute_batch("INSERT INTO insights_fts (insights_fts) VALUES ('optimize');")?;
+    conn.execute_batch("INSERT INTO insights_fts (insights_fts) VALUES ('rebuild');")?;
     conn.execute(
         "INSERT INTO jobs_done (name, done_at) VALUES (?1, ?2)",
         [MERGED, &stamp::utcnow_iso()],
@@ -838,7 +839,7 @@ pub(super) fn merge_index(conn: &Connection) -> Result<()> {
 /// other, and a session that keeps the ledger open can leave them there for weeks.
 const IN_LOG: &str = "erased words in the write-ahead log";
 
-fn is_in_log(conn: &Connection) -> Result<()> {
+pub(super) fn is_in_log(conn: &Connection) -> Result<()> {
     let now = stamp::iso_of_micros(stamp::now_micros());
     conn.prepare_cached("INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)")?
         .execute([IN_LOG, &now])?;

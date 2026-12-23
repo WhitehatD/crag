@@ -10,6 +10,11 @@
 //! Nothing here waits without a limit. A call has [`CALL`] for all it reads and
 //! writes, and a server that shares a core is spoken to on a thread of its own
 //! ([`crate::sync::InStep`]).
+//!
+//! Before a call does anything the bridge asks whether crag was told to leave this
+//! folder alone ([`crag_core::keep`]), each time, so that a pause holds for a
+//! session that is open. An agent can start the bridge in another folder than the
+//! one it works in, so one that has a list of its folders is asked for it.
 
 use crate::calls::recall::{recall, Recall};
 use crate::calls::save::{save, Save};
@@ -17,16 +22,19 @@ use crate::calls::{moments, Caller, Ledger};
 use crate::say::*;
 use crate::sync::InStep;
 use anyhow::Result;
+use crag_core::keep::{self, Moment, Said};
 use crag_core::observe::Observation;
 use crag_core::record::{self, Install, Scope};
 use crag_core::store::open::{self, Opened, Who};
 use crag_core::store::DeviceRoots;
 use crag_core::{index, usage, Deadline};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest a call may take before it answers with what it has.
 const CALL: Duration = Duration::from_secs(10);
@@ -38,28 +46,86 @@ pub fn run(db: &Path, install: Arc<Install>, roots: Option<PathBuf>, in_json: bo
     bridge.in_json = in_json;
     // A session finds what the others wrote since this machine last looked.
     bridge.cores.catch_up(Duration::ZERO);
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if stdin.read_until(b'\n', &mut line)? == 0 {
-            break;
+    let (send, lines) = channel();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            if !stdin.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) || send.send(line).is_err()
+            {
+                break;
+            }
         }
-        // A line that is not valid JSON-RPC has no id to reply to; the protocol
-        // has no envelope for that, so it is dropped rather than guessed at.
-        let Ok(req) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if let Some(resp) = bridge.handle(&req) {
-            writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-            stdout.flush()?;
-        }
-        bridge.afterwards();
-    }
+    });
+    talk(&lines, &mut std::io::stdout().lock(), &mut bridge)?;
     bridge.sign_the_rest();
     bridge.cores.finish(Duration::from_secs(5));
     Ok(())
+}
+
+/// Answers messages until there are no more.
+fn talk(lines: &Receiver<Vec<u8>>, out: &mut impl Write, bridge: &mut Bridge) -> Result<()> {
+    let mut say = |message: &Value| -> Result<()> {
+        writeln!(out, "{}", serde_json::to_string(message)?)?;
+        Ok(out.flush()?)
+    };
+    // A line that is not valid JSON-RPC has no id to reply to; the protocol has no
+    // envelope for that, so it is dropped rather than guessed at.
+    let message = |line: Vec<u8>| serde_json::from_slice::<Value>(&line).ok();
+    // What came while the bridge waited for the client's folders.
+    let mut waiting: VecDeque<Value> = VecDeque::new();
+    loop {
+        let next = waiting.pop_front();
+        let Some(req) = next.or_else(|| lines.iter().find_map(message)) else {
+            return Ok(());
+        };
+        if bridge.takes_folders(&req) {
+            continue;
+        }
+        let until = Instant::now() + FOLDERS_WAIT;
+        while req["method"] == "tools/call" && bridge.asked_for_folders {
+            let left = until.saturating_duration_since(Instant::now());
+            match lines.recv_timeout(left) {
+                Ok(line) => match message(line) {
+                    Some(m) if bridge.takes_folders(&m) => {}
+                    Some(m) => waiting.push_back(m),
+                    None => {}
+                },
+                // It has a list and does not give it. The folder the bridge runs in
+                // has to do.
+                Err(_) => bridge.asked_for_folders = false,
+            }
+        }
+        if let Some(resp) = bridge.handle(&req) {
+            say(&resp)?;
+        }
+        if bridge.owes_folders(&req) {
+            bridge.asked_for_folders = true;
+            say(&json!({ "jsonrpc": "2.0", "id": FOLDERS, "method": "roots/list" }))?;
+        }
+        bridge.afterwards();
+    }
+}
+
+/// The id of the bridge's own question for the client's folders.
+const FOLDERS: &str = "crag-folders";
+
+/// How long a call waits for the answer to it. An agent answers at once, and calls
+/// a tool only after its model has read a prompt.
+const FOLDERS_WAIT: Duration = Duration::from_secs(2);
+
+/// The folders an editor says it has open, where it starts every bridge in the home
+/// folder: Cursor puts them in this variable.
+fn folders_of_the_editor(given: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let given = given.map(|text| text.to_string_lossy().into_owned());
+    let given = given.unwrap_or_default();
+    // A drive has a colon behind it.
+    let between = |c: char| matches!(c, ',' | ';' | '\n') || (c == ':' && !cfg!(windows));
+    let folders = given.split(between).map(str::trim);
+    folders
+        .filter(|f| !f.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// One session's connection to the ledger.
@@ -76,6 +142,14 @@ struct Bridge {
     /// The name the client gave at `initialize`, held for the life of the
     /// connection: every note it saves says which client that was.
     harness: Option<String>,
+    /// Whether the client said that it can tell its folders.
+    has_folders: bool,
+    /// Whether it was asked and has not answered.
+    asked_for_folders: bool,
+    /// The folders it works in, beside the one the bridge runs in.
+    folders: Vec<PathBuf>,
+    /// crag's own folder, with the rules in it.
+    crag_home: PathBuf,
     /// Opened by the first call that needs it, so a session that never asks
     /// anything costs the ledger nothing.
     ledger: Option<Opened>,
@@ -109,11 +183,69 @@ impl Bridge {
             in_json: false,
             folder: None,
             harness: None,
+            has_folders: false,
+            asked_for_folders: false,
+            folders: Vec::new(),
+            crag_home: crate::crag_home(),
             ledger: None,
             cores: InStep::new(db, install),
             after: After::default(),
             may_wait: false,
         }
+    }
+
+    /// Whether a message is the answer to the bridge's own question. Then the
+    /// folders in it are kept.
+    fn takes_folders(&mut self, m: &Value) -> bool {
+        if m["id"] != FOLDERS || m.get("method").is_some() {
+            return false;
+        }
+        self.asked_for_folders = false;
+        let roots = m["result"]["roots"].as_array();
+        let uris = roots
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["uri"].as_str());
+        self.folders = uris.filter_map(keep::folder_of_uri).collect();
+        true
+    }
+
+    /// Whether the client has to be asked for its folders after this message: once
+    /// it is ready, and when it says that they changed.
+    fn owes_folders(&self, m: &Value) -> bool {
+        let is_time = [
+            "notifications/initialized",
+            "notifications/roots/list_changed",
+        ]
+        .iter()
+        .any(|method| m["method"] == *method);
+        self.has_folders && is_time
+    }
+
+    /// Why crag does nothing with a call here, when it was told to leave this place
+    /// alone.
+    fn is_left_alone(&self, args: &Value) -> Option<String> {
+        let mut places = self.folders.clone();
+        places.extend(self.folder.as_ref().map(PathBuf::from));
+        places.extend(std::env::current_dir());
+        places.extend(folders_of_the_editor(std::env::var_os(
+            "WORKSPACE_FOLDER_PATHS",
+        )));
+        let name = self.harness.as_deref();
+        let known = name.and_then(crate::harness::Harness::of_client);
+        let m = Moment {
+            agent: known.map(crate::harness::Harness::name).or(name),
+            places: &places,
+            said: Said {
+                values: &crate::harness::strings(args),
+                ..Said::default()
+            },
+            ..Moment::default()
+        };
+        let why = keep::may(&self.crag_home, &m).err()?;
+        Some(format!(
+            "{why} Nothing was saved or searched. Go on without crag here."
+        ))
     }
 
     /// Answer one JSON-RPC message.
@@ -123,6 +255,7 @@ impl Bridge {
 
         if method == "initialize" {
             self.harness = client_harness(req);
+            self.has_folders = req.pointer("/params/capabilities/roots").is_some();
         }
 
         // A NOTIFICATION carries no id and gets no reply, by the JSON-RPC spec —
@@ -172,6 +305,16 @@ impl Bridge {
         if let Some(refused) = (!self.in_json).then(refused).flatten() {
             return tool_error(refused);
         }
+        self.folder = args["folder"]
+            .as_str()
+            .filter(|_| self.in_json)
+            .map(str::to_string);
+        if let Some(why) = self.is_left_alone(&args) {
+            return tool_error(match self.in_json {
+                true => json!({ "ok": false, "error": why }).to_string(),
+                false => why,
+            });
+        }
         let body = match self.call(name, &args) {
             Ok(body) => body,
             // What is refused is the agent's to put right; anything else is
@@ -200,8 +343,6 @@ impl Bridge {
     /// [`Bridge::after`].
     fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
         let until = Deadline::within(CALL);
-        let folder = args["folder"].as_str().filter(|_| self.in_json);
-        self.folder = folder.map(str::to_string);
         let by = self.caller();
         // A ledger that could only be read may be writable by now.
         if self.ledger.as_ref().is_some_and(|l| !l.keeps) {

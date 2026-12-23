@@ -81,16 +81,27 @@ A script answers beforehand with `crag init --import` or `crag init
 --no-import`. Without either, and with nobody at the terminal, nothing is
 brought in.
 
-crag sends anonymous usage counts: hook speed, errors, how many notes reached
-your agents. Never prompts, notes, code, file or project names, or anything
-that identifies you. `crag telemetry show` prints exactly what is sent, and
-`crag telemetry off` turns it off.
+`crag init` asks whether crag may send usage counts, and shows you a whole
+report before you answer: hook speed, errors, how many notes reached your
+agents. Only a yes turns them on. One report a day at most, never with a prompt,
+a note, code, or a file or project name in it. `crag telemetry status` prints
+your answer and the next report, and `crag telemetry off` stops every report
+from this machine.
+
+Some work is nobody's business. `crag keep-out add <folder>` keeps crag out of a
+folder and everything in it: nothing there is recorded, and no agent gets notes
+there. With `--repo` a repository says so itself, on every computer that has it.
+`crag pause 2h` stops crag for a while, and `crag forget last` erases the last
+session from the tables, the search index and the file. Notes stay until you say
+otherwise: `--notes` erases them too, and `crag forget note <number>` erases one.
+`crag status` shows what crag leaves alone.
 
 An account is optional. `crag login` links the machine to a free crag.sh
-account, whose page shows how crag is doing for you on each machine and when an
-update is out. Your notes stay on the machine, unless you share a core with
-your other computers or your team: then its notes are sealed here first, and the
-server cannot read them. Sessions are never shared.
+account, whose page lists your machines and says when an update is out. With
+usage counts on, they go to your account, and its page shows how crag is doing
+for you. Your notes stay on the machine, unless you share a core with your other
+computers or your team: then its notes are sealed here first, and the server
+cannot read them. Sessions are never shared.
 
 ## What it does
 
@@ -222,8 +233,18 @@ crag import                    bring in the sessions your agents kept before cra
   [--dry-run | --list]         say what is there; list the imports made
   [--undo [<n>]]               take one back whole
 crag agents                    every agent crag supports and what it gets
-crag status                    what the memory holds
+crag status                    what the memory holds, and what crag leaves alone
+crag keep-out                  the folders crag leaves alone
+  add | remove <folder>        change them; add --repo writes .crag/keep-out
+  reset                        start over when crag cannot read its list
+crag pause [30m|2h|1d]         record nothing for a while, or until crag resume
+crag forget                    the last sessions on record
+  last | session <number>      erase one
+  | folder <folder>            erase everything about a folder; --notes its notes too
+  | note <number>              erase one note
 crag login | logout | whoami   link this machine to a crag.sh account (optional)
+crag telemetry                 your answer on usage counts, and the next report
+  on | off | show              change it, or print what a report holds
 crag connect <agent>           print the config for one agent
 crag index                     read and pack everything now, instead of a little at a time
 crag unpack <file>             a copy of the ledger that crag 1.0 can open

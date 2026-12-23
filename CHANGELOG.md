@@ -39,6 +39,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gathered. `crag unpack <file>` writes a copy of the ledger that crag 1.0 can
   open.
 - `CRAG_RELEASES` names a mirror the installers fetch from.
+- `crag keep-out add <folder>` keeps crag out of a folder and everything in it.
+  Nothing there is recorded, no agent gets notes there, and saving and searching are
+  refused. `crag keep-out add --repo` writes `.crag/keep-out`, which a repository can
+  carry for everybody who has it. It holds for all eleven agents, through links and in
+  any letter case, after the folder was moved on the same disk, and for what a session
+  elsewhere reads in the folder, or its subagents. When crag cannot read its list it
+  records nothing, and `crag keep-out reset` starts over.
+- `crag pause [30m|2h|1d]` and `crag resume`. A pause with a time ends by itself.
+- `crag forget last`, `crag forget session <number>` and `crag forget folder <folder>`
+  erase what was recorded, from the tables, the search index and the file itself, and
+  no import brings it back. It shows what it found and asks first. A session goes with
+  its subagents. With `--notes` the notes saved there go too, and `crag forget note
+  <number>` erases one.
+- `crag status` says whether crag records and what it leaves alone.
+- `crag telemetry status` prints your answer, when you gave it, and the next
+  report as it will be sent. `crag status` says in one line what becomes of the
+  counts.
 
 ### Changed
 
@@ -68,6 +85,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   away machines that share an address with many others.
 - Where work in a folder stopped, and how new a search result is, go by when
   it was seen, not by when it was recorded.
+- crag asks before it sends usage counts. `crag init` shows a whole report and
+  asks for a yes or a no; an empty line is neither. Nothing is sent until you
+  answer. When an agent sets crag up nobody is asked, and it is told to ask you.
+  `--telemetry on|off` and `CRAG_TELEMETRY` answer ahead.
+- Every machine is asked once more after this update, unless it had said no.
+  Earlier versions also turned counts on without asking, and their file does not
+  say which it was. Until you answer nothing is sent, also not by a daemon of an
+  earlier version that is still running.
+- One report a day at most, of a day that is over. It was one every hour.
+  Nothing counted before your yes is ever sent.
+- `crag telemetry off` and `DO_NOT_TRACK` stop every count, also from a machine
+  linked to an account. Until now such a machine went on sending. A yes after a
+  no gets a new random number, so its reports cannot be joined to earlier ones.
+- A linked machine sends its report to the account and no longer a second one
+  without a name. It needs a yes that names the account. The hourly heartbeat is
+  gone, and so is the exact number of projects it held.
+- `crag forget` also empties the log an earlier version's daemon left, which had the
+  first words of every search and prompt.
+- `crag uninstall` ends recording at once, also in agents that are still open. Until
+  now they went on until they were closed. `crag init` leaves out an agent that you
+  removed crag from; `crag init --agent <name>` connects it again.
+- What an agent does while something holds the ledger for long is written once it is
+  free, in order. Until now it was given up after some seconds, and lost.
 
 ### Removed
 
@@ -83,6 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A git that hangs is ended after 10 seconds.
 - A recall and a prompt's hook no longer read whole tables of the ledger, which
   took seconds once it was hundreds of megabytes.
+- `crag core delete-note` left a note's words in the ledger's file when the search
+  index had grown in a certain way: SQLite's own merge of an index can keep a deleted
+  word. The words are out of the file now.
 
 ## [1.0.8] - 2026-12-21
 

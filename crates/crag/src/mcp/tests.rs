@@ -8,7 +8,11 @@ fn bridge(tag: &str) -> Bridge {
 }
 
 fn at(db: &Path) -> Bridge {
-    Bridge::new(db, Arc::new(crate::calls::bed::own_key(db)), None)
+    let mut bridge = Bridge::new(db, Arc::new(crate::calls::bed::own_key(db)), None);
+    // Never the rules of the computer the test runs on.
+    let dir = db.ancestors().skip(1).find(|d| d.is_dir()).unwrap();
+    bridge.crag_home = dir.join(".crag");
+    bridge
 }
 
 fn call(tool: &str, args: Value) -> Value {
@@ -124,6 +128,7 @@ fn what_is_refused_is_said_in_plain_words() {
 fn a_ledger_that_cannot_be_opened_is_a_tool_error_that_names_it() {
     let mut b = bridge("no-ledger");
     let dir = b.db.parent().unwrap().to_path_buf();
+    b.crag_home = dir.with_extension("rules");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, "a file where the folder should be").unwrap();
     let (said, wrong) = asked(&mut b, "recall", json!({ "query": "x" }));
@@ -304,4 +309,194 @@ fn a_script_is_answered_in_json_and_may_say_what_was_seen() {
     assert_eq!(found["said"][0]["project"], "p", "{found}");
     let refused = ask("save", json!({ "story": "x" }));
     assert_eq!(refused["ok"], false);
+}
+
+/// A bridge on a computer with these rules.
+fn bridge_with(name: &str, rules: impl FnOnce(&mut keep::Kept)) -> Bridge {
+    let bridge = bridge(name);
+    keep::change(&bridge.crag_home, rules).unwrap();
+    bridge
+}
+
+fn folder(path: &str) -> keep::Folder {
+    keep::Folder::named(path)
+}
+
+#[test]
+fn a_call_where_crag_leaves_things_alone_does_nothing() {
+    let here = std::env::current_dir().unwrap();
+    let paused = bridge_with("paused", |kept| kept.begin_pause(0, None));
+    let mut kept_out = bridge_with("kept-out", |kept| {
+        kept.add_folder(keep::Folder::at(&here).unwrap());
+    });
+    kept_out.harness = Some("cursor".into());
+    let mut removed = bridge_with("removed", |kept| kept.remove_agents(["codex"]));
+    removed.harness = Some("codex-mcp-client".into());
+    for (mut client, says) in [
+        (paused, "crag is paused"),
+        (kept_out, "crag was told to leave"),
+        (removed, "crag was removed from this agent"),
+    ] {
+        for (tool, args) in [
+            (
+                "save",
+                json!({ "story": "x", "headline": "x", "subject": "x" }),
+            ),
+            ("save", json!({ "note": 3, "refs": [] })),
+            ("recall", json!({ "query": "zanzibarquokka" })),
+            ("recall", json!({ "source_id": 3 })),
+            ("recall", json!({ "session": "9f1c" })),
+        ] {
+            let resp = client.handle(&call(tool, args)).unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(says), "{text}");
+            assert!(text.ends_with("Go on without crag here."), "{text}");
+        }
+        assert!(!client.db.exists(), "the ledger was opened");
+        // What the bridge says of itself does not change.
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let tools = client.handle(&list).unwrap();
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_pause_holds_for_a_session_that_is_open_and_ends_for_it_too() {
+    let mut client = bridge_with("open", |_| ());
+    let home = client.crag_home.clone();
+    let mut asks = || {
+        let args = json!({ "query": "x" });
+        let resp = client.handle(&call("recall", args)).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        text.starts_with("crag is paused")
+    };
+    assert!(!asks());
+    keep::change(&home, |kept| kept.begin_pause(0, None)).unwrap();
+    assert!(asks());
+    keep::change(&home, |kept| kept.end_pause(1)).unwrap();
+    assert!(!asks());
+}
+
+#[test]
+fn what_a_note_is_about_counts_as_well_as_where_it_is_saved() {
+    let mut client = bridge_with("about", |kept| {
+        kept.add_folder(folder("/clients/acme"));
+    });
+    let mut refused = |tool: &str, args: Value| {
+        let resp = client.handle(&call(tool, args)).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        text.starts_with("crag was told to leave /clients/acme alone.")
+    };
+    let save = |story: &str, files: Value| json!({ "story": story, "headline": "h", "subject": "s", "files": files });
+    assert!(refused(
+        "save",
+        save("The key is in /clients/acme/key.txt.", json!([]))
+    ));
+    assert!(refused(
+        "save",
+        save("The key is there.", json!(["/clients/acme/key.txt"]))
+    ));
+    assert!(refused(
+        "recall",
+        json!({ "query": "what is in /clients/acme" })
+    ));
+}
+
+/// A conversation with a client, as it is on a pipe: its messages, all sent
+/// before any is answered, and what the bridge says.
+fn conversation(mut client: Bridge, messages: &[Value]) -> Vec<Value> {
+    let (send, lines) = channel();
+    for m in messages {
+        send.send(m.to_string().into_bytes()).unwrap();
+    }
+    drop(send);
+    let mut out = Vec::new();
+    talk(&lines, &mut out, &mut client).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn hello(capabilities: Value) -> [Value; 2] {
+    [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "capabilities": capabilities, "clientInfo": { "name": "x" } }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    ]
+}
+
+#[test]
+fn a_client_that_started_the_bridge_elsewhere_is_asked_where_it_works() {
+    let client = || {
+        bridge_with("roots", |kept| {
+            kept.add_folder(folder("/clients/big acme"));
+            kept.add_folder(folder("D:/clients/acme"));
+            kept.add_folder(folder("//office/legal"));
+        })
+    };
+    let recall = call("recall", json!({ "query": "x" }));
+    for uri in [
+        "file:///clients/big%20acme/src",
+        "file:///D:/clients/acme",
+        "file:///d%3A/clients/acme",
+        "file://office/legal/cases",
+    ] {
+        let answer = json!({
+            "jsonrpc": "2.0", "id": FOLDERS,
+            "result": { "roots": [{ "uri": "file:///elsewhere" }, { "uri": uri }] }
+        });
+        let [first, ready] = hello(json!({ "roots": {} }));
+        // The call is there before the answer, and waits for it. So does what
+        // comes between them.
+        let ping = json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" });
+        let all = [first, ready, recall.clone(), ping, answer];
+        let said = conversation(client(), &all);
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said[1]["method"], "roots/list");
+        assert_eq!(said[2]["id"], 7);
+        let text = said[2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Nothing was saved or searched"),
+            "{uri}: {text}"
+        );
+        assert_eq!(said[3]["id"], 8);
+    }
+    // One that cannot be asked is not, and one that does not answer is not
+    // waited for twice.
+    let [first, ready] = hello(json!({}));
+    let said = conversation(client(), &[first, ready, recall.clone()]);
+    assert_eq!(said.len(), 2);
+    let started = Instant::now();
+    let [first, ready] = hello(json!({ "roots": {} }));
+    let (send, lines) = channel();
+    for m in [first, ready, recall.clone(), recall] {
+        send.send(m.to_string().into_bytes()).unwrap();
+    }
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(FOLDERS_WAIT + Duration::from_millis(500));
+        drop(send);
+    });
+    let mut out = Vec::new();
+    talk(&lines, &mut out, &mut client()).unwrap();
+    ends.join().unwrap();
+    assert_eq!(String::from_utf8(out).unwrap().lines().count(), 4);
+    assert!(started.elapsed() < 2 * FOLDERS_WAIT);
+}
+
+#[test]
+fn an_editor_that_starts_the_bridge_at_home_says_where_it_is() {
+    let folders = |text: &str| folders_of_the_editor(Some(text.into()));
+    assert_eq!(folders("/work/acme"), [PathBuf::from("/work/acme")]);
+    let two = [PathBuf::from("/work/a b"), PathBuf::from("/work/c")];
+    assert_eq!(folders("/work/a b,/work/c"), two);
+    assert_eq!(folders("/work/a b;/work/c;"), two);
+    assert!(folders_of_the_editor(None).is_empty());
+    #[cfg(windows)]
+    assert_eq!(folders("D:/work"), [PathBuf::from("D:/work")]);
+    #[cfg(not(windows))]
+    assert_eq!(folders("/work/a b:/work/c"), two);
 }

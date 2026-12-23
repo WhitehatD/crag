@@ -266,11 +266,38 @@ pub struct Dialect {
     /// omitted matcher matches every tool; `*` is not a valid regex in a
     /// harness that reads matchers as regular expressions.
     pub tool_matcher: Option<&'static str>,
+    /// What this harness calls itself as an MCP client, or how that begins, where it
+    /// is not its [`Dialect::name`]. In small letters.
+    pub client_names: &'static [&'static str],
+    /// How a pre-tool hook says no to a call.
+    pub refuses: Refuses,
+    /// Where a payload names the session this one works for, for a harness that runs a
+    /// subagent in a session of its own, and where it names the session of the subagent
+    /// whose answer a call gives. EMPTY where they share one.
+    pub parent_at: &'static [&'static str],
+    pub child_at: &'static [&'static str],
     /// How this harness records who wrote a prompt ([`Author`]). Declared
     /// from what the harness was seen to record, never assumed:
     /// [`Author::Unrecorded`] until it is.
     pub author: Author,
 }
+
+/// How a harness is told by a pre-tool hook that a call is not to be made. crag only
+/// ever says no to a call of its own tools, in a session it was told to leave alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refuses {
+    /// It has no such hook, or none that can.
+    No,
+    /// `hookSpecificOutput.permissionDecision: "deny"`, as Claude Code documents it.
+    Permission,
+    /// `decision: "block"` with a `reason`.
+    Decision,
+    /// crag's own plugin in it reads [`REFUSED`] before the reason.
+    Plugin,
+}
+
+/// What a refusal begins with that crag's OpenCode plugin passes on as one.
+pub const REFUSED: &str = "crag-refuses: ";
 
 /// How a harness records who wrote a prompt: a person, or the harness itself
 /// (a subagent handing back, a background task finishing, an inserted
@@ -289,7 +316,9 @@ pub enum Author {
     Recorded(crag_core::observe::author::Record),
 }
 
-pub use crag_core::observe::call::{apply_patch_paths, canonical, response_text, APPLY_PATCH};
+pub use crag_core::observe::call::{
+    apply_patch_paths, canonical, response_text, strings, APPLY_PATCH,
+};
 pub use crag_core::observe::records::{
     CLAUDE_CODE_RECORD, CODEX_RECORD, OPENCODE_RECORD, QWEN_CODE_RECORD,
 };
@@ -389,6 +418,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &[],
+                refuses: Refuses::Permission,
+                parent_at: &[],
+                child_at: &[],
                 author: Author::Recorded(CLAUDE_CODE_RECORD),
             },
             Harness::Codex => Dialect {
@@ -462,6 +495,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &[],
+                refuses: Refuses::Permission,
+                parent_at: &[],
+                child_at: &[],
                 author: Author::Recorded(CODEX_RECORD),
             },
             Harness::Cursor => Dialect {
@@ -537,6 +574,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &[],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Cursor's hook docs name no author field, its
                 // transcript lines have no published schema, and `transcript_path`
                 // is reported null at beforeSubmitPrompt (checked 2026-12-20).
@@ -601,6 +642,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &["grok"],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Grok Build records `synthetic_reason` on a user item
                 // (xai-grok-sampling-types conversation.rs), but the item is keyed by
                 // `prompt_index`, not the hook's `promptId`, and a plan-resume prompt
@@ -660,6 +705,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &["github-copilot"],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Copilot's session events carry `source` and
                 // `isAutopilotContinuation` on a user message, but its prompt hook
                 // names no transcript and no message id to find it by (2026-12-20).
@@ -716,6 +765,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &[],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Gemini CLI records no author. A message is `type`
                 // user, info, error, warning or gemini, and background-task results
                 // and "Please continue." are recorded as `user` (gemini-cli
@@ -776,6 +829,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[("prompt", "USER_PROMPT")],
                 tool_matcher: Some("*"),
+                client_names: &[],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Kiro's prompt hook names no transcript or turn, and its
                 // session files have no published schema (checked 2026-12-20).
                 author: Author::Unrecorded,
@@ -838,6 +895,12 @@ impl Harness {
                 detect_env: &["DEVIN_PROJECT_DIR"],
                 env_fields: &[("cwd", "DEVIN_PROJECT_DIR")],
                 tool_matcher: Some("*"),
+                // `rmcp` is what its CLI says (3000.18.2), and `windsurf-client` the
+                // editor it was before.
+                client_names: &["windsurf", "rmcp"],
+                refuses: Refuses::Decision,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Devin's prompt hook gives a `prompt_id` but no
                 // transcript, and no author field is documented in its local
                 // session stores (checked 2026-12-20).
@@ -901,6 +964,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: Some("*"),
+                client_names: &["qwen"],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 author: Author::Recorded(QWEN_CODE_RECORD),
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
@@ -950,6 +1017,10 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
+                client_names: &["factory", "droid"],
+                refuses: Refuses::No,
+                parent_at: &[],
+                child_at: &[],
                 // Unrecorded: Factory's docs say its prompt hook does not run in a
                 // Task subagent's session or for a background result, but not every
                 // automatic path is covered, and its transcript lines have no
@@ -1036,6 +1107,12 @@ impl Harness {
                 detect_env: &[],
                 env_fields: &[],
                 tool_matcher: None,
+                client_names: &[],
+                refuses: Refuses::Plugin,
+                // crag's plugin writes both: OpenCode runs a subagent in a session of
+                // its own.
+                parent_at: &["parent_session_id"],
+                child_at: &["child_session_id"],
                 author: Author::Typed(Some(OPENCODE_RECORD)),
             },
         }
@@ -1058,11 +1135,21 @@ impl Harness {
 
     /// The harness an MCP client is, by the name it gives itself, which can say
     /// more than the harness's own: Codex calls itself `codex-mcp-client`.
-    fn of_client(client: &str) -> Option<Self> {
+    pub fn of_client(client: &str) -> Option<Self> {
+        let client = client.to_lowercase();
         Self::ALL.into_iter().find(|h| {
-            let more = client.strip_prefix(h.name());
-            more.is_some_and(|more| more.is_empty() || more.starts_with(['-', '_', ' ']))
+            let known = h.dialect().client_names.iter();
+            std::iter::once(&h.name()).chain(known).any(|name| {
+                let more = client.strip_prefix(name);
+                more.is_some_and(|more| more.is_empty() || more.starts_with(['-', '_', ' ']))
+            })
         })
+    }
+
+    /// Whether a hook of crag's runs after a call of crag's own tools, so that a note
+    /// saved in a session crag leaves alone can be taken back.
+    pub fn sees_a_save(self) -> bool {
+        Event::PostTool.key_for(self).is_some() && !self.dialect().arguments_at.is_empty()
     }
 
     /// Whether a save through this MCP client is followed by a hook that says
@@ -1206,6 +1293,13 @@ pub struct Incoming {
     /// Where the agent is standing. Every harness supplies this in some form,
     /// and it is what the project is resolved from.
     pub cwd: Option<PathBuf>,
+    /// Every folder the payload says the session stands in: an editor can have
+    /// several open. What decides whether crag may be there reads all of them.
+    pub places: Vec<PathBuf>,
+    /// The session this one works for ([`Dialect::parent_at`]).
+    pub parent: Option<String>,
+    /// The session of the subagent whose answer this is ([`Dialect::child_at`]).
+    pub child: Option<String>,
     pub prompt: Option<String>,
     /// What the agent answered, when its turn ended.
     pub reply: Option<String>,
@@ -1222,6 +1316,10 @@ pub struct Incoming {
     pub call: Option<LoggedCall>,
     /// A shell call's command line, when this payload carries one.
     pub command: Option<String>,
+    /// All of it, for a harness that gives it in parts.
+    pub whole_command: String,
+    /// Every string in the arguments of the call, and the files it touched.
+    pub arguments: Vec<String>,
     /// Why a session started (`startup`, `resume`, ...), when the harness's
     /// prompt payload declares it.
     pub start_source: Option<String>,
@@ -1361,7 +1459,11 @@ pub fn normalize_with(
         }
         _ => t,
     });
-    let cwd = first(v, d.cwd_at).map(PathBuf::from);
+    // Cursor on Windows writes a folder as `/c:/work`.
+    let folder = |path: String| PathBuf::from(crag_core::paths::without_slash(&path));
+    let cwd = first(v, d.cwd_at).map(folder);
+    let named = d.cwd_at.iter().filter_map(|f| raw_at(v, f));
+    let places = named.flat_map(strings).map(folder).collect();
     // `apply_patch` names its files inside the patch text rather than in a
     // field, so the text is read for them: every file of a multi-file patch,
     // joined onto the payload's cwd when written relative.
@@ -1383,7 +1485,7 @@ pub fn normalize_with(
         None => first(v, d.touched_at)
             .map(|p| match &cwd {
                 Some(cwd) if Path::new(&p).is_relative() => cwd.join(p),
-                _ => PathBuf::from(p),
+                _ => folder(p),
             })
             .into_iter()
             .collect(),
@@ -1412,9 +1514,20 @@ pub fn normalize_with(
         }),
         _ => None,
     };
+    let arguments = d.arguments_at.iter().find_map(|f| raw_at(v, f));
+    let mut arguments = arguments.map(strings).unwrap_or_default();
+    arguments.extend(touched.iter().map(crag_core::paths::slash));
+    let command = d.command_at.iter().find_map(|f| raw_at(v, f));
+    let command = command.filter(|v| !v.is_object());
+    let whole_command = command.filter(|_| patched.is_none()).map(strings);
     Incoming {
         session_id: first(v, d.session_id_at),
         cwd,
+        places,
+        parent: first(v, d.parent_at).filter(|id| !id.is_empty()),
+        child: first(v, d.child_at).filter(|id| !id.is_empty()),
+        whole_command: whole_command.unwrap_or_default().join("\n"),
+        arguments,
         prompt: first(v, d.prompt_at),
         reply: first(v, d.reply_at),
         touched,
@@ -1556,6 +1669,53 @@ pub fn render_context(harness: Harness, event: Event, context: &str) -> String {
         }
         Reply::AdditionalContext => json!({ "additionalContext": context }).to_string(),
     }
+}
+
+/// What a pre-tool hook prints so that the call is not made, with `why` for the agent.
+/// Nothing for a harness that cannot be told.
+pub fn render_refusal(harness: Harness, why: &str) -> String {
+    match harness.dialect().refuses {
+        Refuses::No => String::new(),
+        Refuses::Permission => json!({
+            "hookSpecificOutput": {
+                "hookEventName": Event::PreTool.key_for(harness).unwrap_or("PreToolUse"),
+                "permissionDecision": "deny",
+                "permissionDecisionReason": why,
+            }
+        })
+        .to_string(),
+        Refuses::Decision => json!({ "decision": "block", "reason": why }).to_string(),
+        Refuses::Plugin => format!("{REFUSED}{why}"),
+    }
+}
+
+/// One argument of a tool call by its name, when it is a string.
+pub fn argument(harness: Harness, v: &Value, name: &str) -> Option<String> {
+    let d = harness.dialect();
+    let v = decode_encoded_objects(v, &d);
+    let mut whole = d.arguments_at.iter().filter_map(|f| raw_at(&v, f));
+    let found = whole.find_map(|arguments| match arguments {
+        // Copilot CLI has been seen sending them as text.
+        Value::String(text) => serde_json::from_str::<Value>(text).ok()?[name]
+            .as_str()
+            .map(String::from),
+        other => other[name].as_str().map(String::from),
+    });
+    found.filter(|text| !text.trim().is_empty())
+}
+
+/// Which of crag's own tools a hook was run for, by the name its harness has for it:
+/// `mcp__crag__save`, `mcp_crag_save`, `crag-save`, `crag__save`.
+pub fn crag_call(tool: &str) -> Option<&'static str> {
+    let plain = tool
+        .to_lowercase()
+        .replace(|c: char| !c.is_alphanumeric(), " ");
+    let mut words = plain.split_whitespace().rev();
+    let (last, server) = (words.next()?, words.next()?);
+    let known = crate::say::AGENT_TOOLS.into_iter();
+    known
+        .filter(|_| server == "crag")
+        .find(|tool| *tool == last)
 }
 
 /// The hook entry crag installs, in each harness's own schema.
@@ -2859,6 +3019,42 @@ mod tests {
         }
     }
 
+    /// The names the real programs gave when crag was installed for each of them.
+    #[test]
+    fn an_mcp_client_is_known_by_the_name_it_really_gives() {
+        for (client, h) in [
+            ("claude-code", Harness::ClaudeCode),
+            ("codex-mcp-client", Harness::Codex),
+            ("cursor-vscode", Harness::Cursor),
+            ("Cursor", Harness::Cursor),
+            ("copilot-cli", Harness::Copilot),
+            ("gemini-cli-mcp-client", Harness::GeminiCli),
+            ("kiro-cli", Harness::Kiro),
+            ("rmcp", Harness::Devin),
+            ("windsurf-client", Harness::Devin),
+            ("qwen-cli-mcp-client-crag", Harness::QwenCode),
+            ("factory-cli", Harness::FactoryDroid),
+            ("opencode", Harness::OpenCode),
+            ("grok-build", Harness::GrokBuild),
+        ] {
+            assert_eq!(Harness::of_client(client), Some(h), "{client}");
+        }
+        for client in ["codexter", "claude-ai", "", "Visual Studio Code"] {
+            assert_eq!(Harness::of_client(client), None, "{client}");
+        }
+        for (tool, call) in [
+            ("mcp__crag__save", Some("save")),
+            ("mcp_crag_recall", Some("recall")),
+            ("crag_save", Some("save")),
+            ("MCP:crag-save", Some("save")),
+            ("crag_dev_save", None),
+            ("mycrag_save", None),
+            ("save", None),
+        ] {
+            assert_eq!(crag_call(tool), call, "{tool}");
+        }
+    }
+
     #[test]
     fn a_matcher_is_written_only_where_there_is_a_tool_to_match() {
         // The bug the observability surface found, pinned. A `matcher` names
@@ -4007,10 +4203,7 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
         Author::Recorded(record) | Author::Typed(Some(record)) => record,
         Author::Unrecorded | Author::Typed(None) => return (Vec::new(), 0),
     };
-    let mut files = Vec::new();
-    for dir in record.kept_in {
-        jsonl_below(&join_rel(home, dir), &mut files);
-    }
+    let files = transcripts(harness, home);
     let mut turns: Vec<_> = files
         .iter()
         .flat_map(|f| crag_core::observe::author::turns(f, &record))
@@ -4033,6 +4226,18 @@ pub fn kept_turns(harness: Harness, home: &Path) -> (Vec<crag_core::observe::aut
     (turns, read)
 }
 
+/// The transcripts `harness` keeps under `home`, one file a session, as far as crag
+/// knows where.
+pub fn transcripts(harness: Harness, home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Author::Recorded(record) | Author::Typed(Some(record)) = harness.dialect().author {
+        for dir in record.kept_in {
+            jsonl_below(&join_rel(home, dir), &mut files);
+        }
+    }
+    files
+}
+
 /// Gives a ledger's old notes the sessions the Claude Code and Codex transcripts
 /// under `home` show, unless it does not wait for that
 /// ([`crag_core::origin::awaits_sessions`]). Everything that signs comes after
@@ -4043,10 +4248,13 @@ where
     C: std::ops::Deref<Target = rusqlite::Connection>,
 {
     use crag_core::origin;
-    let found = match origin::awaits_sessions(&conn())? {
+    let mut found = match origin::awaits_sessions(&conn())? {
         true => saves_in_transcripts(home),
         false => Vec::new(),
     };
+    // The id of a session that was forgotten does not come back this way.
+    let rules = crag_core::keep::load(&home.join(".crag"));
+    found.retain(|saved| !rules.forgot(&saved.session));
     origin::settle_sessions(&conn(), &found)
 }
 

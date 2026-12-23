@@ -101,16 +101,23 @@ pub fn unsent(conn: &Connection, core: i64, after: i64, limit: usize) -> Result<
 }
 
 /// The entries of a core whose words came here after the server got them without:
-/// the ones nobody deleted.
+/// the ones nobody deleted and that are not held back ([`is_held_back`]).
 pub fn unsent_words(conn: &Connection, core: i64) -> Result<Vec<i64>> {
     let mut found = numbers(
         conn,
         "SELECT n FROM record_entries WHERE core = ?1 AND on_server = 2 AND payload IS NOT NULL
+            AND n NOT IN (SELECT entry FROM words_held)
           ORDER BY n",
         params![core],
     )?;
     keep_undeleted(conn, &mut found)?;
     Ok(found)
+}
+
+/// Whether the words of entry `n` stay here for now ([`crate::forget::hold_back`]).
+pub fn is_held_back(conn: &Connection, n: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM words_held WHERE entry = ?1";
+    Ok(conn.prepare_cached(sql)?.exists([n])?)
 }
 
 /// The entries of a core whose words the server still has although a deletion of

@@ -67,6 +67,8 @@ fn given<'a>(db: &'a Path, captures: Option<&'a Path>) -> Given<'a> {
         install: &crate::calls::bed::own_key,
         roots: None,
         captures,
+        // A folder without rules.
+        crag_home: db.ancestors().skip(1).find(|d| d.is_dir()).unwrap(),
     }
 }
 
@@ -669,14 +671,14 @@ fn a_notice_the_harness_wrote_is_not_a_prompt_to_recall_for() {
         "<task-notification>\n<task-id>a1</task-id>",
         "  <system-reminder>x</system-reminder>\n<task-notification>done",
     ] {
-        assert!(from_the_harness(notice), "{notice}");
+        assert!(crag_core::keep::is_notice(notice), "{notice}");
     }
     for typed in [
         "why did the <task-notification> fire twice?",
         "keep going",
         "<system-reminder>unterminated <task-notification>",
     ] {
-        assert!(!from_the_harness(typed), "{typed}");
+        assert!(!crag_core::keep::is_notice(typed), "{typed}");
     }
 }
 

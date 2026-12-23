@@ -31,6 +31,9 @@ Your agents kept their sessions before crag was there. `crag init` counts them
 and asks once about each whether to bring them in, for every agent it connects.
 `crag import` does it later, and `crag import --undo` takes it back.
 
+To keep crag out of a folder: `crag keep-out add <folder>`. To stop it for a while:
+`crag pause 2h`. To erase the last session: `crag forget last`.
+
 The first run downloads the crag binary for your machine from
 [GitHub Releases](https://github.com/WhitehatD/crag/releases), checks its
 SHA-256 and puts it in `~/.crag/bin`. Without npm:

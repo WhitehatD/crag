@@ -92,6 +92,7 @@ impl<'a, 'b> Talk<'a, 'b> {
         let mut e = self.entry(m, Seen::Tool, &shown(name, arguments, result, failed));
         e.seen.tool = Some(name.to_string());
         e.seen.subject = subject(arguments);
+        e.arguments = crate::observe::call::strings(arguments);
         if e.seen.is_empty() {
             return Ok(());
         }
@@ -127,6 +128,7 @@ impl<'a, 'b> Talk<'a, 'b> {
                 text: text.to_string(),
                 said_by: None,
             },
+            arguments: Vec::new(),
         }
     }
 }

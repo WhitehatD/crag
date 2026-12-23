@@ -569,6 +569,7 @@ mod tests {
             at: at.into(),
             record: Record::Own,
             seen: said(session, text),
+            arguments: Vec::new(),
         }
     }
 

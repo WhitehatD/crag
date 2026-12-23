@@ -305,6 +305,65 @@ fn take_out(conn: &Connection, table: &str, batch: &rows::Batch) -> Result<()> {
     Ok(())
 }
 
+/// Take the rows `goes` says it of out of a retired table, wherever they are: in the
+/// table, or packed in `attic`. It is given the values of `columns` as text, which a
+/// row without one has empty.
+pub(crate) fn purge(
+    conn: &Connection,
+    table: &str,
+    columns: &[&str],
+    goes: &mut dyn FnMut(&[String]) -> bool,
+) -> Result<()> {
+    if schema::has_table(conn, table)? {
+        let asked: String = columns
+            .iter()
+            .map(|c| format!(", COALESCE(CAST(\"{c}\" AS TEXT), '')"))
+            .collect();
+        let mut gone: Vec<i64> = Vec::new();
+        let mut stmt = conn.prepare(&format!("SELECT rowid{asked} FROM \"{table}\""))?;
+        let mut found = stmt.query([])?;
+        while let Some(row) = found.next()? {
+            let of: Vec<String> = (1..=columns.len())
+                .map(|i| row.get(i))
+                .collect::<rusqlite::Result<_>>()?;
+            if goes(&of) {
+                gone.push(row.get(0)?);
+            }
+        }
+        let mut row = conn.prepare(&format!("DELETE FROM \"{table}\" WHERE rowid = ?1"))?;
+        for id in gone {
+            row.execute([id])?;
+        }
+    }
+    let parts: Vec<i64> = conn
+        .prepare("SELECT part FROM attic WHERE name = ?1 AND rows > 0")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for part in parts {
+        let data: Vec<u8> = conn.query_row(
+            "SELECT data FROM attic WHERE name = ?1 AND part = ?2",
+            params![table, part],
+            |r| r.get(0),
+        )?;
+        let (rows, left) = match rows::without(&pack::unpack(&data)?, columns, goes)? {
+            Some(left) => left,
+            None => continue,
+        };
+        if rows == 0 {
+            conn.execute(
+                "DELETE FROM attic WHERE name = ?1 AND part = ?2",
+                params![table, part],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE attic SET rows = ?3, data = ?4 WHERE name = ?1 AND part = ?2",
+                params![table, part, rows as i64, pack::pack(&left)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Drop `table`, and keep the last number it gave a row: one that is made again
 /// goes on from there, so no number stands for two rows.
 fn drop_table(conn: &Connection, table: &str) -> Result<()> {

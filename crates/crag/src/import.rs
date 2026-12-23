@@ -11,11 +11,14 @@
 use crate::harness::Harness;
 use anyhow::{bail, ensure, Context, Result};
 use crag_core::import::ledger::{self, Added, Done, Import};
-use crag_core::import::{Entry, Found, Places, Reader, Source, Stores, READERS};
+use crag_core::import::{Entry, Found, Places, Reader, Readout, Source, Stores, READERS};
+use crag_core::keep::Past;
+use crag_core::store::stamp::parse_iso_micros;
 use crag_core::store::{open, DeviceRoots};
-use crag_core::words::plural;
+use crag_core::words::{many, plural};
 use rusqlite::{Connection, ErrorCode};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -362,6 +365,8 @@ struct Tally {
     unknown: (usize, Option<String>),
     /// Sources that could not be opened, and the first reason.
     failed: (usize, Option<String>),
+    /// Entries crag was told to leave alone.
+    left: usize,
     took: Duration,
 }
 
@@ -405,6 +410,13 @@ impl Progress {
 /// Bring in everything `agents` kept, into the ledger at `db`.
 fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
     crate::tidy::idle_priority();
+    let rules = crag_core::keep::load(&crate::crag_home());
+    if let Err(why) = rules.kept() {
+        bail!(
+            "nothing is brought in: privacy.toml cannot be read: {why}. {}",
+            crag_core::keep::REPAIR
+        );
+    }
     let writer = Writer::at(db)?;
     let (import, done) = writer.step(ledger::begin)?;
     let read: HashMap<(String, String), String> = done
@@ -422,6 +434,7 @@ fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
         places,
         read,
         stop: &STOPPING,
+        past: RefCell::new(Past::new(&rules)),
     };
     let mut logs = Vec::new();
     for reader in READERS {
@@ -496,6 +509,8 @@ struct Run<'a> {
     /// The sources read before, by agent, and what they looked like.
     read: HashMap<(String, String), String>,
     stop: &'a AtomicBool,
+    /// What crag was told to leave alone, over everything that is read.
+    past: RefCell<Past<'a>>,
 }
 
 impl Run<'_> {
@@ -511,21 +526,137 @@ impl Run<'_> {
             sources: sources.len(),
             ..Default::default()
         };
-        for (i, source) in sources.iter().enumerate() {
+        let is_new = |source: &&Source| {
             let key = (reader.agent().to_string(), source.id.clone());
-            if self.read.get(&key) == Some(&source.stamp) {
-                tally.unchanged += 1;
-                continue;
+            self.read.get(&key) != Some(&source.stamp)
+        };
+        let mut seen = 0;
+        for of in families(sources) {
+            let new: Vec<&Source> = of.iter().copied().filter(is_new).collect();
+            tally.unchanged += of.len() - new.len();
+            if !new.is_empty() {
+                progress.show(&format!(
+                    "{display}: {} of {}, {} entries",
+                    grouped(seen),
+                    grouped(tally.sources),
+                    grouped(tally.added.added)
+                ));
+                match of[..] {
+                    [source] => one(self, reader, stores, source, &mut tally)?,
+                    _ => family(self, reader, stores, &of, &new, &mut tally)?,
+                }
             }
-            progress.show(&format!(
-                "{display}: {} of {}, {} entries",
-                grouped(i),
-                grouped(tally.sources),
-                grouped(tally.added.added)
-            ));
-            one(self, reader, stores, source, &mut tally)?;
+            seen += of.len();
         }
         Ok(tally)
+    }
+
+    /// The import was asked to stop.
+    fn stops(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn may(&self, e: &Entry) -> bool {
+        e.may(&mut self.past.borrow_mut())
+    }
+}
+
+/// The sources of one session together, in the order of the first of each: its own
+/// file, those of its subagents, a second record of it.
+fn families(sources: &[Source]) -> Vec<Vec<&Source>> {
+    let mut all: Vec<Vec<&Source>> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for source in sources {
+        let known = source.session.as_deref().map(|id| at.entry(id));
+        match known {
+            Some(Slot::Occupied(of)) => all[*of.get()].push(source),
+            other => {
+                if let Some(Slot::Vacant(of)) = other {
+                    of.insert(all.len());
+                }
+                all.push(vec![source]);
+            }
+        }
+    }
+    all
+}
+
+/// Said when an import ends before everything was read.
+const KEPT: &str = "the import stopped; what it brought in is kept, and `crag import` carries on";
+
+/// What one source gave so far.
+#[derive(Default)]
+struct Gave {
+    held: Vec<Entry>,
+    chars: usize,
+    given: usize,
+    /// How many of them crag was told to leave alone.
+    left: usize,
+}
+
+impl Gave {
+    /// Takes one entry, or passes it over when crag may not have it. Whether enough
+    /// is held to be sent.
+    fn take(&mut self, e: Entry, may: bool) -> bool {
+        self.given += 1;
+        if !may {
+            self.left += 1;
+            return false;
+        }
+        self.chars += e.seen.text.len();
+        self.held.push(e);
+        self.held.len() >= BATCH || self.chars >= BATCH_CHARS
+    }
+
+    fn send(
+        &mut self,
+        run: &Run<'_>,
+        source: &Source,
+        done: Option<Done>,
+        added: &mut Added,
+    ) -> Result<()> {
+        let began = Instant::now();
+        *added += run
+            .writer
+            .add(run.import, &source.id, &self.held, done.as_ref())?;
+        self.held.clear();
+        self.chars = 0;
+        std::thread::sleep(began.elapsed().max(Duration::from_millis(1)));
+        Ok(())
+    }
+
+    /// The source was read as far as it could be.
+    fn end(
+        mut self,
+        run: &Run<'_>,
+        reader: &dyn Reader,
+        source: &Source,
+        read: Result<Readout>,
+        tally: &mut Tally,
+    ) -> Result<()> {
+        tally.left += self.left;
+        match read {
+            Ok(r) if r.unknown_format() => {
+                // Not marked read: a crag that knows the form will read it.
+                self.send(run, source, None, &mut tally.added)?;
+                tally.unknown.0 += 1;
+                tally.unknown.1.get_or_insert_with(|| source.id.clone());
+            }
+            Ok(r) => {
+                // Nor is one with something in it that was left out: crag may be let in
+                // there later.
+                let is_whole = self.left == 0;
+                let done = is_whole.then(|| Done::of(reader.agent(), source, self.given));
+                self.send(run, source, done, &mut tally.added)?;
+                tally.broken += r.broken;
+            }
+            Err(e) => {
+                self.send(run, source, None, &mut tally.added)?;
+                tally.failed.0 += 1;
+                tally.failed.1.get_or_insert_with(|| format!("{e:#}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -537,59 +668,81 @@ fn one(
     source: &Source,
     tally: &mut Tally,
 ) -> Result<()> {
-    let (writer, import) = (run.writer, run.import);
-    let kept = "the import stopped; what it brought in is kept, and `crag import` carries on";
-    let mut held: Vec<Entry> = Vec::new();
-    let mut chars = 0;
-    let mut given = 0;
+    let mut gave = Gave::default();
     // An error of the ledger's ends the import; one of the source, only it.
     let mut lost: Option<anyhow::Error> = None;
-    let mut send = |held: &mut Vec<Entry>, done: Option<Done>| -> Result<()> {
-        let began = Instant::now();
-        tally.added += writer.add(import, &source.id, held, done.as_ref())?;
-        held.clear();
-        std::thread::sleep(began.elapsed().max(Duration::from_millis(1)));
-        Ok(())
-    };
     let read = reader.read(run.places, stores, source, &mut |e| {
-        if run.stop.load(Ordering::SeqCst) {
+        if run.stops() {
             bail!("stopped");
         }
-        given += 1;
-        chars += e.seen.text.len();
-        held.push(e);
-        if held.len() >= BATCH || chars >= BATCH_CHARS {
-            chars = 0;
-            if let Err(e) = send(&mut held, None) {
+        let may = run.may(&e);
+        if gave.take(e, may) {
+            if let Err(e) = gave.send(run, source, None, &mut tally.added) {
                 lost = Some(e);
                 bail!("stopped");
             }
         }
         Ok(())
     });
-    if run.stop.load(Ordering::SeqCst) {
-        bail!(kept);
+    if run.stops() {
+        bail!(KEPT);
     }
     if let Some(e) = lost {
-        return Err(e.context(kept));
+        return Err(e.context(KEPT));
     }
-    match read {
-        Ok(r) if r.unknown_format() => {
-            // Not marked read: a crag that knows the form will read it.
-            send(&mut held, None)?;
-            tally.unknown.0 += 1;
-            tally.unknown.1.get_or_insert_with(|| source.id.clone());
+    gave.end(run, reader, source, read, tally)
+}
+
+/// Read the sources of one session and send what the `new` ones hold. What crag may
+/// have of it is decided over all of them at once, in the order it happened: what a
+/// subagent read in a folder crag is kept out of comes back in the file of the session
+/// it worked for.
+fn family(
+    run: &Run<'_>,
+    reader: &dyn Reader,
+    stores: &Stores,
+    of: &[&Source],
+    new: &[&Source],
+    tally: &mut Tally,
+) -> Result<()> {
+    let mut all: Vec<(u64, usize, Entry)> = Vec::new();
+    let mut reads = Vec::new();
+    for (i, source) in of.iter().enumerate() {
+        let mut last = 0;
+        reads.push(reader.read(run.places, stores, source, &mut |e| {
+            if run.stops() {
+                bail!("stopped");
+            }
+            // One that says an earlier time than the one before it stays behind it.
+            last = parse_iso_micros(&e.at).unwrap_or(0).max(last);
+            all.push((last, i, e));
+            Ok(())
+        }));
+        if run.stops() {
+            bail!(KEPT);
         }
-        Ok(r) => {
-            let done = Done::of(reader.agent(), source, given);
-            send(&mut held, Some(done))?;
-            tally.broken += r.broken;
+    }
+    all.sort_by_key(|(at, ..)| *at);
+    let mut kept: Vec<Vec<(Entry, bool)>> = of.iter().map(|_| Vec::new()).collect();
+    for (_, i, e) in all {
+        let may = run.may(&e);
+        kept[i].push((e, may));
+    }
+    for ((source, read), entries) in of.iter().zip(reads).zip(kept) {
+        if !new.iter().any(|n| n.id == source.id) {
+            continue;
         }
-        Err(e) => {
-            send(&mut held, None)?;
-            tally.failed.0 += 1;
-            tally.failed.1.get_or_insert_with(|| format!("{e:#}"));
+        let mut gave = Gave::default();
+        for (e, may) in entries {
+            if run.stops() {
+                bail!(KEPT);
+            }
+            if gave.take(e, may) {
+                gave.send(run, source, None, &mut tally.added)
+                    .context(KEPT)?;
+            }
         }
+        gave.end(run, reader, source, read, tally)?;
     }
     Ok(())
 }
@@ -622,6 +775,12 @@ fn trouble(t: &Tally) -> Vec<String> {
     }
     if let (n, Some(first)) = (t.failed.0, &t.failed.1) {
         out.push(format!("{} could not be read: {first}", plural(n, "file")));
+    }
+    if t.left > 0 {
+        out.push(format!(
+            "{} left out: crag was told to leave that alone, or it was forgotten",
+            many(t.left, "entry")
+        ));
     }
     if t.broken > 0 {
         out.push(format!(
@@ -1076,12 +1235,14 @@ mod tests {
         let writer = writer("stopped-source");
         let places = Places::new(Path::new("/none"), crag_core::import::Os::Linux, []);
         let stop = AtomicBool::new(true);
+        let rules = crag_core::keep::load(&writer.db.with_extension("rules"));
         let run = Run {
             writer: &writer,
             import: 1,
             places: &places,
             read: HashMap::new(),
             stop: &stop,
+            past: RefCell::new(Past::new(&rules)),
         };
         let long = Long(Default::default());
         let source = history("codex", 1, None).found.sources.remove(0);
@@ -1185,12 +1346,14 @@ mod tests {
         let copies = dir.join("copies");
         let writer = writer("stopped-import");
         let stop = AtomicBool::new(true);
+        let rules = crag_core::keep::load(&writer.db.with_extension("rules"));
         let run = Run {
             writer: &writer,
             import: 1,
             places: &places,
             read: HashMap::new(),
             stop: &stop,
+            past: RefCell::new(Past::new(&rules)),
         };
         let reader = *READERS.iter().find(|r| r.agent() == "opencode").unwrap();
         let stores = Stores::reading(&copies);
@@ -1211,6 +1374,155 @@ mod tests {
         drop(stores);
         assert!(!copies.exists());
         drop(theirs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a person kept out, paused or forgot does not come back out of an agent's own
+    /// files, and neither does what a subagent read there out of its parent's.
+    #[test]
+    fn an_import_brings_back_nothing_crag_was_told_to_leave_alone() {
+        use serde_json::{json, Value};
+        let dir = std::env::temp_dir().join(format!("crag-import-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let line = |id: &str, at: &str, cwd: &str, rest: Value| {
+            let mut v = json!({ "sessionId": id, "cwd": cwd, "version": "2.0.0",
+                "timestamp": format!("2026-10-01T{at}Z"), "uuid": format!("{id}{at}{cwd}") });
+            for (key, value) in rest.as_object().unwrap() {
+                v[key] = value.clone();
+            }
+            v
+        };
+        let says = |id: &str, at: &str, cwd: &str, text: &str| {
+            line(
+                id,
+                at,
+                cwd,
+                json!({ "type": "user", "message": { "role": "user", "content": text } }),
+            )
+        };
+        let ran = |id: &str, at: &str, path: &str, prints: &str| {
+            let call = json!([{ "type": "tool_use", "id": at, "name": "Grep",
+                "input": { "pattern": "x", "path": path } }]);
+            let result = json!([{ "type": "tool_result", "tool_use_id": at, "content": prints }]);
+            [
+                line(
+                    id,
+                    &format!("{at}:00"),
+                    "/work",
+                    json!({ "type": "assistant", "message": { "role": "assistant", "content": call } }),
+                ),
+                line(
+                    id,
+                    &format!("{at}:30"),
+                    "/work",
+                    json!({ "type": "user", "message": { "role": "user", "content": result } }),
+                ),
+            ]
+        };
+        let [main, there, gone] =
+            ["1", "2", "3"].map(|n| format!("{n}{}", "1111111-1111-4111-8111-111111111111"));
+        let put = |path: String, lines: Vec<Value>| {
+            let path = dir.join(".claude/projects/-work").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+            std::fs::write(path, text.join("\n") + "\n").unwrap();
+        };
+        let mut lines = vec![says(&main, "09:00:00", "/work", "stays 1")];
+        lines.extend(ran(
+            &main,
+            "09:05",
+            "/work",
+            "goes: the other agent said 12",
+        ));
+        lines.push(says(&main, "09:06:00", "/work", "stays 2"));
+        lines.extend(ran(&main, "09:07", "/work", "stays 3"));
+        lines.extend(ran(
+            &main,
+            "09:08",
+            "/clients/acme",
+            "goes: an argument names it",
+        ));
+        lines.push(says(&main, "10:30:00", "/work", "goes: in the pause"));
+        lines.push(says(&main, "11:30:00", "/work", "stays 4"));
+        put(format!("{main}.jsonl"), lines);
+        let mut lines = Vec::from(ran(&main, "09:02", "/work", "stays: nothing here"));
+        lines.extend(ran(&main, "09:03", "/clients/acme/key", "goes: 12"));
+        for one in &mut lines {
+            one["isSidechain"] = true.into();
+            one["agentId"] = "a1".into();
+        }
+        put(format!("{main}/subagents/agent-a1.jsonl"), lines);
+        put(
+            format!("{there}.jsonl"),
+            vec![
+                says(
+                    &there,
+                    "09:00:00",
+                    "/clients/acme/src",
+                    "goes: in the folder",
+                ),
+                says(&there, "09:01:00", "/work", "goes: it was used there"),
+            ],
+        );
+        put(
+            format!("{gone}.jsonl"),
+            vec![says(&gone, "09:00:00", "/work", "goes: forgotten")],
+        );
+
+        let writer = writer("rules");
+        let home = writer.db.with_extension("rules");
+        let at =
+            |hour: u64| parse_iso_micros("2026-10-01T00:00:00Z").unwrap() + hour * 3_600_000_000;
+        crag_core::keep::change(&home, |kept| {
+            kept.add_folder(crag_core::keep::Folder::named("/clients/acme"));
+            kept.begin_pause(at(10), Some(at(11)));
+            kept.forget_sessions(std::slice::from_ref(&gone));
+        })
+        .unwrap();
+        let rules = crag_core::keep::load(&home);
+        let places = Places::new(&dir, crag_core::import::Os::Linux, []);
+        let (import, _) = writer.step(ledger::begin).unwrap();
+        let run = Run {
+            writer: &writer,
+            import,
+            places: &places,
+            read: HashMap::new(),
+            stop: &AtomicBool::new(false),
+            past: RefCell::new(Past::new(&rules)),
+        };
+        let reader = *READERS.iter().find(|r| r.agent() == "claude-code").unwrap();
+        let stores = Stores::reading(&dir.join("copies"));
+        let found = reader.find(&places, &stores);
+        let tally = run
+            .all(
+                reader,
+                "Claude Code",
+                &stores,
+                &found.sources,
+                &mut Progress::new(),
+            )
+            .unwrap();
+        let mut stmt = writer
+            .conn
+            .prepare("SELECT text FROM observations ORDER BY seen_at")
+            .unwrap();
+        let kept = stmt.query_map([], |r| r.get(0)).unwrap();
+        let kept: Vec<String> = kept.collect::<rusqlite::Result<_>>().unwrap();
+        let stays = [
+            "stays 1",
+            "stays: nothing here",
+            "stays 2",
+            "stays 3",
+            "stays 4",
+        ];
+        assert_eq!(kept, stays);
+        assert_eq!((tally.added.added, tally.left), (5, 7));
+        // It is read again once crag may have more of it.
+        let done: i64 = writer
+            .conn
+            .query_row("SELECT COUNT(*) FROM import_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(done, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

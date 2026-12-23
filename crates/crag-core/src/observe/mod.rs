@@ -22,11 +22,13 @@ pub mod call;
 pub mod records;
 
 use crate::index::seen::{self, newest, Row, Which};
+use crate::keep::{self, Moment, Said, Why};
 use crate::read::redact::scan_content_secrets;
 use crate::store::stamp::utcnow_iso;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// The most characters of one observation's text that are kept. A tool
 /// result past it, a whole file read or a long build log, keeps its head and
@@ -138,6 +140,46 @@ pub fn record(conn: &Connection, o: &Observation) -> Result<Option<i64>> {
 /// seen.
 pub fn record_at(conn: &Connection, o: &Observation, seen_at: &str) -> Result<Option<i64>> {
     crate::store::together(conn, |conn| insert(conn, o, seen_at, None))
+}
+
+/// [`record`] where a hook hands something over: only if crag may keep it
+/// ([`crate::keep::writing`]). That is asked about the words as they are stored, and
+/// once nobody else can write. `parent` is the session this one works for, and
+/// `seen_at` when it was handed over, which can be a while ago.
+pub fn record_seen(
+    conn: &Connection,
+    crag_home: &Path,
+    o: &Observation,
+    parent: Option<&str>,
+    seen_at: &str,
+) -> Result<std::result::Result<Option<i64>, Why>> {
+    let places = [PathBuf::from(&o.folder)];
+    let family: Vec<String> = parent.map(String::from).into_iter().collect();
+    let subject = o.subject.as_deref().unwrap_or_default();
+    let values = crate::forget::arguments(subject);
+    let text = scrub_lines(&o.text, TEXT_CAP);
+    let said = Said {
+        command: if values.is_some() { "" } else { subject },
+        values: values.as_deref().unwrap_or_default(),
+        text: &text,
+    };
+    let tool = o.tool.as_deref().unwrap_or_default();
+    let is_notice = o.seen == Seen::Message && keep::is_notice(&o.text);
+    let m = Moment {
+        agent: o.harness.as_deref(),
+        session: o.session_id.as_deref(),
+        family: &family,
+        places: &places,
+        relayed: is_notice || keep::is_fetched(tool, &said),
+        said,
+        ..Moment::default()
+    };
+    keep::writing(conn, crag_home, &m, |conn| {
+        if let (Some(session), Some(parent)) = (&o.session_id, parent) {
+            crate::forget::record_parent(conn, session, parent)?;
+        }
+        insert(conn, o, seen_at, None)
+    })
 }
 
 /// One observation, inside the caller's transaction, brought in by `import` when

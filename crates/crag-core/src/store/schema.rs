@@ -164,6 +164,8 @@ const MIGRATIONS: &[Migration] = &[
     (77, "session_now", crate::session::ensure),
     (78, "attic", crate::moving::ensure),
     (79, "import_rows", crate::index::seen::imported_rows),
+    // 80 is kept for a concurrent change.
+    (81, "left_alone", left_alone),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -1554,6 +1556,30 @@ fn imports(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What `crag keep-out` and `crag forget` need to know of the record: which
+/// session another one works for, since some agents run a subagent in a session of
+/// its own ([`crate::forget::record_parent`]); what a note is still found by once
+/// its session or its folder was erased, as hashes; and the entries whose words are
+/// not sent to the server of their core for now ([`crate::forget::hold_back`]).
+fn left_alone(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_parents (
+             session_id TEXT PRIMARY KEY,
+             parent_id  TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_parents_parent ON session_parents (parent_id);
+         CREATE TABLE IF NOT EXISTS note_ties (
+             tie     TEXT    NOT NULL,
+             note_id INTEGER NOT NULL,
+             PRIMARY KEY (tie, note_id)
+         );
+         CREATE TABLE IF NOT EXISTS words_held (
+             entry INTEGER PRIMARY KEY
+         );",
+    )?;
+    Ok(())
+}
+
 /// One vector for each note, from a model an older crag found notes by. Nothing
 /// reads or fills it now.
 fn embeddings(conn: &Connection) -> Result<()> {
@@ -2057,6 +2083,7 @@ mod tests {
                 "note_project",
                 "note_refs",
                 "note_sentences",
+                "note_ties",
                 "notes_shown",
                 "notes_shown_in",
                 "observations",
@@ -2078,10 +2105,12 @@ mod tests {
                 "seen_part",
                 "session_meta",
                 "session_now",
+                "session_parents",
                 "sessions_answered",
                 "source_embeddings",
                 "tool_calls",
                 "usage_counts",
+                "words_held",
                 "working_set",
             ]
         );
