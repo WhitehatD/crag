@@ -26,6 +26,15 @@ const GROUP: usize = 32;
 /// millisecond.
 pub const PROMPT: usize = 32;
 
+/// How much of a note is read, and of a reply that is read alone: about a thousand
+/// characters. More than half of the notes on a used ledger are longer; whether the
+/// rest of them would help was not tried.
+pub const NOTE: usize = 256;
+
+/// How much of a prompt with the reply before it is read. With 256 the right note
+/// was among the first three as often, with 32 a prompt leaves the reply no room.
+pub const TOGETHER: usize = 64;
+
 /// A vector of length one, each number in 127 steps.
 pub type Vector = [i8; SIZE];
 
@@ -39,6 +48,40 @@ pub fn product(a: &Vector, b: &Vector) -> i32 {
 pub fn near(a: &Vector, b: &Vector) -> f32 {
     let long = product(a, a) as f32 * product(b, b) as f32;
     product(a, b) as f32 / long.sqrt().max(1e-9)
+}
+
+/// A question to notes as the network read it: the prompt, and what came before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Question {
+    pub prompt: Vector,
+    pub before: Vector,
+}
+
+impl Question {
+    /// Both read when the prompt comes, for the weights [`TOGETHER`](crate::TOGETHER).
+    /// `with_reply` is the prompt with the reply under it, as in [`Ask`](crate::Ask).
+    pub fn together(net: &Vectors, prompt: &str, with_reply: Option<&str>) -> Question {
+        let prompt = net.of(prompt, TOGETHER);
+        Question {
+            prompt,
+            before: with_reply.map_or(prompt, |t| net.of(t, TOGETHER)),
+        }
+    }
+
+    /// The reply alone, read ahead, for the weights [`AHEAD`](crate::AHEAD). A
+    /// question without a reply has the prompt in its place, as elsewhere.
+    pub fn ahead(net: &Vectors, prompt: &str, reply: Option<&str>) -> Question {
+        let prompt = net.of(prompt, PROMPT);
+        Question {
+            prompt,
+            before: reply.map_or(prompt, |t| net.of(t, NOTE)),
+        }
+    }
+
+    /// How near `note` is, for [`rank_near`](crate::rank_near).
+    pub fn near(&self, note: &Vector) -> crate::Near {
+        [near(&self.prompt, note), near(&self.before, note)]
+    }
 }
 
 /// A passage of a page, as it is read.

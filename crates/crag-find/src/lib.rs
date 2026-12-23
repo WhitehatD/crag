@@ -56,5 +56,6 @@ pub use encoder::{Encoder, HEAVIEST, LONGEST};
 pub use lists::Doc;
 pub use note::{pieces_of, Note};
 pub use rank::{
-    best, rank, signs, Ask, Found, Index, Ranked, Shown, DATED, FOLLOWED, SIGNS, WEIGHTS,
+    best, rank, rank_near, signs, Ask, Found, Index, Near, Ranked, Shown, Weights, AHEAD, DATED,
+    FOLLOWED, SIGNS, TOGETHER, WEIGHTS,
 };

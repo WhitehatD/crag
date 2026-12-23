@@ -20,3 +20,11 @@ unicode-normalization = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[[example]]
+name = "judge"
+required-features = ["vectors"]
+
+[[example]]
+name = "near"
+required-features = ["vectors"]

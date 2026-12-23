@@ -18,6 +18,13 @@ pub struct Note<'a> {
     pub body: &'a str,
 }
 
+impl Note<'_> {
+    /// All it says as one text, as [`vectors`](crate::vectors) reads it.
+    pub fn whole(&self) -> String {
+        [self.subject, self.headline, self.tags, self.body].join("\n")
+    }
+}
+
 /// The heaviest pieces kept of one sentence.
 const OF_A_SENTENCE: usize = 64;
 

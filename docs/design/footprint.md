@@ -965,6 +965,37 @@ changes above. The intervals are paired and draw whole sessions.
   (197 searches). About a fifth of the prompts read have no note that could have been earned, so these are low as
   numbers and sound as differences.
 
+## Notes found by what they mean: a candidate, not in the program
+
+The network that finds pages (`crag_find::vectors`) gives each note one vector: of its subject, headline, tags and
+body, the first 256 entries. `rank_near` weighs how near that is to the question beside the eleven signs. The program
+does not call it yet: nothing keeps the vectors, and a larger test on other prompts decides first.
+
+The open part of the owner's prompts, twins once: 184 prompts and 109 searches of 64 sessions. Weights fitted without the
+session they are judged on, for today's signs as well; ten divisions into five parts, and the mean of them. The
+intervals draw whole sessions. The bar was set before: +3 points of first 3, and searches no worse.
+
+| Change against today's signs | read at a prompt | own, first 3 (38.4%) | own, 1/rank (28.8%) | a search's first 5 (58.1%) | its first 8 (65.3%) |
+|---|---|---|---|---|---|
+| the prompt alone | 32 entries, as for pages | +2.1 (-1.2 to +5.9) | +3.4 (+1.5 to +5.8) | +1.3 (-2.6 to +4.7) | +0.6 (-3.2 to +4.3) |
+| **`TOGETHER`**: and the prompt with the reply | 64 and 64 | +4.4 (+0.7 to +8.8) | +4.7 (+2.1 to +7.8) | +2.6 (-2.3 to +7.0) | +1.7 (-2.8 to +6.3) |
+| the same | 32 and 32 | +2.7 (-1.1 to +6.8) | +3.5 (+1.3 to +6.2) | +1.7 (-2.3 to +5.2) | +1.4 (-2.7 to +5.5) |
+| the same | 256 and 256 | +4.8 (+1.3 to +9.1) | +5.2 (+2.7 to +7.6) | +2.5 (-2.5 to +6.9) | +1.2 (-3.2 to +5.5) |
+| **`AHEAD`**: and the reply alone, read before the prompt comes | 32 | +3.6 (-0.4 to +8.5) | +4.0 (+1.8 to +6.5) | +1.7 (-3.1 to +5.9) | +1.7 (-2.7 to +6.0) |
+
+- **The reply is what wins.** The prompt alone does not meet the bar.
+- `AHEAD` was thought of after the others had been scored, so its figure is worth less.
+- The nearest passage and the nearest few sentences of a note in place of the whole, at 256 entries: +1.6 for the prompt alone, +4.7
+  with the reply. No better than one vector a note, for nine times the room and several times the reading.
+- In a search the right note is found a little more often and stands a little lower: 1/rank -1.2 (-4.5 to +1.6).
+- LoCoMo, 630 questions without a reply: first 3 74.0% to 74.6% for `TOGETHER` (-1.1 to +2.5, no worse) and 73.8% for `AHEAD` (-2.1 to
+  +1.7, cannot tell); the recall reply 79.0% to 78.7% for both (-2.1 to +1.6, cannot tell).
+- On a Windows laptop a thread reads 32 entries in 10.8 ms, 64 in 21.7 and 256 in 110. So at a prompt `TOGETHER` adds 33 ms of a thread to
+  what pages take already, and `AHEAD` nothing but the comparing, for 110 ms in the background after each reply. A note takes
+  about as long as a reply, once, and 384 bytes.
+- **The right notes were found by an older crag**, which ranked by vectors as well as by words. That may favour vectors here. Only
+  a test where every candidate was read can say.
+
 ## What step 8 settled before the others are in
 
 The builds, the installers and the tests of every kind of place are written and tried with the program as it

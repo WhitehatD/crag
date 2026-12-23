@@ -67,6 +67,37 @@ pub const WEIGHTS: [f32; SIGNS] = [
     1.515,  // of those of the record
 ];
 
+/// How near a note is in what it means to the prompt, and to what came before
+/// it: two cosines of [`vectors`](crate::vectors).
+pub type Near = [f32; 2];
+
+/// What everything is worth where it is known how near the notes are: the signs,
+/// weighed anew since the word pieces say in part the same, and the two of [`Near`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weights {
+    pub signs: [f32; SIGNS],
+    pub near: Near,
+}
+
+/// How near to the prompt, and to the prompt with the reply before it, both read
+/// to [`TOGETHER`](crate::vectors::TOGETHER). Fitted like [`WEIGHTS`], on 184
+/// of those prompts and the 109 searches agents made after them.
+pub const TOGETHER: Weights = Weights {
+    signs: [
+        0.614, 0.726, 0.775, 0.078, 1.179, -0.71, 1.516, 0.287, 2.385, 3.613, 0.121,
+    ],
+    near: [3.23, 9.55],
+};
+
+/// How near to the prompt, and to the reply alone, which can be read before the
+/// prompt comes. Fitted on the same.
+pub const AHEAD: Weights = Weights {
+    signs: [
+        0.644, 0.94, 0.635, 0.101, 0.477, -0.693, 1.422, 0.184, 1.059, 1.114, 0.287,
+    ],
+    near: [8.08, 5.18],
+};
+
 /// What the place of an older note is worth less to the newest on its subject,
 /// which is shown for it ([`best`]): it was the older one's words that were
 /// asked for. Fitted with the weights.
@@ -358,7 +389,49 @@ pub fn rank<E>(
     lists: impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
 ) -> Result<Ranked, E> {
     let found = signs(ask, index, lists)?;
-    let score = |s: &[f32; SIGNS]| s.iter().zip(&WEIGHTS).fold(0.0, |a, (s, w)| a + s * w);
+    Ok(ranked(ask, index, &found, &WEIGHTS, |_| 0.0))
+}
+
+/// Rank them by what they mean as well: `near` says of a note, by its number,
+/// how near it is, and `weights` what that is worth. One it does not know yet is
+/// taken to be as near as the others are on average; when it knows none, this is
+/// [`rank`]. What is found stays the same, only the order changes: on the prompts
+/// it was fitted on, a note that has no word of what is asked, nor a piece of one,
+/// was never the right one, however near.
+pub fn rank_near<E>(
+    ask: &Ask,
+    index: &Index,
+    lists: impl FnMut(usize, u32, &mut dyn FnMut(&[u8])) -> Result<(), E>,
+    near: impl Fn(u32) -> Option<Near>,
+    weights: &Weights,
+) -> Result<Ranked, E> {
+    let found = signs(ask, index, lists)?;
+    let near: Vec<Option<Near>> = found.numbers.iter().map(|n| near(*n)).collect();
+    let known = near.iter().flatten().count();
+    if known == 0 {
+        return Ok(ranked(ask, index, &found, &WEIGHTS, |_| 0.0));
+    }
+    // Added as whole numbers, so that it is the same whatever order they are in.
+    const STEPS: f32 = 65_536.0;
+    let whole = |k: usize| near.iter().flatten().map(move |n| (n[k] * STEPS) as i64);
+    let usual = [0, 1].map(|k| whole(k).sum::<i64>() as f32 / known as f32 / STEPS);
+    let worth = |i: usize| {
+        let [prompt, before] = near[i].unwrap_or(usual);
+        prompt * weights.near[0] + before * weights.near[1]
+    };
+    Ok(ranked(ask, index, &found, &weights.signs, worth))
+}
+
+/// The notes of `found` with their scores: what their signs are worth, and
+/// what `more` says of the note in that place.
+fn ranked(
+    ask: &Ask,
+    index: &Index,
+    found: &Found,
+    weights: &[f32; SIGNS],
+    more: impl Fn(usize) -> f32,
+) -> Ranked {
+    let score = |s: &[f32; SIGNS]| s.iter().zip(weights).fold(0.0, |a, (s, w)| a + s * w);
     let (then, worth) = dated(ask, index);
     let then = |i: usize| then.get(i) == Some(&true);
     let all = found
@@ -368,9 +441,12 @@ pub fn rank<E>(
         .zip(&found.shares)
         .enumerate()
         .filter(|(i, ((n, _), shares))| **n != 0 && (**shares || then(*i)))
-        .map(|(i, ((n, s), _))| Place(score(s) + if then(i) { worth } else { 0.0 }, *n));
+        .map(|(i, ((n, s), _))| {
+            let then = if then(i) { worth } else { 0.0 };
+            Place(score(s) + more(i) + then, *n)
+        });
     // Made a heap at once, which takes less than adding one after another.
-    Ok(Ranked(BinaryHeap::from(all.collect::<Vec<_>>())))
+    Ranked(BinaryHeap::from(all.collect::<Vec<_>>()))
 }
 
 /// A note to show.
@@ -633,6 +709,47 @@ mod tests {
         let got = ask_of(&notes(), 2, 2, &ask);
         let order = |of: &[(u32, f32)]| of.iter().map(|n| n.0).collect::<Vec<_>>();
         assert_eq!(order(&got)[..before.len()], order(&before)[..]);
+    }
+
+    #[test]
+    fn how_near_a_note_is_changes_the_order_and_never_what_is_found() {
+        let p = part(&notes());
+        let index = Index {
+            parts: &[&p.facts],
+            new: &[],
+        };
+        let ask = Ask {
+            prompt: "which port does the kettle use?",
+            here: &[1],
+            now: NOW,
+            ..Default::default()
+        };
+        let lists = |_: usize, term: u32, read: &mut dyn FnMut(&[u8])| {
+            if let Ok(at) = p.lists.binary_search_by_key(&term, |l| l.0) {
+                read(&p.lists[at].1);
+            }
+            Ok::<_, Infallible>(())
+        };
+        let of = |near: &dyn Fn(u32) -> Option<Near>, w: &Weights| -> Vec<(u32, f32)> {
+            rank_near(&ask, &index, lists, near, w).unwrap().collect()
+        };
+        let plain: Vec<(u32, f32)> = rank(&ask, &index, lists).unwrap().collect();
+        let sorted = |mut v: Vec<(u32, f32)>| {
+            v.sort_unstable_by_key(|n| n.0);
+            v.into_iter().map(|n| n.0).collect::<Vec<_>>()
+        };
+        assert_eq!(plain[0].0, 1);
+        for w in [&TOGETHER, &AHEAD] {
+            assert_eq!(of(&|_| None, w), plain, "nothing known, nothing changed");
+            let backups = |n: u32| Some(if n == 5 { [0.9; 2] } else { [0.1; 2] });
+            let got = of(&backups, w);
+            assert_eq!(got[0].0, 5);
+            assert_eq!(sorted(got), sorted(plain.clone()));
+            // One that is not known is as near as the others are, neither first for
+            // it nor last.
+            let same = of(&|_| Some([0.5; 2]), w);
+            assert_eq!(of(&|n| (n != 1).then_some([0.5; 2]), w), same);
+        }
     }
 
     #[test]
