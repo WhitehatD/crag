@@ -21,4 +21,4 @@ assignees: ''
 ## Environment
 
 - **crag version:** (run `crag --version`)
-- **Harness:** (Claude Code, Codex, Cursor, ...)
+- **Harness:** (Claude Code, Codex, Grok Build, ...)

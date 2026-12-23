@@ -484,7 +484,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
             "rel": { "type": "string", "enum": ["replaces", "builds_on", "see"] },
         },
     });
-    vec![
+    let mut all = vec![
         tool(
             "save",
             "Keep one decision, result or preference, with dates and numbers.",
@@ -509,7 +509,11 @@ pub(crate) fn tool_defs() -> Vec<Value> {
                 "limit": number(),
             }),
         ),
-    ]
+    ];
+    // Factory Droid asks before a tool that does not say it only reads, and ends there
+    // when nobody can answer.
+    all[1]["annotations"] = json!({ "readOnlyHint": true });
+    all
 }
 
 #[cfg(test)]

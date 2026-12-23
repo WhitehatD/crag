@@ -353,6 +353,29 @@ mod windows {
     }
 }
 
+/// The files install.sh puts crag's folder on the PATH in.
+const PROFILES: [&str; 3] = [".profile", ".bashrc", ".zshrc"];
+
+/// Take the lines install.sh added to a person's shell files back out, the
+/// blank before them with them, and nothing else. Returns the files changed.
+pub fn off_the_path(home: &Path, crag_home: &Path) -> Vec<&'static str> {
+    let bin = crag_home.join("bin");
+    let added = format!("\n# crag\nexport PATH=\"{}:$PATH\"\n", bin.display());
+    let mut changed = Vec::new();
+    for name in PROFILES {
+        let path = home.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains(&added)
+            && crate::edit::write(&path, &text.replace(&added, ""), crate::edit::New::Usual).is_ok()
+        {
+            changed.push(name);
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +411,33 @@ mod tests {
             args: vec!["crag.exe".into(), "daemon".into()],
             by_task,
         }
+    }
+
+    #[test]
+    fn the_path_lines_come_out_and_the_rest_of_the_file_is_as_it_was() {
+        let home = std::env::temp_dir().join(format!("crag-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let crag_home = home.join(".crag");
+        // What install.sh runs: printf '\n# crag\n%s\n' "$line" >> "$rc".
+        let line = format!(
+            "\n# crag\nexport PATH=\"{}:$PATH\"\n",
+            crag_home.join("bin").display()
+        );
+        for (name, mine) in [
+            (".profile", "# ~/.profile\n"),
+            (".bashrc", "export EDITOR=vim"),
+        ] {
+            std::fs::write(home.join(name), format!("{mine}{line}")).unwrap();
+        }
+        std::fs::write(home.join(".zshrc"), "compinit\n").unwrap();
+        assert_eq!(off_the_path(&home, &crag_home), [".profile", ".bashrc"]);
+        let now = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+        assert_eq!(now(".profile"), "# ~/.profile\n");
+        assert_eq!(now(".bashrc"), "export EDITOR=vim");
+        assert_eq!(now(".zshrc"), "compinit\n");
+        assert!(off_the_path(&home, &crag_home).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

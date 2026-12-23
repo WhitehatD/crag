@@ -350,6 +350,10 @@ async function setup(ctx) {
   const atPrompt = new Map();
   // What crag said before a tool ran, by call, delivered with its result.
   const before = new Map();
+  // What crag said about calls a Code Mode script made, by session. A script
+  // is given a tool's bare output, so words added to its result reach nobody:
+  // they go with the script's own result instead.
+  const inScript = new Map();
 
   const fallback = ctx.location && ctx.location.directory;
 
@@ -437,11 +441,23 @@ async function setup(ctx) {
     });
   }
 
+  /** Give the model `text` with the result of `event`'s call. */
+  function deliver(event, text) {
+    if (event.codemode) {
+      if (text) inScript.set(event.sessionID, joined(inScript.get(event.sessionID), text));
+      bounded(inScript);
+      return;
+    }
+    const all = joined(inScript.get(event.sessionID), text);
+    inScript.delete(event.sessionID);
+    if (all) event.result = withV2Text(event.result, all);
+  }
+
   await ctx.tool.hook("execute.after", async (event) => {
     const said = before.get(event.id);
     before.delete(event.id);
     if (!wants("post-tool")) {
-      if (said && event.status === "completed") event.result = withV2Text(event.result, said);
+      if (event.status === "completed") deliver(event, said);
       return;
     }
     const s = await session(event.sessionID);
@@ -460,8 +476,7 @@ async function setup(ctx) {
       return;
     }
     payload.tool_response = v2Result(event.result);
-    const text = joined(said, await crag("post-tool", payload));
-    if (text) event.result = withV2Text(event.result, text);
+    deliver(event, joined(said, await crag("post-tool", payload)));
   });
 
   if (wants("reply")) {

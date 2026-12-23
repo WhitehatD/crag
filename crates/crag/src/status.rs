@@ -133,17 +133,48 @@ fn render(here: &Here, install: &Install) -> String {
     // Per agent: what its own files say about running crag (read, not
     // guessed: crate::gates), and when crag's prompt hook last ran from it.
     let home = crate::home_dir();
-    let mut header = false;
-    for h in crate::harness::Harness::ALL {
-        if !h.is_present(&home) || !hooked(h, &home) {
-            continue;
+    let folders = known_folders(&home);
+    crate::harness::with_folders(folders, || agents(&mut out, conn, &rows, &home));
+    out
+}
+
+/// Where agents keep their configuration: what this shell's variables name,
+/// and what a variable it does not have named when crag was installed.
+fn known_folders(home: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut folders = crate::harness::named_folders();
+    for (var, seen) in crate::edit::moved(home) {
+        if let Some(last) = seen
+            .last()
+            .filter(|_| folders.iter().all(|(v, _)| *v != var))
+        {
+            folders.push((var, last.into()));
         }
-        if !header {
-            out.push_str(
-                "\nagents    what each agent's own settings say, and when crag last ran in it\n",
-            );
-            header = true;
-        }
+    }
+    folders
+}
+
+fn agents(
+    out: &mut String,
+    conn: &rusqlite::Connection,
+    rows: &[crag_core::harness::Sighting],
+    home: &Path,
+) {
+    use crate::harness::Harness;
+    let here: Vec<Harness> = Harness::ALL
+        .into_iter()
+        .filter(|h| h.is_present(home))
+        .collect();
+    let (with, without): (Vec<Harness>, Vec<Harness>) =
+        here.into_iter().partition(|h| connected(*h, home));
+    if !with.is_empty() {
+        out.push_str(&format!(
+            "\nagents    crag is connected to {} of the {} tools it works in. What each agent's own\n\
+             \x20         settings say, and when crag last ran in it\n",
+            Harness::products(&with).len(),
+            Harness::products(&Harness::ALL).len(),
+        ));
+    }
+    for h in with {
         let folders = recent_folders(conn, h.name());
         let last = rows
             .iter()
@@ -165,7 +196,29 @@ fn render(here: &Here, install: &Install) -> String {
             })
             .unwrap_or_default();
         out.push_str(&format!("  {:<14} {ran}{saved}\n", h.name()));
-        for f in crate::gates::check(h.name(), &home, &folders) {
+        // Which programs those are: crag's names for the two of one maker are
+        // older than what it calls them now.
+        let old = h.legacy();
+        let mut which = Vec::new();
+        match h {
+            Harness::Cursor if crate::gates::has_the_app(home) => which.push(h.title()),
+            Harness::Cursor if old.is_none() => which.push(
+                "no program that reads ~/.cursor was found. crag is in there for when one is back."
+                    .into(),
+            ),
+            Harness::GrokBuild if old.is_none() => which.push(h.title()),
+            _ => {}
+        }
+        which.extend(old.iter().flat_map(legacy_lines));
+        for line in which {
+            out.push_str(&format!("  {:<14}     {line}\n", ""));
+        }
+        let mut found = crate::gates::check(h.name(), home, &folders);
+        if h == Harness::OpenCode && last.is_none() {
+            let version = crate::gates::opencode_version();
+            plugin_never_ran(&mut found, version, !saved.is_empty());
+        }
+        for f in found {
             out.push_str(&format!(
                 "  {:<14} {} {}\n",
                 "",
@@ -174,7 +227,58 @@ fn render(here: &Here, install: &Install) -> String {
             ));
         }
     }
-    out
+    if !without.is_empty() {
+        let names: Vec<String> = without
+            .iter()
+            .map(|h| format!("{} ({})", h.title(), h.name()))
+            .collect();
+        out.push_str(&format!(
+            "\nnot connected to {}\n          `crag init` connects every agent it finds, `crag init --agent <name>` one\n",
+            names.join(", ")
+        ));
+    }
+}
+
+/// What a person is told of a program its maker calls legacy, which is here.
+pub(crate) fn legacy_lines(old: &crate::harness::Legacy) -> [String; 2] {
+    let next = crate::harness::Harness::GrokBuild.dialect().display;
+    [
+        format!(
+            "{} ({}) is here. Its maker calls it legacy. crag works in it.",
+            old.name, old.command
+        ),
+        format!(
+            "Once {next} has replaced it (`{}`), run `crag init` again.",
+            old.update
+        ),
+    ]
+}
+
+/// Why OpenCode has not run crag's plugin yet, when that can be told: its
+/// file being there does not say it loaded. A release that cannot run it is
+/// given no plugin, so that is said instead of a plugin that is missing.
+fn plugin_never_ran(
+    found: &mut Vec<crate::gates::Finding>,
+    version: Option<(u64, u64, u64)>,
+    saved: bool,
+) {
+    let line = match version.filter(|v| *v < crate::gates::OPENCODE_SINCE) {
+        Some((x, y, z)) => {
+            let (a, b, c) = crate::gates::OPENCODE_SINCE;
+            found.retain(|f| f.code != "hook_missing");
+            format!("OpenCode {x}.{y}.{z} cannot run crag's plugin: update it to {a}.{b}.{c} or later and run `crag init` again")
+        }
+        None if saved && found.iter().all(|f| f.code != "hook_missing") => {
+            "crag's plugin is in place and has never run, though this agent has saved a note: OpenCode's log says why".into()
+        }
+        None => return,
+    };
+    found.retain(|f| !f.ok);
+    found.push(crate::gates::Finding {
+        ok: false,
+        code: "hook_off",
+        line,
+    });
 }
 
 /// The key the ledger signs with, and what a person should know about it.
@@ -286,18 +390,24 @@ fn under(name: &str, lines: &[String]) -> String {
 /// The connected agents and what their own settings say, as a report sends
 /// it: `{agent: {blocked: {code: count}}}`.
 pub(crate) fn agent_checks(conn: &rusqlite::Connection, home: &Path) -> serde_json::Value {
-    let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
-        .into_iter()
-        .filter(|h| h.is_present(home) && hooked(*h, home))
-        .map(|h| (h.name(), recent_folders(conn, h.name())))
-        .collect();
-    crate::gates::report(home, &agents)
+    crate::harness::with_folders(known_folders(home), || {
+        let agents: Vec<(&str, Vec<String>)> = crate::harness::Harness::ALL
+            .into_iter()
+            .filter(|h| h.is_present(home) && connected(*h, home))
+            .map(|h| (h.name(), recent_folders(conn, h.name())))
+            .collect();
+        crate::gates::report(home, &agents)
+    })
 }
 
-/// Whether crag's hooks are written in `h`'s hook config.
-fn hooked(h: crate::harness::Harness, home: &Path) -> bool {
-    std::fs::read_to_string(h.config_path(home))
-        .is_ok_and(|t| t.contains("crag") && t.contains(" hook "))
+/// Whether crag is in `h`'s configuration: its hooks, or its server alone.
+pub(crate) fn connected(h: crate::harness::Harness, home: &Path) -> bool {
+    let holds = |path: std::path::PathBuf, what: &str| {
+        std::fs::read_to_string(path).is_ok_and(|t| t.contains("crag") && t.contains(what))
+    };
+    // `crag hook prompt`, and `"mcp"` as an argument of its own.
+    holds(h.config_path(home), " hook ")
+        || h.mcp_config_path(home).is_some_and(|p| holds(p, "\"mcp\""))
 }
 
 /// When `harness` last saved a note through crag's MCP server: proof the
@@ -388,6 +498,30 @@ mod tests {
         );
         assert!(said.contains("memory    1 note"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_that_never_ran_is_given_one_reason() {
+        let finding = |ok, code| crate::gates::Finding {
+            ok,
+            code,
+            line: code.to_string(),
+        };
+        let said = |found: &[(bool, &'static str)], version, saved| {
+            let mut found = found.iter().map(|(ok, c)| finding(*ok, c)).collect();
+            plugin_never_ran(&mut found, version, saved);
+            let lines: Vec<String> = found.into_iter().map(|f| f.line).collect();
+            lines.join(" | ")
+        };
+        let (fine, gone) = ([(true, "ok")], [(false, "hook_missing")]);
+        let old = said(&gone, Some((1, 2, 27)), true);
+        assert!(old.starts_with("OpenCode 1.2.27 cannot run"), "{old}");
+        assert!(!old.contains(" | "), "{old}");
+        assert_eq!(said(&gone, Some((1, 19, 6)), true), "hook_missing");
+        assert_eq!(said(&fine, Some((1, 19, 6)), false), "ok");
+        let silent = said(&fine, Some((2, 6, 7)), true);
+        assert!(silent.contains("has never run"), "{silent}");
+        assert!(!silent.contains(" | "), "{silent}");
     }
 
     #[test]

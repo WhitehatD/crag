@@ -10,6 +10,7 @@ use crag_core::Deadline;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::Path;
 
 /// The oldest handoff a first prompt still hands over, in days.
 const HANDOFF_MAX_AGE_DAYS: i64 = 14;
@@ -114,13 +115,14 @@ pub(crate) fn before(conn: &Connection, paths: &[String], until: Deadline) -> Re
 pub(crate) fn after(
     conn: &Connection,
     session: &str,
+    root: Option<&Path>,
     touched: &[Touched],
 ) -> Result<Option<Value>> {
     for t in touched {
         let Some(project) = t.project.as_deref() else {
             continue;
         };
-        let Some(id) = crag_core::files::note_edited(conn, project, &t.path, session)? else {
+        let Some(id) = crag_core::files::note_about(conn, project, root, &t.path, session)? else {
             continue;
         };
         let Some(id) = crag_core::subject::current(conn, id)? else {

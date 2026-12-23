@@ -33,8 +33,7 @@ answer that follows. A session that was used in it is left alone everywhere, unt
 let crag into the folder again.
 
 An agent that saves a note there by itself is refused, or the note is erased again right
-away. Cursor tells crag less than the others: what its agent saves by itself, after it
-read the folder from somewhere else, stays.
+away.
 
 crag finds a folder by its path, and also where you move it on the same disk. If you
 move it to another one, add it again. crag cannot see a folder that a command only

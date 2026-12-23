@@ -34,10 +34,6 @@ def step(msg):
 
 def fail(msg):
     print(f"\nFAIL: {msg}", flush=True)
-    log = HOME / ".crag" / "logs" / "daemon.log"
-    if log.exists():
-        print("\n-- daemon.log (last 40 lines)")
-        print("\n".join(log.read_text(errors="replace").splitlines()[-40:]))
     sys.exit(1)
 
 
@@ -228,13 +224,13 @@ def uninstall():
     step("crag uninstall")
     if run([str(BIN), "uninstall"]).returncode != 0:
         fail("crag uninstall failed")
-    left = (HOME / ".claude" / "settings.json").read_text(encoding="utf-8")
-    if "crag" in left:
-        fail("~/.claude/settings.json still runs crag after uninstall")
+    # A file crag made is gone; one that was there holds nothing of crag's.
+    for name in (".claude/settings.json", ".claude.json", ".config/opencode/opencode.json"):
+        path = HOME / name
+        if path.exists() and "crag" in path.read_text(encoding="utf-8"):
+            fail(f"~/{name} still names crag after uninstall")
     if (HOME / ".config" / "opencode" / "plugins" / "crag.js").exists():
         fail("OpenCode's crag plugin is still there after uninstall")
-    if "crag" in load_json(HOME / ".config" / "opencode" / "opencode.json").get("mcp", {}):
-        fail("~/.config/opencode/opencode.json still registers crag after uninstall")
     ledgers = list((HOME / ".crag").glob("*.db"))
     if not ledgers:
         fail("uninstall removed the memory file")

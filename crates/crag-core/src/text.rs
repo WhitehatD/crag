@@ -238,8 +238,7 @@ fn seen_moment(o: &Value) -> Vec<String> {
                 false => format!("{} ({made})", files.join(", ")),
             }
         }
-        (None, "reply") => format!("{folder}, the agent"),
-        (None, _) => format!("{folder}, the operator"),
+        (None, _) => format!("{folder}, {}", speaker(o)),
     };
     let again = list(o, "also").filter_map(Value::as_str);
     let when: Vec<String> = std::iter::once(s(o, "seen_at"))
@@ -253,6 +252,18 @@ fn seen_moment(o: &Value) -> Vec<String> {
     )];
     out.extend(said(o, "since").map(|since| format!("  {since}")));
     out
+}
+
+/// Who wrote words a session saw: the agent, for a reply; the operator only
+/// where the agent's own record says a person wrote the prompt; else the name
+/// that record gives, or that nobody says.
+fn speaker(o: &Value) -> String {
+    match (s(o, "seen"), s(o, "said_by")) {
+        ("reply", _) => "the agent".into(),
+        (_, crate::observe::OPERATOR) => "the operator".into(),
+        (_, "") => "a prompt".into(),
+        (_, by) => format!("a prompt from {by}"),
+    }
 }
 
 /// The last name of a path.
@@ -649,6 +660,21 @@ pub fn refused(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_said_is_said_to_be_whose_it_was() {
+        let said = |seen: &str, by: Option<&str>| {
+            let o = json!({ "seen": seen, "said_by": by, "seen_at": "2026-12-22T10:00:00Z",
+                            "folder": "/w", "snippet": "x" });
+            let line = seen_moment(&o).remove(0);
+            line.split("w, ").nth(1).unwrap().to_string()
+        };
+        assert_eq!(said("reply", None), "the agent: x");
+        assert_eq!(said("message", Some("operator")), "the operator: x");
+        // Only the agent's own record makes a prompt the operator's.
+        assert_eq!(said("message", None), "a prompt: x");
+        assert_eq!(said("message", Some("sdk")), "a prompt from sdk: x");
+    }
     use serde_json::json;
 
     #[test]
@@ -853,7 +879,8 @@ mod tests {
             { "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:\\w\\leyoda\\", "seen": "tool",
               "tool": "Read", "subject": "D:/w/leyoda/terms.md", "snippet": "pay before 3 Dec",
               "since": "terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\")." },
-            { "seen_at": "2026-11-19T09:02:00+00:00", "folder": "/w", "seen": "message", "snippet": "when is it due",
+            { "seen_at": "2026-11-19T09:02:00+00:00", "folder": "/w", "seen": "message",
+              "said_by": "operator", "snippet": "when is it due",
               "also": ["2026-11-21T09:02:00+00:00"] },
             { "seen_at": "2026-11-19T09:03:00+00:00", "folder": "/w", "seen": "reply", "snippet": "in\nDecember" },
         ]});

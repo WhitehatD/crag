@@ -71,9 +71,7 @@ crag runs on a developer's machine, as the user who installed it.
     session that stands in the folder is always covered.
   - *What the agent saves.* A session that is left alone cannot save or search:
     in Claude Code, Codex, Devin and OpenCode the call is refused before it runs. In
-    the others the hook that runs after it erases the note again right away. Cursor
-    has no hook for such a call, and none that says what its agent read, so a note
-    it saves by itself after it read the folder from somewhere else stays.
+    the others the hook that runs after it erases the note again right away.
   - *A pause* (`crag pause`), for a time or until `crag resume`. Nothing is sent or
     synced by itself in it either. What was asked in a pause is not recorded when its
     answer comes after it. A clock that is set back does not open a pause that is over.
@@ -179,6 +177,6 @@ runs, `crates/crag/src/opencode/crag.js`), the installers, and the release
 pipeline (`.github/workflows/release.yml`).
 
 Out of scope: vulnerabilities in a harness itself (Claude Code, Codex,
-Cursor, ...), in GitHub Actions, or in the npm registry; and a note or file
+Grok Build, ...), in GitHub Actions, or in the npm registry; and a note or file
 that carries harmful text on purpose (crag stores and delivers what agents
 saw and saved; it does not judge it).

@@ -7,8 +7,8 @@
 <p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
 <p align="center">
-One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor,<br>
-Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.<br>
+One memory shared by every coding agent on your machine: Claude Code, Codex,<br>
+Grok Build (formerly Cursor), Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.<br>
 Open a new session, say "continue", and the agent already knows where you left off.
 </p>
 
@@ -41,28 +41,28 @@ curl -fsSL https://crag.sh/install.sh | sh     # macOS, Linux, FreeBSD
 irm https://crag.sh/install.ps1 | iex          # Windows
 ```
 
-One file of about 8 MB, with nothing to install or download beside it. It works
+One file, with nothing to install or download beside it. It works
 offline from the first second. On Linux the same file runs on
 every distribution, on x64, ARM64, ARMv7 and RISC-V; Windows and macOS have it
 for both of their processors.
 
 crag finds the agents on your machine and connects each one. Nothing runs in the
 background: crag starts when an agent needs it and ends when it has answered.
-Then just work. `crag uninstall` removes it and leaves your memory
-file where it is.
+Then just work. `crag uninstall` takes it out again, leaves your settings files
+as they were before it, and keeps your memory file.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
-`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
+`crag uninstall --agent codex,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
 ### The sessions you already have
 
 Your agents kept their sessions before crag was there. `crag init` counts them
-(for example "Claude Code 214 sessions, Codex 37, Cursor 12, going back to
+(for example "Claude Code 214 sessions, Codex 37, Kiro 12, going back to
 March 2026") and asks once whether to bring them in. Every agent crag connects
-is covered: Claude Code, Codex, Cursor, GitHub Copilot (VS Code and the command
-line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok
-Build. The answer is kept per agent: one you add later is asked about then.
+is covered: Claude Code, Codex, both programs of Grok Build, GitHub Copilot (VS
+Code and the command line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code and
+Factory Droid. The answer is kept per agent: one you add later is asked about then.
 
 - Each prompt, reply and tool result goes in at the time it happened, with the
   same replacing of passwords and keys as live recording.
@@ -109,10 +109,10 @@ cannot read them. Sessions are never shared.
   The first prompt of a new session gets where the last one stopped: your last
   words, what the agent was doing, and the notes that matter. No saving needed.
 - **Every agent shares it.** A note Claude Code saves is there for Codex,
-  Cursor and the rest, in every project, with the nearest project first.
+  Grok Build and the rest, in every project, with the nearest project first.
 - **It arrives before the agent asks.** crag runs in each agent's own hooks and
   puts what matters next to your prompt, and next to a file when the agent
-  opens one another session changed.
+  opens one that a note is about.
 - **The newest note wins.** An agent names what a note is about, such as
   `deploy.port`. Save a new note on the same subject and every agent gets the
   new value, with the old one shown under it, dated.
@@ -121,6 +121,10 @@ cannot read them. Sessions are never shared.
   Remembering costs nothing per note.
 
 ## Works with
+
+Ten tools. Cursor is one of them under its new name, Grok Build, which it has
+had since 30 November 2026. The desktop app and the CLI of that name keep their
+settings in different places, so each has a row.
 
 | | Notes with your prompt | Notes when a file opens | Save and recall |
 |---|:---:|:---:|:---:|
@@ -131,10 +135,20 @@ cannot read them. Sessions are never shared.
 | Devin (Windsurf) | ✓ | ✓ | ✓ |
 | Qwen Code | ✓ | ✓ | ✓ |
 | Factory Droid | ✓ | ✓ | ✓ |
-| OpenCode (1.x, 2.x, desktop app) | ✓ | ✓ | ✓ |
-| GitHub Copilot | | ✓ | ✓ |
-| Grok Build | | ✓ | ✓ |
-| Cursor | | | ✓ |
+| OpenCode (1.3.4 or newer, 2.x, desktop app) | ✓ | ✓ | ✓ |
+| GitHub Copilot | ✓ | ✓ | ✓ |
+| Grok Build desktop app (formerly Cursor) | | ✓ | ✓ |
+| Grok Build CLI | | ✓ | ✓ |
+
+The Grok Build desktop app, Kiro and Devin run no session before you sign in, so
+our tests have not seen a model of theirs read a note: for those three the first
+two columns rest on their documentation. The others were run, against a scripted
+model.
+
+The maker of Grok Build still ships two older programs that it calls legacy: the
+Cursor CLI (`cursor-agent`), which runs no session before you sign in either, and
+Grok CLI 1.x. crag connects to both. When one of them has become the new CLI,
+run `crag init` again.
 
 ## Results
 

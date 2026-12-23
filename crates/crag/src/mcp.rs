@@ -40,10 +40,18 @@ use std::time::{Duration, Instant};
 const CALL: Duration = Duration::from_secs(10);
 
 /// Serve the ledger at `db` to the one client on stdin and stdout, until it
-/// closes them. `in_json` it is a script that asks ([`Bridge::in_json`]).
-pub fn run(db: &Path, install: Arc<Install>, roots: Option<PathBuf>, in_json: bool) -> Result<()> {
+/// closes them. `in_json` it is a script that asks ([`Bridge::in_json`]). `named` is
+/// the harness whose configuration starts this bridge, where that says so.
+pub fn run(
+    db: &Path,
+    install: Arc<Install>,
+    roots: Option<PathBuf>,
+    in_json: bool,
+    named: Option<String>,
+) -> Result<()> {
     let mut bridge = Bridge::new(db, install, roots);
     bridge.in_json = in_json;
+    bridge.named = named;
     // A session finds what the others wrote since this machine last looked.
     bridge.cores.catch_up(Duration::ZERO);
     let (send, lines) = channel();
@@ -142,6 +150,9 @@ struct Bridge {
     /// The name the client gave at `initialize`, held for the life of the
     /// connection: every note it saves says which client that was.
     harness: Option<String>,
+    /// The name crag wrote into the configuration that starts this bridge, for a
+    /// client that gives another one.
+    named: Option<String>,
     /// Whether the client said that it can tell its folders.
     has_folders: bool,
     /// Whether it was asked and has not answered.
@@ -183,6 +194,7 @@ impl Bridge {
             in_json: false,
             folder: None,
             harness: None,
+            named: None,
             has_folders: false,
             asked_for_folders: false,
             folders: Vec::new(),
@@ -254,7 +266,8 @@ impl Bridge {
         let method = req.get("method")?.as_str()?;
 
         if method == "initialize" {
-            self.harness = client_harness(req);
+            // What crag itself wrote outweighs the name a client gives.
+            self.harness = self.named.clone().or_else(|| client_harness(req));
             self.has_folders = req.pointer("/params/capabilities/roots").is_some();
         }
 
@@ -396,7 +409,12 @@ impl Bridge {
     /// which is where the agent works. A call that names no project is about the
     /// repository there.
     fn caller(&self) -> Caller {
-        let here = std::env::current_dir().ok();
+        // An editor starts every server in the home folder, and says what is open.
+        let open = folders_of_the_editor(std::env::var_os("WORKSPACE_FOLDER_PATHS"));
+        let here = open
+            .into_iter()
+            .next()
+            .or_else(|| std::env::current_dir().ok());
         let here = here.map(|d| d.to_string_lossy().into_owned());
         let folder = self.folder.clone().or(here);
         Caller::new(self.harness.as_deref(), None, folder.as_deref())
@@ -481,21 +499,18 @@ const READ_AFTER_SAVE: usize = 4;
 /// The harness an `initialize` request names, from the protocol's own
 /// `params.clientInfo.name`.
 ///
-/// A name in crag's harness table is recorded as that harness's canonical
-/// name. Any other name is recorded as the client gave it, sanitised by
-/// [`crate::calls::sanitise_provenance`] — an unrecognised client is
-/// reported, never mapped onto a harness it might be.
+/// A name in crag's harness table, alone or with more behind it (Cursor's
+/// `cursor-vscode`, Copilot's `copilot-cli`), is recorded as that harness's
+/// canonical name. Any other name is recorded as the client gave it,
+/// sanitised by [`crate::calls::sanitise_provenance`] — an unrecognised
+/// client is reported, never mapped onto a harness it might be.
 fn client_harness(req: &Value) -> Option<String> {
     let raw = req
         .pointer("/params/clientInfo/name")
         .and_then(Value::as_str)?;
     let name = crate::calls::sanitise_provenance(raw)?;
-    Some(
-        crate::harness::Harness::ALL
-            .into_iter()
-            .find(|h| h.name().eq_ignore_ascii_case(&name))
-            .map_or(name, |h| h.name().to_string()),
-    )
+    let known = crate::harness::Harness::of_client(&name);
+    Some(known.map_or(name, |h| h.name().to_string()))
 }
 
 fn initialize() -> Value {
@@ -545,6 +560,15 @@ fn unknown_arguments(tool: &str, args: &Value) -> Option<String> {
         names.join(", "),
         extra.join(", ")
     ))
+}
+
+/// Whether `args` could be a call to crag's own `tool`: some arguments, and
+/// none its schema does not name. For a harness that reports an MCP call
+/// without saying whose tool it was.
+pub fn takes(tool: &str, args: &Value) -> bool {
+    AGENT_TOOLS.contains(&tool)
+        && args.as_object().is_some_and(|a| !a.is_empty())
+        && unknown_arguments(tool, args).is_none()
 }
 
 /// The required arguments a call left out, said back with the form: the

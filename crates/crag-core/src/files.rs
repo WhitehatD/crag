@@ -10,7 +10,7 @@
 //! read from the note's words but the paths it declared.
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 pub mod disk;
@@ -189,9 +189,49 @@ pub fn notes_declaring(conn: &Connection, abs: &Path, limit: usize) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The tools that change a file, as the tool log names them.
-pub const EDIT_TOOLS_SQL: &str =
-    "'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch', 'edit', 'create', 'write_file', 'replace'";
+/// The tools that change a file, as the tool log names them, in every agent
+/// crag connects: each by the name its own hook payload was seen, or is
+/// documented, to give.
+pub const EDIT_TOOLS: [&str; 24] = [
+    // Claude Code
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    // Codex and OpenCode 1.x; Droid's spelling with a GPT model; OpenCode 2.x
+    "apply_patch",
+    "ApplyPatch",
+    "patch",
+    // GitHub Copilot, Qwen Code, OpenCode, Devin
+    "edit",
+    "create",
+    "write",
+    "notebook_edit",
+    // Gemini CLI
+    "write_file",
+    "replace",
+    // Grok Build
+    "search_replace",
+    // Kiro
+    "fs_write",
+    "fs_append",
+    "str_replace",
+    "delete_file",
+    // Factory Droid
+    "Create",
+    // Cursor, whose edit event names no tool
+    "afterFileEdit",
+    "StrReplace",
+    "Delete",
+    "EditNotebook",
+    "multi_edit",
+];
+
+/// [`EDIT_TOOLS`] as the inside of an SQL `IN (...)`.
+pub fn edit_tools_sql() -> String {
+    let quoted: Vec<String> = EDIT_TOOLS.iter().map(|t| format!("'{t}'")).collect();
+    quoted.join(", ")
+}
 
 /// How far back a session's edits count as what its note is about: a quarter
 /// of a day before the save.
@@ -209,35 +249,61 @@ pub fn record_edits(conn: &Connection, id: i64, session: &str) -> Result<usize> 
             "INSERT OR IGNORE INTO note_edits (note_id, session_id, project, path)
              SELECT i.id, w.session_id, w.project, w.path
                FROM insights i JOIN working_set w ON w.session_id = ?2
-              WHERE i.id = ?1 AND w.tool IN ({EDIT_TOOLS_SQL})
+              WHERE i.id = ?1 AND w.tool IN ({})
                 AND w.project IS NOT NULL AND w.path != ''
                 AND julianday(w.touched_at) BETWEEN julianday(i.created_at) - {EDITS_WINDOW_DAYS}
-                                                AND julianday(i.created_at) + {SAVE_CALL_GAP_DAYS}"
+                                                AND julianday(i.created_at) + {SAVE_CALL_GAP_DAYS}",
+            edit_tools_sql()
         ),
         params![id, session],
     )?)
 }
 
-/// The newest live note whose session edited `path` of `project`, saved by
-/// another session than `session` and never shown to it.
-pub fn note_edited(
+/// The newest live note about `path` of `project`, saved by another session
+/// than `session` and never shown to it.
+///
+/// A note that lists the file is about it, whatever its session did: that is
+/// what `save` asks for the files for. Only without one is a note taken from
+/// what a session edited before it saved, and then not one that lists other
+/// files. `root` is the main checkout of the repository the file is in: a
+/// note is filed under the project it was saved in, which need not be the
+/// file's.
+pub fn note_about(
     conn: &Connection,
     project: &str,
+    root: Option<&Path>,
     path: &str,
     session: &str,
 ) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT e.note_id FROM note_edits e JOIN insights i ON i.id = e.note_id
+    const LIVE: &str = "i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
+            AND NOT EXISTS (SELECT 1 FROM notes_shown s WHERE s.session_id = ?3 AND s.note_id = i.id)
+          ORDER BY i.created_at DESC, i.id DESC LIMIT 1";
+    let mut listed = conn.prepare_cached(&format!(
+        "SELECT i.id FROM note_files f JOIN insights i ON i.id = f.note_id
+           LEFT JOIN note_origin o ON o.note_id = i.id
+          WHERE f.rel = ?2 AND (i.project = ?1 OR f.repo = ?4)
+            AND COALESCE(o.session_id, '') != ?3
+            -- What was signed names its session among the words of its entry.
+            AND NOT EXISTS (SELECT 1 FROM record_entries e WHERE e.n = o.entry
+                               AND instr(e.payload, CAST(?3 AS BLOB)) > 0)
+            AND {LIVE}"
+    ))?;
+    let root = root.map(crate::paths::slash);
+    let found = listed
+        .query_row(params![project, path, session, root], |r| r.get(0))
+        .optional()?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    let mut edited = conn.prepare_cached(&format!(
+        "SELECT i.id FROM note_edits e JOIN insights i ON i.id = e.note_id
           WHERE e.project = ?1 AND e.path = ?2 AND e.session_id != ?3
-            AND i.origin = 'ledger' AND i.status = 'active' AND i.superseded_by IS NULL
-            AND NOT EXISTS (SELECT 1 FROM notes_shown s WHERE s.session_id = ?3 AND s.note_id = e.note_id)
-          ORDER BY i.created_at DESC, i.id DESC LIMIT 1",
-    )?;
-    let mut rows = stmt.query(params![project, path, session])?;
-    Ok(match rows.next()? {
-        Some(r) => Some(r.get(0)?),
-        None => None,
-    })
+            AND NOT EXISTS (SELECT 1 FROM note_files f WHERE f.note_id = i.id)
+            AND {LIVE}"
+    ))?;
+    Ok(edited
+        .query_row(params![project, path, session], |r| r.get(0))
+        .optional()?)
 }
 
 /// What happened to a declared file since its note was saved, as one dated

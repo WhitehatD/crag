@@ -1,6 +1,7 @@
 use super::*;
 use crate::calls::bed::{in_session, Bed};
 use serde_json::json;
+use std::path::Path;
 
 #[test]
 fn a_note_crosses_only_between_different_agents() {
@@ -110,7 +111,7 @@ fn a_file_another_session_edited_before_saving_delivers_that_note() {
     let after = |session: &str, path: &str| {
         let touched = json!([{ "project": "crag", "path": path, "tool": "Read" }]);
         let touched: Vec<Touched> = serde_json::from_value(touched).unwrap();
-        after(&bed.conn, session, &touched).unwrap()
+        after(&bed.conn, session, Some(Path::new("/w/crag")), &touched).unwrap()
     };
     assert_eq!(after("s", "bench/replay.py").unwrap()["id"], id);
     assert!(after("s", "src/other.rs").is_none());
@@ -124,4 +125,27 @@ fn a_file_another_session_edited_before_saving_delivers_that_note() {
     };
     delivered(&bed.conn, &in_session("s"), &block).unwrap();
     assert!(after("s", "bench/replay.py").is_none());
+
+    // A note that lists the file is about it, though its session only read it, and
+    // comes before one that was saved after an edit.
+    let other = bed.older_note("The replay is seeded.");
+    let edits = "INSERT INTO note_edits (note_id, session_id, project, path)
+                 VALUES (?1, 'x', 'crag', 'bench/replay.py')";
+    bed.conn.execute(edits, [other]).unwrap();
+    let listed = bed.older_note("Prompts come from the copy.");
+    bed.conn
+        .execute(
+            "INSERT INTO note_files (note_id, path, repo, rel)
+             VALUES (?1, 'bench/replay.py', '/w/crag', 'bench/replay.py')",
+            [listed],
+        )
+        .unwrap();
+    assert_eq!(after("t", "bench/replay.py").unwrap()["id"], listed);
+    // One that lists another file is not about this one, whatever its session edited.
+    bed.conn
+        .execute("UPDATE note_files SET rel = 'docs/other.md'", [])
+        .unwrap();
+    bed.conn.execute(edits, [listed]).unwrap();
+    assert_eq!(after("t", "bench/replay.py").unwrap()["id"], other);
+    assert_eq!(after("t", "docs/other.md").unwrap()["id"], listed);
 }

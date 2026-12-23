@@ -208,7 +208,7 @@ fn give_up_after(patience: Duration, event: Event, harness: Harness) {
         if !has_answered {
             let why = format!("crag did not answer within {} s", seconds(patience));
             let line = failure_line(event, &why);
-            print(&harness::render_context(harness, event, &line));
+            print(&harness::render_answer(harness, event, None, &line));
         }
         // One that is writing is done in a moment.
         for _ in 0..20 {
@@ -420,7 +420,14 @@ impl Run {
         };
         self.failed = Some(usage::fail_kind(&reason));
         let line = failure_line(self.event, &reason);
-        harness::render_context(self.speaks(), self.event, &line)
+        self.render(&line)
+    }
+
+    /// `said` as this harness wants to hear it. The answer names the event as the
+    /// payload did: one hook can serve several.
+    fn render(&self, said: &str) -> String {
+        let named = harness::field(&self.payload, &["hook_event_name"]);
+        harness::render_answer(self.speaks(), self.event, named.as_deref(), said)
     }
 
     /// Read the payload: which harness sent it, and what it says.
@@ -513,10 +520,7 @@ impl Run {
         let why = keep::may_begin(crag_home, &self.moment()).err()?;
         let (harness, event) = (self.speaks(), self.event);
         if why == Why::Uninstalled {
-            return Some(match event {
-                Event::Reply => "{}".into(),
-                _ => String::new(),
-            });
+            return Some(self.render(""));
         }
         let d = harness.dialect();
         let own_call = harness::crag_call(self.incoming.tool.as_deref().unwrap_or_default());
@@ -524,7 +528,7 @@ impl Run {
             Event::Prompt => d.prompt_context,
             Event::PostTool => d.tool_context,
             // A turn's end reads JSON on stdout in Codex ([`Run::answer`]).
-            Event::Reply => return Some("{}".into()),
+            Event::Reply => return Some(self.render("")),
             // The bridge cannot tell whose call it is, and this can.
             Event::PreTool if own_call.is_some() => {
                 return Some(harness::render_refusal(harness, &why.for_the_agent()))
@@ -544,8 +548,8 @@ impl Run {
             None => String::new(),
         };
         Some(match is_heard {
-            true => harness::render_context(harness, event, &says),
-            false => String::new(),
+            true => self.render(&says),
+            false => self.render(""),
         })
     }
 
@@ -582,7 +586,7 @@ impl Run {
         // it needs to know nothing of where the call stands.
         if self.event == Event::PreTool {
             let said = self.before_acting(conn);
-            return Ok(harness::render_context(self.speaks(), self.event, &said));
+            return Ok(self.render(&said));
         }
         // Everything is read from one state of the ledger, and takes one lock.
         let view = conn.unchecked_transaction()?;
@@ -598,11 +602,9 @@ impl Run {
         drop(view);
         if self.event == Event::Reply {
             self.did.replied.clone_from(&self.incoming.reply);
-            // A turn's end reads JSON on stdout in Codex, plain text invalid
-            // there, so an empty object says nothing.
-            return Ok("{}".to_string());
+            return Ok(self.render(""));
         }
-        Ok(harness::render_context(self.speaks(), self.event, &said))
+        Ok(self.render(&said))
     }
 
     /// The session's id, when the harness named one and it stands somewhere.
@@ -789,7 +791,9 @@ impl Run {
         if !tells || files.is_empty() || self.now.given >= TURN_NOTES {
             return Ok(String::new());
         }
-        let Some(hit) = moments::after(conn, &here.session_id, &files)? else {
+        // A note's files are recorded under the main checkout.
+        let root = crag_core::identity::main_worktree(here.root());
+        let Some(hit) = moments::after(conn, &here.session_id, root.as_deref(), &files)? else {
             return Ok(String::new());
         };
         let hit: say::Hit = serde_json::from_value(hit)

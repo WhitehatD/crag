@@ -493,8 +493,11 @@ def everything(crag):
     check("the folder is kept out", code == 0 and "alone" in said, said)
     said = is_quiet(c, "a folder on the list", slash(acme / "src"))
     told = [name for name, text in said.items() if "Do not call crag's save and recall" in text]
-    check("every agent that can hear it is told once", len(told) == len(AGENTS) - 1 and all(
-        text.count("crag was told to leave") <= 1 for text in said.values()), said)
+    hears = {a["id"] for a in json.loads(c.run("agents", "--json")[1])["agents"]
+             if a["notes_with_prompt"] or a["notes_after_tool"]}
+    check("every agent that can hear it is told once", set(told) == hears and all(
+        text.count("Do not call crag's save and recall") <= 1 for text in said.values()),
+        [(name, said[name]) for name in sorted(set(told) ^ hears)] or said)
     refused, text = agent.save(SECRET)
     check("an open agent cannot save there", refused and "crag was told to leave" in text, text)
     refused, text = agent.call("recall", query=KEPT)

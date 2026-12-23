@@ -9,6 +9,7 @@ mod account;
 mod arrival;
 mod calls;
 mod core_cmd;
+mod edit;
 mod forget_cmd;
 mod gates;
 mod harness;
@@ -109,11 +110,26 @@ Everything else goes through the agent: save and recall are its two tools,
 reached through `crag mcp`.
 ";
 
+/// A reader that has seen enough (`crag agents | head -3`) is no failure:
+/// Rust's `println!` panics on it, and this ends the command quietly instead.
+/// The hook and the MCP bridge write their own output and never come here.
+fn end_quietly_when_nobody_reads() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let said = info.payload().downcast_ref::<String>();
+        if said.is_some_and(|s| s.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        usual(info);
+    }));
+}
+
 /// Runs the command, then asks about usage counts if this computer's owner is
 /// at the terminal and never was asked.
 pub fn main() -> Result<()> {
     #[cfg(target_env = "musl")]
     heap::to_sqlite();
+    end_quietly_when_nobody_reads();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name = args.first().map_or("", String::as_str);
     let helps = args.iter().any(|a| a == "-h" || a == "--help");
@@ -178,6 +194,12 @@ fn run(args: &[String]) -> Result<i32> {
         Some("uninstall") => known_flags(&args[1..], &["--agent"], &[])?,
         _ => {}
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("init" | "uninstall" | "connect" | "status" | "agents")
+    ) {
+        harness::look_around(&home_dir());
+    }
     let done = match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
         Some("uninstall") => uninstall_all(&args[1..]),
@@ -192,7 +214,8 @@ fn run(args: &[String]) -> Result<i32> {
             // For a script, and in no usage text: an agent reads words.
             let in_json = args.iter().any(|a| a == "--json");
             let install = std::sync::Arc::new(install(&db));
-            mcp::run(&db, install, roots, in_json)
+            let named = flag(&args[1..], "--harness");
+            mcp::run(&db, install, roots, in_json, named)
         }
         Some("hook") => {
             let Some(event) = args.get(1).and_then(|e| harness::Event::parse(e)) else {
@@ -734,15 +757,50 @@ fn init(argv: &[String]) -> Result<()> {
     for h in left_out.iter().filter(|h| h.is_present(&home)) {
         println!("  {:<12} {}", h.name(), left_out_text(h.name()));
     }
-    let mut attached = 0usize;
+    // Who is here, before crag writes anything: Devin's hooks go into
+    // ~/.claude, which must not read as Claude Code being installed.
+    let here: Vec<harness::Harness> = agents
+        .iter()
+        .copied()
+        .filter(|h| h.is_present(&home))
+        .collect();
+    let old_opencode = here
+        .contains(&harness::Harness::OpenCode)
+        .then(gates::opencode_version)
+        .flatten()
+        .filter(|v| *v < gates::OPENCODE_SINCE);
+    let mut attached = Vec::new();
     for &h in &agents {
-        if !h.is_present(&home) {
-            println!("  {:<12} not present", h.name());
+        if !here.contains(&h) {
+            // One of a product's programs is not here, and the others may be.
+            let which = match h.dialect().family {
+                Some(_) => format!(": {}", h.title()),
+                None => String::new(),
+            };
+            println!("  {:<12} not present{which}", h.name());
+            // An earlier crag took a sister program's folder for this one's.
+            if h.dialect().family.is_some() && status::connected(h, &home) {
+                detach(&[h], &home);
+                edit::set_connected(&home, h.name(), false)?;
+            }
             continue;
         }
-        match harness::install(h, &home, &exe) {
+        let hooks = match old_opencode.filter(|_| h == harness::Harness::OpenCode) {
+            None => harness::install(h, &home, &exe),
+            Some((x, y, z)) => {
+                // One written while it was newer, or by an older crag, would
+                // stop this OpenCode from starting.
+                let _ = harness::uninstall(h, &home);
+                let (a, b, c) = gates::OPENCODE_SINCE;
+                Err(anyhow::anyhow!(
+                    "OpenCode {x}.{y}.{z} cannot run crag's plugin, so notes do not arrive by themselves; save and recall work. Update it to {a}.{b}.{c} or later and run `crag init` again"
+                ))
+            }
+        };
+        let connected = hooks.is_ok();
+        match hooks {
             Ok(i) => {
-                attached += 1;
+                attached.push(h);
                 let events: Vec<&str> = i.events.iter().map(|e| e.as_str()).collect();
                 let replaced = if i.replaced > 0 {
                     format!(" (replaced {} stale)", i.replaced)
@@ -757,6 +815,30 @@ fn init(argv: &[String]) -> Result<()> {
                 );
             }
             Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+        if connected {
+            edit::set_connected(&home, h.name(), true)?;
+            // Where it was told to keep its configuration, for a later
+            // command run without the variable.
+            for m in h.dialect().moved_by {
+                if let Some(folder) = harness::named_folder(m.var) {
+                    edit::remember_moved(&home, m.var, &folder)?;
+                }
+            }
+        }
+        // The tools before the words about them: an agent is not told to use
+        // what it does not have.
+        let tools =
+            harness::register_mcp(h, &home, &exe).map_err(|e| anyhow::anyhow!("SKIPPED: {e}"));
+        match &tools {
+            Ok(Some(path)) => {
+                println!("  {:<12} mcp registered in {}", h.name(), path.display())
+            }
+            Ok(None) => {}
+            Err(e) => println!("  {:<12} mcp {e}", h.name()),
+        }
+        if tools.is_err() && !connected {
+            continue;
         }
         match instructions::install(h, &home) {
             Ok(Some((path, true))) => {
@@ -776,18 +858,13 @@ fn init(argv: &[String]) -> Result<()> {
             Ok(None) => {}
             Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
         }
-        match harness::register_mcp(h, &home, &exe) {
-            Ok(Some(path)) => println!("  {:<12} mcp registered in {}", h.name(), path.display()),
-            Ok(None) => {}
-            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
-        }
     }
 
     // Codex runs a hook only once it is trusted. Running `crag init` is that
     // decision for crag's own hooks; the user's other hooks keep whatever
     // trust they had (crate::gates::codex_trust).
-    let chosen = |name: &str| agents.iter().any(|h| h.name() == name);
-    if chosen("codex") && harness::Harness::parse("codex").is_some_and(|h| h.is_present(&home)) {
+    let present = |name: &str| here.iter().any(|h| h.name() == name);
+    if present("codex") {
         match gates::codex_trust(&home) {
             Ok(0) => {}
             Ok(n) => println!(
@@ -804,9 +881,10 @@ fn init(argv: &[String]) -> Result<()> {
 
     // Every agent that asks before each tool call is told once that crag's
     // tools are allowed, the way it documents (crate::gates::auto_approve).
-    for name in gates::auto_approve(&home, &chosen) {
+    for name in gates::auto_approve(&home, &present) {
         println!("  {name:<12} crag's tools allowed");
     }
+    instructions::settle(&home, &|h| here.contains(&h));
 
     let here = telemetry::Here::new(db);
     // `crag import` below asks a question of its own.
@@ -825,37 +903,50 @@ fn init(argv: &[String]) -> Result<()> {
         ),
     }
 
-    if attached == 0 {
+    if attached.is_empty() {
         println!(
-            "\nNo harness found under {}. crag is installed but nothing calls it yet.",
+            "\nNo agent found under {}. crag is installed but nothing calls it yet.\n\
+             Start your agent once, then run `crag init` again. `crag agents` lists the ones it knows.",
             home.display()
         );
     } else {
         println!("\n{WHAT_IT_KEEPS}");
+        let tools = harness::Harness::products(&attached);
         println!(
-            "\nReady. crag is connected to {attached} agent(s): start a new session in any of them."
+            "\nReady. crag is connected to {}: {}.\nIt works from your next session on.",
+            crag_core::words::plural(tools.len(), "tool"),
+            tools.iter().map(|t| t.name).collect::<Vec<_>>().join(", ")
         );
-        let present = |name: &str| {
-            chosen(name) && harness::Harness::parse(name).is_some_and(|h| h.is_present(&home))
-        };
         let mut asks = Vec::new();
+        if present("claude-code") {
+            asks.push("  Claude Code in a terminal runs hooks only in folders you trust: choose\n  \"Yes, I trust this folder\" when it asks.");
+        }
         if present("gemini-cli") {
             asks.push("  Gemini CLI runs hooks and MCP servers only in folders you trust:\n  answer Trust when it asks in a project folder.");
         }
         if present("kiro") {
-            asks.push("  Kiro runs hooks only in a trusted workspace: open a project folder and trust it.");
+            asks.push("  Kiro runs hooks only in a trusted workspace: open a project folder and trust it.\n  In scripts, start it with `kiro-cli chat --v3 --no-interactive`: without --v3 it runs no hook of crag's.");
         }
         if present("devin") || present("factory-droid") {
             asks.push("  Devin and Factory Droid run hooks only in folders you trust: trust the folder when asked.");
         }
-        if present("opencode") && std::env::var_os("XDG_CONFIG_HOME").is_some() {
-            asks.push("  OpenCode reads its config from XDG_CONFIG_HOME, which is set here; crag wrote\n  ~/.config/opencode: copy its plugins/crag.js and `mcp.crag` there, or unset it.");
+        if present("cursor") && gates::has_the_app(&home) {
+            asks.push("  The Grok Build desktop app (formerly Cursor) asks before each of crag's tools until\n  you allow them there.");
+        }
+        if present("grok-build") {
+            asks.push("  Grok Build in a terminal runs hooks only in folders you trust: answer yes when it asks.");
         }
         if present("copilot") {
-            asks.push("  Copilot CLI asks before each tool call: allow crag's save and recall\n  for the session, or start it with --allow-tool 'crag'.");
+            asks.push("  Copilot CLI asks the first time in each repository before crag's save and recall:\n  choose \"Yes, and don't ask again\", or start it with --allow-tool 'crag'.");
+        }
+        if present("opencode") && gates::opencode_version().is_some_and(|v| v.0 == 1) {
+            asks.push("  OpenCode 1.x takes a minute or two over its next start, once: it installs\n  its own plugin support the first time there is a plugin.");
         }
         if !asks.is_empty() {
             println!("\nOne step in your agent:\n{}", asks.join("\n"));
+        }
+        for old in attached.iter().filter_map(|h| h.legacy()) {
+            println!("\n{}", status::legacy_lines(&old).join("\n"));
         }
         println!(
             "\n`crag status` shows, for each agent, whether it runs crag and what to do if not."
@@ -905,8 +996,8 @@ fn agents(as_json: bool) -> Result<()> {
     }
     let home = home_dir();
     println!(
-        "{:<16} {:<10} {:<8} {:<8} save+recall",
-        "agent", "here", "prompt", "tool"
+        "{:<14} {:<10} {:<7} {:<5} {:<12} agent",
+        "name", "here", "prompt", "tool", "save+recall"
     );
     for (a, h) in c["agents"]
         .as_array()
@@ -916,8 +1007,8 @@ fn agents(as_json: bool) -> Result<()> {
     {
         let yes = |k: &str| if a[k] == true { "yes" } else { "-" };
         println!(
-            "{:<16} {:<10} {:<8} {:<8} {}",
-            a["name"].as_str().unwrap_or_default(),
+            "{:<14} {:<10} {:<7} {:<5} {:<12} {}",
+            h.name(),
             if h.is_present(&home) {
                 "installed"
             } else {
@@ -926,8 +1017,10 @@ fn agents(as_json: bool) -> Result<()> {
             yes("notes_with_prompt"),
             yes("notes_after_tool"),
             yes("save_and_recall"),
+            h.title(),
         );
     }
+    println!("\n{}", harness::counted());
     Ok(())
 }
 
@@ -963,7 +1056,6 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
     let agents = selected_agents(argv)?;
     let every = agents.len() == harness::Harness::ALL.len();
     let home = home_dir();
-    let mut removed = 0usize;
     // An agent that is open keeps the hooks it started with. This makes them stop at once.
     let everyone = every.then_some(crag_core::keep::EVERY_AGENT);
     let names = agents.iter().map(|h| h.name()).chain(everyone);
@@ -974,41 +1066,42 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
             Err(e) => println!("rules       {e:#}"),
         }
     }
-    for &h in &agents {
-        match harness::uninstall(h, &home) {
-            Ok(0) => {}
-            Ok(n) => {
-                removed += n;
-                println!(
-                    "  {:<12} removed {}",
-                    h.name(),
-                    crag_core::words::plural(n, "hook")
-                );
-            }
-            Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
-        }
-        match instructions::uninstall(h, &home) {
-            Ok(true) => println!("  {:<12} removed its instructions block", h.name()),
-            Ok(false) => {}
-            Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
-        }
-        match harness::unregister_mcp(h, &home) {
-            Ok(true) => {
-                removed += 1;
-                println!("  {:<12} mcp unregistered", h.name());
-            }
-            Ok(false) => {}
-            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
-        }
+    // Where they are now, and in each folder a variable named when crag was
+    // installed: this shell may not have it.
+    let mut removed = harness::with_folders(Vec::new(), || detach(&agents, &home));
+    let mut places = harness::named_folders();
+    for (var, folders) in edit::moved(&home) {
+        places.extend(folders.into_iter().map(|f| (var.clone(), PathBuf::from(f))));
     }
+    places.dedup();
+    for place in places {
+        let moved: Vec<harness::Harness> = agents
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.dialect().moved_by.iter().any(|m| m.var == place.0)
+                    || (*h == harness::Harness::Cursor && place.0.contains("CONFIG"))
+            })
+            .collect();
+        removed += harness::with_folders(vec![place], || detach(&moved, &home));
+    }
+    for h in &agents {
+        edit::set_connected(&home, h.name(), false)?;
+    }
+    let left = edit::connected(&home);
+    instructions::settle(&home, &|h| left.iter().any(|a| a == h.name()));
     let _ = import::forget(&agents);
-    // crag's allow-list and trust entries, now that its hooks and server are gone.
-    gates::revoke(&home, &|name| agents.iter().any(|h| h.name() == name));
     // An older crag's service serves every agent: it stays while any of them is
     // attached.
-    if every && moving::end_service(&home)? {
-        removed += 1;
-        println!("  {:<12} background service removed", "daemon");
+    if every {
+        edit::forget_moved(&home)?;
+        if moving::end_service(&home)? {
+            removed += 1;
+            println!("  {:<12} background service removed", "daemon");
+        }
+        for name in service::off_the_path(&home, &crag_home()) {
+            println!("  {:<12} taken off the PATH in ~/{name}", "crag");
+        }
     }
     if removed == 0 {
         println!("nothing to remove");
@@ -1021,9 +1114,69 @@ fn uninstall_all(argv: &[String]) -> Result<()> {
             );
         }
         println!("The ledger is untouched.");
+        if every {
+            println!(
+                "The program and your notes are still in {}: `{} init` connects them again,\nand removing that folder removes both.",
+                crag_home().display(),
+                own_exe().unwrap_or_else(|_| "crag".into())
+            );
+        }
     }
     Ok(())
 }
+
+/// Take crag out of `agents`, where they keep their configuration now.
+/// Returns how many hooks and servers were removed.
+fn detach(agents: &[harness::Harness], home: &Path) -> usize {
+    let mut removed = 0usize;
+    for &h in agents {
+        // Devin runs Claude Code's hooks: while one of the two stays, so do
+        // they.
+        if let Some(other) = h.shares_hooks(home, agents) {
+            println!(
+                "  {:<12} hooks kept in {}: {} runs them too",
+                h.name(),
+                h.config_path(home).display(),
+                other.dialect().display
+            );
+        }
+        let hooks = match h.shares_hooks(home, agents) {
+            None => harness::uninstall(h, home),
+            Some(_) => Ok(0),
+        };
+        match hooks {
+            Ok(0) => {}
+            Ok(n) => {
+                removed += n;
+                println!(
+                    "  {:<12} removed {}",
+                    h.name(),
+                    crag_core::words::plural(n, "hook")
+                );
+            }
+            Err(e) => println!("  {:<12} SKIPPED: {e}", h.name()),
+        }
+        match instructions::uninstall(h, home) {
+            Ok(true) => println!("  {:<12} removed its instructions block", h.name()),
+            Ok(false) => {}
+            Err(e) => println!("  {:<12} instructions SKIPPED: {e}", h.name()),
+        }
+        match harness::unregister_mcp(h, home) {
+            Ok(true) => {
+                removed += 1;
+                println!("  {:<12} mcp unregistered", h.name());
+            }
+            Ok(false) => {}
+            Err(e) => println!("  {:<12} mcp SKIPPED: {e}", h.name()),
+        }
+    }
+    // crag's allow-list and trust entries, now that its hooks and server are gone.
+    gates::revoke(home, &|name| agents.iter().any(|h| h.name() == name));
+    removed
+}
+
+#[cfg(test)]
+mod agent_tests;
 
 #[cfg(test)]
 mod tests {

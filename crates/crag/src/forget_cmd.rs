@@ -244,7 +244,7 @@ fn name_of(what: &What) -> String {
 fn session_line(seen: &Seen) -> String {
     let id = seen.id.as_deref().map_or("no number", short);
     format!(
-        "  {:<10} {:<16} {}  {:>6}  {}\n",
+        "  {:<10} {:<22} {}  {:>6}  {}\n",
         printable(id),
         agent_name(seen.agent.as_deref()),
         local_minute(&seen.last),
@@ -253,7 +253,7 @@ fn session_line(seen: &Seen) -> String {
     )
 }
 
-const COLUMNS: &str = "  number     agent            last used         things  folder\n";
+const COLUMNS: &str = "  number     agent                  last used         things  folder\n";
 
 fn last_text(sessions: &[Seen]) -> String {
     if sessions.is_empty() {
@@ -795,24 +795,27 @@ mod tests {
 
     #[test]
     fn an_agent_that_does_not_say_who_saves_is_named() {
-        let bed = Bed::new("cursor");
-        let o = Observation {
-            folder: "/work".into(),
-            project: None,
-            harness: Some("cursor".into()),
-            session_id: Some(ONE.into()),
-            seen: Kind::Message,
-            tool: None,
-            subject: None,
-            text: "hello".into(),
-            said_by: None,
-        };
-        observe::record(&bed.conn(), &o).unwrap();
-        let (_, said) = bed.run(&["last", "--yes"], None);
-        assert!(
-            said.contains("Cursor does not tell crag which session saves a note"),
-            "{said}"
-        );
+        for h in Harness::ALL {
+            let bed = Bed::new(&format!("saves-{}", h.name()));
+            let o = Observation {
+                folder: "/work".into(),
+                project: None,
+                harness: Some(h.name().into()),
+                session_id: Some(ONE.into()),
+                seen: Kind::Message,
+                tool: None,
+                subject: None,
+                text: "hello".into(),
+                said_by: None,
+            };
+            observe::record(&bed.conn(), &o).unwrap();
+            let (_, said) = bed.run(&["last", "--yes"], None);
+            let named = format!(
+                "{} does not tell crag which session saves a note",
+                h.dialect().display
+            );
+            assert_eq!(said.contains(&named), !h.sees_a_save(), "{said}");
+        }
     }
 
     #[cfg(target_os = "linux")]

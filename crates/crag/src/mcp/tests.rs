@@ -160,6 +160,19 @@ fn the_client_named_at_initialize_is_who_every_call_is_made_by() {
     let named = |name: &str| declared_after_initialize(Some(name));
     assert_eq!(named("claude-code").as_deref(), Some("claude-code"));
     assert_eq!(named("Claude-Code").as_deref(), Some("claude-code"));
+    // So does one with more behind it: what Cursor's desktop app, its
+    // command line and Copilot's call themselves.
+    for (client, harness) in [
+        ("cursor-vscode", "cursor"),
+        ("Cursor", "cursor"),
+        ("copilot-cli", "copilot"),
+        ("codex-mcp-client", "codex"),
+    ] {
+        assert_eq!(
+            declared_after_initialize(Some(client)).as_deref(),
+            Some(harness)
+        );
+    }
     // Any other name is reported as given, trimmed and bounded — never
     // mapped onto a harness it might be.
     assert_eq!(named("  some-editor  ").as_deref(), Some("some-editor"));
@@ -499,4 +512,21 @@ fn an_editor_that_starts_the_bridge_at_home_says_where_it_is() {
     assert_eq!(folders("D:/work"), [PathBuf::from("D:/work")]);
     #[cfg(not(windows))]
     assert_eq!(folders("/work/a b:/work/c"), two);
+}
+
+#[test]
+fn arguments_tell_crags_tools_from_anothers_of_the_same_name() {
+    assert!(takes("save", &json!({ "story": "x", "headline": "h" })));
+    assert!(takes("recall", &json!({ "query": "x" })));
+    assert!(!takes("save", &json!({ "path": "/a", "content": "x" })));
+    assert!(!takes("save", &json!({})));
+    assert!(!takes("open", &json!({ "query": "x" })));
+}
+
+#[test]
+fn recall_says_it_only_reads_and_save_does_not() {
+    for t in tool_defs() {
+        let reads = t["annotations"]["readOnlyHint"] == true;
+        assert_eq!(reads, t["name"] == "recall");
+    }
 }

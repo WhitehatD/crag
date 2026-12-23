@@ -120,9 +120,8 @@ fn no_agent_leaves_a_trace_at_any_moment_where_crag_leaves_it_alone() {
                     let raw = payload_of(h, event, &session, &folder, &file);
                     let out = hook_run(event, h.name(), &db, &raw);
                     runs += 1;
-                    if event == Event::Reply {
-                        assert_eq!(out, "{}", "{what}, {}", h.name());
-                    } else if !out.is_empty() {
+                    // What it prints with nothing to say.
+                    if out != harness::render_context(h, event, "") {
                         said.push(out);
                     }
                 }
@@ -299,7 +298,7 @@ fn a_note_saved_in_a_session_left_alone_is_refused_or_erased_again_for_every_age
         };
         let name = h.name();
         // Every way a tool of crag's is called in a hook.
-        let tool = format!("{}save", d.mcp_tool_prefix);
+        let tool = format!("{}save", d.mcp_tool_prefixes[0]);
         let note = saves();
         hook_run(Event::PostTool, name, &db, &payload(&tool, Some(note)));
         assert_eq!(status(note), "active", "{name}: nothing is left alone yet");

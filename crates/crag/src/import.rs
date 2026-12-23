@@ -85,7 +85,7 @@ fn survey(places: &Places, agents: &[Harness]) -> Vec<History> {
     all
 }
 
-/// `Claude Code 352 sessions, Codex 96, Cursor 66, going back to March 2025`.
+/// `Claude Code 352 sessions, Codex 96, Kiro 66, going back to March 2025`.
 /// `None` when no agent kept any that can be read.
 fn told(all: &[History]) -> Option<String> {
     let mut parts = Vec::new();
@@ -1135,7 +1135,7 @@ mod tests {
         ];
         assert_eq!(
             told(&all).unwrap(),
-            "Claude Code 1214 sessions, Codex 37, Cursor 1, going back to March 2025"
+            "Claude Code 1214 sessions, Codex 37, Grok Build desktop app 1, going back to March 2025"
         );
         assert_eq!(told(&[]), None);
     }

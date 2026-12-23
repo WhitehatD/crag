@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag init` finds the sessions your agents kept before crag was attached,
   says how many and how far back they go, and asks once about each agent
   whether to bring them in. It covers every agent crag connects: Claude Code,
-  Codex, Cursor, GitHub Copilot (VS Code and the command line), Gemini CLI,
-  Devin, OpenCode, Kiro, Qwen Code, Factory Droid and Grok Build. `--import`
-  and `--no-import` answer beforehand; without either, nothing is brought in
+  Codex, both programs of Grok Build, GitHub Copilot (VS Code and the command
+  line), Gemini CLI, Devin, OpenCode, Kiro, Qwen Code and Factory Droid.
+  `--import` and `--no-import` answer beforehand; without either, nothing is brought in
   when nobody is at the terminal.
 - `crag import` does the same any time. It can be stopped and run again
   without recording anything twice, `--dry-run` only counts, `--list` shows
@@ -56,6 +56,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag telemetry status` prints your answer, when you gave it, and the next
   report as it will be sent. `crag status` says in one line what becomes of the
   counts.
+- `tests/install`: crag installed for each agent on a clean Linux machine and
+  used as that agent uses it, with the agent's own program where it runs
+  without an account.
+- GitHub Copilot gets notes with your prompt, and the Grok Build desktop app
+  (formerly Cursor) when it opens or changes a file. Grok Build CLI gets crag's
+  instructions, in `~/.grok/AGENTS.md`.
+- What Copilot, Gemini CLI, both of Grok Build's programs and Qwen Code print,
+  answer and fail at is recorded, as it is for the other agents.
+- crag's tools are allowed when `crag init` runs in Grok Build CLI, Devin,
+  Factory Droid and Kiro too, each in its own way. In Factory Droid one call to crag
+  ended a `droid exec` run below `--auto high` with an error.
+- An agent that keeps its configuration elsewhere is found there:
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `QWEN_HOME`, `KIRO_HOME`,
+  `GROK_HOME`, `XDG_CONFIG_HOME` and `CURSOR_CONFIG_DIR`. So is one that is
+  installed and was never started.
+- `crag status` names the agents that are here and that crag is not connected
+  to, and says when a program is one its maker calls legacy: the Cursor CLI
+  (`cursor-agent`) and Grok CLI 1.x. crag works in both.
 
 ### Changed
 
@@ -108,6 +126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed crag from; `crag init --agent <name>` connects it again.
 - What an agent does while something holds the ledger for long is written once it is
   free, in order. Until now it was given up after some seconds, and lost.
+- Cursor is called Grok Build, its name since 30 November 2026. Its maker counts
+  it as one product with the CLI of that name, and so does crag: ten tools.
+  `agents.json` has them under `products`. Under `agents` it has the eleven
+  programs crag connects, each with its `product`.
+- The names crag has for the two stay, in `--agent`, in your notes and in
+  `agents.json`: `cursor` is the Grok Build desktop app, `grok-build` is Grok
+  Build CLI. `crag agents` shows these names beside the programs' own.
 
 ### Removed
 
@@ -126,6 +151,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag core delete-note` left a note's words in the ledger's file when the search
   index had grown in a certain way: SQLite's own merge of an index can keep a deleted
   word. The words are out of the file now.
+- Where Grok Build CLI is installed and Cursor never was, crag no longer finds a
+  Cursor: the CLI's installer makes a `cursor-agent` command, and the CLI a
+  `~/.cursor` folder. `crag init` takes out what an earlier one wrote there.
+- Grok Build CLI no longer says "Hooks loaded with 5 errors" at every start. It
+  reads `~/.cursor/hooks.json` too and refused crag's hooks for the desktop app;
+  they are written so that it passes over them. Hooks of your own in that file
+  it still counts.
+- A note about a file comes when the file is opened, whichever agent saved it:
+  crag knows its own save and each agent's edit tools by the names they all
+  use, and a note that lists the file comes before one whose session only
+  changed it. Codex, which opens files through the shell, is read there.
+- A note about a file also comes when the file cannot be opened: Claude Code
+  refused the answer, which named the wrong event.
+- With a ledger crag cannot read, the end of a turn no longer makes the agent
+  go on: one answer cost Claude Code nine requests.
+- Settings files are changed in place: comments, indentation, permissions and
+  links stay. One with comments in it is no longer skipped.
+- `crag uninstall` puts every file back byte for byte, removes the ones crag
+  made and its lines in `.profile`, `.bashrc` and `.zshrc`. One agent's removal no longer
+  takes the hooks another agent shares.
+- Codex: what you decided about your own hooks (trusted, turned off) stays
+  with them when crag's are added or removed. crag's instructions go into
+  `AGENTS.override.md` when you have one.
+- Factory Droid: crag's hooks go into `~/.factory/hooks.json` when you have
+  one, which Droid reads instead. Files changed with a GPT model count.
+- Devin: crag no longer hides your `~/.windsurf/global_rules.md`, and its
+  instructions are given once when Claude Code is installed too.
+- Qwen Code: crag's tools run in its default Auto mode without a classifier
+  being asked about each call.
+- Grok Build desktop app: a note saved in it goes to the project that is open,
+  and so does a command that names no folder.
+- OpenCode before 1.3.4 is told to update instead of being given a plugin that
+  stops it. A note about a file a Code Mode script opens reaches the model.
+- `recall` says who said something: you, the agent, or that nobody recorded it.
+- `crag status` says when crag is switched off in the agent's own settings.
 
 ## [1.0.8] - 2026-12-21
 

@@ -1,7 +1,7 @@
 {
   "name": "@whitehatd/crag",
   "version": "1.0.8",
-  "description": "One memory shared by every coding agent on your machine: Claude Code, Codex, Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and Grok.",
+  "description": "One memory shared by every coding agent on your machine: Claude Code, Codex, Grok Build (formerly Cursor), Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.",
   "bin": {
     "crag": "bin/crag.js"
   },
@@ -41,7 +41,7 @@
     "qwen-code",
     "factory-droid",
     "opencode",
-    "grok",
+    "grok-build",
     "local-first"
   ],
   "author": "Alexandru Cioc (WhitehatD)",

@@ -84,6 +84,7 @@ fn row(f: Found, home: &str, disk: &mut Disk) -> Value {
         "seen_at": r.seen_at,
         "folder": r.folder,
         "seen": r.seen,
+        "said_by": r.said_by,
         "tool": r.tool,
         "subject": r.subject,
         "snippet": f.part,

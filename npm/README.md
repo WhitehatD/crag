@@ -5,7 +5,8 @@
 <p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
 
 One memory shared by every coding agent on your machine: Claude Code, Codex,
-Cursor, Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory Droid, OpenCode and Grok.
+Grok Build (formerly Cursor), Gemini CLI, Copilot, Kiro, Devin, Qwen Code, Factory
+Droid and OpenCode.
 Open a new session, say "continue", and the agent already knows where you left off.
 
 <p align="center">
@@ -24,7 +25,7 @@ Then just work. `crag uninstall` removes it and leaves your memory
 file where it is.
 
 To connect or detach only some agents, name them: `crag init --agent opencode`,
-`crag uninstall --agent cursor,kiro`. Every other agent is left as it is.
+`crag uninstall --agent codex,kiro`. Every other agent is left as it is.
 `crag agents` lists the names.
 
 Your agents kept their sessions before crag was there. `crag init` counts them
@@ -49,7 +50,7 @@ irm https://crag.sh/install.ps1 | iex          # Windows
   The first prompt of a new session gets where the last one stopped: your last
   words, what the agent was doing, and the notes that matter.
 - **Every agent shares it.** A note Claude Code saves is there for Codex,
-  Cursor and the rest, in every project, with the nearest project first.
+  Grok Build and the rest, in every project, with the nearest project first.
 - **It arrives before the agent asks.** In supported agents, crag puts what
   matters next to your prompt, and next to a file when the agent opens one.
 - **The newest note wins.** Save a new note on the same subject and every agent

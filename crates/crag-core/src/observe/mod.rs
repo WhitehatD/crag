@@ -458,18 +458,7 @@ fn action(tool: Option<&str>, subject: Option<&str>) -> Option<String> {
     let tool = tool?;
     let subject = subject.map(str::trim).filter(|s| !s.is_empty())?;
     let lower = tool.to_lowercase();
-    if [
-        "edit",
-        "write",
-        "apply_patch",
-        "multiedit",
-        "notebookedit",
-        "replace",
-        "write_file",
-    ]
-    .iter()
-    .any(|t| lower == *t)
-    {
+    if crate::files::EDIT_TOOLS.contains(&tool) {
         let file = subject.rsplit(['/', '\\']).next().unwrap_or(subject);
         return Some(format!("edited {}", one_line(file, 60)));
     }
@@ -479,6 +468,12 @@ fn action(tool: Option<&str>, subject: Option<&str>) -> Option<String> {
         "powershell",
         "run_shell_command",
         "exec_command",
+        // Grok Build, Devin, Factory Droid, Kiro
+        "run_terminal_command",
+        "exec",
+        "execute",
+        "execute_bash",
+        "execute_pwsh",
     ]
     .contains(&lower.as_str())
     {
