@@ -784,6 +784,67 @@ fn a_long_text_with_patterns_in_it_does_not_hold_a_hook_up() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// One search over a whole disk must not silence a session where nothing is left alone.
+#[test]
+fn what_is_too_much_to_look_at_ends_a_turn_only_where_a_folder_was_named() {
+    let dir = scratch("too-many");
+    let too_much: String = (0..1500).map(|n| format!("{n}/{n} ")).collect();
+    let step = |crag: &Path, typed, text: &str| {
+        let said = Said {
+            text,
+            ..Said::default()
+        };
+        let m = Moment {
+            session: Some("s"),
+            places: &[PathBuf::from("/work")],
+            typed,
+            relayed: !typed && text.starts_with('<'),
+            said,
+            ..Moment::default()
+        };
+        may_begin(crag, &m).err()
+    };
+    let free = dir.join("free/.crag");
+    assert_eq!(step(&free, true, "find it"), None);
+    assert_eq!(step(&free, false, &too_much), Some(Why::TooMany));
+    assert_eq!(step(&free, false, "It is in b.txt."), None);
+    assert_eq!(step(&free, false, "<task-notification> done"), None);
+    assert!(!marks(&free).exists(), "nothing is written down of it");
+
+    let named = dir.join("named/.crag");
+    change(&named, |kept| {
+        kept.add_folder(Folder::named("/clients/acme"))
+    })
+    .unwrap();
+    assert_eq!(step(&named, true, "find it"), None);
+    assert_eq!(step(&named, false, &too_much), Some(Why::TooMany));
+    assert_eq!(step(&named, false, "It is in b.txt."), Some(Why::Turn));
+    assert_eq!(step(&named, true, "thanks"), None);
+
+    // The same for an import, which has all moments in one hand.
+    let at = |rules: &Rules| {
+        let mut past = Past::new(rules);
+        let mut may = |text: &str| {
+            let said = Said {
+                text,
+                ..Said::default()
+            };
+            let places = [PathBuf::from("/work")];
+            let m = Moment {
+                session: Some("s"),
+                places: &places,
+                said,
+                at: Some(1),
+                ..Moment::default()
+            };
+            past.may(&m).err()
+        };
+        [may(&too_much), may("It is in b.txt.")]
+    };
+    assert_eq!(at(&load(&free)), [Some(Why::TooMany), None]);
+    assert_eq!(at(&load(&named)), [Some(Why::TooMany), Some(Why::Turn)]);
+}
+
 #[test]
 fn the_rest_of_a_turn_goes_with_what_was_refused_in_it() {
     let dir = scratch("turn");

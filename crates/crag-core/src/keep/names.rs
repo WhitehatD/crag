@@ -16,11 +16,16 @@ use crate::paths::without_slash;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The most folders and names one look asks the disk about. A hook runs after every
 /// call, and what is kept of an output names fewer. A moment that needs more is
 /// left alone ([`Why::TooMany`]): what was not looked at cannot be allowed.
 const ASKED: usize = if cfg!(test) { 2000 } else { 8000 };
+
+/// And the longest a hook goes on asking where no folder was named to crag. An agent
+/// waits for it, and only a [`MARKER`] could still be found.
+const ASKING: Duration = Duration::from_millis(500);
 
 /// The longest word that is taken for a path.
 const LONGEST_PATH: usize = 1024;
@@ -724,6 +729,8 @@ pub(super) struct Look<'r> {
     /// The top of the repository a folder is in.
     tops: RefCell<HashMap<String, Option<String>>>,
     left: Cell<usize>,
+    /// Until when the disk is asked. `None` for as long as it takes.
+    until: Cell<Option<Instant>>,
 }
 
 impl<'r> Look<'r> {
@@ -738,6 +745,7 @@ impl<'r> Look<'r> {
             reals: RefCell::default(),
             tops: RefCell::default(),
             left: Cell::new(ASKED),
+            until: Cell::new(None),
         }
     }
 
@@ -745,12 +753,17 @@ impl<'r> Look<'r> {
     pub(super) fn is_at(&self, at: Option<u64>) {
         self.at.set(at);
         self.left.set(ASKED);
+        let is_hurried = at.is_none() && !self.rules.name_a_folder();
+        self.until.set(is_hurried.then(|| Instant::now() + ASKING));
     }
 
     /// One more question to the disk. An error once there were too many.
     fn asks(&self) -> Result<(), Why> {
         let left = self.left.get().checked_sub(1).ok_or(Why::TooMany)?;
         self.left.set(left);
+        if left % 16 == 0 && self.until.get().is_some_and(|until| until < Instant::now()) {
+            self.left.set(0);
+        }
         Ok(())
     }
 

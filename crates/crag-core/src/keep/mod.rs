@@ -754,6 +754,12 @@ impl Rules {
         look.words(m.places, &m.said).map_err(|why| (why, false))
     }
 
+    /// Whether crag was ever told about a folder on this computer, to leave it alone or
+    /// to forget it. A [`MARKER`] in a repository says so only to whoever comes by it.
+    fn name_a_folder(&self) -> bool {
+        !self.spelled.is_empty() || self.has_forgotten()
+    }
+
     fn has_forgotten(&self) -> bool {
         let kept = self.kept.as_ref();
         kept.is_ok_and(|kept| !kept.forgotten_folders.is_empty())
@@ -821,6 +827,12 @@ impl Held {
         let why = match rules.decide(m, look) {
             // crag is gone from there, and leaves no mark either.
             Err((Why::Uninstalled, _)) => return Err((Why::Uninstalled, None)),
+            // Nothing was found, there was only too much to look at. Where crag was
+            // told about no folder, that is no reason to leave the rest of a turn alone:
+            // one search over a whole disk would silence a session of many agents.
+            Err((Why::TooMany, _)) if !self.refused && !rules.name_a_folder() => {
+                return Err((Why::TooMany, None));
+            }
             Err((why, is_place)) => {
                 (self.turn, self.refused) = (true, true);
                 let folder = why.folder().filter(|_| is_place && is_prompt);
@@ -940,6 +952,8 @@ pub fn may_begin(crag_home: &Path, m: &Moment) -> std::result::Result<(), Why> {
             Ok(())
         }
         Err((Why::Uninstalled, _)) => Err(Why::Uninstalled),
+        // It stands for itself, and the rest of the turn goes on ([`Held::next`]).
+        Err((Why::TooMany, _)) if !held.refused => Err(Why::TooMany),
         Err((why, folder)) => {
             let family = m.family.iter().map(String::as_str);
             for session in std::iter::once(session).chain(family) {
