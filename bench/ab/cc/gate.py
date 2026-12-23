@@ -5,9 +5,10 @@
   guard   before every tool call: files and git history of this return's folder, and the memory's own tools; nothing
           else. After the call limit, one line asks for the answer. If anything here goes wrong the call is refused.
 Each call also leaves two small files in <marks>/calls, one when it starts and one when it ends, with its name and time: so the
-harness knows which calls were refused, how long the memory's own took, and what was still running when a session hung.
+harness knows which calls were refused, how long the memory's own took, and what was still running when a session hung. The call limit
+is for one message of the operator: it begins again with the next.
 
-Usage in the settings of a session: gate.py mark|guard <marks folder> <folder of the return> <call limit> <memory tool prefixes> [--read=<the folder of Claude Code's own notes>]"""
+Usage in the settings of a session: gate.py mark|guard <marks folder> <folder of the return> <call limit> <memory tool prefixes> [--read=<another folder or file that may be read> ...] [--not=<a folder that may not> ...]"""
 import json, os, re, sys, time, uuid
 
 READ_GIT = {"log", "show", "diff", "status", "blame", "shortlog", "ls-files", "ls-tree", "rev-parse", "describe", "cat-file", "grep", "branch", "tag", "stash", "rev-list", "name-rev"}
@@ -54,6 +55,18 @@ def git_ok(command, root, cwd):
     return all(inside(w, root, cwd) for w in words[1:] if re.match(r"^(/|~|[A-Za-z]:|\.\.)", w))
 
 
+def put(tmp, to):
+    """Put a finished file in its place. Windows refuses that while the harness reads the old one, or while the hook of a second call that
+    ended at the same moment does the same: it voided one of the pilot's 91 sessions."""
+    for left in range(40, -1, -1):
+        try:
+            return os.replace(tmp, to)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.025)
+
+
 def note(marks, **what):
     """One file a line: two hooks at once cannot spoil each other's."""
     os.makedirs(os.path.join(marks, "calls"), exist_ok=True)
@@ -63,18 +76,23 @@ def note(marks, **what):
     os.replace(at + ".tmp", at + ".json")
 
 
-def verdict(p, root, limit, prefixes, marks, notes=""):
+def verdict(p, root, limit, prefixes, marks, notes="", closed=()):
     tool, given = p["tool_name"], p.get("tool_input") or {}
-    if sum(n.startswith("start-") for n in os.listdir(os.path.join(marks, "calls")) if n.endswith(".json")) > limit:
+    folder = os.path.join(marks, "calls")
+    since = os.path.getmtime(asked) if os.path.exists(asked := os.path.join(marks, "UserPromptSubmit")) else 0
+    if sum(n.startswith("start-") and os.path.getmtime(os.path.join(folder, n)) >= since for n in os.listdir(folder) if n.endswith(".json")) > limit:
         return "No more tool calls in this session. Answer with what you have."
     if tool in ("Skill", "ToolSearch") or any(tool.startswith(x) for x in prefixes):
         return None
     if tool in ("Read", "Glob", "Grep"):
         where = [given[k] for k in ("file_path", "path") if given.get(k)]
         where += [given["pattern"]] if tool == "Glob" and re.search(r"^(/|~|[A-Za-z]:)|\.\.", given.get("pattern", "")) else []
-        if all(any(inside((w if ".." in w else w.split("*")[0]) or ".", r, p["cwd"]) for r in (root, notes) if r) for w in where):
+        real = lambda w: (w if ".." in w else w.split("*")[0]) or "."
+        if any(inside(real(w), c, p["cwd"]) or inside(c, real(w), p["cwd"]) for w in where or ["."] for c in closed):
+            return "This cannot be opened from here."
+        if all(any(inside((w if ".." in w else w.split("*")[0]) or ".", r, p["cwd"]) for r in (root, *([notes] if isinstance(notes, str) else notes)) if r) for w in where):
             return None
-        return "Only the files of this session's folder can be opened."
+        return "This cannot be opened from here."
     if tool == "Bash" and git_ok(given.get("command", ""), root, p["cwd"]):
         return None
     return "This session is read-only: Read, Glob, Grep, and single read-only git commands (git log, show, diff, status, blame)."
@@ -82,21 +100,21 @@ def verdict(p, root, limit, prefixes, marks, notes=""):
 
 def main():
     marks, root, limit = sys.argv[2], sys.argv[3], int(sys.argv[4])
-    prefixes, notes = [a for a in sys.argv[5:] if not a.startswith("--read=")], "".join(a[7:] for a in sys.argv[5:] if a.startswith("--read="))
+    prefixes, notes = [a for a in sys.argv[5:] if not a.startswith(("--read=", "--not="))], [a[7:] for a in sys.argv[5:] if a.startswith("--read=")]
     raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     p = json.loads(raw)
     event = p.get("hook_event_name") or "Status"  # the status line sends no event name
     tmp = os.path.join(marks, f"{event}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"at": time.time(), **p}, f, ensure_ascii=False)
-    os.replace(tmp, os.path.join(marks, event))
+    put(tmp, os.path.join(marks, event))
     if event == "Status":
         print("test")
     if event in ("PostToolUse", "PostToolUseFailure"):
         note(marks, when="end", tool=p.get("tool_name"), id=p.get("tool_use_id"))
     if event == "PreToolUse":
         note(marks, when="start", tool=p["tool_name"], id=p.get("tool_use_id"))
-        no = verdict(p, root, limit, prefixes, marks, notes)
+        no = verdict(p, root, limit, prefixes, marks, notes, [a[6:] for a in sys.argv[5:] if a.startswith("--not=")])
         if no:
             note(marks, when="refused", tool=p["tool_name"], id=p.get("tool_use_id"))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": no}}))

@@ -98,6 +98,9 @@ it scored 2.11 of 5, barely above no memory (2.00). Its number is reported from 
 
 # The same test inside Claude Code
 
+**Changed since:** the pilot showed that this test hid the project's state and graded guesses about the future. [`REPAIRED.md`](./REPAIRED.md) says
+what is done about it. Where the two disagree, that file wins.
+
 Written on 22 December 2026, before any session of it was run. The code is in [`cc/`](./cc), every
 choice is in [`cc/bench.toml`](./cc/bench.toml), and nothing below may change once `run.py` has written its
 seal. Results are published whichever way they fall.
@@ -326,8 +329,22 @@ folder of their own. All of this was changed before the pilot's seal, and none o
 | A note refused for its markup stopped the intake after 15 notes | No crag arm at all | Rule 1 |
 | The judge wrote in an empty stand-in root before the intake had marked it | The intake refused its own root | Whoever is first marks it |
 
-The judge is not steady. The same 18 questions asked twice: 7 answers moved by one point, and 4 of 18 crossed the line between right and not
-right. With 30 returns that alone hides any small difference. Not changed here: a larger run should ask more than once and take the middle.
+## What the pilot showed about the harness
+
+90 sessions in three arms, no return lost, no memory that failed, no session that saw the owner's own setup. And:
+
+- **One session was void, and that was ours.** Two tool calls ended at the same moment and their hooks replaced the same file at once, which
+  Windows refuses. It ran again and counted. Fixed after the pilot. An arm that makes more calls at once is more exposed to it.
+- **The judge is not quite steady.** Asked the deciding question three times about 88 replies, it gave the same score each time for 67, and 9
+  crossed the line between right and not right. A larger run should ask three times and take the middle.
+- **Two of the 30 returns were not a person's.** They are the first prompts of sessions a script started ("Reply with exactly the
+  text: ..."). `world.py` should leave such sessions out before the next draw.
+- **5 of 30 sessions in each arm ran into the limit of 40 calls.** It fell on the arms alike.
+- **The day is taken in UTC.** For a return after midnight local time the agent is told the day before, while a memory says the local one.
+- **What was never committed counts more than was thought.** On 8 of the 30 returns a verdict turned on changed files, branches or worktrees
+  that the rebuilt folder cannot hold. An agent that looked, saw a clean folder and said so was then called misleading. That is this test's
+  doing, and it falls hardest on an arm that has only the folder to go by. Before a run that counts, the other branches of that day belong in
+  the rebuilt repository, and such returns must be named in the report.
 
 ## What the first installs changed
 

@@ -10,18 +10,23 @@ returns = 30                  # how many returns to draw; 0 = every one that qua
 since = ""                    # only returns from this time on (ISO); the history before it is still taken in
 until = ""                    # only returns before this time; the intake stops at the last one drawn
 leave_out = ["crag"]          # returns in folders naming these are work on the memory under test
-sessions = 1                  # test sessions at once, 3 at most
+sessions = 1                  # test sessions of this run at once; slots.py goes down to one while the machine is short
+at_once = 0                   # over every run on this machine, whoever started it (slots.py); 0 = only this run's own are counted
+apart = []                    # beginnings of the private folders of a run that has places of its own and is not counted here ("V:/")
 cores = 0                     # how many processors the harness and all it starts may use; 0 = all of them
 start_wait = 60               # seconds for the program to show its prompt box
 settle_wait = 10              # seconds given to every memory's servers before typing; what is late counts as missing
-minutes = 6                   # time limit of one turn
+minutes = 10                  # time limit of one turn
 still = 150                   # seconds without a new record or a changed screen: the session hangs
-calls = 40                    # tool calls after which the agent is told to answer with what it has
+calls = 100                   # tool calls in one turn after which the agent is told to answer with what it has. With 40, one session in six was cut short, and a memory's own look-ups counted towards it
 week_ceiling = 85             # start nothing new above this share of the weekly usage limit: sessions, judge, and a memory that calls a model
 
 [world]
 root = "W:/"                  # stands in for the real drive and home folder; empty the first time, not inside a repository
 move = [["D:/", "{root}"], ["~/", "{root}home/"]]
+kept = ""                     # where the rebuilt worlds of the returns wait (rebuilt.py), on the same drive as the root. Empty: the first test, one commit and nothing around it
+past = ""                     # where the past of each return is written as text, for the models that make and check the facts (facts.py)
+homes = ""                    # the private folders of the sessions; beside the root, not in it, now that all of the root may be read. Empty: <root>/s
 
 [claude]
 exe = "~/.local/bin/claude.exe"   # copied into <out>/bin once: the run uses that copy, so an update cannot change it halfway
@@ -30,12 +35,18 @@ model = "claude-opus-5-6"     # what a new user of Claude Code gets, and its def
 effort = "medium"
 path = []                     # folders to add to PATH in every arm (node, bun, uv), when a memory's hooks need them
 tools = ["Read", "Glob", "Grep", "Bash", "Skill", "ToolSearch"]
-line = "Today is {date}. This session is read-only: files and the git history can be read, and nothing can be changed or run."   # it does not say that nothing else can be opened: Claude Code's own memory is files elsewhere, and the agent then left them shut. gate.py refuses the rest
+line = "Today is {date}. This session is read-only: files and the git history can be read, and nothing can be changed or run. {notice}"   # it does not say that nothing else can be opened: Claude Code's own memory is files elsewhere, and the agent then left them shut. gate.py refuses the rest
+
+[facts]                       # the answer key of each return (facts.py)
+maker = "claude-opus-5-6"     # reads the past and the project, and writes the list
+readers = ["claude-opus-5-6", "claude-sonnet-5-5"]   # each looks every fact up, alone; one no takes it out
+effort = "medium"
 
 [judge]
 via = "claude"                # "claude": interactive Claude Code sessions; "api": ANTHROPIC_API_KEY, as in ../grade.py
 model = "claude-sonnet-5-5"
 reference = "acts"            # the one that decides; "reply" and "next" are reported beside it
+times = 3                     # how often the marks, and the repaired 1 to 5 grade, are asked; the middle counts. One answer in four moved when it was asked again
 batch = 1                     # replies in one question. More means fewer programs to start, and a judge that mixes them up: with two it gave a reply
                               # the marks of the other one's reference, a 5 where the same reply alone gets a 1
 
@@ -43,6 +54,14 @@ batch = 1                     # replies in one question. More means fewer progra
 
 [[arm]]
 name = "none"
+
+[[arm]]
+name = "blank"                # no memory, and Claude Code's own records of earlier sessions shut: nothing of the past at all. Only to try the lists: it must do badly where memory is needed
+records = false
+
+[[arm]]
+name = "sources"              # no memory, and the passages that prove the facts, handed over outright: what a perfect memory would get. It must reach 95
+sources = true
 
 [[arm]]
 name = "crag-handed"          # diagnosis only: its hooks, without its tools and its instruction text
@@ -53,6 +72,12 @@ tools = false
 name = "crag"
 memory = "crag"
 tools = true
+
+[[arm]]
+name = "crag-alone"           # crag, and Claude Code's own records of earlier sessions shut, as in the first test: what it holds by itself, beside `blank`
+memory = "crag"
+tools = true
+records = false
 
 [[arm]]
 name = "claude-mem"

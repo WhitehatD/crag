@@ -1,0 +1,21 @@
+{
+ "sha256": "8d1d70453c0f1fca51ac587666ef748bbecf74d75d4d609d5241dabb085f124c",
+ "returns": 60,
+ "of": 109,
+ "left out": {
+  "a script's": 2,
+  "its folder has a third already": 20
+ },
+ "folders": [
+  20,
+  20,
+  11,
+  6,
+  2,
+  1
+ ],
+ "first day": "2026-10-07",
+ "last day": "2026-11-30",
+ "seed": "real2-1",
+ "new sessions": 21
+}

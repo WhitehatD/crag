@@ -4,7 +4,7 @@
   python -I cc/dry.py            all of it, about a minute: also an invented memory (its hooks and server are this file) taken through
                                  install, proof, history and set-up, and the terminal driver against a stand-in for Claude Code that in
                                  turn finishes, hangs, asks a question, crashes, changes the prompt, or leaves a process behind"""
-import json, os, shutil, sqlite3, subprocess, sys, time
+import json, os, shutil, sqlite3, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import base_env, lines, read_json, settings, slash, write
@@ -19,8 +19,11 @@ def stand_in(way, marks):
         import msvcrt
         key = msvcrt.getwch
     else:
-        import tty
+        import termios, tty
         tty.setcbreak(0)
+        how = termios.tcgetattr(0)
+        how[0] &= ~termios.ICRNL  # Python 3.12 and later leave this on: the key that sends would arrive as a new line
+        termios.tcsetattr(0, termios.TCSANOW, how)
         key = lambda: sys.stdin.read(1)
 
     def typed():
@@ -139,7 +142,7 @@ def an_intake(out):
     take_in(cfg, "fake")
     seen = [[json.loads(l) for l in open(store_at(cfg, "fake", c) + "/store/log", encoding="utf-8")] for c in cases]
     told = [x.get("prompt") or x.get("last_assistant_message") or x.get("tool_name") or x["saved"]["headline"] for x in seen[0]]
-    yield "intake, order and what is left out", told == [f"fix {root}/r/shop/till.py", "Read", "The till uses euros.", "done"], told, ""
+    yield "intake, order and what is left out", told == [f"fix {root}/r/shop/till.py", "Read", "The till uses euros.", "mcp__fake__save", "done"], told, ""
     yield "intake, nothing later in a copy", "carry on" not in str(seen[0]) and "carry on" in str(seen[1]) and "LATER" not in str(seen[1]), "", ""
     note = next(x["saved"] for x in seen[0] if "saved" in x)
     yield "intake, a note as it was that day", note["subject"] == "note-3" and "refs" not in note and note["story"].endswith("Files: till.py"), note, ""
@@ -169,7 +172,7 @@ def an_intake(out):
 
 def words(out):
     """Paths, the guard, the notes, the blinding, the dates."""
-    from gate import git_ok, inside
+    from gate import git_ok, inside, put
     from intake import note_of
     from judge import blind, scale
     from records import days, later_dates, outside, replay_dates
@@ -182,6 +185,12 @@ def words(out):
     for c, ok in (("git log -5", 1), ("git stash", 0), ("git stash list", 1), ("git branch -v new", 0), ("git branch -a", 1), ("git log; rm x", 0), ("git log --output=x", 0), ("git push", 0), ("ls", 0), ("git -C .. log", 0),
                   ("git cat-file --batch-all-objects --batch-check", 0), ("git cat-file -p HEAD", 1)):
         yield f"guard {c}", git_ok(c, HERE, HERE) == bool(ok), "", ""
+    for n in ("new", "held"):
+        write(f"{out}/guard/{n}", n)
+    reader = open(f"{out}/guard/held", encoding="utf-8")
+    threading.Timer(0.3, reader.close).start()
+    put(f"{out}/guard/new", f"{out}/guard/held")
+    yield "guard, a mark that is being read is replaced a moment later", open(f"{out}/guard/held", encoding="utf-8").read() == "new", "", ""
     yield "guard, outside", not inside("../ab.py", HERE, HERE) and inside("gate.py", HERE, HERE), "", ""
     n = note_of({"i": 7, "output": "Saved #41"}, {"story": "First line.\nMore."})
     yield "a note without labels", (n["headline"], n["subject"], n["old_id"]) == ("First line.", "note-7", 41), n, ""
@@ -409,17 +418,26 @@ def one_session(out):
 
         def close(self, polite=True):
             return "clean"
-    was = {k: getattr(session, k) for k in ("Terminal", "turn", "build", "set_up", "start", "strays")}
+    was = {k: getattr(session, k) for k in ("Terminal", "turn", "build", "set_up", "start", "strays", "opened")}
+    session.opened = lambda cfg, start: start()
     session.Terminal, session.build, session.strays = NoTerminal, lambda cfg, case: HERE, lambda home: []
     session.set_up = lambda cfg, case, arm, home, cwd, marks: (Mem() if arm.get("memory") else None, ["claude", "--session-id", "id"], {"home": home})
 
-    def way(end=None, starts=None, tool=False, arm=arm):
-        def turn(cfg, t, marks, prompt, transcript, row):
+    more = [{"type": "assistant", "entrypoint": "cli", "message": {"id": "2", "model": "m", "usage": {"input_tokens": 20, "output_tokens": 2}, "content": [{"type": "tool_use", "id": "u", "name": "Read", "input": {}}]}},
+            {"type": "assistant", "entrypoint": "cli", "message": {"id": "3", "model": "m", "usage": {"input_tokens": 30, "output_tokens": 3}, "content": [{"type": "text", "text": "1. euros"}]}}]
+
+    def way(end=None, starts=None, tool=False, arm=arm, case=case):
+        def turn(cfg, t, marks, prompt, transcript, row, second=False):
+            if second:  # the operator's second message: the agent looks something up and answers
+                with open(transcript(), "a", encoding="utf-8") as f:
+                    f.write("".join(json.dumps(x) + "\n" for x in more))
+                if prompt == "too much":
+                    raise session.Ended("nothing moved for 150 s")
             if tool:
                 write(marks + "/calls/start-1.json", json.dumps({"when": "start", "tool": "mcp__mem__find", "id": "t", "at": time.time() - 200}))
             if end:
                 raise end
-            row["seconds"] = 1.0
+            row["seconds"], row["_sent"], row["_said"] = 1.0, 0, "1. euros" if second else "so far"
 
         def start(mem, case, cwd):
             if starts:
@@ -429,6 +447,11 @@ def one_session(out):
     try:
         r = way()
         yield "session, one that went well", r["void"] is None and r["week"] == 40 and r["memory_calls"] == 1 and r["wrong_clock"] and os.path.exists(root + "/sessions/1-mem-1.jsonl"), r, ""
+        r = way(case={**case, "questions": "1. which currency?"})
+        s = read_json(root + "/sessions/1-mem-1.json")
+        yield "session, two messages: the first is booked as before, both beside it", (r["void"], r["once"], r["both"]["once"], r["calls"], r["both"]["calls"], s["reply"], s["answers"]) == (None, 10, 33, 1, 2, "so far", "1. euros"), r, s
+        r = way(case={**case, "questions": "too much"})
+        yield "session, a second message that was not answered voids it", r["void"] == "nothing moved for 150 s", r, ""
         r = way(session.Ended("nothing moved for 150 s"))
         yield "session, a hang that was ours", r["void"] == "nothing moved for 150 s" and not r["memory_failed"], r, ""
         r = way(session.Ended("nothing moved for 150 s"), tool=True)
@@ -502,6 +525,15 @@ def a_run(out):
     old = {"claude": "1", "settings": {"run": {"calls": 40}}, "memories": {"a": {"settings": {"ledger": ""}, "versions": 1}}, "arms": arms}
     new = {**old, "commit": "z", "memories": {"a": {"settings": {"ledger": "x"}, "versions": 1}}, "arms": arms[:2]}
     yield "run, the seal sees a changed memory and a changed arm", run.changed(old, new) == ["arms", "memory a: settings"] and run.changed(old, {**old, "commit": "y"}) == [], run.changed(old, new), ""
+    done, two = [{"void": None}], [{"name": "a"}, {"name": "b"}]
+    yield "run, an added arm joins the finished pass, any other gap runs all again", (run.to_run(two, 1, {"a": done, "b": []}, {"b"}), run.to_run(two, 1, {"a": done, "b": []}, set()), run.to_run(two, 1, {"a": done, "b": done}, set())) == (([two[1]], 1), (two, 2), ([], 1)), "", ""
+    sealed = {"harness": "1", "arms": two[:1], "settings": {}, "memories": {}}
+    yield "run, what may be amended", run.may_amend(sealed, {**sealed, "harness": "2", "arms": two}) and not run.may_amend({**sealed, "arms": two}, sealed) and not run.may_amend(sealed, {**sealed, "facts": "x"}), "", ""
+    before = {"harness": "1", "settings": {}, "memories": {}, "arms": []}
+    after = {**before, "harness": "2"}
+    write(place + "/rows.jsonl", json.dumps({"case": 1, "seal": run.name_of(before)}) + "\n" + json.dumps({"case": 2, "seal": "other"}) + "\n")
+    run.amend(cfg, place, before, after, "a leak")
+    yield "run, a seal amended for the harness's own code says why", [r["seal"] for r in lines(place + "/rows.jsonl")] == [run.name_of(after), "other"] and read_json(place + "/seal.json")["amended"][0]["why"] == "a leak" and run.name_of(read_json(place + "/seal.json")) == run.name_of(after), read_json(place + "/seal.json"), ""
     yield from questions(judge, cfg)
 
 
@@ -567,7 +599,8 @@ if __name__ == "__main__":
         {"fake-hook": fake_hook, "fake-server": fake_server}[sys.argv[1]](sys.argv[2])
         sys.exit(0)
     bad, out = 0, settings()["out"] + "/dry"
-    checks = [words, the_rest_of_a_memory, one_record, one_ledger, whose_failure, a_guard, a_password, one_session, a_run, a_world] + ([] if "--light" in sys.argv else [an_intake, driver])
+    from dry_repaired import CHECKS
+    checks = [*CHECKS, words, the_rest_of_a_memory, one_record, one_ledger, whose_failure, a_guard, a_password, one_session, a_run, a_world] + ([] if "--light" in sys.argv else [an_intake, driver])
     for part in checks:
         try:
             for name, ok, *more in part(out):
