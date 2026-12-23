@@ -62,7 +62,7 @@ pub(crate) struct Recall {
     /// projects its conversation touched. Takes precedence over `project`.
     #[serde(default)]
     pub(crate) projects: Vec<String>,
-    /// How many notes; 5 when nothing is said.
+    /// How many notes; when nothing is said, 5 and [`MORE`] in a line each.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// The caller shows only some hits and says which itself
@@ -76,7 +76,18 @@ impl Recall {
     pub(crate) fn limit(&self) -> usize {
         self.limit.unwrap_or(5)
     }
+
+    /// How many notes after those are given a line each: none to a caller that
+    /// says how many it wants.
+    pub(crate) fn more(&self) -> usize {
+        self.limit.map_or(MORE, |_| 0)
+    }
 }
+
+/// How many notes a search gives in a line each after the ones it gives in full.
+/// On 109 real searches the note the agent then used is among the first five for
+/// 59% and among the first eight for 66%, for some 30 tokens a line.
+pub(crate) const MORE: usize = 3;
 
 /// What a recall found.
 #[derive(Debug, Default)]
@@ -158,7 +169,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
     let wanted = of_the_past.seen + of_the_past.said > 0;
     let two = wanted && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
     let other = two.then(|| open::beside(conn)).flatten();
-    let (hits, past) = std::thread::scope(|threads| -> Result<_> {
+    let ((hits, more), past) = std::thread::scope(|threads| -> Result<_> {
         let in_the_past = other.and_then(|other| {
             let thread = std::thread::Builder::new().stack_size(1 << 20);
             let ask = &of_the_past;
@@ -177,7 +188,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         let ids = std::iter::once(hit).chain(later);
         ids.filter_map(|n| n["id"].as_i64()).collect()
     };
-    let shown = hits.iter().flat_map(named).collect();
+    let shown = hits.iter().chain(&more).flat_map(named).collect();
     let project = match here {
         [one] => Some(one),
         _ => None,
@@ -191,22 +202,26 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         "checked": clock::now_minute(),
         "elapsed_ms": started.elapsed().as_millis(),
         "hits": hits,
+        // The notes that rank after them, a line each.
+        "more": more,
         "seen": past.seen,
     });
     Ok(Answer { reply, shown })
 }
 
 /// The notes that answer `question`, each as [`hit_json`] has it, and the first of
-/// them as [`detail_hit`] does.
+/// them as [`detail_hit`] does; and those that rank after them, as [`line_json`].
 fn notes(
     conn: &Connection,
     question: &crag_core::Ask,
     by: &Caller,
     ask: &Recall,
     until: Deadline,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Vec<Value>)> {
     let asked = question.with_reply.unwrap_or(question.prompt);
-    let found = crag_core::recall(conn, question, ask.limit())?;
+    let mut found = crag_core::recall(conn, question, ask.limit() + ask.more())?;
+    let after = found.split_off(found.len().min(ask.limit()));
+    let more = after.iter().map(|h| line_json(h, conn, asked)).collect();
     let mut hits: Vec<Value> = found.iter().map(|h| hit_json(h, conn)).collect();
     if let Some(session) = by.session.as_deref() {
         let mut before = conn
@@ -230,7 +245,7 @@ fn notes(
             tell(hit, conn, asked);
         }
     }
-    Ok(hits)
+    Ok((hits, more))
 }
 
 /// One session's record ([`crag_core::observe::session`]): what was said in it,
@@ -421,19 +436,13 @@ const RELATIONS_PER_HIT: usize = 2;
 /// One recall hit without its words: what it is called, when it was saved, and
 /// its place on its subject. [`detail_hit`] adds what it says.
 pub(crate) fn hit_json(h: &Hit, conn: &Connection) -> Value {
-    let headline: Option<String> = conn
-        .query_row("SELECT headline FROM insights WHERE id = ?1", [h.id], |r| {
-            r.get(0)
-        })
-        .ok()
-        .flatten();
     let slot = crag_core::subject::slot(conn, h.id, 3).ok().flatten();
     let mut hit = json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
         "unresolved_on_subject": slot.as_ref().map(|s| s.unresolved.clone()).unwrap_or_default(),
-        "headline": headline,
+        "headline": headline(conn, h.id),
         "id": h.id,
         "project": h.project,
         "type": h.note_type,
@@ -466,6 +475,36 @@ fn tell(hit: &mut Value, conn: &Connection, query: &str) {
         let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
         hit["story"] = json!(story);
     }
+}
+
+/// A note given one line: its number, its day and its headline, or, when it has
+/// none, the part of it the query is about.
+pub(crate) fn line_json(
+    h: &Hit,
+    conn: &Connection,
+    query: &str,
+) -> Value {
+    let mut hit = json!({
+        "id": h.id,
+        "project": h.project,
+        "saved": h.created_at.as_deref().map(clock::date),
+        "headline": headline(conn, h.id),
+        "superseded_by_newer": h.superseded_by_newer,
+    });
+    if hit["headline"].is_null() {
+        let line = text::LINE_CHARS;
+        let story = crag_core::recall::sentences::answering(&h.content, query, line);
+        hit["story"] = json!(story);
+    }
+    hit
+}
+
+/// The line the saving agent wrote for note `id`, when it wrote one.
+fn headline(conn: &Connection, id: i64) -> Option<String> {
+    let read = conn.query_row("SELECT headline FROM insights WHERE id = ?1", [id], |r| {
+        r.get(0)
+    });
+    read.ok().flatten()
 }
 
 /// Fill in what a hit shows in full: its fragment, what was declared about

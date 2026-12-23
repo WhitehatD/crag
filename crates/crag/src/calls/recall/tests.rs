@@ -278,3 +278,30 @@ fn a_session_is_opened_by_the_start_of_its_id_and_searched_by_a_query() {
     let r = bed.recall(json!({ "session": "9f1c-2", "query": "carburettor" }));
     assert_eq!(r["session"], "9f1c-2", "{r}");
 }
+
+#[test]
+fn a_search_that_names_no_number_gives_three_more_notes_a_line_each() {
+    let bed = Bed::new("more");
+    for k in 0..10 {
+        let r = bed.save(json!({
+            "story": format!("The warehouse export number {k} runs before the reports."),
+            "headline": format!("warehouse export {k}"), "subject": format!("warehouse.export-{k}")
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let more = |r: &Value| -> Vec<i64> {
+        let list = r["more"].as_array().unwrap();
+        list.iter().filter_map(|h| h["id"].as_i64()).collect()
+    };
+    let plain = bed.recall(json!({ "query": "warehouse export" }));
+    let eight = bed.recall(json!({ "query": "warehouse export", "limit": 8 }));
+    assert_eq!(ids(&plain), ids(&eight)[..5]);
+    assert_eq!(more(&plain), ids(&eight)[5..]);
+    // Who says how many gets that many.
+    assert!(more(&eight).is_empty(), "{eight}");
+    let text = crag_core::text::recall_hits(&plain);
+    let line = plain["more"][0]["headline"].as_str().unwrap();
+    assert!(text.contains(&format!(": {line}\n")), "{text}");
+    let notes = text.lines().filter(|l| l.starts_with('#')).count();
+    assert_eq!(notes, 8, "{text}");
+}

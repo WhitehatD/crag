@@ -727,7 +727,7 @@ What crag puts in front of an agent, counted with `o200k_base` as the scoreboard
 
 | Tokens | Limit | Before | After | How the after was counted |
 |---|---|---|---|---|
-| Every session: server text, two tools, instruction file | 300 | 1,441 | **299** (11, 149 and 76, 63) | the scoreboard, on the program |
+| Every session: server text, two tools, instruction file | 300 | 1,441 | **300** (9, 154 and 76, 61) | the scoreboard, on the program |
 | A prompt that speaks, 99 real prompts of 9 sessions | 150 | 834 | **141** | offline, see below |
 | The same, a session's first prompt with nothing shown yet | | | 212 | offline |
 | A reply to a real search, as many notes as asked for (5.8) | 1,700 | 2,594 | **about 1,600** | offline |
@@ -773,9 +773,108 @@ numbered on 42.5% against 53.0%: the list of numbers is gone. This step alone, a
 changes no first note and no reply's notes; it takes 0.4 points off 1/rank and 2.9 off "shown" on LoCoMo, which
 is what the sixth to eighth note were worth.
 
-**Not known:** whether agents save as well from the shorter tool descriptions. The guard measures what is found,
-not what agents write. A headline is now asked for in twelve words, since a prompt shows 80 characters of it: all
-the headlines of the notes shown to real prompts are longer, 165 on average.
+**A search gives three more notes, a line each** (`MORE` in `calls/recall.rs`): number, day and 80 characters of
+the headline, after the five said in full and before what was seen. A caller that names a `limit` gets that many
+and no more, and so does the prompt hook. Nothing else in a reply changes: 115 of 115 real replies were the same but
+for the three lines.
+
+| | n | Five | Five and three | 95% interval of the change | |
+|---|---|---|---|---|---|
+| Real searches, the open part of the owner's prompts: right note in the reply | 109 | 58.7% | 66.1% | +2.8 to +12.8 | 8 won, 0 lost |
+| locomo-tool | 630 | 79.0% | 82.1% | +1.7 to +4.4 | 19 won, 0 lost |
+| The same questions answered by Haiku 5.5 from the reply alone | 629 | 39.7% | 42.9% | +0.3 to +6.0 | 49 won, 29 lost |
+| Tokens of a real reply's notes | 115 | 720 | 811 | | |
+
+More lines can only add a right note, so the first two rows say how many, not whether. The third looks for harm: a
+lower note did not mislead on balance. Whether agents open the sixth to eighth note is not known.
+
+Most of the gain on real searches is the room and not the ranking: the project's three newest notes in the same
+three lines would have given 64.2%, and three of its newest 200 at random 60.0%. The next note an agent uses is often
+one saved lately. LoCoMo's facts have no such lean, and gain 3.1 points.
+
+**The words of the older note that matched are not said in place of the one before the newest.** Tried in the reply
+and at a prompt, where the newest note of a subject stands in for an older one the question found:
+
+- In the reply it won 3 of 109 real searches and lost 1 (-1.8 to +5.5): not more than chance.
+- At a prompt it won 4 of 184, but in three of the four the label is wrong or a note already shown answers as well.
+- On twenty made-up subjects with three values each, asked for today's value in the words of the oldest note, Haiku
+  gave an old value 11 times in 20 from such a reply, and never from today's.
+- It does answer what was decided back then: 20 of 20 against none. The number is still said, and opens it.
+
+A headline is asked for in twelve words, since a prompt shows 80 characters of it: all the headlines of the notes
+shown to real prompts are longer, 165 on average.
+
+## What a note is asked to say
+
+**A story opens with when it will be needed**: `Story: "When X or Y: ..."` in what `save` says of itself, for the
+words `decision, result or preference, with`, which the instruction file says as well. The guard cannot show what
+this does: it measures what is found, not what agents write, and its rows do not move (LoCoMo first 3 74.0%,
+locomo-tool 79.0%, current 100%, stranger 0%, before and after). So agents were given work to save.
+
+The work is invented: 18 sessions of six pieces of work, each saved twice under each wording by Claude Opus 5.6 in
+the normal Claude Code, with crag's own server. Another model, which saw no note, wrote what a person would type
+weeks later: a question, a piece of work, and a remark of a few words. They were asked through the prompt hook of a
+ledger that also held 1,080 other notes about the same work, written the old way.
+
+| 396 questions, two rounds of saving | Before | After | 95% interval of the change |
+|---|---|---|---|
+| Right note in first 3 | 74.7% | 79.3% | +1.4 to +7.7 |
+| Right note shown (first 5) | 80.8% | 85.5% | +2.5 to +7.1 |
+| 1/rank | 66.0% | 70.1% | +1.8 to +6.5 |
+| In the recall reply | 81.4% | 86.5% | +2.8 to +7.5 |
+| First 3, the 113 that share at most one word with what is asked for | 45.1% | 58.4% | +7.1 to +19.5 |
+| First 3, with the other notes written the new way too | 74.7% | 77.9% | +0.1 to +6.2 |
+
+- **The last row is the one to go by.** Once every note is saved this way the others open so too, and the right one
+  no longer stands out by it: +3.2, not +4.5.
+- Of the three kinds of message, a piece of work gains most (first 3 65.9% to 72.0% in that last row, +1.2 to +10.6), a
+  question less (+0.0 to +7.2), and a remark of 3 to 9 words nothing (79.5% both, -4.5 to +4.9). Notes and messages
+  are both written by models that picture the same moment, which people's own words may not do.
+- "Before" is step 7's own short wording. It was not compared with crag 1.0.8's longer one (`save`
+  took 365 tokens there, 149 here).
+- All 377 notes saved the new way open so, and none of 378 saved the old way. A story is 14 to 16 tokens longer,
+  a recall reply 14. A session pays 300 tokens, from 299.
+- Each round alone says the same (first 3 +4.0 and +5.1). Without the other notes there is little to win: 93% are
+  in the first 3 either way.
+- **It costs something:** notes on the cause of a fault are found less often, first 3 92.6% to 86.1% (-13.0 to
+  -0.9, 54 questions). Why was not looked into.
+- An older value is now quoted by its headline and then its story. By the story alone, the 120 characters there
+  are for it would often end before the value.
+- A note on where a day's work stopped no longer has the word `session` in how it opens, by which a handoff is
+  known: 1 of 221 notes was taken for one, from 8 of 222.
+
+- The loss on the causes of faults stays in the last row too: 92.6% to 85.2% (-14.8 to -0.9).
+
+**Not known:** what other models write from these words, and what it does for real notes. Notes that exist are not
+changed by it.
+
+## Judged once, on prompts nobody had looked at
+
+45% of the owner's prompts, by whole session, were put aside before the accuracy work began, and asked once at its
+end: 157 prompts of 50 sessions, and the 88 searches agents made after them. "Accuracy" is steps 2 and 7 with the two
+changes above. The intervals are paired and draw whole sessions.
+
+| | crag 1.0.8 | Step 2 | Accuracy | against 1.0.8 | against step 2 |
+|---|---|---|---|---|---|
+| own, first 3 | 28.7% | 34.4% | 36.9% | +8.3 (+3.1 to +13.5) | +2.5 (+0.6 to +4.9) |
+| own, first 5 | 31.8% | 38.9% | 38.9% | +7.0 (-0.6 to +13.6) | 0.0 (-4.5 to +3.5) |
+| own, all that is shown (7.5, 7.1 and 4.3 notes) | 35.0% | 43.9% | 38.9% | +3.8 (-2.2 to +9.5) | -5.1 (-12.8 to 0.0) |
+| own, 1/rank | 25.8% | 31.6% | 32.3% | +6.5 (+1.4 to +11.1) | +0.8 (-1.7 to +3.1) |
+| own-tool, the reply as it comes (5, 5 and 8 notes) | 48.9% | 63.6% | 69.3% | +20.5 (+9.2 to +31.5) | +5.7 (+1.4 to +10.0) |
+| own-tool, the first 5 | 48.9% | 63.6% | 63.6% | +14.8 (+3.7 to +25.7) | 0.0 |
+| own-tool, each asked for 8 | 56.8% | 69.3% | 69.3% | +12.5 (+2.9 to +22.0) | 0.0 |
+
+- **The weights of step 2 had been fitted on these prompts too.** With weights fitted by the same tool on the other
+  55% alone, first 3 is 37.6% (+3.2 to +14.7 against 1.0.8) and the reply 69.3%, so the gain is not theirs. Which
+  signs are weighed was still chosen with all prompts in view.
+- **Neither accuracy change moves a prompt's notes.** The +2.5 at a prompt is step 7's: a note no longer steps aside
+  for a later one that names it. The +5.7 in a reply is the three lines (5 won, 0 lost). What a note is asked to say
+  cannot show here, since every one of these notes was saved before.
+- The older crag was asked with its model, and again whenever the machine made it late. It showed the same notes as in
+  its earlier run on 245 of 245, and so did step 2.
+- Over both parts, twins once, first 3 is 33.4% for 1.0.8 and 39.9% here (341 prompts), and the reply 50.8% and 67.5%
+  (197 searches). About a fifth of the prompts read have no note that could have been earned, so these are low as
+  numbers and sound as differences.
 
 ## What step 8 settled before the others are in
 
