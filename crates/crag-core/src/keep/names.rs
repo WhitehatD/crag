@@ -1192,8 +1192,8 @@ impl<'r> Look<'r> {
         let mut folders = Vec::new();
         let goes_on = cut == 0 && !name.starts_with(' ');
         if let (true, Some(path)) = (goes_on, line.strip_suffix('/')) {
-            let word = path.rfind(|c: char| c.is_whitespace() || NOT_IN_A_NAME[1..].contains(&c));
-            let word = &path[word.map_or(0, |at| at + 1)..];
+            let ends = |c: char| c.is_whitespace() || NOT_IN_A_NAME[1..].contains(&c);
+            let word = path.rsplit(ends).next().unwrap_or(path);
             let is_side = SIDES
                 .iter()
                 .any(|side| side.strip_suffix('/') == Some(word));

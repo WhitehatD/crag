@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -698,9 +699,19 @@ impl Run<'_> {
                     grouped(tally.sources),
                     grouped(tally.added.added)
                 ));
-                match of[..] {
-                    [source] => one(self, reader, stores, source, &mut tally)?,
-                    _ => family(self, reader, stores, &of, &new, &mut tally)?,
+                let whole = AssertUnwindSafe(|| match of[..] {
+                    [source] => one(self, reader, stores, source, &mut tally),
+                    _ => family(self, reader, stores, &of, &new, &mut tally),
+                });
+                // A fault of crag's own in one session ends that session, not the
+                // import. It is not marked read, so a crag without the fault reads it.
+                match std::panic::catch_unwind(whole) {
+                    Ok(done) => done?,
+                    Err(_) => {
+                        tally.failed.0 += new.len();
+                        let first = || format!("crag failed on {}", new[0].id);
+                        tally.failed.1.get_or_insert_with(first);
+                    }
                 }
             }
             seen += of.len();
@@ -1270,6 +1281,61 @@ mod tests {
         let e = one(&run, &long, &stores, &source, &mut Tally::default());
         assert!(e.is_err());
         assert_eq!(long.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// A reader with a fault that the second of its sources brings out.
+    struct Faulty;
+
+    impl Reader for Faulty {
+        fn agent(&self) -> &'static str {
+            "codex"
+        }
+
+        fn find(&self, _: &Places, _: &Stores) -> Found {
+            Found::default()
+        }
+
+        fn read(
+            &self,
+            _: &Places,
+            _: &Stores,
+            source: &Source,
+            out: &mut crag_core::import::Sink<'_>,
+        ) -> Result<crag_core::import::Readout> {
+            assert_ne!(source.id, "codex-1", "the fault");
+            out(said(&source.id, "the kettle"))?;
+            Ok(Default::default())
+        }
+    }
+
+    #[test]
+    fn a_fault_in_one_session_does_not_end_the_import() {
+        let writer = writer("fault");
+        let (import, _) = writer.step(ledger::begin).unwrap();
+        let places = Places::new(Path::new("/none"), crag_core::import::Os::Linux, []);
+        let rules = crag_core::keep::load(&writer.db.with_extension("rules"));
+        let run = Run {
+            writer: &writer,
+            import,
+            places: &places,
+            read: HashMap::new(),
+            stop: &AtomicBool::new(false),
+            past: RefCell::new(Past::new(&rules)),
+        };
+        let sources = history("codex", 3, None).found.sources;
+        let stores = Stores::reading(Path::new("/none/copies"));
+        let tally = run.all(&Faulty, "Codex", &stores, &sources, &mut Progress::quiet());
+        let tally = tally.unwrap();
+        assert_eq!(tally.added.added, 2);
+        assert_eq!(
+            trouble(&tally),
+            ["1 file could not be read: crag failed on codex-1"]
+        );
+        // The next import asks for it again, and for no other.
+        let (_, done) = writer.step(ledger::begin).unwrap();
+        let mut done: Vec<String> = done.into_iter().map(|d| d.source).collect();
+        done.sort();
+        assert_eq!(done, ["codex-0", "codex-2"]);
     }
 
     fn writer(tag: &str) -> Writer {

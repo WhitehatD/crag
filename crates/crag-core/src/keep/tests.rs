@@ -645,6 +645,9 @@ fn a_repository_with_the_file_is_found_by_a_pattern_a_space_and_among_many() {
         "see ../My Site/docs/v1/x.txt for more",
         "../My Site/x.txt:1: the key",
         "found: ../My Site/x.txt",
+        // Spaces of more than one byte, as web pages and French texts have them.
+        "found\u{a0}../My Site/x.txt",
+        "found\u{3000}../My Site/x.txt",
         &format!("{base}/My Site/docs/x.txt"),
     ] {
         let from = if text.starts_with("My") { &base } else { &work };
