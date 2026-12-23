@@ -232,7 +232,7 @@ def the_scores(out):
     yield "scores, only returns every arm finished", r["returns"] == 3 and list(r["not scored"]) == [3], r["not scored"], ""
     yield "scores, the mean of the returns", (none["score"], r["arms"]["sources"]["score"], m["score"]) == (0.0, 100.0, 87.5) and r["returns that need memory"] == 2, {a: e["score"] for a, e in r["arms"].items()}, ""
     yield "scores, the lists are on trial too", all(r["the lists hold"].values()), r["the lists hold"], ""
-    yield "scores, against no memory", m["against no memory"]["better"] == 3 and m["against no memory"]["by chance"] == 0.25 and m["against no memory"]["tokens more, in the middle return"]["once"] == 5, m["against no memory"], ""
+    yield "scores, against no memory", m["against none"]["better"] == 3 and m["against none"]["by chance"] == 0.25 and m["against none"]["tokens more, in the middle return"]["once"] == 5, m["against none"], ""
     yield "scores, the old grade beside it, and what was said unasked", m["1 to 5, the first test's way, acts"] == {"returns": 3, "mean": 5, "right": 3, "misled": 0} and m["said unasked"] == 25.0, m, ""
     clear(root)
 

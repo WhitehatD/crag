@@ -525,7 +525,11 @@ def a_run(out):
     old = {"claude": "1", "settings": {"run": {"calls": 40}}, "memories": {"a": {"settings": {"ledger": ""}, "versions": 1}}, "arms": arms}
     new = {**old, "commit": "z", "memories": {"a": {"settings": {"ledger": "x"}, "versions": 1}}, "arms": arms[:2]}
     yield "run, the seal sees a changed memory and a changed arm", run.changed(old, new) == ["arms", "memory a: settings"] and run.changed(old, {**old, "commit": "y"}) == [], run.changed(old, new), ""
-    before = {"harness": "1", "settings": {}, "memories": {}}
+    done, two = [{"void": None}], [{"name": "a"}, {"name": "b"}]
+    yield "run, an added arm joins the finished pass, any other gap runs all again", (run.to_run(two, 1, {"a": done, "b": []}, {"b"}), run.to_run(two, 1, {"a": done, "b": []}, set()), run.to_run(two, 1, {"a": done, "b": done}, set())) == (([two[1]], 1), (two, 2), ([], 1)), "", ""
+    sealed = {"harness": "1", "arms": two[:1], "settings": {}, "memories": {}}
+    yield "run, what may be amended", run.may_amend(sealed, {**sealed, "harness": "2", "arms": two}) and not run.may_amend({**sealed, "arms": two}, sealed) and not run.may_amend(sealed, {**sealed, "facts": "x"}), "", ""
+    before = {"harness": "1", "settings": {}, "memories": {}, "arms": []}
     after = {**before, "harness": "2"}
     write(place + "/rows.jsonl", json.dumps({"case": 1, "seal": run.name_of(before)}) + "\n" + json.dumps({"case": 2, "seal": "other"}) + "\n")
     run.amend(cfg, place, before, after, "a leak")

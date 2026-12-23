@@ -5,7 +5,8 @@
   python -I cc/run.py                   the run; resumable
   options: --arms none,crag  --returns 10   (the arms are part of the seal: a run has one set of them)
            --mixed          take the returns in an order drawn by the seed: what is there when a run is paused is then not the first weeks only
-           --amend "why"    go on after the harness's own code was changed, and nothing else: the reason goes into the seal, for the report
+           --amend "why"    go on after the harness's own code was changed, or an arm was added, and nothing else: the reason goes into the
+                            seal, for the report. An added arm runs on the returns that are finished too, with the same programs, hours later
 
 All arms of one return run together, in an order shuffled by the seed, from stores of the same moment. If a return was cut short, all
 its arms run again when the run goes on, because arms run days apart are not a comparison. A void session is run once more; void
@@ -99,14 +100,29 @@ def changed(old, new):
 
 def amend(cfg, place, old, seal, why):
     """The seal of a run that goes on with repaired harness code: the reason and both names are kept in it, and the rows made before carry the
-    new name. Only the code may differ: a memory, a setting, a return or a list that changed makes another run."""
+    new name. Only the code may differ, and arms may be added: a memory, a setting, a return or a list that changed makes another run."""
     a, b = name_of(old), name_of(seal)
-    seal["amended"] = [*old.get("amended", []), {"at": time.strftime("%Y-%m-%d %H:%M"), "from": a, "to": b, "why": why}]
+    seal["amended"] = [*old.get("amended", []), {"at": time.strftime("%Y-%m-%d %H:%M"), "from": a, "to": b, "why": why, "added": [x["name"] for x in seal["arms"] if x not in old["arms"]]}]
     for p in (place + "/rows.jsonl", cfg["out"] + "/shakedown/rows.jsonl"):
         rows = list(lines(p))
         if rows:
             write(p, "".join(json.dumps({**r, "seal": b if r["seal"] == a else r["seal"]}) + "\n" for r in rows))
     write(place + "/seal.json", json.dumps(seal, indent=1))
+
+
+def may_amend(old, seal):
+    return set(changed(old, seal)) <= {"harness", "arms"} and all(x in seal["arms"] for x in old["arms"])
+
+
+def to_run(now, k, have, late):
+    """(the arms of one return that still have to run, in which pass). An arm that was added to a running test joins the pass that is
+    finished; any other gap makes all of them run again, because arms run days apart are not a comparison."""
+    open_ = [a for a in now if not finished(have[a["name"]])]
+    if k and not open_:
+        return [], k
+    if k and all(a["name"] in late for a in open_):
+        return open_, k
+    return now, k + 1
 
 
 def ready(cfg, arm, returns):
@@ -164,7 +180,7 @@ def session_line(r):
     return f"{r.get('seconds') or 0:6.1f} s  first {r.get('first', 0):6} once {r.get('once', 0):6} processed {r.get('processed', 0):7} calls {r.get('calls', 0):2} memory {r.get('memory_calls', 0):2}  week {r['week']}%{tail}"
 
 
-def sessions(cfg, returns, arms, place, seal, planned):
+def sessions(cfg, returns, arms, place, seal, planned, late=()):
     """Run what is left. Returns the reason it stopped early, or None."""
     run, path, stop = cfg["run"], place + "/rows.jsonl", []
     os.makedirs(place + "/sessions", exist_ok=True)
@@ -193,12 +209,13 @@ def sessions(cfg, returns, arms, place, seal, planned):
             say("stopped and not scored:", out)
         now = [a for a in arms if a["name"] not in out]
         k, have = standing(rows, case["case"], [a["name"] for a in now])
-        if stop or (k and all(finished(rs) for rs in have.values())):
+        now, k = to_run(now, k, have, late)
+        if stop or not now:
             continue
         random.Random(f"{run['seed']}-{case['case']}").shuffle(now)
         lay_out(cfg, case)
         with cf.ThreadPoolExecutor(max(1, min(run["sessions"], len(now)))) as ex:
-            for f in [ex.submit(one, case, a, k + 1, 2) for a in now]:
+            for f in [ex.submit(one, case, a, k, 2) for a in now]:
                 f.result()
     return stop[0] if stop else None
 
@@ -252,9 +269,11 @@ def main():
     seal = seal_of(cfg, every, arms)
     place = cfg["out"] + ("/shakedown" if a.shakedown else "")
     old = read_json(place + "/seal.json")
-    if old and not a.shakedown and a.amend and changed(old, seal) == ["harness"]:
+    if old and not a.shakedown and a.amend and changed(old, seal) and may_amend(old, seal):
         amend(cfg, place, old, seal, a.amend)
         old = seal
+    elif old and not a.shakedown:
+        seal["amended"] = old.get("amended", [])
     if old and not a.shakedown and changed(old, seal):
         sys.exit(f"changed since the seal: {changed(old, seal)}. A run is one set of programs and choices: start a new `out` folder.")
     if not a.shakedown:
@@ -270,7 +289,7 @@ def main():
     planned = named_before(cfg, returns)
     if a.mixed:
         returns = random.Random(cfg["run"]["seed"]).sample(returns, len(returns))
-    stop = sessions(cfg, returns, arms, place, name_of(seal), planned)
+    stop = sessions(cfg, returns, arms, place, name_of(seal), planned, {n for x in seal.get("amended", []) for n in x.get("added", [])})
     if cfg["world"].get("kept") and not stop:
         from rebuilt import put_back
         put_back(cfg)

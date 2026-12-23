@@ -83,11 +83,12 @@ def results(cfg):
         ks = [k for k in whole if all(len(new.get((k, x), [])) >= cfg["judge"].get("times", 1) for x in arms)]
         if ks:
             e["1 to 5, the repaired judge"] = {"returns": len(ks), "mean": round(statistics.mean(middle(new[k, a]) for k in ks), 2), "right": sum(middle(new[k, a]) >= 3 for k in ks), "misled": sum(middle(new[k, a]) == 1 for k in ks)}
-        if a != "none" and "none" in arms:
-            d = {k: score[k, a] - score[k, "none"] for k in whole}
+        beside = "blank" if {x["name"]: x for x in cfg["arm"]}[a].get("records") is False else "none"  # like with like: the records shut in both, or in neither
+        if a != beside and beside in arms and not (a == "blank" or beside == a):
+            d = {k: score[k, a] - score[k, beside] for k in whole}
             wins, losses = sum(v > 0 for v in d.values()), sum(v < 0 for v in d.values())
-            more = lambda f: statistics.median((rows[k, a].get("both") or rows[k, a])[f] - (rows[k, "none"].get("both") or rows[k, "none"])[f] for k in whole if rows[k, a].get("requests") and rows[k, "none"].get("requests"))
-            e["against no memory"] = {"score": mean(list(d.values())), "range95": spread(folders, lambda ks: statistics.mean(d[k] for k in ks)), "better": wins, "worse": losses, "by chance": exact(wins, losses),
+            more = lambda f: statistics.median((rows[k, a].get("both") or rows[k, a])[f] - (rows[k, beside].get("both") or rows[k, beside])[f] for k in whole if rows[k, a].get("requests") and rows[k, beside].get("requests"))
+            e[f"against {beside}"] = {"score": mean(list(d.values())), "range95": spread(folders, lambda ks: statistics.mean(d[k] for k in ks)), "better": wins, "worse": losses, "by chance": exact(wins, losses),
                                       "tokens more, in the middle return": {f: round(more(f), 4) for f in ("once", "processed", "usd")}}
         res["arms"][a] = e
     steady = [[r["asked"][i] for r in rs] for (k, a), rs in asked.items() if k in whole for i in range(len(facts[k]))]
@@ -106,7 +107,7 @@ def main():
     for a, e in r["arms"].items():
         print(f"{a:12} {e['score']:5}  {str(e['range95']):13} {str(e['where memory is needed']):>12}  {str(e['facts right, told by the past alone']):>9}  {str(e['facts right, told by the project too']):>7}  {e['said unasked']:7}  {e['marks']['wrong']:5}  {e['calls']:5}  {e['memory calls']:6}")
     for a, e in r["arms"].items():
-        print(f"\n{a}: {json.dumps({k: v for k, v in e.items() if k.startswith('1 to 5') or k in ('against no memory', 'new sessions', 'after a break inside a session', 'by folder', 'marks', 'memory failed', 'seconds', 'opened earlier records')}, ensure_ascii=False)}")
+        print(f"\n{a}: {json.dumps({k: v for k, v in e.items() if k.startswith('1 to 5') or k in ('against none', 'against blank', 'new sessions', 'after a break inside a session', 'by folder', 'marks', 'memory failed', 'seconds', 'opened earlier records')}, ensure_ascii=False)}")
     print("\n" + json.dumps({k: r[k] for k in ("judge", "the lists hold", "not scored")}))
     write(cfg["out"] + "/scores.json", json.dumps(r, indent=1, ensure_ascii=False) + "\n")
 

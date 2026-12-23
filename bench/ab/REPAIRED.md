@@ -85,6 +85,10 @@ target: it says how much came without being asked for.
 much of the past there, at its price in calls and tokens. That is what a memory is really up against, so it is the arm to compare with, and how
 many sessions opened the records is counted.
 
+`crag-alone` was added while the run was going on, after 17 returns had been marked. The agent with crag opened the records too, in most
+sessions, so its score did not say what crag itself holds. This arm has crag and shut records, as crag had in the first test; it is compared with
+`blank`. It ran on the finished returns afterwards, with the same programs, and the seal says so. Any other memory gets the same second arm.
+
 If either fails, the lists are wrong and no other number counts.
 
 ## 3. Beside it

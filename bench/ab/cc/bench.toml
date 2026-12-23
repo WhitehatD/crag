@@ -74,6 +74,12 @@ memory = "crag"
 tools = true
 
 [[arm]]
+name = "crag-alone"           # crag, and Claude Code's own records of earlier sessions shut, as in the first test: what it holds by itself, beside `blank`
+memory = "crag"
+tools = true
+records = false
+
+[[arm]]
 name = "claude-mem"
 memory = "claude-mem"
 tools = true
