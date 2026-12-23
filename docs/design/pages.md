@@ -32,8 +32,9 @@ A right page among the three shown, of 270:
 Against the hook that is +21.5 points, 95% interval +16.3 to +27.0. With weights and floor set on two projects and used on the
 third it is 196 of 270, and 34 of 60 quiet.
 
-`Found::sure` is a chance and can be taken for one. With weights fitted on the other projects, and before the vectors of sentences were
-there: where it said 0.62 on average the first page was right on 64%, at 0.80 on 79%, at 0.39 on 35%, at 0.95 on 86%.
+`Found::sure` is a chance and can be taken for one. With weights fitted on the other projects: where it said 0.60 on average the first
+page was right on 59%, at 0.80 on 78%, at 0.39 on 39%, at 0.96 on 90%. It does not say whether the answer is written down at all: on prompts that no page
+answers it says 0.59 in the middle.
 
 ## What each part is worth
 
