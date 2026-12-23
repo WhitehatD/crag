@@ -38,6 +38,9 @@ const SAID_CHARS: usize = 400;
 /// The most characters of a turn beside the one that was opened.
 const BESIDE_CHARS: usize = 300;
 
+/// From how many asked for on, a recall gives each whole. Its reply says so.
+pub const WHOLE_FROM: usize = 30;
+
 /// The most subjects a save is answered with.
 const SUBJECTS: usize = 6;
 
@@ -168,7 +171,11 @@ pub fn recall_hits(v: &Value) -> String {
     for (k, seen) in list(v, "seen").enumerate() {
         if k == 0 {
             let opens = n(seen, "id").map_or("", |_| "; recall(session=\"@N\") opens one");
-            out.push(format!("Seen in sessions{opens}{file}:"));
+            let more = match opens.is_empty() || whole {
+                true => String::new(),
+                false => format!(", limit={WHOLE_FROM} gives more, all whole"),
+            };
+            out.push(format!("Seen in sessions{opens}{more}{file}:"));
         }
         out.extend(seen_moment(seen, whole));
     }
@@ -726,7 +733,7 @@ mod tests {
         assert_eq!(
             recall_hits(&v),
             format!(
-                "Seen in sessions; recall(session=\"@N\") opens one:\n\
+                "Seen in sessions; recall(session=\"@N\") opens one, limit=30 gives more, all whole:\n\
                  [{at}] @7 shop, the agent: Here are three. 1. cut 2. glue 3. paint"
             )
         );

@@ -57,7 +57,7 @@ pub(crate) struct Recall {
     #[serde(default)]
     pub(crate) projects: Vec<String>,
     /// How many notes, and how many things seen; 5 when nothing is said. Who asks
-    /// for [`WHOLE_FROM`] or more is given their words whole.
+    /// for [`crag_core::text::WHOLE_FROM`] or more is given their words whole.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// How many milliseconds the caller waits for the reply. The reply is
@@ -79,7 +79,7 @@ impl Recall {
     /// Whether what is found is given whole: an agent that asks for so much wants to
     /// read it all, and not to open one after another. A hook shows what it chooses.
     pub(crate) fn whole(&self) -> bool {
-        self.limit() >= WHOLE_FROM && !self.reports_shown && !self.notes_only
+        self.limit() >= crag_core::text::WHOLE_FROM && !self.reports_shown && !self.notes_only
     }
 
     /// The number of the one thing seen that `session` is the address of.
@@ -92,9 +92,6 @@ impl Recall {
             .ok()
     }
 }
-
-/// From how many asked for on, each is given whole.
-pub(crate) const WHOLE_FROM: usize = 30;
 
 /// What a recall found.
 #[allow(dead_code, reason = "step 5 reads it")]
