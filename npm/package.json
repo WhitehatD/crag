@@ -1,6 +1,6 @@
 {
   "name": "@whitehatd/crag",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "description": "One memory on your computer that all your AI coding agents share, so the next session knows what the last one decided.",
   "bin": {
     "crag": "bin/crag.js"

@@ -132,12 +132,29 @@ def picture(tests, theme, font):
 
 # ---- the tables in standard/README.md --------------------------------------------------------
 
+def larger(published):
+    """The same contexts, answered by larger models (cc/README.md)."""
+    with open(os.path.join(STANDARD, "cc", "results-opus.json"), encoding="utf-8") as f:
+        ran = json.load(f)
+    out = ["The same texts from crag, word for word, answered by larger models in Claude Code and graded by the same judges "
+           f"({ran['written'][:10]}, [how](./cc/README.md)):", "",
+           "| Test | Claude Opus 5.5 | Claude Opus 5.6 | Graded by |", "|---|---:|---:|---|"]
+    names = {"locomo": "locomo", "lme": "longmemeval", "beam": "beam"}
+    for t in published["tests"]:
+        k = next(k for k, name in names.items() if t["id"].startswith(name))
+        m = ran["tests"][k]["models"]
+        out.append(f"| {t['name']} | " + " | ".join(shown(t, m[f"claude-opus-{v}"]["score"]) for v in ("5-5", "5-6")) + f" | {ran['tests'][k]['judge']} |")
+    return out + [""]
+
+
 def tables(published):
     out = ["| Test | Claude Sonnet 5.5 answering | Claude Haiku 5.5 answering | Graded by |", "|---|---:|---:|---|"]
     for t in published["tests"]:
         c = t["crag"]
         out.append(f"| {t['name']} | **{shown(t, c['score'])}** | {shown(t, c['with_haiku'])} | {c['graded']} |")
-    out += ["", "BEAM counts points, not percent.", "", "## Beside the scores others publish", "",
+    out += ["", "BEAM counts points, not percent. The runs with Haiku and Sonnet are of December 2026, on crag's build of December 1.", ""]
+    out += larger(published)
+    out += ["## Beside the scores others publish", "",
             f"The published scores at or above crag's that we found by {published['looked_at']}, and well known memories below it. "
             "There may be others. The link is where the score stands.", ""]
     for t in published["tests"]:
@@ -151,7 +168,7 @@ def tables(published):
         for r in t["not_a_memory"]:
             what = r["what"].rstrip(".")
             out.append(f"| {r['name']}, no memory | {shown(t, r['score'])} | | | " + (f"[{what}]({r['source']})" if r.get("source") else what) + " |")
-        also = [f"{r['name']} {shown(t, float(v))}, " + (f"[{what}]({where[0]})" if where else what)
+        also = [f"{r['name']} {shown(t, float(v)) if v.replace('.', '').isdigit() else v}, " + (f"[{what}]({where[0]})" if where else what)
                 for r in t["rows"] for v, what, *where in r.get("also", [])]
         if also:
             out += ["", "The same memories in other hands or other settings. " + ". ".join(also) + "."]

@@ -19,18 +19,18 @@ One workspace has all of it.
 
 | Crate | What it is |
 |---|---|
-| `crates/crag` | the program. The commands, the hooks, the two tools an agent gets, the daemon and `crag serve` |
+| `crates/crag` | what the program does. The commands, the hooks, the two tools an agent gets and `crag serve` |
+| `crates/program` | its `main`, and nothing else |
 | `crates/crag-core` | the library. The memory file, search, what sessions saw, the signed record in it, and one reader for each agent's old sessions |
+| `crates/crag-find` | how a note is found, from bytes to bytes, with the small networks in it |
 | `crates/crag-record` | the format of a signed note, and the rules that say what counts. [Its README](./crates/crag-record/README.md) is the whole format |
-| `crates/crag-crypto` | all cryptography. No other crate has any. [Its README](./crates/crag-crypto/README.md) has the rules |
-<!-- THEN rc/keys
+| `crates/crag-crypto` | all cryptography. [Its README](./crates/crag-crypto/README.md) has the rules |
 | `crates/crag-tlog` | the public list, and how a computer checks it |
 | `crates/crag-principal` | who acted, and who vouches for that |
 | `crates/crag-mls` | the keys a team's own devices make |
 | `crates/crag-keys` | for a server. A company's own key around each entry |
 | `crates/crag-audit` | for a server. What may be destroyed, and the log of what happened |
-| `crates/crag-aws` | signing in to AWS |
-/THEN rc/keys -->
+| `crates/crag-aws` | for a server. Signing in to AWS |
 
 [`AGENTS.md`](./AGENTS.md) says what is in each file.
 
@@ -45,19 +45,19 @@ cargo test --workspace
 cargo test --workspace --no-default-features
 ```
 
-<!-- NOW feat/optimise -->
-The last one builds crag without the search model. Search then goes by words only.
-
-<!-- /NOW feat/optimise -->
 The tests say what crag does. A change in behavior changes a test.
 
 On a pull request GitHub runs these, each only when something it checks has changed.
 
-- Clippy and the tests on Linux, Windows and macOS, and the format on Linux. The
-  fourth command is for you to run, since GitHub only runs clippy on that build.
-- On Linux, that `crag-record` builds for a browser, and
-  `.github/e2e/small_machine.py`. That one saves, exports, checks and imports 5,000
-  notes with 64 MB of memory. It needs Docker.
+- Clippy and the tests on Linux, Windows and macOS, and the format and the fourth
+  command on Linux.
+- On Linux, that `crag-record` and `crag-find` build for a browser, and the scripts in
+  `.github/e2e`. They run the real program with 64 MB of memory, with wrong clocks, with
+  folders that are kept out, and against something that answers like GitHub.
+- The program for all nine targets, each tried where it has to run (`tests/devices`).
+  `tools/build/build.sh <target>` makes one the same way, and
+  `tools/build/build.sh <target> small` one for a very small device, without the server
+  and without the network that reads a project's pages.
 - The installers and the npm package.
 - `Author identity guard`, which looks only at the email addresses of the commits. It
   passes for the maintainers alone, so it is red on a pull request from anybody else.
@@ -66,9 +66,9 @@ On a pull request GitHub runs these, each only when something it checks has chan
 ## Changing the memory file
 
 Every table and column is declared in `crates/crag-core/src/store/schema.rs`. A new
-table goes into the base batch there, as `CREATE TABLE IF NOT EXISTS`. Any other
-change is a numbered migration in `MIGRATIONS`. That is a new column, a column that
-goes, or rows that are written again.
+table, a new column, a column that goes and rows that are written again are each a
+numbered migration in `MIGRATIONS`. The base batch above them is what a file starts
+from. A file that has been moved over skips it, so nothing new goes in there.
 
 - Take the next number nobody used. A number is never used twice, not even one that
   was set aside and never shipped.
@@ -80,11 +80,14 @@ goes, or rows that are written again.
   `add_column_if_missing`.
 - It comes with a test that runs it on a prepared file and checks the rows it touched.
 
+A change to what crag finds or costs is judged by [`bench/perf`](./bench/perf) against
+the program before it.
+
 ## Tests
 
-- A test never uses port 8786 and never opens a memory file outside a temporary folder.
-  The daemon on 8786 is somebody's live memory.
-- Tests of the daemon call the router with `Router::oneshot` and start no server.
+- A test never opens a memory file outside a temporary folder. It never ends a service
+  and never uses port 8786, since an older crag there may be somebody's live memory.
+- Tests of `crag serve` call the router with `Router::oneshot` and start no server.
 - Why a limit exists belongs in a test and not in a comment.
 - A test file for an agent's old sessions never holds what a real person wrote.
 
@@ -105,11 +108,9 @@ cargo run -p crag -- agents --json > agents.json
 
 The table of agents in `README.md` has the same rows, so change it with them.
 
-<!-- THEN test/install-eleven
 Then run `tests/install`, which installs crag for each agent on a clean Linux machine and
 uses it as that agent does. [Its README](./tests/install/README.md) says how.
 
-/THEN test/install-eleven -->
 ## Sending a change
 
 1. For anything that is not small, open an issue first.

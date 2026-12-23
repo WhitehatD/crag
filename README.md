@@ -19,12 +19,6 @@ Codex answers, crag hands it the note.
   subject checkout.tax
 ```
 
-<!-- THEN new-demo
-<p align="center">
-  <a href="./assets/demo.mp4"><img src="./assets/demo.gif" width="100%" alt="TO BE WRITTEN from what the finished recording shows, from its first frame to its last."></a>
-</p>
-
-/THEN new-demo -->
 ## Install
 
 On macOS and Linux
@@ -46,34 +40,23 @@ crag connects the agents it finds and asks whether to bring in the sessions they
 already have. Then open a new terminal and run `crag status`, which says how each of
 them is connected. Start a new session in any of them and work as usual.
 
-<!-- NOW test/install-eleven -->
-If crag misses an agent that you never opened before, open it once and run
-`crag init` again.
-
-<!-- /NOW test/install-eleven -->
-<!-- NOW feat/optimise-ship -->
-crag runs on Windows and Linux with an Intel or AMD processor, and on Macs. On Linux
-it needs glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12.
-<!-- /NOW feat/optimise-ship -->
-<!-- THEN feat/optimise-ship
-crag runs on Windows, macOS and Linux, on Intel, AMD and ARM processors.
-/THEN feat/optimise-ship -->
+crag is one file with nothing to install or download beside it, and it works offline.
+It runs on Windows, macOS and Linux, on Intel, AMD and ARM processors, and on FreeBSD.
+Nothing runs in the background. crag starts when an agent needs it and ends when it has
+answered.
 
 ## What your agents get
 
-<!-- NOW test/install-eleven -->
-Your agents write short notes while they work, and crag keeps what every session
-saw. The next session is handed the notes that fit your prompt before it answers.
-When it opens a file that another session changed, it is handed the note from that
-session. The newest note on a subject counts, and the older one stays below it
-with its date.
-<!-- /NOW test/install-eleven -->
-<!-- THEN test/install-eleven
 Your agents write short notes while they work, and crag keeps what every session
 saw. The next session is handed the notes that fit your prompt before it answers.
 When it opens a file that a note is about, it is handed that note. The newest note
-on a subject counts, and the older one stays below it with its date.
-/THEN test/install-eleven -->
+on a subject counts, and the older one stays below it with its date. When a new session
+goes on with the work of the last one in the folder, it also hears where that one
+stopped.
+
+At the start there are no notes. If you want some from the work you did before, say
+"Run crag first-notes and do what it says" to an agent. It says what it would read and
+how many tokens that takes, and reads nothing before you say yes.
 
 <!-- The rows are agents.json, notes_with_prompt and notes_after_tool. -->
 
@@ -81,28 +64,22 @@ on a subject counts, and the older one stays below it with its date.
 |---|:---:|:---:|
 | Claude Code | yes | yes |
 | Codex | yes | yes |
+| GitHub Copilot | yes | yes |
 | Gemini CLI | yes | yes |
 | Kiro | yes | yes |
 | Devin (Windsurf) | yes | yes |
 | Qwen Code | yes | yes |
 | Factory Droid | yes | yes |
 | OpenCode | yes | yes |
-| Grok Build | no | yes |
-| GitHub Copilot | no | yes |
-| Cursor | no | no |
+| Grok Build desktop app | no | yes |
+| Grok Build CLI | no | yes |
 
 Each of these agents can also save a note or search the memory at any time. Where
 the table says no, ask the agent to look in crag.
 
-<!-- NOW fix/grok-build-rename -->
-Cursor, Devin and Kiro do not run without an account, so we have not watched a whole
-session in them. Their rows follow their own documentation.
-<!-- /NOW fix/grok-build-rename -->
-<!-- THEN fix/grok-build-rename
 Cursor has been called Grok Build since November 30, 2026. Its desktop app, Devin and
 Kiro do not run without an account, so we have not watched a whole session in them.
 Their rows follow their own documentation.
-/THEN fix/grok-build-rename -->
 
 ## Results
 
@@ -122,8 +99,13 @@ before. With Claude Sonnet 5.5 answering, crag gets **94.7%** right on LoCoMo,
 Some makers report higher scores on each of these tests, most of them with other
 models. [`bench/standard`](./bench/standard/README.md) lists those we know, with who
 answered and who graded, and says how to run the tests yourself. With the smaller
-Claude Haiku 5.5, crag gets 91.4%, 88.6% and 71.5 points. These runs used crag as it
-was on December 1, 2026.
+Claude Haiku 5.5, crag gets 91.4%, 88.6% and 71.5 points, and with Claude Opus 5.6
+96.2%, 97.8% and 72.8 points. The judges are gpt-4o-mini, gpt-4o and gpt-4o-mini. All of
+these runs, made in December 2026, used what crag handed over on December 1.
+
+A test build of version 1.1 had 98.6% on LongMemEval_S with Claude Opus 5.6 on
+December 23, 2026, graded by gpt-4o. It handed over about five times as much text for
+each question. That is no result of a release, so it is measured again on this one.
 
 ## What stays on your computer
 
@@ -131,25 +113,13 @@ crag is one program, and your memory is one file, `~/.crag/engine.db`. It holds 
 notes, and also what you type, what your agents answer and what their commands
 print. crag sends none of it anywhere, except the notes you choose to share.
 
-- crag replaces some kinds of passwords and keys in what a session types and prints,
-  and it misses others. A note is kept as the agent wrote it. Treat the file like
-  the history of your shell.
+- crag blacks out passwords and keys it can tell by their form or by the word beside
+  them, in what a session types and prints and in the notes. It misses others. Treat
+  the file like the history of your shell.
 - Your agent sends what crag hands it to its AI company, like everything else in
   the session.
 - An account is optional. crag offers one after the install, and on one computer it
   works the same without it.
-<!-- NOW feat/optimise -->
-- The first start downloads a search model, 128 MB on disk, so that searching by
-  meaning happens on your computer.
-<!-- /NOW feat/optimise -->
-<!-- NOW feat/privacy -->
-- Once an hour, unless you turn it off, crag sends counts of how it runs and which
-  agents you use, under a random number. They never hold your words, your code or a
-  file name. `crag telemetry show` prints the report, and `crag telemetry off` stops
-  it. A computer you linked with `crag login` goes on sending counts to your account
-  until `crag logout`.
-<!-- /NOW feat/privacy -->
-<!-- THEN feat/privacy
 - crag asks whether it may send counts of how it runs and which agents you use, under
   a random number. Nothing goes out before you say yes, and then at most one report a
   day. `crag telemetry show` prints it, and `crag telemetry off` stops it.
@@ -161,8 +131,6 @@ crag keep-out add <folder>    # record nothing in this folder
 crag pause 2h                 # record nothing for two hours
 crag forget last              # erase the last session
 ```
-
-/THEN feat/privacy -->
 
 [SECURITY.md](./SECURITY.md) lists everything that can leave, what an account
 adds, and what crag cannot catch.
@@ -180,43 +148,34 @@ words. `crag core verify` does that, and
 [a short Python script](./crates/crag-record/tests/verify_core.py) does it without
 crag.
 
-<!-- NOW rc/cloud -->
 crag is free on one computer. To share a memory you set up a server of your own, with
 `crag serve`. [This guide](./deploy/serve/README.md) has every step, for you and for
 the people who join.
-<!-- /NOW rc/cloud -->
-<!-- THEN rc/cloud
-crag is free on one computer. Read [how teams work](https://crag.sh/docs/teams) and
-[what sharing costs](https://crag.sh/pricing).
-/THEN rc/cloud -->
 
-<!-- THEN feat/check
-### Pull requests
+## Ask me first
 
-When a pull request changes a file that a decision is about, crag shows the
-decision there and waits for the person who made it.
+Some decisions should not change without you. Say so to your agent, "Prices include tax.
+Ask me first before anyone changes this", and every agent on the team reads beside that
+note that you asked to be asked. crag tells an agent. It cannot stop one.
 
-> **Emily Carter**, December 18, 2026. Signed
+A GitHub check does the same on pull requests. When one changes a file the note is
+about, it says so and asks for your review.
+
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `src/checkout/total.ts`.
 >
 > Prices include tax. Don't add it at checkout.
 
-It passes when she approves the change or replaces the decision. No AI reads your
-pull request. `crag check setup` gets a repository ready, and
+It passes when you approve or no longer ask. No AI reads your pull request. The check
+needs a memory your team shares. `crag check setup` gets a repository ready, and
 [the guide](./check/README.md) has every step.
 
-/THEN feat/check -->
-### Companies
+## Companies
 
-<!-- NOW rc/cloud -->
 A company keeps its shared notes on [its own server](./deploy/serve/README.md), and
 that server cannot read them either. Write to support@crag.sh with any question.
-<!-- /NOW rc/cloud -->
-<!-- THEN rc/cloud
-A company can use its own login, add and remove people from its directory, and send
-its security tools a list of who did what. It can also
-[run the server itself](./deploy/serve/README.md), which cannot read the notes either.
-See [crag for companies](https://crag.sh/company) or write to support@crag.sh.
-/THEN rc/cloud -->
 
 ## Take crag out
 
@@ -224,24 +183,13 @@ See [crag for companies](https://crag.sh/company) or write to support@crag.sh.
 crag uninstall
 ```
 
-<!-- NOW test/install-eleven -->
-That takes crag out of every agent, and `crag uninstall --agent codex` takes it out
-of one. Your notes stay in the folder `~/.crag` until you delete it.
-<!-- /NOW test/install-eleven -->
-<!-- THEN test/install-eleven
 That takes crag out of every agent and puts your settings files back as they were.
 `crag uninstall --agent codex` takes it out of one. Your notes stay in the folder
 `~/.crag` until you delete it.
-/THEN test/install-eleven -->
 
 ## Read more
 
-<!-- NOW rc/cloud -->
 - `crag --help` prints every command, and `crag core -h` those for shared memories
-<!-- /NOW rc/cloud -->
-<!-- THEN rc/cloud
-- [The docs](https://crag.sh/docs), and `crag --help` for every command
-/THEN rc/cloud -->
 - [What crag keeps and how to report a security problem](./SECURITY.md)
 - [The format of the signed record](./crates/crag-record/README.md), and what a check does not prove
 - [How crag is measured](./bench/README.md)

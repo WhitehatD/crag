@@ -87,7 +87,7 @@ program reads it once, after it is saved. `docs/design/footprint.md` says why, a
 - `tests/install/`: crag installed for each agent on a clean Linux machine and used as that agent uses it (its README says how). A change to what crag writes for an agent, or reads from one, is run through it.
 - `tests/install/first_notes.py`: the first notes told by the agents' own programs against a scripted model, on a clean Linux machine and never on a computer in use. Its head says how to run it.
 - `tests/ship/installers.py`: the installers and the npm package on clean machines, against a release served locally.
-- `bench/`: the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, LoCoMo and STALE. Every published number comes from here. `bench/perf` is the scoreboard every change to what crag costs or finds is judged by; `bench/crag.py` is how the others reach crag.
+- `bench/`: the public benchmarks LoCoMo, BEAM and LongMemEval (`bench/standard`, with larger models in `bench/standard/cc`), the blind test on real sessions (`bench/ab`), the replay against Mem0, Graphiti, agentmemory, ai-memory, vector search and BM25, STALE, and finding a project's pages (`bench/pages`). Every published number comes from here. `bench/perf` is the scoreboard every change to what crag costs or finds is judged by; `bench/crag.py` is how the others reach crag.
 - crag reads nothing from a note's words: no name matching, no similarity cutoff, no inferred links, no checks of what it claims.
 - `npm/`: the download shim that fetches the release binary; it holds no logic.
 

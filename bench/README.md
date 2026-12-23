@@ -10,7 +10,8 @@ test published, or what a script here measured.
 | [`ab`](./ab) | After a break, does the agent know where your work stands? Your own sessions, graded blind | December's result is not a fair comparison. It is being run again |
 | [`replay`](./replay) | Does the note the agent needed come back? Your own prompts | Runs of November 2026 |
 | [`stale`](./stale) | Does the agent notice that a fact has changed? A public test | Run of December 1, 2026 |
-| [`load`](./load) | Does crag keep answering while twenty agents use it? | Prints the result on your computer |
+| [`perf`](./perf) | What does crag cost, and does a change make it find less? | Prints the result on your computer |
+| [`pages`](./pages) | Does the right page of a project come with a question? Our own questions | Runs of December 23, 2026. crag has the finder in it and does not use it yet |
 
 The folders named after other memories hold the scripts that put the same notes into
 them for `replay`. [`panel`](./panel) is a page that shows which tests are running.
@@ -64,7 +65,7 @@ What to keep in mind.
 - A note that arrived by itself and was simply used leaves no trace, so it is not
   counted for anyone.
 - crag's search was changed between the two dates and measured on the same prompts, so
-  the newer line shows crag at its best here.
+  the newer line was chosen knowing these prompts.
 - Mem0 and Graphiti used Claude Haiku 5.5 and the same bge-small as crag. Graphiti ran
   without its reranker, which needs OpenAI, and could not take in 20 of the 4,543 notes.
 - Mem0 writes its memories a little differently each time. An earlier intake of the same
@@ -106,17 +107,6 @@ with a plain search through the same notes.
 
 That is no real difference. A first run on 59 scenarios had 61% against 55%, and the
 full run did not confirm it.
-
-## Twenty agents at once
-
-`load/daemon.py` starts a crag of its own on a copy of your memory and calls it as
-twenty agents would, each call gone at its own time limit. Meanwhile the memory is
-backed up, and then another program holds it. The script prints how many calls were
-answered, refused as busy or left to time out.
-
-```sh
-python load/daemon.py --crag target/release/crag --ledger copy.db --models ~/.crag/models
-```
 
 ## What crag costs, and whether it still finds as much
 

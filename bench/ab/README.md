@@ -32,21 +32,12 @@ no file here, so you cannot check them from this repository.
 Two limits stay, however well it is run. It is one developer's work, and that work was done
 with crag.
 
-<!-- NOW bench/claude-code -->
-It is being run again inside the normal Claude Code. Each memory is installed as its own
-documentation says and told the right day. The agent can open the project's files and use
-the memory's tools, and every token is counted, the notes the agent wrote included. Mem0
-and Supermemory are not in it yet, because their plugins send the sessions to their own
-servers. There is no result yet, and the code is not in this folder yet.
-<!-- /NOW bench/claude-code -->
-<!-- THEN bench/claude-code
 It is being run again inside the normal Claude Code. Each memory is installed as its own
 documentation says and told the right day. The agent can open the project's files and use
 the memory's tools, and every token is counted, the notes the agent wrote included. Mem0
 and Supermemory are not in it yet, because their plugins send the sessions to their own
 servers. There is no result yet. How to run it is below, under
 [Inside Claude Code](#inside-claude-code).
-/THEN bench/claude-code -->
 
 ## How it works
 

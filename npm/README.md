@@ -34,17 +34,10 @@ what it gets.
   sealed first.
 - **You can check it.** Every note is signed, and `crag core verify` finds a changed word.
 
-<!-- NOW feat/privacy -->
-Once an hour crag sends counts of how it runs and which agents you use, and never what
-you or your agents wrote. `crag telemetry show` prints them and `crag telemetry off`
-stops them. A computer you linked with `crag login` goes on sending counts to your
-account until `crag logout`.
-<!-- /NOW feat/privacy -->
-<!-- THEN feat/privacy
 crag asks before it sends counts of how it runs, and they never hold what you or your
-agents wrote. `crag keep-out add <folder>` keeps it out of a folder, `crag pause 2h` stops
+agents wrote.
+`crag keep-out add <folder>` keeps it out of a folder, `crag pause 2h` stops
 it for a while, and `crag forget last` erases the last session.
-/THEN feat/privacy -->
 
 `crag uninstall` disconnects every agent. Your notes stay.
 
@@ -54,13 +47,8 @@ The first run downloads crag for your computer from
 [GitHub](https://github.com/WhitehatD/crag/releases), checks its SHA-256 and puts it in
 `~/.crag/bin`.
 
-<!-- NOW feat/optimise-ship -->
-crag runs on Windows and Linux with an Intel or AMD processor, and on Macs. On Linux it
-needs glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12.
-<!-- /NOW feat/optimise-ship -->
-<!-- THEN feat/optimise-ship
-crag runs on Windows, macOS and Linux, on Intel, AMD and ARM processors.
-/THEN feat/optimise-ship -->
+crag runs on Windows, macOS and Linux, on Intel, AMD and ARM processors, and on FreeBSD.
+Nothing runs in the background, and there is nothing else to download.
 
 You can also install it without npm. Then `crag` works by its name in a new terminal.
 

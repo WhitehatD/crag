@@ -5,7 +5,15 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - Unreleased
+
+Nothing runs in the background any more, and there is no model to download. Every note
+is signed, and a team can share a memory. You can tell crag what to leave alone and what
+to forget, and say "ask me first" about a decision.
+
+Coming from 1.0: install this version and run `crag init`. It ends the old background
+program and its service, takes crag's settings in every agent over, and keeps every
+note. MOVING
 
 ### Added
 
@@ -69,9 +77,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every note is signed by the computer it was saved on. `crag core show` says
   what stands on each subject, now or on a date, `crag core note` who wrote a
   note, and `crag core verify` checks all of it.
-- A core can be shared between your computers and with a team, through crag.sh or
-  a server of your own (`crag serve`). Notes are sealed before they leave and
-  the server cannot read them. `crag core` and `crag device` say how.
+- A named memory, called a core, for each project that wants one. `crag core new` makes
+  it, and `crag core use` writes `.crag/core` into a repository. Once that file is
+  committed, every agent in the repository saves there. All other notes stay in the core
+  `personal`.
+- A core can be shared between your computers and with a team, through a server of your
+  own (`crag serve`; `deploy/serve` has the guide). Notes are sealed before they leave and
+  the server cannot read them. `crag core share`, `invite`, `join` and `remove-member` do
+  it, and `crag core log` shows who came and went. Sharing through crag.sh is not open
+  yet.
+- When two people answer the same subject without having seen each other's note, both
+  answers are shown and the subject is called open. The next note on it, saved where both
+  are known, settles it.
 - `crag init` finds the sessions your agents kept before crag was attached,
   says how many and how far back they go, and asks once about each agent
   whether to bring them in. It covers every agent crag connects: Claude Code,
@@ -296,6 +313,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stops it. A note about a file a Code Mode script opens reaches the model.
 - `recall` says who said something: you, the agent, or that nobody recorded it.
 - `crag status` says when crag is switched off in the agent's own settings.
+- `install.sh` makes the settings file of your shell when you have none, so a new
+  terminal finds `crag`.
+- On macOS and Linux a new memory file can be read by your account only. One that an
+  earlier version made keeps the permissions it had, until you share a core from it.
+  `chmod 600 ~/.crag/engine.db*` closes it.
+- The address for a security problem is support@crag.sh.
 
 ## [1.0.8] - 2026-12-21
 
