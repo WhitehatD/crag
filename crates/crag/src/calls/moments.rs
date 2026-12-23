@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The oldest handoff a first prompt still hands over, in days.
-const HANDOFF_MAX_AGE_DAYS: i64 = 14;
+pub(crate) const HANDOFF_MAX_AGE_DAYS: i64 = 14;
 
 /// How much of the last session's handoff a first prompt carries.
 const HANDOFF_CHARS: usize = 600;

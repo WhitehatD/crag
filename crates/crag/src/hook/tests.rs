@@ -230,6 +230,145 @@ fn the_first_prompt_says_where_the_last_session_here_stopped() {
     assert_eq!(count(&conn, "session_now WHERE session LIKE '%d'"), 2);
 }
 
+#[test]
+fn a_new_session_is_handed_the_last_answer_what_still_runs_and_what_is_not_committed() {
+    let dir = place("left-off");
+    let (db, conn) = ledger(&dir);
+    let main = repository(&dir.join("shop"));
+    let links = dir.join("shop-links");
+    let to = links.to_string_lossy().into_owned();
+    git(&main, &["worktree", "add", "-q", "-b", "links", &to]);
+    let transcript = dir.join("last.jsonl");
+    let write = |lines: &str| std::fs::write(&transcript, lines).unwrap();
+    write("");
+    let send = |event: Event, mut payload: Value| {
+        payload["transcript_path"] = json!(transcript.to_string_lossy());
+        let out = hook(event, "claude-code", &db, &payload);
+        assert!(!out.contains("hook failed"), "{out}");
+        out
+    };
+    let ran = |input: Value, answer: Value| {
+        let mut call = tool_at(&main, "last", "Agent", input, "");
+        call["tool_response"] = answer;
+        send(Event::PostTool, call);
+    };
+    send(
+        Event::Prompt,
+        prompt_at(&main, "last", "build the booking links"),
+    );
+    ran(
+        json!({ "description": "Booking links", "prompt": "build them" }),
+        json!({ "status": "async_launched", "agentId": "a1", "description": "Booking links" }),
+    );
+    ran(
+        json!({ "command": "npm test", "description": "Backend tests" }),
+        json!({ "stdout": "", "backgroundTaskId": "b2" }),
+    );
+    // An entry of a to-do list has a number that is no run's.
+    ran(
+        json!({ "taskId": "24", "status": "completed" }),
+        json!({ "success": true, "taskId": "24", "updatedFields": ["status"] }),
+    );
+    // One that was waited for has a name too.
+    ran(
+        json!({ "description": "Look it up", "prompt": "x" }),
+        json!({ "status": "completed", "agentId": "a3", "content": [] }),
+    );
+    let file = links.join("cart.js");
+    std::fs::write(&file, "b").unwrap();
+    let edit = json!({ "file_path": file.to_string_lossy() });
+    send(Event::PostTool, tool_at(&main, "last", "Edit", edit, "ok"));
+    let long = format!(
+        "The meetings page is live. {}Next: links.",
+        "It works. ".repeat(60)
+    );
+    send(Event::Reply, reply_at(&main, "last", &long));
+    send(Event::Prompt, prompt_at(&main, "last", "and dont stop"));
+    send(
+        Event::Reply,
+        reply_at(&main, "last", "You've hit your limit"),
+    );
+
+    let start = |session: &str| send(Event::Prompt, prompt_at(&main, session, "continue"));
+    let told = start("one");
+    for wanted in [
+        "asked last: \"and dont stop\"",
+        "answered last: \"You've hit your limit\"",
+        "answered before that: \"The meetings page is live.",
+        "Next: links.\"",
+        "started, no end seen: Backend tests; Booking links\n",
+        "/shop-links [links]: 1 file not committed (last changed cart.js)",
+    ] {
+        assert!(told.contains(wanted), "{wanted}: {told}");
+    }
+    assert!(!told.contains("Look it up"), "{told}");
+    assert!(
+        !told.contains("/shop [") && !told.contains("not readable"),
+        "{told}"
+    );
+
+    // Nobody told a hook of a third working tree, but git knows it.
+    let mail = dir.join("shop-mail").to_string_lossy().into_owned();
+    git(&main, &["worktree", "add", "-q", "-b", "mail", &mail]);
+    let told = start("two");
+    assert!(!told.contains("/shop-mail"), "nothing waits there: {told}");
+    std::fs::write(dir.join("shop-mail/in.js"), "b").unwrap();
+    let told = crag_core::text::left_off(
+        &crate::left_off::begin(
+            &conn,
+            "last",
+            Some(&crag_core::paths::slash(&main)),
+            Depth::LAST,
+            Deadline::within(Duration::from_secs(20)),
+        )
+        .unwrap()
+        .unwrap()
+        .wait(),
+        None,
+        100,
+    );
+    let wanted = "/shop-mail [mail]: 1 file not committed (in.js)";
+    assert!(told.iter().any(|l| l.contains(wanted)), "{told:?}");
+
+    // The end of one is only in the transcript, the other's opened a turn.
+    write("{\"content\":\"<task-notification>\\n<task-id>b2</task-id>\"}\n");
+    let notice = "<task-notification>\n<task-id>a1</task-id>\n</task-notification>";
+    send(Event::Prompt, prompt_at(&main, "last", notice));
+    git(&links, &["add", "."]);
+    git(&links, &["commit", "-qm", "links"]);
+    // A folder of a repository is known by the repository, and the last session here
+    // is not the one that only just began.
+    let told = start("last-again");
+    assert!(!told.contains("no end seen"), "{told}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_by_a_second_name_is_the_same_folder() {
+    let (db, _conn, w) = workspace("second-name");
+    let plain = w.join("no-repository");
+    std::fs::create_dir_all(&plain).unwrap();
+    for (at, last) in [(w.join("crag"), "a"), (plain, "b")] {
+        let link = at.with_extension("link");
+        std::os::unix::fs::symlink(&at, &link).unwrap();
+        hook(
+            Event::Prompt,
+            "claude-code",
+            &db,
+            &prompt_at(&link, last, "go on"),
+        );
+        let new = format!("new-{last}");
+        let told = hook(
+            Event::Prompt,
+            "claude-code",
+            &db,
+            &prompt_at(&at, &new, "go on"),
+        );
+        assert!(told.contains(&format!("session=\"{last}\"")), "{told}");
+    }
+}
+
 /// What each agent sends, as captured from it: a prompt, an edit of a file and the
 /// end of a turn, where it sends one.
 fn captured(harness: Harness) -> Value {

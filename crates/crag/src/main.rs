@@ -15,6 +15,7 @@ mod harness;
 mod heap;
 mod hook;
 mod instructions;
+mod left_off;
 mod mcp;
 mod moving;
 mod say;

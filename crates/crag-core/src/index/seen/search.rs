@@ -113,11 +113,11 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
         .iter()
         .map(|p| (p.id, near.to(&p.folder, &p.project)));
     let of_place: HashMap<u32, f32> = of_place.collect();
-    let but = ask.but.map(rows::number);
+    let may_take = ask.may_take();
     let mut best: Vec<Hit> = Vec::new();
     for (part, found) in parts.iter().zip(&found) {
         for (r, has) in rows::facts(&part.facts).zip(found) {
-            if *has > 0.0 && but != Some(r.session) {
+            if *has > 0.0 && may_take(r.session) {
                 let near = of_place.get(&r.place).copied().unwrap_or(1.0);
                 best.push(Hit {
                     score: score(*has, f32::from(r.words), near, r.id.into()),
@@ -130,7 +130,7 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
     for (i, r) in waiting.rows.iter().enumerate() {
         let has = waiting.has[i].iter().zip(&worth).filter(|h| *h.0);
         let has = has.fold(0.0, |a, h| a + h.1);
-        if has > 0.0 && (ask.but.is_none() || ask.but != r.session_id.as_deref()) {
+        if has > 0.0 && ask.takes(r.session_id.as_deref()) {
             let near = near.to(&r.folder, r.project.as_deref().unwrap_or_default());
             best.push(Hit {
                 score: score(has, waiting.words[i] as f32, near, r.id),
@@ -156,6 +156,7 @@ fn find(conn: &Connection, ask: &Ask, asked: &[u32], most: usize) -> Result<Vec<
             Some(i) => Some(waiting.rows[i].clone()),
             None => rows.packed(hit.id)?,
         };
+        let row = row.filter(|r| ask.takes(r.session_id.as_deref()));
         if let Some(row) = row {
             let (close, from, to) = closest(&row.text, asked, &worth);
             out.push(Found {

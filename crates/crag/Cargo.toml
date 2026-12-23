@@ -25,6 +25,8 @@ server = ["dep:axum", "dep:tokio"]
 crag-core = { path = "../crag-core" }
 anyhow.workspace = true
 serde_json.workspace = true
+# `serde_json` brings it already.
+memchr = "2"
 sha2 = "0.10"
 getrandom = "0.3"
 base64 = "0.22"
