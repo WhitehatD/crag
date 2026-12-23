@@ -156,33 +156,44 @@ fn join(conn: &Connection, of: Of, parts: &[i64]) -> Result<bool> {
             break;
         }
         all.sort_by_key(|l| (l.0, l.1));
-        together(conn, |conn| {
+        let is_mine = together(conn, |conn| {
+            // Whoever takes rows out throws it away meanwhile.
+            let is_mine = conn
+                .prepare_cached("SELECT 1 FROM seen_part WHERE id = ?1 AND rows = 0")?
+                .exists([id])?;
             let mut add = conn
                 .prepare_cached("INSERT INTO seen_list (part, term, rows) VALUES (?1, ?2, ?3)")?;
-            for same in all.chunk_by(|a, b| a.0 == b.0) {
+            for same in all.chunk_by(|a, b| a.0 == b.0).filter(|_| is_mine) {
                 let lists = same.iter().map(|l| (l.1, l.2.as_slice()));
                 add.execute(params![id, same[0].0, one_list(lists, of == Of::Said)])?;
                 made += 1;
             }
-            Ok(())
+            Ok(is_mine)
         })?;
+        if !is_mine {
+            return Ok(false);
+        }
         after = upto;
         if upto == i64::MAX {
             break;
         }
     }
     let whole = together(conn, |conn| {
-        let there: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM seen_part WHERE rows > 0 AND id IN ({marks})"),
+        // One that a row was taken out of has fewer of them, each at another place.
+        let (there, rows): (i64, i64) = conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(rows), 0) FROM seen_part
+                  WHERE rows > 0 AND id IN ({marks})"
+            ),
             rusqlite::params_from_iter(parts),
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let lists: i64 = conn.query_row(
             "SELECT COUNT(*) FROM seen_list WHERE part = ?1",
             [id],
             |r| r.get(0),
         )?;
-        if there as usize != parts.len() || lists != made {
+        if there as usize != parts.len() || rows as usize != new.rows || lists != made {
             return Ok(false);
         }
         let took = conn.execute(
@@ -221,7 +232,7 @@ fn one_list<'a>(lists: impl Iterator<Item = (u64, &'a [u8])>, weighed: bool) -> 
 }
 
 /// Throw away the lists of parts that are no more, and of those left unfinished.
-fn sweep(conn: &Connection) -> Result<()> {
+pub(super) fn sweep(conn: &Connection) -> Result<()> {
     together(conn, |conn| {
         conn.execute("DELETE FROM seen_part WHERE rows = 0", [])?;
         Ok(())

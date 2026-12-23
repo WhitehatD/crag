@@ -17,7 +17,7 @@ use anyhow::Result;
 use crag_find::maths::ln_1p;
 use crag_find::{lists, rank, when, words, Doc, Encoder, Index, Note};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A passage grows by whole turns until it would pass this many characters, and a
 /// longer turn is cut into pieces of about this many. Which piece it is is part
@@ -671,6 +671,13 @@ fn passages(conn: &Connection) -> Result<Vec<Vec<i64>>> {
         out.push(turns(p.get(0)?, p.get_ref(1)?.as_blob()?));
     }
     Ok(out)
+}
+
+/// The turns of every passage that one of `ids` is a turn of.
+pub(super) fn told_with(conn: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeSet<i64>> {
+    let all = passages(conn)?.into_iter();
+    let theirs = all.filter(|turns| turns.iter().any(|turn| ids.contains(turn)));
+    Ok(theirs.flatten().collect())
 }
 
 /// A passage that was found, with the rows of the turns joined to its first.

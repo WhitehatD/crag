@@ -4,6 +4,8 @@ use crate::read::tool_log::{record_touch, LoggedCall, Touch, Touched};
 use crate::record::{NewNote, Scope};
 use crate::refs::{log_attempt, mark_shown, Attempt, Logged};
 
+mod single;
+
 /// A ledger of a test's own in a folder of its own, open the way a bridge has it.
 struct Bed {
     dir: PathBuf,

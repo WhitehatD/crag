@@ -1611,4 +1611,109 @@ mod tests {
         assert_eq!(done, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The transcript of an agent still has what a person had crag erase by its number.
+    #[test]
+    fn a_thing_that_was_erased_does_not_come_back_out_of_the_transcript() {
+        use crag_core::forget::{forget, What};
+        use crag_core::observe::{record_at, Observation, Seen};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("crag-import-erased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = "11111111-1111-4111-8111-111111111111";
+        let line = |at: &str, text: &str| {
+            json!({ "sessionId": session, "cwd": "/work", "version": "2.0.0", "type": "user",
+                "timestamp": format!("2026-10-01T{at}Z"), "uuid": at,
+                "message": { "role": "user", "content": text } })
+            .to_string()
+        };
+        let lines = [
+            line("09:00:00.100", "before crag"),
+            line("09:10:00.200", "the zanzibarquokka before crag"),
+            line("10:00:00.300", "seen live"),
+            line("10:10:00.400", "the zanzibarquokka, seen live"),
+        ];
+        let folder = dir.join(".claude/projects/-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = lines.join("\n") + "\n";
+        std::fs::write(folder.join(format!("{session}.jsonl")), text).unwrap();
+
+        let writer = writer("erased");
+        let home = writer.db.with_extension("erased");
+        for (at, text) in [
+            ("10:00:00", "seen live"),
+            ("10:10:00", "the zanzibarquokka, seen live"),
+        ] {
+            let o = Observation {
+                folder: "/work".into(),
+                project: None,
+                harness: Some("claude-code".into()),
+                session_id: Some(session.into()),
+                seen: Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: None,
+            };
+            record_at(&writer.conn, &o, &format!("2026-10-01T{at}.000000+00:00")).unwrap();
+        }
+        let bring = || {
+            let rules = keep::load(&home);
+            let places = Places::new(&dir, crag_core::import::Os::Linux, []);
+            let (import, _) = writer.step(ledger::begin).unwrap();
+            let run = Run {
+                writer: &writer,
+                import,
+                places: &places,
+                read: HashMap::new(),
+                stop: &AtomicBool::new(false),
+                past: RefCell::new(Past::new(&rules)),
+            };
+            let reader = *READERS.iter().find(|r| r.agent() == "claude-code").unwrap();
+            let stores = Stores::reading(&dir.join("copies"));
+            let found = reader.find(&places, &stores);
+            let mut progress = Progress::new();
+            run.all(
+                reader,
+                "Claude Code",
+                &stores,
+                &found.sources,
+                &mut progress,
+            )
+            .unwrap();
+            writer.step(|conn| ledger::finish(conn, import)).unwrap();
+            import
+        };
+        let texts = || -> Vec<(i64, String)> {
+            let sql = "SELECT id, text FROM observations ORDER BY seen_at";
+            let mut stmt = writer.conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let first = bring();
+        assert_eq!(texts().len(), 4);
+        let ids = texts()
+            .into_iter()
+            .filter(|(_, text)| text.contains("zanz"));
+        let what = What::Things(ids.map(|(id, _)| id).collect());
+        let install = crag_core::record::Install {
+            given: Some("01".repeat(32)),
+            ..Default::default()
+        };
+        forget(&writer.conn, &install, &home, &what, false).unwrap();
+        for is_taken_back in [false, true] {
+            if is_taken_back {
+                while !writer
+                    .step(|conn| ledger::undo(conn, first, 10))
+                    .unwrap()
+                    .done
+                {}
+                assert_eq!(texts().len(), 1);
+            }
+            bring();
+            let left: Vec<String> = texts().into_iter().map(|(_, text)| text).collect();
+            assert_eq!(left, ["before crag", "seen live"], "{is_taken_back}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

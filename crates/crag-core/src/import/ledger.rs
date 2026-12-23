@@ -10,10 +10,14 @@
 //!
 //! Taking an import back deletes everything that carries its number and
 //! forgets its keys, so the same history can be brought in again.
+//!
+//! What a person had crag erase one by one ([`crate::forget`]) is still in the agent's
+//! own file. Each is kept from coming back by what [`never_again`] writes down of it,
+//! under an import that is none and is never taken back.
 
 use super::claude_code::COMMAND;
 use super::{Entry, Record, Source};
-use crate::index::seen::{self, Which};
+use crate::index::seen::{self, Row, Which};
 use crate::observe::{insert, Seen, OPERATOR};
 use crate::session::{self, Did};
 use crate::store::stamp::{iso_of_micros, parse_iso_micros, utcnow_iso};
@@ -34,6 +38,13 @@ const COMING: u64 = 60_000_000;
 
 /// A stretch of time in a session, in microseconds since the epoch.
 type Stretch = (u64, u64);
+
+/// The import what was erased one by one is written down under. The first real one is 1.
+const ERASED: i64 = 0;
+
+/// The source in `import_records` that says from when to when crag saw something of a
+/// session live which was erased since.
+const SEEN_LIVE: &str = "(erased)";
 
 fn within((from, until): Stretch, at: u64) -> bool {
     (from.saturating_sub(AROUND)..=until.saturating_add(AROUND)).contains(&at)
@@ -222,6 +233,9 @@ fn added(
         bail!("import {id} is not open: it was finished or taken back meanwhile");
     }
     let mut out = Added::default();
+    let any_erased = tx
+        .prepare_cached("SELECT 1 FROM import_keys WHERE import_id = ?1")?
+        .exists([ERASED])?;
     let mut live: HashMap<(String, String), Option<Stretch>> = HashMap::new();
     let mut others: HashMap<(String, String), Vec<Given>> = HashMap::new();
     let mut gave: HashMap<(String, String), (Record, Stretch)> = HashMap::new();
@@ -254,6 +268,11 @@ fn added(
         let Some(at) = at else {
             continue;
         };
+        if any_erased && was_erased(tx, e, at)? {
+            had(&who, at);
+            out.known += 1;
+            continue;
+        }
         if e.record.is_second() {
             if !others.contains_key(&who) {
                 let all = given(tx, &who.0, &who.1, source)?;
@@ -361,9 +380,19 @@ fn of_live<'a>(agent: &'a str, session: Option<&'a str>) -> Which<'a> {
     }
 }
 
-/// When crag first and last saw `session` of `agent` itself.
+/// When crag first and last saw `session` of `agent` itself, what was erased since
+/// among it.
 fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<Stretch>> {
-    let mut window: Option<Stretch> = None;
+    let erased = conn
+        .prepare_cached(
+            "SELECT since, until FROM import_records
+              WHERE harness = ?1 AND session_id = ?2 AND source = ?3 AND import_id = ?4",
+        )?
+        .query_row(params![agent, session, SEEN_LIVE, ERASED], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+        })
+        .optional()?;
+    let mut window: Option<Stretch> = erased;
     seen::newest(conn, &of_live(agent, Some(session)), |r| {
         if let Some(at) = parse_iso_micros(&r.seen_at) {
             let w = window.get_or_insert((at, at));
@@ -372,6 +401,147 @@ fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<S
         Ok(true)
     })?;
     Ok(window)
+}
+
+// --- What was erased one by one
+
+/// What an import finds an erased entry by: whose it was, what kind of thing, and when.
+/// Never what it said: a digest of a few words tells whoever guesses them that they are
+/// right.
+struct Mark<'a> {
+    agent: &'a str,
+    /// Its session. A tool that names none has at least a folder.
+    whose: (&'static str, &'a str),
+    seen: &'a str,
+    tool: &'a str,
+    at: u64,
+}
+
+impl Mark<'_> {
+    /// At the very time, as the same record of a session has it at every read.
+    fn exact(&self) -> [u8; 16] {
+        let (of, id) = self.whose;
+        let (seen, tool, at) = (self.seen, self.tool, self.at);
+        digest(
+            self.agent,
+            &format!("erased\0{of}\0{id}\0{seen}\0{tool}\0{at}"),
+        )
+    }
+
+    /// At about that time, as another record of it has it: the stretch of [`AROUND`] it
+    /// is in, moved on by `by` of them. `how` says for whom that is enough.
+    fn about(&self, how: &str, by: i64) -> [u8; 16] {
+        let (of, id) = self.whose;
+        let (seen, stretch) = (self.seen, (self.at / AROUND) as i64 + by);
+        digest(
+            self.agent,
+            &format!("erased {how}\0{of}\0{id}\0{seen}\0{stretch}"),
+        )
+    }
+}
+
+/// For whom the time of an erased entry is enough when it is about right: for a second
+/// record of the session, or for any.
+const SECOND: &str = "second";
+const ANY: &str = "any";
+
+/// Writes down of `gone`, which a person had crag erase, what keeps every later import
+/// from bringing it back.
+///
+/// Of what crag saw live an import takes nothing anyway, from the first to the last of
+/// it, and that stretch stays as long as it was. What an import brought in is known by
+/// its key, but only until that import is taken back.
+pub(crate) fn never_again(conn: &Connection, gone: &[Row]) -> Result<()> {
+    for row in gone {
+        let Some(at) = parse_iso_micros(&row.seen_at) else {
+            continue;
+        };
+        let agent = row.harness.as_deref().unwrap_or_default();
+        let session = row.session_id.as_deref().filter(|id| !id.is_empty());
+        let import = seen::import_of(conn, row.id)?;
+        let mark = Mark {
+            agent,
+            whose: match session {
+                Some(id) => ("session", id),
+                None => ("folder", &row.folder),
+            },
+            seen: &row.seen,
+            tool: row.tool.as_deref().unwrap_or_default(),
+            at,
+        };
+        let is_exact = match (import, session) {
+            (None, Some(session)) => {
+                conn.prepare_cached(
+                    "INSERT INTO import_records
+                         (harness, session_id, source, import_id, record, since, until)
+                     VALUES (?1, ?2, ?3, ?4, 'own', ?5, ?5)
+                     ON CONFLICT (harness, session_id, source, import_id) DO UPDATE
+                        SET since = MIN(since, excluded.since),
+                            until = MAX(until, excluded.until)",
+                )?
+                .execute(params![agent, session, SEEN_LIVE, ERASED, at as i64])?;
+                continue;
+            }
+            (Some(import), Some(session)) => !only_a_copy(conn, agent, session, import)?,
+            (_, None) => false,
+        };
+        let how = if is_exact { SECOND } else { ANY };
+        let about = [-1, 0, 1].map(|by| mark.about(how, by));
+        for key in about.into_iter().chain([mark.exact()]) {
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO import_keys (key, import_id) VALUES (?1, ?2)",
+            )?
+            .execute(params![&key[..], ERASED])?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether all `import` had of a session was a second record of it, which has other
+/// times than the agent's own.
+fn only_a_copy(conn: &Connection, agent: &str, session: &str, import: i64) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT record FROM import_records
+          WHERE harness = ?1 AND session_id = ?2 AND import_id = ?3",
+    )?;
+    let mut is = false;
+    for record in stmt.query_map(params![agent, session, import], |r| r.get::<_, String>(0))? {
+        let record: Record = serde_json::from_value(record?.into())?;
+        if !record.is_second() {
+            return Ok(false);
+        }
+        is = true;
+    }
+    Ok(is)
+}
+
+/// Whether `e`, which happened at `at`, is something a person had crag erase.
+fn was_erased(conn: &Connection, e: &Entry, at: u64) -> Result<bool> {
+    let o = &e.seen;
+    let folder = crate::observe::folder_key(&o.folder);
+    let of = |whose| Mark {
+        agent: o.harness.as_deref().unwrap_or_default(),
+        whose,
+        seen: o.seen.as_str(),
+        tool: o.tool.as_deref().unwrap_or_default(),
+        at,
+    };
+    let session = of(("session", o.session_id.as_deref().unwrap_or_default()));
+    let mut keys = vec![
+        session.exact(),
+        session.about(ANY, 0),
+        of(("folder", &folder)).about(ANY, 0),
+    ];
+    if e.record.is_second() {
+        keys.push(session.about(SECOND, 0));
+    }
+    let mut known = conn.prepare_cached("SELECT 1 FROM import_keys WHERE key = ?1")?;
+    for key in keys {
+        if known.exists([&key[..]])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The last of a session that is brought in, so that the next one in its folder is
@@ -861,6 +1031,122 @@ mod tests {
             Done::of("a", &source(true), 3).session.as_deref(),
             Some("s")
         );
+    }
+
+    /// Has crag erase what says `text`, as a person does by its number.
+    fn erase(conn: &Connection, text: &str) {
+        let gone = seen::take_out(conn, (1, i64::MAX), |row| row.text == text).unwrap();
+        assert_eq!(gone.len(), 1, "{text}");
+        never_again(conn, &gone).unwrap();
+    }
+
+    #[test]
+    fn what_crag_saw_live_and_erased_since_is_not_brought_in_from_the_transcript() {
+        let conn = ledger();
+        let lived = [
+            ("11:00", "the first"),
+            ("11:20", "the second"),
+            ("11:30", "the last"),
+        ];
+        for (at, text) in lived {
+            let at = format!("2026-03-01T{at}:00.000000+00:00");
+            record_at(&conn, &said("s", text), &at).unwrap();
+        }
+        // The agent has them a moment before or after, and what was there before crag.
+        let transcript = [
+            entry("1", "s", "2026-03-01T10:00:00Z", "before crag"),
+            entry("2", "s", "2026-03-01T10:59:58Z", "the first"),
+            entry("3", "s", "2026-03-01T11:20:01Z", "the second"),
+            entry("4", "s", "2026-03-01T11:30:02Z", "the last"),
+            entry("5", "s", "2026-03-01T12:00:00Z", "after crag"),
+        ];
+        erase(&conn, "the last");
+        erase(&conn, "the first");
+        let (id, _) = begin(&conn).unwrap();
+        let got = put(&conn, id, &transcript);
+        assert_eq!((got.added, got.live), (2, 3));
+        assert_eq!(texts(&conn), ["before crag", "the second", "after crag"]);
+        erase(&conn, "the second");
+        // Also once nothing crag saw itself is left, and after the import is taken back.
+        finish(&conn, id).unwrap();
+        while !undo(&conn, id, 10).unwrap().done {}
+        assert_eq!(texts(&conn), [] as [String; 0]);
+        let (id, _) = begin(&conn).unwrap();
+        assert_eq!(put(&conn, id, &transcript).added, 2);
+        assert_eq!(texts(&conn), ["before crag", "after crag"]);
+        // Another session of that time is not meant.
+        let other = [entry("6", "t", "2026-03-01T11:20:00Z", "the second")];
+        assert_eq!(put(&conn, id, &other).added, 1);
+        assert_eq!(list(&conn).unwrap().len(), 1, "it is no import of its own");
+    }
+
+    #[test]
+    fn what_an_import_brought_in_and_was_erased_stays_out_of_the_next_ones() {
+        let conn = ledger();
+        let transcript = [
+            entry("1", "s", "2026-03-01T10:00:00Z", "one"),
+            entry("2", "s", "2026-03-01T10:00:01Z", "two"),
+            entry("3", "s", "2026-03-01T10:00:02Z", "three"),
+        ];
+        let (id, _) = begin(&conn).unwrap();
+        assert_eq!(put(&conn, id, &transcript).added, 3);
+        erase(&conn, "two");
+        assert_eq!(put(&conn, id, &transcript).known, 3);
+        finish(&conn, id).unwrap();
+        // Taken back, the same history can be brought in again, but for that.
+        while !undo(&conn, id, 10).unwrap().done {}
+        let (id, _) = begin(&conn).unwrap();
+        assert_eq!(put(&conn, id, &transcript).added, 2);
+        assert_eq!(texts(&conn), ["one", "three"]);
+        finish(&conn, id).unwrap();
+        while !undo(&conn, id, 10).unwrap().done {}
+
+        // The transcript is gone, and a log of the prompts has it by another time.
+        let (id, _) = begin(&conn).unwrap();
+        let log = [
+            entry("log:2", "s", "2026-03-01T10:00:01.4Z", "two"),
+            entry("log:4", "s", "2026-03-01T10:05:00.4Z", "four"),
+        ]
+        .map(|e| from(Record::Log, e));
+        let got = put_from(&conn, id, "log", &log);
+        assert_eq!((got.added, got.known), (1, 1));
+        assert_eq!(texts(&conn), ["four"]);
+    }
+
+    /// A copy has its times to the second. The agent's own file is read later.
+    #[test]
+    fn what_was_erased_of_a_copy_stays_out_of_the_agents_own_record() {
+        let conn = ledger();
+        let (id, _) = begin(&conn).unwrap();
+        let copy = [entry("copy:1", "s", "2026-03-01T10:00:00Z", "two")];
+        put_from(&conn, id, "copy", &copy.map(|e| from(Record::Copy, e)));
+        erase(&conn, "two");
+        let mut own = [
+            entry("u1", "s", "2026-03-01T10:00:00.7Z", "two"),
+            entry("u2", "s", "2026-03-01T10:00:01Z", "its answer"),
+            entry("u3", "s", "2026-03-01T10:20:00Z", "three"),
+        ];
+        own[1].seen.seen = Seen::Reply;
+        assert_eq!(put_from(&conn, id, "own", &own).added, 2);
+        assert_eq!(texts(&conn), ["its answer", "three"]);
+    }
+
+    /// A tool that names no session to its hook can still write one down.
+    #[test]
+    fn what_was_erased_without_a_session_is_known_by_its_folder() {
+        let conn = ledger();
+        let mut o = said("s", "two");
+        o.session_id = None;
+        record_at(&conn, &o, "2026-03-01T10:00:00.000000+00:00").unwrap();
+        erase(&conn, "two");
+        let (id, _) = begin(&conn).unwrap();
+        let mut own = [
+            entry("1", "s", "2026-03-01T10:00:01Z", "two"),
+            entry("2", "s", "2026-03-01T10:00:01Z", "in another folder"),
+        ];
+        own[1].seen.folder = "D:/w/other".into();
+        assert_eq!(put(&conn, id, &own).added, 1);
+        assert_eq!(texts(&conn), ["in another folder"]);
     }
 
     #[test]

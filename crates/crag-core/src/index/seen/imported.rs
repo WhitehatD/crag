@@ -65,7 +65,7 @@ pub(crate) fn has_imported(conn: &Connection) -> Result<bool> {
 }
 
 /// The import row `id` came with.
-pub(super) fn import_of(conn: &Connection, id: i64) -> Result<Option<i64>> {
+pub(crate) fn import_of(conn: &Connection, id: i64) -> Result<Option<i64>> {
     let run: Option<(i64, i64)> = conn
         .prepare_cached(
             "SELECT last, import_id FROM import_rows WHERE first <= ?1 ORDER BY first DESC LIMIT 1",

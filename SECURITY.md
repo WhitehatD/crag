@@ -100,6 +100,13 @@ and needs up to three times its size on the disk for that time. When it is cut o
 cannot reach the agent's own history, a backup, what a disk keeps of blocks that were
 written over, or what the agent sent to its AI company.
 
+`crag forget thing <number>` erases one message, one answer, or one command with what it
+printed, and nothing else of the session. The words go from everywhere crag copies them
+to: the index, and what the next session is told of where this one stopped. crag keeps
+when it was and in which session, so that `crag import` does not bring it back. It does
+not look for the same words elsewhere. When another entry says exactly the same, or
+recall shows others with it under one number, it names those and leaves them.
+
 **Leaving something out.** `crag keep-out add` keeps crag away from a folder, and
 `crag pause` stops it for a time. In such a folder crag records nothing, hands
 over no notes and no pages, and refuses to save or search. A page crag read there before is

@@ -237,6 +237,82 @@ fn parts_are_joined_and_nothing_is_left_of_the_old_ones() {
     assert_eq!(kettles(&conn), 70);
 }
 
+/// Joining takes many transactions, and a row can be taken out between two of them. Its
+/// place in the lists that were read before is another row's then.
+#[test]
+fn parts_a_row_was_taken_out_of_meanwhile_are_not_joined() {
+    let conn = ledger();
+    let two = |n: usize| {
+        for half in ["left", "right"] {
+            keep(
+                &conn,
+                &seen("/w", "s", Seen::Tool, &format!("kettle {half}{n}")),
+            );
+        }
+        assert!(fold(&conn, 1).unwrap());
+    };
+    (1..parts::TOGETHER).for_each(two);
+    conn.execute_batch(
+        "CREATE TRIGGER meanwhile AFTER INSERT ON seen_list
+             WHEN (SELECT rows FROM seen_part WHERE id = new.part) = 0 BEGIN
+             UPDATE seen_part SET rows = 1 WHERE id = (SELECT MIN(id) FROM seen_part);
+         END;",
+    )
+    .unwrap();
+    two(parts::TOGETHER);
+    let whole = "seen_part WHERE rows > 0";
+    assert_eq!(
+        count(&conn, whole),
+        parts::TOGETHER as i64,
+        "none is joined"
+    );
+    let stray = "seen_list WHERE part NOT IN (SELECT id FROM seen_part WHERE rows > 0)";
+    assert_eq!(count(&conn, stray), 0);
+    conn.execute_batch("DROP TRIGGER meanwhile").unwrap();
+
+    // One that is being made when a row is taken out goes with it: it has its words.
+    conn.execute_batch(
+        "INSERT INTO seen_part VALUES (900, 0, 1, 0, 0, x'', x'');
+         INSERT INTO seen_list VALUES (900, 5, x'00');",
+    )
+    .unwrap();
+    let last = all(&conn).last().unwrap().id;
+    take_out(&conn, (last, last), |_| true).unwrap();
+    assert_eq!(count(&conn, stray), 0);
+    assert_eq!(count(&conn, "seen_part"), parts::TOGETHER as i64);
+    assert!(found(&conn, &ask("right4")).is_empty());
+    assert_eq!(found(&conn, &ask("left4")).len(), 1);
+}
+
+/// Its number can be another part's by then.
+#[test]
+fn a_part_that_was_thrown_away_while_it_was_made_gets_no_more_lists() {
+    let conn = ledger();
+    let words: Vec<String> = (0..700).map(|n| format!("kettle{n}")).collect();
+    let one = |n: usize| {
+        keep(
+            &conn,
+            &seen("/w", "s", Seen::Tool, &format!("{} {n}", words.join(" "))),
+        );
+        assert!(fold(&conn, 1).unwrap());
+    };
+    (1..parts::TOGETHER).for_each(one);
+    conn.execute_batch(
+        "CREATE TRIGGER meanwhile AFTER INSERT ON seen_list
+             WHEN (SELECT rows FROM seen_part WHERE id = new.part) = 0 BEGIN
+             UPDATE seen_part SET rows = 1, words = -1 WHERE id = new.part;
+         END;",
+    )
+    .unwrap();
+    one(parts::TOGETHER);
+    let other = "seen_list WHERE part = (SELECT id FROM seen_part WHERE words = -1)";
+    let lists = count(&conn, other);
+    assert!(
+        lists > 0 && lists < 700,
+        "{lists} came to a part that is another's"
+    );
+}
+
 #[test]
 fn what_was_seen_nearby_comes_first_and_is_found_from_anywhere() {
     let conn = ledger();

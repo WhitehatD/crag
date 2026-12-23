@@ -613,6 +613,41 @@ def everything(crag):
     agent.close()
 
 
+def things(crag):
+    """One message, one command and one answer of a session that goes on."""
+    c = Folders(crag, "things", "work")
+    git("init", "-q", at=c.root / "work")
+    agent = Agent(c, c.root / "work")
+    for word in (KEPT, SECRET):
+        c.typed("one", "work", f"what of the {word}")
+        c.ran("one", "work", f"cat {word}.txt", f"the {word} is 12")
+        c.answers("one", "work", word)
+    check("the next session is told where this one stopped", SECRET in c.typed("next", "work", f"go on with {SECRET}"))
+    check("an agent finds the words", f"the {SECRET} is 12" in agent.call("recall", query=f"the {SECRET} is")[1])
+    with closing(sqlite3.connect(c.db, timeout=30)) as db, db:
+        ids = [str(-n) for n, in db.execute("SELECT id FROM observations WHERE text LIKE ? OR subject LIKE ?",
+                                            [f"%{SECRET}%"] * 2)]
+    check("four things have them", len(ids) == 4, ids)
+    code, said = c.run("forget", "thing", *ids, "--dry-run")
+    check("they are shown, each with how it begins", code == 0 and said.count(SECRET) == 4, said)
+    check("and nobody there to say yes erases none", c.run("forget", "thing", *ids)[0] == 1 and c.seen("one") == 6)
+    (c.root / "numbers").write_text("\n".join(ids))
+    code, said = c.run("forget", "thing", "--file", str(c.root / "numbers"), "--yes")
+    check("they are erased", code == 0 and "in its files any more" in said, said)
+    c.leaves_nothing("the words are in no byte crag keeps, though an agent has the ledger open")
+    check("the rest of the session is there", c.seen("one") == 3 and c.seen("next") == 0)
+    check("and found", f"the {KEPT} is 12" in agent.call("recall", query=f"the {KEPT} is")[1])
+    told = c.typed("later", "work", f"go on with the {KEPT}")
+    check("the next session is told where it stopped before that", KEPT in told and SECRET not in told, told)
+    c.answers("one", "work", KEPT)
+    check("the session goes on being recorded", c.seen("one") == 4)
+    code, said = c.run("forget", "thing", ids[0])
+    check("a second time it says that it is gone", code == 0 and "is gone" in said, said)
+    whole = c.count("PRAGMA integrity_check")
+    check("the ledger is whole", whole == "ok", whole)
+    agent.close()
+
+
 def pages(crag):
     """What crag read of the pages of a project, to find the one a prompt is about."""
     c = Folders(crag, "pages", "app/docs/private", "app/src", "site/docs", "site/.crag")
@@ -660,7 +695,7 @@ def pages(crag):
     c.leaves_nothing("and no word of any page is left", KEPT)
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, pages)
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, things, pages)
 
 
 def main(crag, *names):

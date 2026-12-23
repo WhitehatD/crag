@@ -1,4 +1,5 @@
-//! Erasing what crag recorded: one session, or everything about a folder.
+//! Erasing what crag recorded: one session, everything about a folder, or single things
+//! by their numbers ([`things`]).
 //!
 //! Of a folder goes what [`crate::keep`] would have left out if crag had been kept
 //! out of it from the start. The same function decides both, so what a person
@@ -41,6 +42,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+mod things;
+
+pub use things::{things, Thing, Things};
 
 /// What to erase.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +53,8 @@ pub enum What {
     /// that worked for it or that it worked for.
     Session(String),
     Folder(Folder),
+    /// What was seen under these numbers. The sessions they are of go on.
+    Things(Vec<i64>),
 }
 
 /// What the record holds of one session, or what is erased of it.
@@ -465,6 +471,7 @@ fn keep_ties(conn: &Connection, what: &What, found: &Found) -> Result<()> {
                 folders.extend(found.stays.keys().cloned());
             }
             What::Folder(folder) => folders.extend(folder.names().map(String::from)),
+            What::Things(_) => {}
         }
         let of_sessions = sessions
             .iter()
@@ -604,6 +611,15 @@ pub fn look(conn: &Connection, crag_home: &Path, what: &What) -> Result<Found> {
             found.projects = projects(conn, &within, &skim)?;
             found.pages = crate::pages::count_in(conn, &|folder| here.has(folder))?;
         }
+        What::Things(ids) => {
+            let mut taken = Taken::default();
+            for row in seen::by_ids(conn, &ids.iter().copied().collect())? {
+                taken.take(&mut found, &row, true, |_| false);
+            }
+            taken.put(&mut found);
+            // A session goes on, also when this was all that was seen of it.
+            found.whole.clear();
+        }
     }
     found.sessions.sort_by(|a, b| b.last.cmp(&a.last));
     found.notes = notes(conn, what, crag_home, &found)?;
@@ -735,6 +751,7 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
             let names = folder.names();
             names.map(|name| folder_tie(&keep::key(name))).collect()
         }
+        What::Things(_) => Vec::new(),
     };
     for tie in ties {
         add("SELECT note_id FROM note_ties WHERE tie = ?1", &tie)?;
@@ -793,7 +810,8 @@ fn described(conn: &Connection, ids: BTreeSet<i64>) -> Result<Vec<Note>> {
 /// ([`keep::change`]). A session records nothing more from then on, also while its
 /// agent is open, and what a hook is just writing down is either refused or erased
 /// here. No import brings any of it back. Which sessions those are is asked once more
-/// when nobody else can write: one can have come to it meanwhile.
+/// when nobody else can write: one can have come to it meanwhile. Of single things
+/// nothing is written down before: they have their numbers, so they are written already.
 pub fn forget(
     conn: &Connection,
     install: &Install,
@@ -810,6 +828,7 @@ pub fn forget(
             let now = stamp::now_micros();
             keep::change(crag_home, |kept| kept.forget_folder(folder, now))?;
         }
+        What::Things(_) => {}
     }
     // Without a write-ahead log SQLite copies what it is about to overwrite into
     // another file first. Whoever else has the ledger open can keep it from having
@@ -830,6 +849,7 @@ pub fn forget(
         }
         // They still know what is erased here.
         What::Folder(folder) => leave_alone(&change, crag_home, folder, false)?,
+        What::Things(_) => {}
     }
     if !with_notes {
         keep_ties(&change, what, &found)?;
@@ -1035,8 +1055,14 @@ pub fn take_back(conn: &Connection, install: &Install, saved: &Saved) -> Result<
 
 fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Result<()> {
     let rows: HashSet<i64> = found.rows.iter().copied().collect();
-    if let (Some(first), Some(last)) = (rows.iter().min(), rows.iter().max()) {
-        seen::take_out(conn, (*first, *last), |row| rows.contains(&row.id))?;
+    let gone = match (rows.iter().min(), rows.iter().max()) {
+        (Some(first), Some(last)) => {
+            seen::take_out(conn, (*first, *last), |row| rows.contains(&row.id))?
+        }
+        _ => Vec::new(),
+    };
+    if let What::Things(_) = what {
+        return things::copies(conn, &gone);
     }
     // What was said, as an older crag cut it to find it.
     purge(conn, "passages", &["session_key"], &mut |of| {
@@ -1081,6 +1107,7 @@ fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Res
     match what {
         What::Session(_) => by_time(conn, found)?,
         What::Folder(folder) => by_folder(conn, crag_home, folder, found)?,
+        What::Things(_) => {}
     }
     Ok(())
 }

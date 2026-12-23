@@ -152,8 +152,10 @@ fn from_blocks(conn: &Connection, first: i64, last: i64, gone: &HashSet<i64>) ->
     Ok(())
 }
 
-/// Each part of rows with one of `gone`, without them.
+/// Each part of rows with one of `gone`, without them. One that somebody is making of
+/// others has their words already, so it goes, and is made another time.
 fn from_parts(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
+    overwriting(conn, super::parts::sweep)?;
     for part in parts(conn, Of::Rows)? {
         overwriting(conn, |conn| {
             let facts: Option<Vec<u8>> = facts_of(conn, part)?;

@@ -11,7 +11,7 @@ use crate::observe::Seen;
 use crate::store::pack::{pack, unpack};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The columns [`row`] reads, in its order.
 pub(super) const COLUMNS: &str =
@@ -304,6 +304,15 @@ impl<'a> Rows<'a> {
 /// The row with this number, waiting or packed.
 pub(crate) fn by_id(conn: &Connection, id: i64) -> Result<Option<Row>> {
     at_one_moment(conn, |conn| Rows::new(conn).get(id))
+}
+
+/// The rows with these numbers that are there, in order.
+pub(crate) fn by_ids(conn: &Connection, ids: &BTreeSet<i64>) -> Result<Vec<Row>> {
+    at_one_moment(conn, |conn| {
+        let mut rows = Rows::new(conn);
+        let found = ids.iter().filter_map(|id| rows.get(*id).transpose());
+        found.collect()
+    })
 }
 
 /// Which rows are wanted. What is left empty is not asked.

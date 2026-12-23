@@ -108,10 +108,12 @@ USAGE:
                                             a while, or until `crag resume`. `crag pause
                                             pages`: no pages of your projects, only notes
     crag resume                             End the pause
-    crag forget    [last|session <number>|folder <folder>|note <number>] [--notes] [--yes]
-                                            Erase a session, a folder or a note from
-                                            the record. Alone it lists the last
-                                            sessions
+    crag forget    [last|session <number>|folder <folder>|thing <number>|note <number>]
+                                            Erase a session, a folder, a note or a
+                                            single thing from the record: one message,
+                                            one answer, one command with its output.
+                                            Alone it lists the last sessions, and
+                                            `crag forget -h` says more
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
