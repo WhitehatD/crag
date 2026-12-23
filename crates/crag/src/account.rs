@@ -403,7 +403,9 @@ pub fn whoami() -> Result<()> {
 }
 
 fn now_iso() -> String {
-    let t = time::OffsetDateTime::now_utc();
+    let secs = crag_core::store::stamp::system().as_secs() as i64;
+    let t =
+        time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         t.year(),

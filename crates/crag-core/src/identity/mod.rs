@@ -322,12 +322,8 @@ pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
 pub fn fresh_token() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = crate::store::stamp::system().as_nanos();
     // RandomState is seeded per-process from the OS, so two processes starting
     // in the same nanosecond still diverge.
     let mut h = RandomState::new().build_hasher();

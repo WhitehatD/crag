@@ -54,7 +54,7 @@ pub fn now_minute() -> String {
     let micros = crate::store::stamp::now().as_micros() as i128;
     minute(
         OffsetDateTime::from_unix_timestamp_nanos(micros * 1000)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
     )
 }
 

@@ -30,7 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gone. A small encoder inside the program reads each note once, when it is saved.
   crag answers in full from the first second, offline.
 - An existing ledger moves over by itself, a little at a time, while crag goes on
-  working. Old text is packed and nothing is deleted.
+  working. Old text is packed and nothing is deleted. Only at the very start,
+  while the new tables are made, does a hook say nothing: some 20 seconds for a
+  ledger of 500 MB.
 - crag puts 299 tokens in front of an agent per session, down from 1,441. Run
   `crag init` once more to get the short instruction block.
 - A prompt gets up to five notes, a line each, and one quote from another session.

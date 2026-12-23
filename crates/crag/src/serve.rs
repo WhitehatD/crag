@@ -344,7 +344,7 @@ fn grant(s: &Server, headers: &HeaderMap, core: &str) -> std::result::Result<Gra
         .map_err(|_| "the grant's signature does not verify")?;
     let g: Grant =
         serde_json::from_slice(&payload).map_err(|_| "the grant is not one this server reads")?;
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let now = crag_core::store::stamp::system().as_secs() as i64;
     if g.aud != "crag-cores" {
         return Err("the grant is for another service".into());
     }

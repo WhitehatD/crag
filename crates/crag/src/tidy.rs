@@ -15,7 +15,7 @@ use crag_core::Deadline;
 use rusqlite::{params, Connection};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// What a job works with.
 pub(crate) struct Work<'a> {
@@ -249,13 +249,31 @@ fn lock_path(db: &Path) -> PathBuf {
 /// clock was set back since.
 pub(crate) fn since_last(db: &Path) -> Option<Duration> {
     let at = std::fs::metadata(lock_path(db)).and_then(|m| m.modified());
-    at.ok()?.elapsed().ok()
+    let at = match at.ok()?.duration_since(UNIX_EPOCH) {
+        Ok(at) => at,
+        // A 32-bit Linux tells it in 32 bits: after January 2038 as if before 1970.
+        Err(e) => Duration::from_secs(1 << 32).checked_sub(e.duration())?,
+    };
+    crag_core::store::stamp::system().checked_sub(at)
+}
+
+/// Give the file the time it is now.
+fn touch(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the file is open, and without times the system takes its own,
+        // which a 32-bit Linux could not be told after January 2038.
+        unsafe { libc::futimens(f.as_raw_fd(), std::ptr::null()) };
+    }
+    #[cfg(not(unix))]
+    let _ = f.set_modified(std::time::SystemTime::now());
 }
 
 /// Say that a run is at work, so that nobody starts another meanwhile.
 fn beat(db: &Path) {
     if let Ok(f) = std::fs::File::options().append(true).open(lock_path(db)) {
-        let _ = f.set_modified(SystemTime::now());
+        touch(&f);
     }
 }
 
@@ -291,7 +309,7 @@ impl Turn {
             self.0.write_all(failure.as_bytes())
         });
         if kept.is_ok() {
-            let _ = self.0.set_modified(SystemTime::now());
+            touch(&self.0);
         }
     }
 }

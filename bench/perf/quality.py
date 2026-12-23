@@ -19,7 +19,7 @@ Six sets, each asked through the real `crag hook prompt` and `crag mcp`:
 Rows hold note numbers and scores, never text, and stay in the work folder.
 """
 import concurrent.futures as cf
-import datetime, hashlib, json, math, os, random, re, shutil, sqlite3, subprocess, sys, threading, urllib.request
+import datetime, hashlib, json, math, os, random, re, shutil, sqlite3, subprocess, sys, threading, urllib.request, zlib
 from collections import defaultdict
 
 import rig
@@ -134,14 +134,21 @@ def row(set_, key, gold, out, **more):
 def readied(place, base):
     """`base` with everything this binary works out from it already worked out, so that it is done once
     and not again before every prompt. `index` reads the notes; what was said is read, and what was seen
-    is packed, by `tidy` where `index` does not do that too. A binary that has neither leaves it as it is."""
+    is packed, by `tidy` where `index` does not do that too. A binary that has neither leaves it as it is.
+    Worked out once for each ledger and place; every call gives a copy of its own to take away."""
+    at = os.stat(base)
+    kept = os.path.join(place.dir, f"readied-{zlib.crc32(f'{os.path.abspath(base)} {at.st_size} {at.st_mtime_ns}'.encode()):08x}.db")
+    out = os.path.join(place.dir, "ready.db")
+    if os.path.exists(kept):
+        shutil.copy(kept, out)
+        return out
     place.use(base, "ready")
     for work in ("index", "tidy"):
         subprocess.run([place.exe, work, "--db", place.db], env=place.env(), capture_output=True)
     place.close()
-    out = os.path.join(place.dir, "ready.db")
     rig.scratch(place.db).close()
-    os.replace(place.db, out)
+    os.replace(place.db, kept)
+    shutil.copy(kept, out)
     return out
 
 

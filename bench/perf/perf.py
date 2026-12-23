@@ -324,7 +324,8 @@ def weight(place, ledger, asks, n):
     log("  weight")
     asks.restart(0)
     given = os.path.getsize(ledger)
-    place.use(ledger, "weight")
+    # At rest, as a ledger is once it was moved over: the move is not what it weighs.
+    place.use(quality.readied(place, ledger), "weight", take=True)
     folder = os.path.dirname(place.db)
     t = time.time()
     place.start()
@@ -386,7 +387,7 @@ def offline(place, asks, ledger):
     for models in (keep, os.path.join(place.dir, "no-models")):
         place.models = models
         os.makedirs(models or os.path.join(place.dir, "none"), exist_ok=True)
-        place.use(ledger, "offline")
+        place.use(quality.readied(place, ledger), "offline", take=True)
         t = place.start(60)
         r = sorted(place.go("run", lines("off")), key=lambda r: r["i"])
         got.append([delivered(context(x["out"]))[0] for x in r])
@@ -396,7 +397,8 @@ def offline(place, asks, ledger):
     place.close()
     out["same_answers"] = sum(a == b for a, b in zip(*got)) / len(ask)
     out["fetched_mb"] = size_of(os.path.join(place.dir, "no-models")) / 2**20
-    out["works"] = out["same_answers"] == 1.0 and out["fetched_mb"] == 0
+    # Two silences are the same too, and no answer.
+    out["works"] = out["same_answers"] == 1.0 and out["fetched_mb"] == 0 and out["answered"] > 0
     return out
 
 
@@ -1131,7 +1133,7 @@ def main():
         here = None
         if places and a.linux:
             pl = places[0]
-            pl.use(a.ledger, "same")
+            pl.use(quality.readied(pl, a.ledger), "same", take=True)
             pl.d.do("env", "CRAG_REPLAY_AT", NOW)
             pl.start()
             got = sorted(pl.go("run", [pl.hook_line("prompt", prompt_payload(f"box-{i}", cwd, t)) for i, (t, cwd) in enumerate(asks.prompts[:20])]), key=lambda r: r["i"])

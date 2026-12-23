@@ -28,6 +28,28 @@ pub fn now() -> Duration {
     {
         return Duration::from_micros(at);
     }
+    system()
+}
+
+/// The system's own clock, as time since the epoch; zero when it is set before that.
+/// Nothing in crag asks Rust's library instead: on a 32-bit Linux that asks for the
+/// time in 32 bits, and panics from 19 January 2038 on. There the kernel is asked.
+pub fn system() -> Duration {
+    #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+    {
+        // `clock_gettime64`, the same number on every 32-bit processor. A kernel
+        // before 5.1 has none, and no way to tell a time after 2038 either.
+        const CLOCK_GETTIME64: libc::c_long = 403;
+        let mut at = [0i64; 2];
+        // SAFETY: the kernel writes the seconds and the nanoseconds, 64 bits each,
+        // to the two places given, which are ours.
+        let r = unsafe { libc::syscall(CLOCK_GETTIME64, libc::CLOCK_REALTIME, at.as_mut_ptr()) };
+        if r == 0 {
+            return u64::try_from(at[0])
+                .map(|s| Duration::new(s, at[1] as u32))
+                .unwrap_or_default();
+        }
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -149,5 +171,13 @@ mod replay_clock {
         assert_eq!(utc_iso_days_ago(1), "2026-11-29T21:31:05.000000+00:00");
         set_replay_clock(0);
         assert!(utcnow_iso().as_str() > "2026-12-01");
+    }
+
+    #[test]
+    fn the_systems_clock_is_the_one_rust_reads() {
+        let theirs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(system().abs_diff(theirs) < Duration::from_secs(60));
     }
 }

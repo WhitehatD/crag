@@ -1,5 +1,6 @@
 use super::*;
 use crag_core::observe::{self, Observation, Seen, OPERATOR};
+use std::time::SystemTime;
 
 fn place(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("crag-tidy-{tag}-{}", std::process::id()));
