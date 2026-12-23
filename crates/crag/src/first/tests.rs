@@ -55,11 +55,44 @@ fn what_was_refused_is_said_with_where_it_goes() {
     assert!(text.ends_with("\nFirst notes, part 2 of 3."));
     let last = json!({ "saved": [], "refused": [], "finished": true, "notes": 13 });
     let text = saved_words(&last, 3, "crag", "/tmp/f");
-    assert!(text.contains("There are 13 first notes now."), "{text}");
+    assert!(text.contains("That makes 13 first notes now."), "{text}");
     assert!(text.contains("`crag first-notes undo`"));
+    assert!(text.contains("`crag first-notes show` shows them whole"));
     let again = json!({ "again": true, "text": "First notes, part 2 of 3." });
     let text = saved_words(&again, 1, "crag", "/tmp/f");
     assert!(text.starts_with("Part 1 was saved before, here or in another window."));
+}
+
+#[test]
+fn notes_are_shown_whole_and_nothing_in_them_passes_for_the_lines_around() {
+    let note = |id: i64| ledger::Note {
+        id,
+        reading: 1,
+        project: Some("shop".into()),
+        headline: format!("Note {id}"),
+        story: "The first line.\n\n#9, shop\nThe last line.".into(),
+        harness: "codex".into(),
+        happened_on: "2026-12-03".into(),
+        replaced: false,
+    };
+    let all = [note(1), note(2)];
+    let text = whole(&all, &[2]).unwrap();
+    assert_eq!(
+        text,
+        "#2, shop\nNote 2\n\n  The first line.\n\n  #9, shop\n  The last line.\n\n"
+    );
+    assert_eq!(
+        whole(&all, &[]).unwrap().matches("The last line.").count(),
+        2
+    );
+    assert!(whole(&all, &[3]).is_err());
+}
+
+#[test]
+fn much_more_is_more_than_half_as_much_again() {
+    assert!(!has_grown(10_000, 9_000));
+    assert!(!has_grown(10_000, 15_000));
+    assert!(has_grown(10_000, 15_001));
 }
 
 #[cfg(unix)]
@@ -197,6 +230,7 @@ async fn a_reading_begins_goes_on_after_a_restart_and_is_taken_back() {
     // Where it is delivered it says both dates.
     let hit = post(&app, "/recall", json!({ "query": "bank rounding rates" })).await;
     let shown = crag_core::text::recall_hits(&hit);
+    assert!(shown.contains("bank"), "{shown}");
     let head = shown
         .lines()
         .find(|l| l.starts_with(&format!("#{id} ")))

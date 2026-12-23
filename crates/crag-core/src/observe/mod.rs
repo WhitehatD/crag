@@ -20,7 +20,7 @@ pub mod call;
 pub mod passages;
 pub mod records;
 
-use crate::read::redact::scan_content_secrets;
+use crate::read::redact::black_out;
 use crate::store::stamp::utcnow_iso;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -115,21 +115,14 @@ pub struct Recorded {
     pub said_by: Option<String>,
 }
 
-/// Every line that carries a credential replaced by `[redacted: <kind>]`, the
-/// rest kept verbatim, then cut to `cap` characters.
+/// `text` with every secret in it blacked out ([`black_out`]), then cut to `cap`
+/// characters.
 ///
-/// Line by line, not whole: a file read with one key in it is still a record
-/// of everything else the agent saw in that file.
+/// Only the secret goes: a file read with one key in it is still a record of
+/// everything else the agent saw in that file, the line it stood on among it.
 pub fn scrub_lines(text: &str, cap: usize) -> String {
-    let scrubbed: Vec<String> = text
-        .lines()
-        .map(|line| match scan_content_secrets(line) {
-            Some(kind) => format!("[redacted: {kind}]"),
-            None => line.to_string(),
-        })
-        .collect();
-    let joined = scrubbed.join("\n");
-    let t = joined.trim();
+    let scrubbed = black_out(text).replace("\r\n", "\n");
+    let t = scrubbed.trim();
     let count = t.chars().count();
     if count > cap {
         let head: String = t.chars().take(cap).collect();
@@ -170,6 +163,11 @@ pub(crate) fn insert(
     batch: Option<Batch<'_>>,
 ) -> Result<Option<i64>> {
     if o.is_empty() || o.folder.trim().is_empty() {
+        return Ok(None);
+    }
+    // What the reading of the first notes shows and hands back is old sessions
+    // again: recorded here it would outlive them.
+    if crate::first::reads::is_part_of_one(conn, o, seen_at)? {
         return Ok(None);
     }
     // An imported text was cut to the cap where it was read

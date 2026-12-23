@@ -8,16 +8,22 @@
 //! The date and the session of a note come from this record, never from the
 //! model that wrote it: a note names the piece it rests on, and a piece is one
 //! thing a person typed or a command that ran often.
+//!
+//! What counts is when something was said, not in which part it stands: a note on
+//! something newer takes the place of a first note on something older.
 
+use super::order::{self, Said};
+use super::outside::{own, own_words, Files, Judged};
 use super::part::{body, text, Ask, Place, Taken};
 use super::{most, Measured, Piece, LOOKED_AT, NOTE_TYPE};
-use crate::observe::{row_by_id, rows_of, sessions_since, Row};
+use crate::observe::{row_by_id, rows_of, sessions_since, Row, Seen};
 use crate::record::{self, Install, NewNote};
 use crate::store::stamp::{iso_of_micros, parse_iso_micros, utc_iso_days_ago, utcnow_iso};
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 /// A reading of one tool's sessions by one tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,8 +120,13 @@ pub struct Agreed<'a> {
 }
 
 /// Begins the reading that was measured, unless there is one already: then that
-/// one is given back.
-pub fn begin(conn: &Connection, agreed: Agreed<'_>, m: &Measured) -> Result<Reading> {
+/// one is given back. `files` is what it was measured with.
+pub fn begin(
+    conn: &Connection,
+    agreed: Agreed<'_>,
+    m: &Measured,
+    files: &Files,
+) -> Result<Reading> {
     if let Some(there) = reading_of(conn, agreed.harness)? {
         return Ok(there);
     }
@@ -167,6 +178,18 @@ pub fn begin(conn: &Connection, agreed: Agreed<'_>, m: &Measured) -> Result<Read
     for s in &m.choice.sessions {
         session.execute(params![agreed.harness, s, id])?;
     }
+    let mut file = conn.prepare(
+        "INSERT INTO first_files (reading, session_id, own_until, touched) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (s, of) in m
+        .choice
+        .sessions
+        .iter()
+        .filter_map(|s| files.get_key_value(s))
+    {
+        let touched = serde_json::to_string(&of.touched)?;
+        file.execute(params![id, s, of.own_until as i64, touched])?;
+    }
     match reading_of(conn, agreed.harness)? {
         Some(r) => Ok(r),
         None => bail!("the reading was not kept"),
@@ -210,23 +233,88 @@ fn pieces(conn: &Connection, reading: i64, part: usize) -> Result<Vec<Piece>> {
     Ok(out)
 }
 
-/// The row a line of a part shows, unless it is gone or may not be read now.
-fn row(conn: &Connection, id: i64) -> Option<Row> {
-    let row = row_by_id(conn, id).ok().flatten()?;
-    super::may_read(&row).then_some(row)
+/// What the lines of a reading may show now. It is asked again each time: a session
+/// can have been forgotten and a folder kept out since it began.
+struct Now<'a> {
+    conn: &'a Connection,
+    reading: i64,
+    may: &'a dyn Fn(&Row) -> bool,
+    /// By session, the rows nothing from outside can have come before.
+    own: RefCell<HashMap<String, HashSet<i64>>>,
+}
+
+impl<'a> Now<'a> {
+    fn new(conn: &'a Connection, reading: i64) -> Now<'a> {
+        Now {
+            conn,
+            reading,
+            may: &super::may_read,
+            own: RefCell::default(),
+        }
+    }
+
+    /// The row a line shows, unless it is gone or may not be shown.
+    fn row(&self, id: i64) -> Option<Row> {
+        let row = row_by_id(self.conn, id).ok().flatten()?;
+        if !(self.may)(&row) {
+            return None;
+        }
+        (row.seen == Seen::Message || self.is_own(&row)).then_some(row)
+    }
+
+    fn is_own(&self, row: &Row) -> bool {
+        let known = |own: &HashMap<String, HashSet<i64>>| {
+            own.get(&row.session).map(|ids| ids.contains(&row.id))
+        };
+        if let Some(own) = known(&self.own.borrow()) {
+            return own;
+        }
+        let ids = self.judged(row).unwrap_or_default();
+        let mut all = self.own.borrow_mut();
+        all.insert(row.session.clone(), ids);
+        known(&all) == Some(true)
+    }
+
+    fn judged(&self, of: &Row) -> Result<HashSet<i64>> {
+        let kept: Option<(i64, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT own_until, touched FROM first_files WHERE reading = ?1 AND session_id = ?2",
+            )?
+            .query_row(params![self.reading, of.session], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let file = match kept {
+            Some((until, touched)) => Some(Judged {
+                own_until: until as u64,
+                touched: serde_json::from_str(&touched)?,
+            }),
+            None => None,
+        };
+        let rows = rows_of(self.conn, &of.harness, &of.session)?;
+        let rows: Vec<&Row> = rows.iter().collect();
+        let own = own(&rows, file.as_ref(), self.may);
+        let ids = rows.iter().zip(own).filter(|(_, own)| *own);
+        Ok(ids.map(|(r, _)| r.id).collect())
+    }
 }
 
 /// The current part as the agent reads it. `whole` when its rules were not
 /// shown in this run.
 pub fn shown(conn: &Connection, r: &Reading, ask: &Ask, whole: bool) -> Result<String> {
-    let pieces = pieces(conn, r.id, r.part)?;
-    let row = |id: i64| row(conn, id);
+    part_now(&Now::new(conn, r.id), r, ask, whole)
+}
+
+fn part_now(now: &Now<'_>, r: &Reading, ask: &Ask, whole: bool) -> Result<String> {
+    let pieces = pieces(now.conn, r.id, r.part)?;
+    let row = |id: i64| now.row(id);
     let projects: Vec<Option<String>> = pieces
         .iter()
         .filter_map(|p| row(p.rests_on()))
         .map(|r| r.project)
         .collect();
-    let taken = with_a_note(conn, &projects)?;
+    let taken = with_a_note(now.conn, &projects)?;
     let body = body(r.part, &pieces, &row);
     Ok(text(ask, &r.place(), whole, &taken, &body))
 }
@@ -297,6 +385,9 @@ impl Given {
 pub struct Saved {
     /// The number of each note that was saved, and its headline.
     pub notes: Vec<(i64, String)>,
+    /// The first notes that one of these took the place of, on what was said
+    /// before.
+    pub replaced: Vec<i64>,
     /// What was not saved, by its place in the file from one, its subject, and
     /// why.
     pub refused: Vec<(usize, String, String)>,
@@ -329,14 +420,17 @@ pub fn save(
     }
     let count = "SELECT COUNT(*) FROM first_notes WHERE reading = ?1";
     let mut have: usize = conn.query_row(count, [r.id], |row| row.get::<_, i64>(0))? as usize;
+    let now = Now::new(conn, r.id);
     for (n, v) in notes.iter().enumerate() {
         let given = Given::read(v);
-        let one = || one(conn, install, r, part, &given, have, named);
+        let one = || one(&now, install, r, part, &given, have, named);
         let refused = match record::attempt(conn, one) {
-            Ok(Ok((id, without))) => {
-                have += 1;
-                out.notes.push((id, given.headline.clone()));
-                out.without.extend(without);
+            Ok(Ok(kept)) => {
+                // One in the place of another is not one more to read.
+                have += usize::from(kept.over.is_none());
+                out.notes.push((kept.id, given.headline.clone()));
+                out.replaced.extend(kept.over);
+                out.without.extend(kept.without);
                 continue;
             }
             Ok(Err(why)) => why,
@@ -356,21 +450,30 @@ pub fn save(
     Ok(out)
 }
 
-/// Saves one note, or says why not. The second value of a saved one is the files
-/// it named that git does not know.
+/// One note that was saved.
+struct Kept {
+    id: i64,
+    /// The files it named that git does not know.
+    without: Vec<String>,
+    /// The first note it took the place of.
+    over: Option<i64>,
+}
+
+/// Saves one note, or says why not.
 fn one(
-    conn: &Connection,
+    now: &Now<'_>,
     install: &Install,
     r: &Reading,
     part: usize,
     given: &Given,
     have: usize,
     named: Named<'_>,
-) -> Result<std::result::Result<(i64, Vec<String>), String>> {
+) -> Result<std::result::Result<Kept, String>> {
+    let conn = now.conn;
     macro_rules! refuse {
         ($($why:tt)*) => { return Ok(Err(format!($($why)*))) };
     }
-    let Some((piece, main)) = piece_named(conn, r, part, &given.from)? else {
+    let Some((piece, main)) = piece_named(now, r, part, &given.from)? else {
         refuse!(
             "from is {:?}: name the number in front of a piece you were shown, like {part}.1",
             given.from
@@ -389,30 +492,47 @@ fn one(
     if crate::refs::has_line(&given.story) {
         refuse!("the story has a refs line: leave it out");
     }
+    let files = given.files.join(" ");
     let all = [
-        &given.headline,
-        &given.subject,
-        &given.story,
-        &given.files.join(" "),
+        ("headline", given.headline.as_str()),
+        ("subject", &given.subject),
+        ("list of files", &files),
+        ("story", &given.story),
     ];
-    if let Some(kind) = all
-        .iter()
-        .find_map(|t| crate::read::redact::scan_content_secrets(t))
-    {
-        refuse!("it holds what looks like a credential ({kind}): write it without");
+    if let Some(why) = crate::read::redact::refusal(&all) {
+        refuse!("{why}");
+    }
+    let said = said_there(now, r, part, &piece, &main)?;
+    let words = given.subject.replace(['.', '-'], " ");
+    if let Some(why) = order::refusal(&[&given.headline, &given.story, &words], &said) {
+        refuse!("{why}");
+    }
+    let mut over = None;
+    if let Some((id, headline, happened)) = current(conn, main.project.as_deref(), &subject)? {
+        let headline = crate::words::quote(&crate::words::clip(&headline, 80));
+        match happened.as_deref().and_then(parse_iso_micros) {
+            // Only what was itself written from an old session gives way.
+            Some(at) if at < main.at => over = Some(id),
+            Some(_) => refuse!(
+                "{subject} has a note already, #{id} {headline}, on something said at the same time or \
+                 later. That one stands"
+            ),
+            None => refuse!(
+                "{subject} has a note already, #{id} {headline}, which a session saved itself. That one \
+                 stands"
+            ),
+        }
     }
     let most = most(r.wanted);
-    if have >= most {
+    if have >= most && over.is_none() {
         refuse!("{most} notes are saved, and that is the most of one reading");
     }
-    if let Some((id, headline)) = current(conn, main.project.as_deref(), &subject)? {
-        refuse!(
-            "{subject} has a note already, #{id} {}. The parts run newest first, so that one stands",
-            crate::words::quote(&crate::words::clip(&headline, 80))
-        );
+    // It goes whole: taking the newer one back must not bring it up again.
+    if let Some(old) = over {
+        record::delete(conn, install, old)?;
+        conn.execute("DELETE FROM first_notes WHERE note_id = ?1", [old])?;
     }
-    let mut files = Vec::new();
-    let mut without = Vec::new();
+    let (mut files, mut without) = (Vec::new(), Vec::new());
     for f in &given.files {
         match crate::files::declare(f, Some(&main.folder)) {
             Ok(d) => files.push(d),
@@ -442,14 +562,18 @@ fn one(
         },
     )?;
     conn.execute(
-        "INSERT INTO first_notes (note_id, reading, harness, session_id, happened_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO first_notes
+             (note_id, reading, harness, session_id, happened_at, written_on, happened_on)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             saved.id,
             r.id,
             r.harness,
             main.session,
-            iso_of_micros(main.at)
+            iso_of_micros(main.at),
+            // The person's own days, as the story says them.
+            crate::clock::day(crate::store::stamp::now_micros()),
+            crate::clock::day(main.at),
         ],
     )?;
     let logged = crate::refs::Logged {
@@ -459,7 +583,37 @@ fn one(
         ..Default::default()
     };
     crate::refs::log_attempt(conn, crate::refs::Attempt::NoneDeclared, &logged)?;
-    Ok(Ok((saved.id, without)))
+    Ok(Ok(Kept {
+        id: saved.id,
+        without,
+        over,
+    }))
+}
+
+/// What the person typed in the session a note is from, as far as a part has shown
+/// it, or the command it rests on.
+fn said_there(
+    now: &Now<'_>,
+    r: &Reading,
+    part: usize,
+    piece: &Piece,
+    main: &Row,
+) -> Result<Vec<Said>> {
+    if let Piece::Ran { .. } = piece {
+        let command = main.subject.as_deref().and_then(super::choose::command);
+        return Ok(command.map(Said::Ran).into_iter().collect());
+    }
+    let mut out = Vec::new();
+    for p in 1..=part {
+        for piece in pieces(now.conn, r.id, p)? {
+            let Piece::Said { typed, .. } = piece else {
+                continue;
+            };
+            let row = now.row(typed).filter(|row| row.session == main.session);
+            out.extend(row.map(|row| Said::Typed(own_words(&row.text).text)));
+        }
+    }
+    Ok(out)
 }
 
 /// The sentence crag puts under a note, so that nobody takes it for one that was
@@ -481,7 +635,7 @@ fn origin(piece: &Piece, main: &Row, tool: &str) -> String {
 
 /// The piece `from` names, when it is of this part or of one before it.
 fn piece_named(
-    conn: &Connection,
+    now: &Now<'_>,
     r: &Reading,
     part: usize,
     from: &str,
@@ -492,27 +646,30 @@ fn piece_named(
     let Some((p, n)) = numbers.filter(|(p, n)| *p >= 1 && *p <= part && *n >= 1) else {
         return Ok(None);
     };
-    let Some(piece) = pieces(conn, r.id, p)?.into_iter().nth(n - 1) else {
+    let Some(piece) = pieces(now.conn, r.id, p)?.into_iter().nth(n - 1) else {
         return Ok(None);
     };
-    Ok(row(conn, piece.rests_on()).map(|row| (piece, row)))
+    Ok(now.row(piece.rests_on()).map(|row| (piece, row)))
 }
+
+/// A note: its number, its headline and, for one written from an old session, when
+/// that was.
+type Current = (i64, String, Option<String>);
 
 /// The note that is current on `subject` in `project`, in any core: also one a
 /// session saved itself or a colleague's.
-fn current(
-    conn: &Connection,
-    project: Option<&str>,
-    subject: &str,
-) -> Result<Option<(i64, String)>> {
+fn current(conn: &Connection, project: Option<&str>, subject: &str) -> Result<Option<Current>> {
     let note = conn
         .prepare_cached(
-            "SELECT id, COALESCE(headline, '') FROM insights
-              WHERE subject = ?1 AND COALESCE(project, '') = COALESCE(?2, '')
-                AND status = 'active' AND origin = 'ledger'
-              ORDER BY superseded_by IS NOT NULL, id DESC LIMIT 1",
+            "SELECT i.id, COALESCE(i.headline, ''), f.happened_at
+               FROM insights i LEFT JOIN first_notes f ON f.note_id = i.id
+              WHERE i.subject = ?1 AND COALESCE(i.project, '') = COALESCE(?2, '')
+                AND i.status = 'active' AND i.origin = 'ledger'
+              ORDER BY i.superseded_by IS NOT NULL, i.id DESC LIMIT 1",
         )?
-        .query_row(params![subject, project], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![subject, project], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     Ok(note)
 }
@@ -524,9 +681,11 @@ pub struct Note {
     pub reading: i64,
     pub project: Option<String>,
     pub headline: String,
-    /// The tool of the session it is from, and when that was.
+    pub story: String,
+    /// The tool of the session it is from, and the day that was, as the person's
+    /// calendar has it.
     pub harness: String,
-    pub happened_at: String,
+    pub happened_on: String,
     /// Another note on its subject has taken its place.
     pub replaced: bool,
 }
@@ -534,8 +693,9 @@ pub struct Note {
 /// The first notes that are still there, in the order they were written.
 pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
     let mut stmt = conn.prepare(
-        "SELECT f.note_id, f.reading, i.project, COALESCE(i.headline, ''), f.harness,
-                f.happened_at, i.superseded_by IS NOT NULL
+        "SELECT f.note_id, f.reading, i.project, COALESCE(i.headline, ''), i.content, f.harness,
+                COALESCE(f.happened_on, substr(f.happened_at, 1, 10)),
+                i.superseded_by IS NOT NULL
            FROM first_notes f JOIN insights i ON i.id = f.note_id
           WHERE i.status = 'active' ORDER BY f.note_id",
     )?;
@@ -545,20 +705,40 @@ pub fn notes(conn: &Connection) -> Result<Vec<Note>> {
             reading: r.get(1)?,
             project: r.get(2)?,
             headline: r.get(3)?,
-            harness: r.get(4)?,
-            happened_at: r.get(5)?,
-            replaced: r.get(6)?,
+            story: r.get(4)?,
+            harness: r.get(5)?,
+            happened_on: r.get(6)?,
+            replaced: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The tool and the time of the session note `id` was written from afterwards.
-/// `None` for every note that was saved in its own session.
-pub fn written_from(conn: &Connection, id: i64) -> Result<Option<(String, String)>> {
+/// Where a note written afterwards is from. The days are those of the person, as
+/// its story has them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct From {
+    pub harness: String,
+    pub written_on: String,
+    pub happened_on: String,
+}
+
+/// Where note `id` is from. `None` for every note that was saved in its own
+/// session.
+pub fn written_from(conn: &Connection, id: i64) -> Result<Option<From>> {
     Ok(conn
-        .prepare_cached("SELECT harness, happened_at FROM first_notes WHERE note_id = ?1")?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .prepare_cached(
+            "SELECT f.harness, COALESCE(f.written_on, substr(i.created_at, 1, 10)),
+                    COALESCE(f.happened_on, substr(f.happened_at, 1, 10))
+               FROM first_notes f JOIN insights i ON i.id = f.note_id WHERE f.note_id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok(From {
+                harness: r.get(0)?,
+                written_on: r.get(1)?,
+                happened_on: r.get(2)?,
+            })
+        })
         .optional()?)
 }
 
@@ -582,7 +762,8 @@ pub fn undo(conn: &Connection, install: &Install, which: &[i64]) -> Result<usize
     }
     if which.is_empty() {
         conn.execute_batch(
-            "DELETE FROM first_lines; DELETE FROM first_sessions; DELETE FROM first_notes;",
+            "DELETE FROM first_lines; DELETE FROM first_sessions; DELETE FROM first_notes;
+             DELETE FROM first_files;",
         )?;
         conn.execute(
             "UPDATE first_readings SET undone_at = ?1 WHERE undone_at IS NULL",

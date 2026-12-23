@@ -13,9 +13,10 @@ use crate::first::{self, Offer};
 use crate::harness::{Event, Harness};
 use crate::import::{self, History};
 use anyhow::{bail, Result};
-use crag_core::asked::{self, Answer, Answers, Question, State, BY_FLAG, BY_PERSON};
+use crag_core::asked::{self, Answer, Answers, Question, State, BY_FLAG, BY_PERSON, BY_UNKNOWN};
 use crag_core::import::Places;
 use crag_core::words::plural;
+use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -101,6 +102,26 @@ fn who(set: &dyn Fn(&str) -> bool, terminal: bool) -> Here {
 pub fn here() -> Here {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     who(&is_set, terminal)
+}
+
+/// Whether the shell says which tool it is of. Where it does not, `--agent` is only
+/// the word of whoever runs the command.
+pub fn is_named() -> bool {
+    !named_by_shell(&is_set).is_empty()
+}
+
+/// Who types at the terminal this runs in, as far as crag can know. A tool that
+/// names itself nowhere can hold a terminal too, so where one is installed it is
+/// not known.
+pub fn at_the_terminal() -> &'static str {
+    typed_by(&present(&Harness::ALL))
+}
+
+fn typed_by(present: &[Harness]) -> &'static str {
+    match present.iter().any(|h| h.dialect().shell_env.is_empty()) {
+        true => BY_UNKNOWN,
+        false => BY_PERSON,
+    }
 }
 
 /// The tool that runs this command: the one its shell names, or the one
@@ -197,12 +218,15 @@ impl Asking {
     /// what stood in the question.
     fn put(&self, crag_home: &Path) -> Result<()> {
         let (history, notes) = (names(&self.of_history()), names(&self.of_notes()));
+        let told = self.notes.iter();
+        let told = told.map(|o| (o.agent.name().to_string(), o.most()));
+        let told = told.collect();
         asked::change(crag_home, |a| {
             if !history.is_empty() {
                 a.put(Question::History, history);
             }
             if !notes.is_empty() {
-                a.put(Question::FirstNotes, notes);
+                a.put_with(Question::FirstNotes, notes, told);
             }
         })
     }
@@ -307,15 +331,56 @@ fn notes_words(offers: &[Offer], have: usize) -> String {
          \x20 Notes help an agent most, and {so_far}. Each tool can read its own recent\n\
          \x20 sessions once and write the first ones.\n\n\
          {}\n\
-         \x20 That is new text. A tool's own counter can show {}, because it\n\
-         \x20 sends the conversation again at every step. It comes out of your plan or key there.\n\
+         \x20 That is new text. A tool's own counter shows more, because it sends the\n\
+         \x20 conversation again at every step. It comes out of your plan or key there.\n\
          \x20 crag does not know what that costs you.\n\
          \x20 Each tool sends what it reads to the model you have set in it now, and to no other\n\
-         \x20 tool. It gets what you typed and the end of the answers, not the files or web pages.\n\
+         \x20 tool.\n\
+         {}\
          \x20 crag only counted so far. No model has read anything.\n",
         offers.iter().map(row).collect::<String>(),
-        first::counter_words(offers),
+        wrapped(&sent_words("you", "Your"), "  "),
     )
+}
+
+/// What a model is given of the old sessions, for the question about it. `who` is
+/// the person, `whose` begins a sentence about what is theirs.
+fn sent_words(who: &str, whose: &str) -> String {
+    format!(
+        "What is sent is what {who} typed. Of a session that took in nothing from outside, it is also \
+         the start and end of the answers and the commands that ran often. Files, web pages and \
+         long or pasted texts are left out, and passwords and keys are blacked out where crag knows \
+         them by their form. {whose} own words can still hold something private."
+    )
+}
+
+/// The question about one tool alone, for the person at a terminal.
+pub fn one_tool_words(offer: &Offer) -> String {
+    let display = offer.agent.dialect().display;
+    let what = format!(
+        "{display} would read short pieces of {} once and save about {} notes. That is {} of new text \
+         from your plan or key there. Its own counter shows more, because it sends the conversation \
+         again at every step. The text goes to the model you have set in {display} now.",
+        offer.of_words(),
+        offer.m.wanted,
+        offer.tokens_words()
+    );
+    let sent = wrapped(&sent_words("you", "Your"), "  ");
+    format!("First notes\n{}{sent}", wrapped(&what, "  "))
+}
+
+/// What stands before a question that was answered with yes and is put once more.
+pub const GROWN: &str =
+    "There is much more to read than when the person said yes, so nothing was read \
+                         and they are asked once more.";
+
+/// Those of `offers` that take more than half as much again as `told` says.
+fn grown<'o>(offers: &'o [Offer], told: &BTreeMap<String, u64>) -> Vec<&'o Offer> {
+    let has = |o: &&Offer| {
+        let told = told.get(o.agent.name());
+        told.is_some_and(|told| first::has_grown(*told, o.most()))
+    };
+    offers.iter().filter(has).collect()
 }
 
 /// What the person says next, after a yes.
@@ -325,11 +390,23 @@ fn agreed_words(tools: &[Harness], crag: &str) -> String {
         [] | [_] => String::new(),
         all => format!("Once in {}. ", all.join(", once in ")),
     };
+    // One that does not say its name is given nothing on this yes.
+    let unnamed = tools.iter().filter(|h| h.dialect().shell_env.is_empty());
+    let unnamed: String = unnamed
+        .map(|h| {
+            let d = h.dialect();
+            format!(
+                "{} does not say its name to crag. For it, first type `{crag} first-notes --agent {}` here.\n",
+                d.display, d.name
+            )
+        })
+        .collect();
     format!(
         "\nAgreed. Nothing is read until you say so in the tool. Open it in one of your projects and say\n\n\
          \x20   Run {crag} first-notes and do what it says.\n\n\
          {once}You can stop at any time, and the same words go on\n\
-         from there. `{crag} first-notes` shows the notes and `{crag} first-notes undo` takes them back.\n"
+         from there. `{crag} first-notes` shows the notes and `{crag} first-notes undo` takes them back.\n\
+         {unnamed}"
     )
 }
 
@@ -414,6 +491,7 @@ fn ask_person(
     person: &mut dyn Person,
     out: &mut dyn Write,
     crag_home: &Path,
+    by: &str,
     recount: &dyn Fn(&Answers) -> Vec<Offer>,
 ) -> Result<Answered> {
     const OPEN: &str = "  Left open. `crag answer` asks it again.";
@@ -432,7 +510,7 @@ fn ask_person(
         write!(out, "{}", history_words(&asking.history))?;
         let said = ask(person, out, "Bring them in?")?;
         if let Said::Yes | Said::No = said {
-            let answer = Answer::now(said == Said::Yes, BY_PERSON);
+            let answer = Answer::now(said == Said::Yes, by);
             asked::change(crag_home, |a| {
                 a.answer_history(&names(&of_history), &answer)
             })?;
@@ -455,10 +533,27 @@ fn ask_person(
         return Ok(got);
     }
     write!(out, "{}", notes_words(&notes, asking.have))?;
+    let mut said = ask(person, out, "Write them?")?;
+    // They may have thought about it for a day, and worked meanwhile.
+    if said == Said::Yes {
+        let told = notes.iter();
+        let told = told.map(|o| (o.agent.name().to_string(), o.most()));
+        let now = recount(&asked::load(crag_home));
+        if !grown(&now, &told.collect()).is_empty() {
+            writeln!(out, "  There is much more to read by now.\n")?;
+            write!(out, "{}", notes_words(&now, asking.have))?;
+            said = ask(person, out, "Write them?")?;
+            notes = now;
+        }
+    }
     let of_notes: Vec<Harness> = notes.iter().map(|o| o.agent).collect();
-    let said = ask(person, out, "Write them?")?;
     if let Said::Yes | Said::No = said {
-        let answer = Answer::now(said == Said::Yes, BY_PERSON);
+        let told = notes.iter();
+        let told = told.map(|o| (o.agent.name().to_string(), o.most()));
+        asked::change(crag_home, |a| {
+            a.put_with(Question::FirstNotes, names(&of_notes), told.collect());
+        })?;
+        let answer = Answer::now(said == Said::Yes, by);
         asked::change(crag_home, |a| {
             a.answer_first_notes(&names(&of_notes), &answer)
         })?;
@@ -467,7 +562,7 @@ fn ask_person(
         Said::Yes => write!(out, "{}", agreed_words(&of_notes, &crag()))?,
         Said::No => writeln!(
             out,
-            "  Nothing is read. `crag first-notes` asks again when you want them."
+            "  Nothing is read. `crag first-notes ask` asks again when you want them."
         )?,
         Said::Nothing => writeln!(out, "{OPEN}")?,
         Said::Gone => got.gone = true,
@@ -499,10 +594,10 @@ fn notes_item(offers: &[Offer], me: Option<Harness>) -> String {
         offers.iter().partition(|o| Some(o.agent) == me);
     let Some(o) = mine.first() else {
         let takes = format!(
-            "That is new text from their plan or key in each. The tool's own counter can show {}. crag \
+            "That is new text from their plan or key in each. The tool's own counter shows more. crag \
              does not know the price. The text goes to the model they have set in that tool now and to \
-             no other tool. It is what they typed and the end of the answers, not files or web pages.",
-            first::counter_words(offers)
+             no other tool. {}",
+            sent_words("they", "Their")
         );
         return format!(
             "Write the first notes?\n{}{}\n{}",
@@ -518,13 +613,12 @@ fn notes_item(offers: &[Offer], me: Option<Harness>) -> String {
     let display = o.agent.dialect().display;
     let what = format!(
         "You would read short pieces of {} once and save about {} notes. That is {} of new text from \
-         their plan or key here, and {} on the tool's own counter. crag does not know the price. The \
-         text goes to the model they have set in {display} now and to no other tool. It is what they \
-         typed and the end of the answers, not files or web pages.",
+         their plan or key here. The tool's own counter shows more. crag does not know the price. The \
+         text goes to the model they have set in {display} now and to no other tool. {}",
         o.of_words(),
         o.m.wanted,
         o.tokens_words(),
-        first::counter_words(std::slice::from_ref(*o)),
+        sent_words("they", "Their"),
     );
     let mut out = format!(
         "Write the first notes?\n{}",
@@ -571,6 +665,7 @@ fn block(asking: &Asking, me: Option<Harness>, crag: &str) -> String {
         out += &line("no to both", "no");
         out += &line("one by one", "history=yes first-notes=no");
         out += "Leave out a question they did not answer. If they answered neither, run nothing.\n";
+        out += "The first notes are written from the old sessions: a yes to 2 needs one to 1.\n";
     } else {
         let q = match asking.notes.is_empty() {
             true => Question::History.name(),
@@ -603,7 +698,8 @@ fn put_to(asking: Asking, me: Option<Harness>, db: &Path) -> Result<Answered> {
         };
         let mut out = std::io::stdout();
         let mut person = Terminal::open();
-        let got = ask_person(asking, &mut person, &mut out, &crag_home, &recount)?;
+        let by = at_the_terminal();
+        let got = ask_person(asking, &mut person, &mut out, &crag_home, by, &recount)?;
         if !got.gone {
             return Ok(got);
         }
@@ -670,7 +766,7 @@ fn by_flag(present: &[Harness], told: Told) -> Result<Vec<Harness>> {
             match yes {
                 true =>
                     "agreed to. Nothing is read until a tool is asked to run `crag first-notes`",
-                false => "not wanted. `crag first-notes` does it any time",
+                false => "not wanted. `crag first-notes ask` asks about them any time",
             }
         );
     }
@@ -774,7 +870,22 @@ pub fn command(argv: &[String], db: &Path, url: &str) -> Result<()> {
         (None, Here::Person) => None,
         (said, _) => Some(caller(said)?),
     };
-    let done = write_down(&crag_home, &given, me, &crag(), &present(&Harness::ALL))?;
+    let recount = |of: &[Harness], answers: &Answers| {
+        first::offers(&Places::here(&crate::home_dir()), of, answers, db)
+    };
+    let from = From {
+        me,
+        by: match me {
+            None => at_the_terminal().into(),
+            Some(_) if !is_named() => BY_UNKNOWN.into(),
+            Some(h) => format!("{} for the person", h.dialect().display),
+        },
+        is_named: me.is_none() || is_named(),
+        crag: &crag(),
+        recount: &recount,
+        is_begun: &|h| first::is_begun(db, h),
+    };
+    let done = write_down(&crag_home, &given, &from, &present(&Harness::ALL))?;
     print!("{}", done.words);
     if me.is_none() {
         return bring_in(&done.bring, Some(url));
@@ -798,21 +909,33 @@ struct Written {
     bring: Vec<Harness>,
 }
 
-/// Keeps the answers and says what follows from them. `me` is the tool that
-/// passes them on, `None` for a person at a terminal.
+/// Who gives an answer, and what is there now.
+struct From<'a> {
+    /// The tool that passes it on, `None` for a person at a terminal.
+    me: Option<Harness>,
+    /// As it is written down.
+    by: String,
+    /// The shell says which tool it is of.
+    is_named: bool,
+    /// How crag is called.
+    crag: &'a str,
+    /// What the first notes of these tools take now.
+    recount: &'a dyn Fn(&[Harness], &Answers) -> Vec<Offer>,
+    /// Whether a tool is at it already. Then there is nothing left to count: it
+    /// goes on with what was chosen when it began.
+    is_begun: &'a dyn Fn(Harness) -> bool,
+}
+
+/// Keeps the answers and says what follows from them.
 fn write_down(
     crag_home: &Path,
     given: &Given,
-    me: Option<Harness>,
-    crag: &str,
+    from: &From<'_>,
     present: &[Harness],
 ) -> Result<Written> {
-    let by = match me {
-        None => BY_PERSON.to_string(),
-        Some(h) => format!("{} for the person", h.dialect().display),
-    };
+    let (me, crag) = (from.me, from.crag);
     let before = asked::load(crag_home);
-    let one = match given.all {
+    let mut one = match given.all {
         None => given.one.clone(),
         Some(yes) => Question::ALL
             .into_iter()
@@ -820,12 +943,14 @@ fn write_down(
             .map(|q| (q, yes))
             .collect(),
     };
+    // What the first notes can read hangs on the other answer.
+    one.sort_by_key(|(q, _)| *q == Question::FirstNotes);
     let mut out = Written::default();
     if one.is_empty() {
         out.words = "Nothing is open, so nothing was changed.\n".into();
     }
     for (q, yes) in one {
-        let answer = Answer::now(yes, &by);
+        let answer = Answer::now(yes, &from.by);
         let put = before.open(q).map(|p| p.tools.clone());
         out.words += &match (q, yes) {
             (Question::History, true) => {
@@ -854,11 +979,41 @@ fn write_down(
             }
             (Question::FirstNotes, false) => {
                 asked::change(crag_home, |a| a.answer_first_notes(&[], &answer))?;
-                "Written down. No first notes, and nobody asks again. `crag first-notes` does it any time.\n"
+                "Written down. No first notes, and nobody asks again. `crag first-notes ask` does it any time.\n"
                     .into()
             }
             (Question::FirstNotes, true) => match put {
+                Some(_) if !from.is_named => {
+                    let name = me.map_or("<name>", |h| h.name());
+                    format!(
+                        "Nothing was written down about first notes: this shell does not say which tool it \
+                         is of, so crag cannot know who passes this on. Ask the person to type \
+                         `{crag} first-notes --agent {name}` in a terminal of their own, outside any tool.\n"
+                    )
+                }
                 Some(of) => {
+                    let told = before.open(q).map(|p| p.told.clone()).unwrap_or_default();
+                    let (begun, new): (Vec<Harness>, Vec<Harness>) =
+                        tools(&of).into_iter().partition(|h| (from.is_begun)(*h));
+                    let now = match new.is_empty() {
+                        true => Vec::new(),
+                        false => (from.recount)(&new, &asked::load(crag_home)),
+                    };
+                    if now.is_empty() && begun.is_empty() {
+                        out.words += "There is too little to read for first notes without the sessions from \
+                                      before crag, so nothing was written down about them. They can be asked \
+                                      about again once the old sessions are in.\n";
+                        continue;
+                    }
+                    if !grown(&now, &told).is_empty() {
+                        let asking = Asking {
+                            notes: now,
+                            ..Asking::default()
+                        };
+                        asking.put(crag_home)?;
+                        out.words += &format!("{GROWN}\n\n{}", block(&asking, me, crag));
+                        continue;
+                    }
                     asked::change(crag_home, |a| a.answer_first_notes(&of, &answer))?;
                     next_words(&tools(&of), me, crag)
                 }
@@ -936,6 +1091,7 @@ pub fn lines(answers: &Answers) -> Vec<String> {
         let by = match a.by.as_str() {
             BY_PERSON => "by you at a terminal".to_string(),
             BY_FLAG => "with a flag".into(),
+            BY_UNKNOWN => "at a terminal or by a tool, crag does not know by whom,".into(),
             other => format!("by {}", other.replace(" for the person", " for you")),
         };
         match crag_core::store::stamp::parse_iso_micros(&a.at) {
@@ -978,7 +1134,7 @@ pub fn reminder(
         return None;
     }
     let answers = asked::load(crag_home);
-    if !line_said && answers.any_open() {
+    if !line_said && answers.is_waiting() {
         return (typed() && asked::say_once(crag_home, LINE)).then(|| {
             format!(
                 "crag, said once. The person has not answered crag's questions about old sessions and \

@@ -728,6 +728,8 @@ fn try_run(
             .then(|| crate::answer::reminder(crag_home, harness, &typed, &is_begun))
             .flatten()
     });
+    // What is handed over can be older than what crag knows of secrets now.
+    let context = crag_core::read::redact::black_out(&context);
     let context = match line {
         Some(line) if context.is_empty() => line,
         Some(line) => format!("{context}\n\n{line}"),
@@ -2285,9 +2287,8 @@ const CAPTURES_KEPT: usize = 20;
 /// looks like a credential, as `<harness>-<event>-<utc timestamp>.json`, and
 /// drop the oldest captures past [`CAPTURES_KEPT`].
 ///
-/// The scrub is the one every reply passes through before it lands in the
-/// ledger: a payload that embeds a live key is replaced whole, not kept with
-/// the key cut out, because the surrounding shape is often enough.
+/// The scrub is the one everything passes through before it lands in the ledger:
+/// a secret is blacked out where it stands.
 fn capture_unknown(
     dir: &Path,
     harness: Harness,
@@ -3411,13 +3412,13 @@ Shall I rotate the deploy key?"
         );
         assert!(understood(Event::PostTool, &known));
 
-        // A credential in the payload replaces the capture, not just itself.
+        // A credential in the payload is blacked out, and the payload is kept.
         let secret = serde_json::json!({
             "cwd": "/repo", "env": { "OPENAI_API_KEY": "sk-abcdefghijklmnopqrstuvwxyz0123" }
         });
         let path = capture_unknown(&dir, Harness::Codex, Event::PostTool, &secret).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("[redacted:"), "{text}");
+        assert!(text.contains("[redacted: "), "{text}");
         assert!(!text.contains("abcdefghijkl"));
 
         // At most CAPTURES_KEPT files survive, the oldest going first.

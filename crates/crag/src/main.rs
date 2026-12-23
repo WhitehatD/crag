@@ -47,7 +47,7 @@ USAGE:
                                             answer beforehand
     crag answer    [yes | no | history=yes first-notes=no] [--agent <name>]
                                             Those questions again, or the answers
-    crag first-notes [save | undo]          The first notes: run by an agent, what
+    crag first-notes [show | ask | undo]    The first notes: run by an agent, what
                                             to read next. `crag first-notes -h`
     crag import    [--agent <name>]... [--dry-run | --list | --undo [<n>]]
                                             Bring in the sessions your agents kept

@@ -69,6 +69,16 @@ pub struct Saved {
 /// kept with the notes it was saved over, and is signed at that place later. When
 /// not even its place can be read, its date gives it one.
 pub fn save(conn: &Connection, install: &Install, new: &NewNote) -> Result<Saved> {
+    // Every note goes through here, whoever saves it. What is signed cannot be
+    // blacked out later.
+    let own = [
+        ("headline", new.headline.unwrap_or_default()),
+        ("subject", new.subject.unwrap_or_default()),
+        ("story", new.story),
+    ];
+    if let Some(why) = crate::read::redact::refusal(&own) {
+        anyhow::bail!(why);
+    }
     within(conn, |conn| {
         // `personal` is where a note goes when its file names no other core.
         let named = new.named.filter(|named| named.name != cores::PERSONAL);

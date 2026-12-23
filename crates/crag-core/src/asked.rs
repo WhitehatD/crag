@@ -53,6 +53,9 @@ pub enum State {
 pub const BY_FLAG: &str = "flag";
 /// Who gave an answer typed at a terminal where no agent runs.
 pub const BY_PERSON: &str = "person at a terminal";
+/// Who gave an answer where nothing says which tool, or whether one, ran the
+/// command: some tools do not name themselves in the shell they run.
+pub const BY_UNKNOWN: &str = "not known";
 
 /// An answer, when it was given and by whom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +63,7 @@ pub struct Answer {
     pub yes: bool,
     #[serde(default)]
     pub at: String,
-    /// [`BY_PERSON`], [`BY_FLAG`], or `Codex for the person`.
+    /// [`BY_PERSON`], [`BY_FLAG`], [`BY_UNKNOWN`], or `Codex for the person`.
     #[serde(default)]
     pub by: String,
 }
@@ -83,6 +86,10 @@ pub struct FirstNotes {
     pub answer: Answer,
     #[serde(default)]
     pub tools: Vec<String>,
+    /// By tool, the tokens the person was told it can take at most. When it has
+    /// come to much more since, they are asked again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub told: BTreeMap<String, u64>,
 }
 
 /// A question that was put and not answered yet.
@@ -91,6 +98,9 @@ pub struct Put {
     pub at: String,
     /// The tools it named: what a yes is a yes to.
     pub tools: Vec<String>,
+    /// And what each was said to take, for the first notes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub told: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +115,10 @@ pub struct Answers {
     /// terminal let it read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub may_read: BTreeMap<String, BTreeMap<String, Answer>>,
+    /// The tools whose name was typed at a terminal: a shell that names no tool may
+    /// call itself this one and is given its sessions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unnamed: BTreeMap<String, Answer>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     put: BTreeMap<String, Put>,
 }
@@ -219,11 +233,20 @@ impl Answers {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
+        // A no takes back what was typed for a tool that does not name itself.
+        if !answer.yes {
+            self.unnamed.clear();
+        }
+        // What was told of them when they were asked about, now or before.
+        let mut told = self.first_notes.take().map(|f| f.told).unwrap_or_default();
+        let put = self.put.remove(Question::FirstNotes.name());
+        told.extend(put.map(|p| p.told).unwrap_or_default());
+        told.retain(|t, _| answer.yes && all.contains(t));
         self.first_notes = Some(FirstNotes {
             answer: answer.clone(),
             tools: if answer.yes { all } else { Vec::new() },
+            told,
         });
-        self.put.remove(Question::FirstNotes.name());
     }
 
     /// Whether `reader` may be given the sessions of `tool`. Its own always.
@@ -234,8 +257,33 @@ impl Answers {
 
     /// The question was put, naming `tools`, and is open until it is answered.
     pub fn put(&mut self, question: Question, tools: Vec<String>) {
+        self.put_with(question, tools, BTreeMap::new());
+    }
+
+    /// The same, with what was told of each tool.
+    pub fn put_with(
+        &mut self,
+        question: Question,
+        tools: Vec<String>,
+        told: BTreeMap<String, u64>,
+    ) {
         let at = utcnow_iso();
-        self.put.insert(question.name().into(), Put { at, tools });
+        let put = Put { at, tools, told };
+        self.put.insert(question.name().into(), put);
+    }
+
+    /// The first notes of `tool` are asked about again: it takes more than was
+    /// agreed to. The yes for every other tool stands.
+    pub fn ask_again(&mut self, tool: &str) {
+        if let Some(f) = &mut self.first_notes {
+            f.tools.retain(|t| t != tool);
+            f.told.remove(tool);
+        }
+    }
+
+    /// Whether a shell that names no tool may read as `tool`.
+    pub fn is_let_in(&self, tool: &str) -> bool {
+        self.unnamed.get(tool).is_some_and(|a| a.yes)
     }
 
     /// What was put and is not answered.
@@ -245,6 +293,14 @@ impl Answers {
 
     pub fn any_open(&self) -> bool {
         !self.put.is_empty()
+    }
+
+    /// Whether a question is open that nobody has said no to: one asked again after
+    /// a no is between the person and whoever asked it.
+    pub fn is_waiting(&self) -> bool {
+        let said_no = self.first_notes.as_ref().is_some_and(|f| !f.answer.yes);
+        let first = Question::FirstNotes.name();
+        self.put.keys().any(|q| q != first || !said_no)
     }
 
     fn settle(&mut self, question: Question, tools: &[String]) {
@@ -330,6 +386,25 @@ mod tests {
         for tool in ["codex", "gemini-cli", "one-that-comes-later"] {
             assert_eq!(a.first_notes(tool), State::No);
         }
+    }
+
+    #[test]
+    fn what_was_told_stays_with_the_yes_and_a_no_takes_everything_back() {
+        let mut a = Answers::default();
+        let told = |n| BTreeMap::from([("kiro".to_string(), n)]);
+        a.put_with(Question::FirstNotes, tools(&["kiro"]), told(9_000));
+        a.answer_first_notes(&tools(&["kiro"]), &Answer::now(true, BY_UNKNOWN));
+        a.unnamed
+            .insert("kiro".into(), Answer::now(true, BY_UNKNOWN));
+        assert_eq!(a.first_notes.as_ref().unwrap().told, told(9_000));
+        assert!(a.is_let_in("kiro") && !a.is_let_in("devin"));
+        a.ask_again("kiro");
+        assert_eq!(a.first_notes("kiro"), State::Open);
+        a.answer_first_notes(&[], &Answer::now(false, BY_UNKNOWN));
+        assert!(!a.is_let_in("kiro"));
+        // Put again after the no, it is no question that waits for an answer.
+        a.put(Question::FirstNotes, tools(&["kiro"]));
+        assert!(a.any_open() && !a.is_waiting());
     }
 
     #[test]

@@ -648,6 +648,7 @@ pub fn serve(
     crate::telemetry::spawn(engine.db.clone());
     // A machine linked with `crag login` tells its account it is alive.
     crate::account::spawn(engine.db.clone());
+    let own_db = engine.db.clone();
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let (settled, is_settled) = tokio::sync::oneshot::channel::<()>();
@@ -674,6 +675,8 @@ pub fn serve(
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
         eprintln!("crag listening on http://{addr}");
+        // An import that was killed goes on now that there is a daemon to write it.
+        std::thread::spawn(move || crate::import::go_on(&own_db, &format!("http://{addr}")));
         accept(listener, app).await
     })
 }
@@ -1381,6 +1384,9 @@ fn declare_on_note(
     // A headline and subject declared on an existing note: what its saving
     // agent would have named, written by an agent that read it.
     if body.headline.is_some() || body.subject.is_some() {
+        if let Some(why) = secret_in(body, "") {
+            bail!(why);
+        }
         if body.headline.is_some() {
             if let Some(reason) = crag_core::subject::headline_refusal(body.headline.as_deref()) {
                 bail!(reason);
@@ -1630,6 +1636,18 @@ enum Noted {
     Refused(String),
 }
 
+/// Why this save is refused for a secret it holds, if it holds one.
+fn secret_in(body: &SaveIn, story: &str) -> Option<String> {
+    let files = body.files.as_ref().map(|f| f.join(" "));
+    crag_core::read::redact::refusal(&[
+        ("headline", body.headline.as_deref().unwrap_or_default()),
+        ("subject", body.subject.as_deref().unwrap_or_default()),
+        ("list of files", files.as_deref().unwrap_or_default()),
+        ("list of tags", body.tags.as_deref().unwrap_or_default()),
+        ("story", story),
+    ])
+}
+
 /// The write of [`save`], in the caller's transaction. `Err` when a statement
 /// failed: the caller undoes the whole, so no note is kept without its
 /// relations, or beside an old one it should have replaced.
@@ -1679,6 +1697,10 @@ fn write_note(
             }
         },
         (None, Some(story)) => {
+            // Before anything is asked of it, and before anything of it is kept.
+            if let Some(why) = secret_in(body, story) {
+                return Ok(Noted::Refused(why));
+            }
             // The agent states how the note relates to the ones it was
             // shown, in the story's refs line; crag records exactly that and
             // infers no relation from words. A story without one is refused,
@@ -2462,9 +2484,7 @@ fn hit_json(
             "similarity": h.similarity, "rank": rank,
         },
     });
-    if let Some(from) = written_from(conn, h.id, &h.note_type) {
-        hit["afterwards"] = serde_json::json!(from);
-    }
+    say_afterwards(conn, h.id, &h.note_type, &mut hit);
     if let Some(open) = slot.and_then(|s| s.open) {
         hit["open_on_subject"] = serde_json::json!(open);
     }
@@ -2477,19 +2497,26 @@ fn hit_json(
     (hit, rank)
 }
 
-/// The session a note was written from afterwards, `a Codex session of
-/// 2026-11-03`. `None` for a note its own session saved.
-fn written_from(conn: &rusqlite::Connection, id: i64, note_type: &str) -> Option<String> {
+/// Says in `out` which session a note was written from afterwards, `a Codex session
+/// of 2026-11-03`, and when. Both are the person's own days, as the note itself has
+/// them. Nothing for a note its own session saved.
+fn say_afterwards(
+    conn: &rusqlite::Connection,
+    id: i64,
+    note_type: &str,
+    out: &mut serde_json::Value,
+) {
     if note_type != crag_core::first::NOTE_TYPE {
-        return None;
+        return;
     }
-    let (tool, at) = crag_core::first::ledger::written_from(conn, id).ok()??;
-    let shown = crate::harness::Harness::parse(&tool).map_or(tool, |h| h.dialect().display.into());
-    Some(format!(
-        "{} session of {}",
-        crag_core::words::a(&shown),
-        crag_core::clock::date(&at)
-    ))
+    let Ok(Some(from)) = crag_core::first::ledger::written_from(conn, id) else {
+        return;
+    };
+    let tool = crate::harness::Harness::parse(&from.harness);
+    let shown = tool.map_or(from.harness, |h| h.dialect().display.into());
+    let of = crag_core::words::a(&shown);
+    out["afterwards"] = format!("{of} session of {}", from.happened_on).into();
+    out["saved"] = from.written_on.into();
 }
 
 /// The place of note `id` on its subject ([`crag_core::subject::slot`]). A ledger
@@ -2652,9 +2679,7 @@ fn whole_note(store: &Store, source_id: i64) -> (axum::response::Response, Vec<i
                 out["open_on_subject"] = serde_json::json!(open);
             }
             let note_type = source.note_type.as_str();
-            if let Some(from) = written_from(store.conn(), source.id, note_type) {
-                out["afterwards"] = serde_json::json!(from);
-            }
+            say_afterwards(store.conn(), source.id, note_type, &mut out);
             out["story"] = serde_json::json!(source.text);
             out["headline"] = serde_json::json!(store
                 .conn()
@@ -3466,13 +3491,16 @@ struct FirstBeginIn {
     reader: String,
     agreed_at: String,
     agreed_by: String,
+    /// What the sessions' own files show of them. This process does not read them.
+    #[serde(default)]
+    files: crag_core::first::outside::Files,
 }
 
 /// `/first/begin`: the part of a reading that is to be read now. The first of
 /// one that is chosen here, or where one that was broken off stands. Without
 /// `text` when there is too little to read.
 async fn first_begin(Ledger(app): Ledger, Json(body): Json<FirstBeginIn>) -> impl IntoResponse {
-    use crag_core::first::{ledger, measure, Measured};
+    use crag_core::first::{ledger, may_read, measure, Measured, Rules};
     let until = Instant::now() + ASK_WAIT;
     let look = app.read(Kind::Search, until, move |_, store, _| -> Result<_> {
         let conn = store.conn();
@@ -3489,9 +3517,15 @@ async fn first_begin(Ledger(app): Ledger, Json(body): Json<FirstBeginIn>) -> imp
                     sessions: None,
                     folder: &body.ask.temp,
                 };
+                let taken = ledger::taken(conn, of)?;
+                let rules = Rules {
+                    taken: &taken,
+                    files: &body.files,
+                    may: &may_read,
+                };
                 measure(
                     &ledger::sessions(conn, of)?,
-                    &ledger::taken(conn, of)?,
+                    &rules,
                     crag_core::store::stamp::now_micros(),
                     reader.dialect().part_bytes,
                     &ask,
@@ -3515,7 +3549,7 @@ async fn first_begin(Ledger(app): Ledger, Json(body): Json<FirstBeginIn>) -> imp
             at: &body.agreed_at,
             by: &body.agreed_by,
         };
-        let r = ledger::begin(conn, agreed, &m)?;
+        let r = ledger::begin(conn, agreed, &m, &body.files)?;
         first_part(conn, &r, &body.ask, true)
     };
     match app.write("the first notes", until, begin, |_, v| v).await {
@@ -3563,6 +3597,7 @@ async fn first_save(Ledger(app): Ledger, Json(body): Json<FirstSaveIn>) -> impl 
             })
             .collect();
         out["without"] = serde_json::json!(got.without);
+        out["replaced"] = serde_json::json!(got.replaced);
         out["again"] = serde_json::json!(got.again);
         out["finished"] = serde_json::json!(r.is_finished());
         Ok((out, crate::core_cmd::started_again(conn)))

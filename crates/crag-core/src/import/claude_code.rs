@@ -15,13 +15,14 @@
 //! sessions are read from there.
 
 use super::places::{above, changed, entries, files, name, stamp, stem};
-use super::talk::Moment;
+use super::talk::{subject, Moment};
 use super::{
     lines, parts_text, text, when, Found, Places, Reader, Readout, Record, Sink, Source, Stores,
     Talk, SUBAGENT,
 };
+use crate::first::outside::{Judged, Watch};
 use crate::observe::records::CLAUDE_CODE_RECORD;
-use crate::observe::{author::line_turns, OPERATOR};
+use crate::observe::{author::line_turns, Row, OPERATOR};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -173,6 +174,177 @@ impl Reader for ClaudeCode {
         }
         transcript(path, source, out)
     }
+
+    fn judged(
+        &self,
+        _: &Places,
+        _: &Stores,
+        source: &Source,
+        may: &dyn Fn(&Row) -> bool,
+    ) -> Option<Judged> {
+        source.counted.then(|| judged(Path::new(&source.id), may))?
+    }
+}
+
+/// Kinds of `system` lines that tell the person something, or count.
+const TELLS: [&str; 8] = [
+    "api_error",
+    "away_summary",
+    "bridge_status",
+    "compact_boundary",
+    "microcompact_boundary",
+    "permission_retry",
+    "stop_hook_summary",
+    "turn_duration",
+];
+
+/// Kinds of attachments that hold what Claude Code itself says: its own lists, its
+/// mode, what is left of a budget. A file or a server's words are none of them.
+const REMINDS: [&str; 25] = [
+    "agent_listing_delta",
+    "auto_mode",
+    "auto_mode_exit",
+    "budget_usd",
+    "command_permissions",
+    "critical_system_reminder",
+    "date",
+    "date_change",
+    "deferred_tools_delta",
+    "environment",
+    "model",
+    "output_style",
+    "plan_mode",
+    "plan_mode_exit",
+    "plan_mode_reentry",
+    "prompt_snapshot",
+    "remote_session_change",
+    "session_context",
+    "skill_listing",
+    "task_reminder",
+    "task_status",
+    "todo",
+    "todo_reminder",
+    "token_usage",
+    "total_tokens_reminder",
+];
+
+/// Commands of the person that only set something, and bring nothing in.
+const SETS: [&str; 12] = [
+    "/clear", "/config", "/context", "/cost", "/effort", "/exit", "/fast", "/help", "/login",
+    "/model", "/status", "/theme",
+];
+
+/// Reads a session's file for what may have come into it, each line by a short
+/// list of what is known to be harmless.
+fn judged(path: &Path, may: &dyn Fn(&Row) -> bool) -> Option<Judged> {
+    let mut watch = Watch::new(may);
+    let mut now = 0;
+    let mut folder = String::new();
+    let mut calls: HashSet<String> = HashSet::new();
+    let got = lines::each(path, &is_request, &mut |_, v| {
+        if watch.is_over() {
+            return Ok(());
+        }
+        now = when(&v["timestamp"]).unwrap_or(now).max(now);
+        if let Some(cwd) = text(&v, "cwd") {
+            folder = cwd.to_string();
+        }
+        watch.at(now, &folder);
+        let kind = v["type"].as_str().unwrap_or_default();
+        let blocks = v["message"]["content"].as_array();
+        match kind {
+            "assistant" => {
+                for b in blocks.into_iter().flatten() {
+                    match b["type"].as_str().unwrap_or_default() {
+                        "text" | "thinking" | "redacted_thinking" => {}
+                        "tool_use" => {
+                            calls.extend(b["id"].as_str().map(str::to_string));
+                            let name = b["name"].as_str().unwrap_or_default();
+                            // crag's own answers hold what other sessions saw,
+                            // and so does every server's: neither is known.
+                            watch.call(now, &folder, name, subject(&b["input"]));
+                        }
+                        // A search its own server ran, or something newer.
+                        _ => watch.outside(now),
+                    }
+                }
+            }
+            "user" => {
+                let known = |b: &Value| match b["type"].as_str().unwrap_or_default() {
+                    "text" => true,
+                    "tool_result" => b["tool_use_id"].as_str().is_some_and(|i| calls.contains(i)),
+                    _ => false,
+                };
+                let caveat = v["isMeta"] == true
+                    && parts_text(&v["message"]["content"], Some("text"))
+                        .trim_start()
+                        .starts_with("<local-command-caveat>");
+                if blocks.into_iter().flatten().any(|b| !known(b)) || v["isMeta"] == true && !caveat
+                {
+                    watch.outside(now);
+                    return Ok(());
+                }
+                if caveat {
+                    return Ok(());
+                }
+                for (_, said, by) in line_turns(&v, &CLAUDE_CODE_RECORD) {
+                    let start = said.trim_start();
+                    // What a command of Claude Code itself said, or where a turn
+                    // was stopped.
+                    let own = [
+                        "<local-command-stdout>",
+                        "<local-command-stderr>",
+                        "[Request ",
+                    ];
+                    if own.iter().any(|o| start.starts_with(o)) {
+                        continue;
+                    }
+                    let by = by.or_else(|| written_by(&v, &said));
+                    let sets = by.as_deref() == Some(COMMAND)
+                        && said
+                            .split_once("<command-name>")
+                            .and_then(|(_, r)| r.split_once("</command-name>"))
+                            .is_some_and(|(name, _)| SETS.contains(&name.trim()));
+                    if !sets {
+                        watch.said(now, &folder, by.as_deref(), &said);
+                    }
+                }
+            }
+            "attachment" => {
+                let a = &v["attachment"];
+                match a["type"].as_str().unwrap_or_default() {
+                    "queued_command" => {
+                        for (_, said, by) in line_turns(&v, &CLAUDE_CODE_RECORD) {
+                            watch.said(now, &folder, by.as_deref(), &said);
+                        }
+                    }
+                    kind if REMINDS.contains(&kind) => {}
+                    // What the person keeps for it to follow. What it wrote down
+                    // for itself in another session is none of that.
+                    "instructions"
+                        if a["files"].as_array().is_some_and(|files| {
+                            let own = ["Project", "User", "Local", "Managed"];
+                            let is_own = |f: &Value| f["type"].as_str().map(|t| own.contains(&t));
+                            files.iter().all(|f| is_own(f) == Some(true))
+                        }) => {}
+                    // A hook that said nothing to the model.
+                    "hook_success" | "hook_non_blocking_error"
+                        if a["content"].as_str().unwrap_or_default().trim().is_empty() => {}
+                    _ => watch.outside(now),
+                }
+            }
+            // Written before the call it is about.
+            "call-started" => {
+                let name = v["name"].as_str().unwrap_or_default();
+                watch.call(now, &folder, name, subject(&v["input"]));
+            }
+            "system" if TELLS.contains(&v["subtype"].as_str().unwrap_or_default()) => {}
+            kind if KEEPS.contains(&kind) => {}
+            _ => watch.outside(now),
+        }
+        Ok(())
+    });
+    (got.ok()?.broken == 0).then(|| watch.end())
 }
 
 fn transcript(path: &Path, source: &Source, out: &mut Sink<'_>) -> Result<Readout> {

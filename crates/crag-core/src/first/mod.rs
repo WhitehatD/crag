@@ -7,6 +7,11 @@
 //! came of it ([`ledger`]). The agent in front of the person does the reading,
 //! with the person's own plan or key.
 //!
+//! What is read can carry what others wrote, and what comes of it is handed to
+//! every later session. So [`outside`] says from where on a session's answers are
+//! not shown, [`order`] which notes are not taken, and [`reads`] keeps the text out
+//! of the record of the chat that reads it.
+//!
 //! [`choose`] is used twice: on the tools' own files before the yes, to say what
 //! the reading takes, and on the ledger after it. So what the person was told is
 //! measured from what is read.
@@ -16,9 +21,12 @@
 
 pub mod choose;
 pub mod ledger;
+pub mod order;
+pub mod outside;
 pub mod part;
+pub mod reads;
 
-pub use choose::{choose, Choice, Piece};
+pub use choose::{choose, Choice, Piece, Rules};
 pub use part::{measure, Measured};
 
 use crate::import::Entry;
@@ -54,6 +62,9 @@ pub const NOTE_TYPE: &str = "first-note";
 
 /// Whether what this row holds may be read. Always here: the rules a person sets
 /// about folders, sessions and pauses are asked in this one place.
+///
+/// A row that may not be read is not shown, and it is not passed over either:
+/// what the agent said after it can tell of it ([`outside::own`]).
 pub fn may_read(_row: &Row) -> bool {
     true
 }
@@ -110,6 +121,8 @@ pub fn rows(entries: Vec<Entry>, from: i64, project: &dyn Fn(&str) -> Option<Str
             said_by: e.seen.said_by,
         });
     }
+    // A reader can give a call after what was said later.
+    out.sort_by_key(|r| r.at);
     out
 }
 

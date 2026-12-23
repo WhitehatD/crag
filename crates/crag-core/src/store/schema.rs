@@ -129,6 +129,7 @@ const MIGRATIONS: &[Migration] = &[
     (64, "imports", imports),
     // 65 to 74 are taken by changes made beside this one.
     (75, "first_readings", first_readings),
+    (76, "first_safe", first_safe),
 ];
 
 /// One-time work the daemon has finished, by name, so it is never redone.
@@ -1542,6 +1543,32 @@ fn first_readings(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What makes a reading safe to show and to take back ([`crate::first`]).
+/// `first_files` is what a session's own file showed of it: until when nothing from
+/// outside can have come in, and what it touched until then, as folders and paths.
+/// `first_chats` says which chats did a reading and when, and nothing of what they
+/// saw. A note keeps the days it says it was written and happened on, so that they
+/// are the same wherever it is delivered.
+fn first_safe(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS first_files (
+             reading    INTEGER NOT NULL,
+             session_id TEXT    NOT NULL,
+             own_until  INTEGER NOT NULL,
+             touched    TEXT    NOT NULL,
+             PRIMARY KEY (reading, session_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS first_chats (
+             harness    TEXT NOT NULL,
+             session_id TEXT NOT NULL,
+             at         TEXT NOT NULL,
+             PRIMARY KEY (harness, session_id, at)
+         ) WITHOUT ROWID;",
+    )?;
+    add_column_if_missing(conn, "first_notes", "written_on", "TEXT")?;
+    add_column_if_missing(conn, "first_notes", "happened_on", "TEXT")
+}
+
 fn embeddings(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS source_embeddings (
@@ -1997,6 +2024,8 @@ mod tests {
                 "extractions",
                 "fact_cache",
                 "fact_deliveries",
+                "first_chats",
+                "first_files",
                 "first_lines",
                 "first_notes",
                 "first_readings",

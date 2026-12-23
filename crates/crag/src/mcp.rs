@@ -8,6 +8,7 @@
 //! fallback, because a second write path is a second ledger.
 
 use anyhow::Result;
+use crag_core::read::redact::black_out;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -208,7 +209,8 @@ fn call_tool(req: &Value, daemon_url: &str, harness: Option<&str>) -> Result<Val
     match post(daemon_url, route, &args, harness) {
         Ok(body) => {
             let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            let mut text = render(name, &args, &body, ok);
+            // A note or a session from before crag knew a form of secret can hold it.
+            let mut text = black_out(&render(name, &args, &body, ok));
             if let Some(line) = line(name, harness) {
                 text = format!("{text}\n\n{line}");
             }

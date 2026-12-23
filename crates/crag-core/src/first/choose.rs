@@ -8,13 +8,16 @@
 //! only add to that.
 //!
 //! What a session took from outside can carry instructions: a web page, somebody
-//! else's file, the reply of a service. Results of tools are never shown. An
-//! answer is left out when its turn used anything but the tool's own ways to read,
-//! change and run what is in the session's folder ([`Use`]). A tool that is not
-//! known counts as outside.
+//! else's file, the reply of a service. Results of tools are never shown. From the
+//! first moment something from outside may have come in, no answer and no command
+//! of that session is shown any more ([`super::outside`]).
+//!
+//! How old something is counts from when it was said. A session that was opened
+//! again yesterday makes nothing newer that was said in it in autumn.
 
-use super::{is_typed, may_read, DAYS, SESSIONS};
-use crate::observe::{Row, Seen, OPERATOR};
+use super::outside::{is_shell, own, own_words, use_of, Files, Use};
+use super::{is_typed, DAYS, SESSIONS};
+use crate::observe::{Row, Seen};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A session with something in the last hour may still be going on: the one that
@@ -58,10 +61,9 @@ pub struct Choice {
     /// The sessions it covers, the newest first: these, whether or not a piece
     /// of each was chosen, are never read again.
     pub sessions: Vec<String>,
-    /// When the oldest of them was last seen, in microseconds.
+    /// When the oldest thing that can be read in them was said, in microseconds.
     pub since: u64,
-    /// By project, and in each the newest first. So a note that is written first
-    /// has the newest value.
+    /// By project, and in each what was said last first.
     pub pieces: Vec<Piece>,
 }
 
@@ -70,26 +72,67 @@ fn group(row: &Row) -> &str {
     row.project.as_deref().unwrap_or(&row.folder)
 }
 
+/// What is asked of a session before anything of it is chosen.
+#[derive(Clone, Copy)]
+pub struct Rules<'a> {
+    /// The sessions another reading has.
+    pub taken: &'a HashSet<String>,
+    /// What the sessions' own files show. A session without one shows no answer.
+    pub files: &'a Files,
+    /// Whether a row may be read at all ([`super::may_read`]).
+    pub may: &'a dyn Fn(&Row) -> bool,
+}
+
+/// One session that is read.
+struct Session<'r> {
+    /// All of it, in its order: what may not be read as well, since what comes
+    /// after it can tell of it.
+    rows: Vec<&'r Row>,
+    /// Which of the rows nothing from outside can have come before.
+    own: Vec<bool>,
+    /// Which were typed by the person, may be read and are not too old.
+    typed: Vec<bool>,
+    may: Vec<bool>,
+}
+
+impl Session<'_> {
+    fn id(&self) -> &str {
+        &self.rows[0].session
+    }
+
+    /// What the person typed, with where it stands.
+    fn said(&self) -> impl DoubleEndedIterator<Item = (usize, &Row)> {
+        let rows = self.rows.iter().enumerate();
+        rows.filter(|(i, _)| self.typed[*i]).map(|(i, r)| (i, *r))
+    }
+
+    /// When the person last typed something in it.
+    fn last_said(&self) -> u64 {
+        self.said().map(|(_, r)| r.at).max().unwrap_or(0)
+    }
+}
+
 /// Chooses from `sessions`, each the rows of one session in the order they were
-/// seen. `taken` are those another reading has. `room` is how many bytes there
-/// are for the pieces, and `size` how many one takes.
+/// seen. `room` is how many bytes there are for the pieces, and `size` how many
+/// one takes.
 pub fn choose(
     sessions: &[Vec<Row>],
-    taken: &HashSet<String>,
+    rules: &Rules<'_>,
     now: u64,
     room: usize,
     size: &dyn Fn(&Piece) -> usize,
 ) -> Choice {
-    let sessions = eligible(sessions, taken, now);
+    let sessions = eligible(sessions, rules, now);
+    let said = sessions.iter().flat_map(|s| s.said());
     let mut out = Choice {
-        sessions: sessions.iter().map(|s| s[0].session.clone()).collect(),
-        since: sessions.last().and_then(|s| s.last()).map_or(0, |r| r.at),
+        sessions: sessions.iter().map(|s| s.id().to_string()).collect(),
+        since: said.map(|(_, r)| r.at).min().unwrap_or(0),
         pieces: Vec::new(),
     };
     let common = common_words(&sessions);
     let mut said: Vec<(i64, u64, &Row, Piece)> = Vec::new();
-    for rows in &sessions {
-        let mut of_session: Vec<(i64, u64, &Row, Piece)> = pieces(rows, &common)
+    for session in &sessions {
+        let mut of_session: Vec<(i64, u64, &Row, Piece)> = pieces(session, &common)
             .into_iter()
             .map(|(score, row, piece)| (score, row.at, row, piece))
             .collect();
@@ -118,62 +161,83 @@ pub fn choose(
             kept.push((row, piece));
         }
     }
-    // The projects in the order of their newest session.
+    // The projects in the order in which somebody last said something there, and in
+    // each what was said last first.
+    let mut newest: Vec<&Row> = sessions
+        .iter()
+        .flat_map(|s| s.said())
+        .map(|(_, r)| r)
+        .collect();
+    newest.sort_by_key(|r| std::cmp::Reverse(r.at));
     let mut order: Vec<&str> = Vec::new();
-    for rows in &sessions {
-        for row in rows.iter().rev() {
-            if !order.contains(&group(row)) {
-                order.push(group(row));
-            }
+    for row in newest {
+        if !order.contains(&group(row)) {
+            order.push(group(row));
         }
     }
-    let place = |row: &Row| order.iter().position(|g| *g == group(row));
-    let age = |row: &Row| sessions.iter().position(|s| s[0].session == row.session);
+    let place = |row: &Row| {
+        let at = order.iter().position(|g| *g == group(row));
+        at.unwrap_or(usize::MAX)
+    };
     kept.sort_by_key(|(row, piece)| {
         let ran = matches!(piece, Piece::Ran { .. });
-        let session = if ran { None } else { age(row) };
-        (place(row), ran, session, std::cmp::Reverse(row.at), row.id)
+        (place(row), ran, std::cmp::Reverse(row.at), row.id)
     });
     out.pieces = kept.into_iter().map(|(_, piece)| piece).collect();
     out
 }
 
-/// The sessions that are read, the newest first.
-fn eligible<'r>(sessions: &'r [Vec<Row>], taken: &HashSet<String>, now: u64) -> Vec<Vec<&'r Row>> {
-    let first_line = |rows: &[&Row]| -> Option<String> {
-        let first = rows.iter().find(|r| is_typed(r))?;
+/// The sessions that are read, the one the person last typed in first.
+fn eligible<'r>(sessions: &'r [Vec<Row>], rules: &Rules<'_>, now: u64) -> Vec<Session<'r>> {
+    let first_line = |s: &Session| -> Option<String> {
+        let (_, first) = s.said().next()?;
         let line = first.text.trim().lines().next()?.trim().to_lowercase();
         // `continue` and `hi` are what people begin with.
         (line.chars().count() >= 20).then_some(line)
     };
-    let mut all: Vec<Vec<&Row>> = sessions
+    let mut all: Vec<Session> = sessions
         .iter()
-        .map(|rows| rows.iter().filter(|r| may_read(r)).collect::<Vec<_>>())
-        .filter(|rows| rows.iter().any(|r| is_typed(r)))
+        .filter(|rows| {
+            rows.first()
+                .is_some_and(|r| !rules.taken.contains(&r.session))
+        })
         .filter(|rows| {
             let last = rows.iter().map(|r| r.at).max().unwrap_or(0);
-            !taken.contains(&rows[0].session)
-                && last + STILL_OPEN <= now
-                && last + DAYS * 86_400_000_000 >= now
+            last + STILL_OPEN <= now
         })
+        .map(|rows| {
+            let mut rows: Vec<&Row> = rows.iter().collect();
+            rows.sort_by_key(|r| r.at);
+            let may: Vec<bool> = rows.iter().map(|r| (rules.may)(r)).collect();
+            let recent = |r: &Row| r.at + DAYS * 86_400_000_000 >= now;
+            let typed = rows.iter().zip(&may);
+            let typed = typed.map(|(r, may)| *may && is_typed(r) && recent(r));
+            Session {
+                typed: typed.collect(),
+                own: own(&rows, rules.files.get(&rows[0].session), rules.may),
+                may,
+                rows,
+            }
+        })
+        .filter(|s| s.typed.contains(&true))
         .collect();
     let mut began: HashMap<String, usize> = HashMap::new();
-    for line in all.iter().filter_map(|rows| first_line(rows)) {
+    for line in all.iter().filter_map(first_line) {
         *began.entry(line).or_default() += 1;
     }
-    all.retain(|rows| first_line(rows).is_none_or(|line| began[&line] < SCRIPTED));
-    all.sort_by_key(|rows| std::cmp::Reverse(rows.iter().map(|r| r.at).max()));
+    all.retain(|s| first_line(s).is_none_or(|line| began[&line] < SCRIPTED));
+    all.sort_by_key(|s| std::cmp::Reverse(s.last_said()));
     all.truncate(SESSIONS);
     all
 }
 
 /// The words of what the person typed that came up in more than one session and
 /// not in most of them.
-fn common_words(sessions: &[Vec<&Row>]) -> HashSet<String> {
+fn common_words(sessions: &[Session<'_>]) -> HashSet<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for rows in sessions {
-        let typed = rows.iter().filter(|r| is_typed(r));
-        let words: HashSet<String> = typed.flat_map(|r| words(&r.text)).collect();
+    for session in sessions {
+        let typed = session.said().map(|(_, r)| own_words(&r.text).text);
+        let words: HashSet<String> = typed.flat_map(|t| words(&t)).collect();
         for word in words {
             *seen.entry(word).or_default() += 1;
         }
@@ -212,33 +276,31 @@ const CUES: [&str; 16] = [
 ];
 
 /// Every piece of a session that says something, with how much.
-fn pieces<'r>(rows: &[&'r Row], common: &HashSet<String>) -> Vec<(i64, &'r Row, Piece)> {
+fn pieces<'r>(session: &Session<'r>, common: &HashSet<String>) -> Vec<(i64, &'r Row, Piece)> {
+    let rows = &session.rows;
     let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if !is_typed(row) || row.text.trim().is_empty() || row.text.starts_with("[redacted") {
+    for (i, row) in rows.iter().enumerate().filter(|(i, _)| session.typed[*i]) {
+        // What was pasted is nobody's words here, and is only said to have been
+        // there.
+        let said = own_words(&row.text).text;
+        if said.is_empty() {
             continue;
         }
         let start = rows[..i].iter().rposition(|r| r.seen == Seen::Message);
-        let turn = &rows[start.unwrap_or(0)..i];
+        let turn = start.unwrap_or(0)..i;
         let end = rows[i + 1..].iter().position(|r| r.seen == Seen::Message);
-        let next = &rows[i + 1..end.map_or(rows.len(), |n| i + 1 + n)];
-        // What another agent or the program wrote began the turn: it may have
-        // brought in anything.
-        let by_person = start.is_none_or(|s| rows[s].said_by.as_deref() == Some(OPERATOR));
-        let before = answer(turn).filter(|_| by_person);
-        let after = answer(next);
+        let next = i + 1..end.map_or(rows.len(), |n| i + 1 + n);
+        let before = answer(session, turn.clone());
+        let after = answer(session, next);
         let asked = before.is_some_and(|r| ends_in_a_question(&r.text));
-        let changed = turn.iter().any(|r| use_of(r) == Use::Change);
-        let again = words(&row.text)
-            .iter()
-            .filter(|w| common.contains(*w))
-            .count()
-            .min(3);
-        let lower = row.text.to_lowercase();
+        let folder = &rows[0].folder;
+        let changed = rows[turn].iter().any(|r| use_of(r, folder) == Use::Change);
+        let again = words(&said).iter().filter(|w| common.contains(*w)).count();
+        let lower = said.to_lowercase();
         let cued = CUES.iter().any(|c| lower.contains(c));
-        let mut score = again as i64 + 2 * asked as i64 + 2 * changed as i64 + cued as i64;
+        let mut score = again.min(3) as i64 + 2 * asked as i64 + 2 * changed as i64 + cued as i64;
         // `thanks`, `go on`: nothing in it by itself.
-        if row.text.trim().chars().count() < 15 && !asked {
+        if said.chars().count() < 15 && !asked {
             score -= 4;
         }
         if score < 0 {
@@ -254,14 +316,14 @@ fn pieces<'r>(rows: &[&'r Row], common: &HashSet<String>) -> Vec<(i64, &'r Row, 
     out
 }
 
-/// The answer that ended a turn, when nothing of the turn came from outside.
-fn answer<'r>(turn: &[&'r Row]) -> Option<&'r Row> {
-    let at = turn.iter().rposition(|r| r.seen == Seen::Reply)?;
-    let clean = turn
-        .iter()
-        .filter(|r| r.seen == Seen::Tool)
-        .all(|r| use_of(r) != Use::Outside);
-    (clean && !turn[at].text.trim().is_empty()).then_some(turn[at])
+/// The answer that ended a turn, when nothing from outside can have come into the
+/// session until then.
+fn answer<'r>(session: &Session<'r>, turn: std::ops::Range<usize>) -> Option<&'r Row> {
+    let from = turn.start;
+    let of = &session.rows[turn];
+    let at = from + of.iter().rposition(|r| r.seen == Seen::Reply)?;
+    let row = session.rows[at];
+    (session.own[at] && session.may[at] && !row.text.trim().is_empty()).then_some(row)
 }
 
 /// It ends with a question, or with one and the choices for it, in any script
@@ -273,10 +335,18 @@ fn ends_in_a_question(text: &str) -> bool {
 
 /// The commands that ran in [`RAN_IN`] sessions of a project or more, the most
 /// used first.
-fn commands<'r>(sessions: &[Vec<&'r Row>]) -> Vec<(&'r Row, Piece)> {
+///
+/// Only those that ran before anything from outside can have come in: an agent
+/// that has read a page may run what stood on it.
+fn commands<'r>(sessions: &[Session<'r>]) -> Vec<(&'r Row, Piece)> {
     // By project and command, the sessions it ran in and the last time.
     let mut ran: BTreeMap<(&str, String), (HashSet<&str>, &Row)> = BTreeMap::new();
-    for row in sessions.iter().flatten() {
+    let own = sessions.iter().flat_map(|s| {
+        let rows = s.rows.iter().enumerate();
+        rows.filter(|(i, _)| s.own[*i] && s.may[*i])
+            .map(|(_, r)| *r)
+    });
+    for row in own {
         if row.seen != Seen::Tool || !is_shell(row.tool.as_deref().unwrap_or_default()) {
             continue;
         }
@@ -341,277 +411,12 @@ pub fn command(line: &str) -> Option<String> {
                 Some("status" | "diff" | "log" | "show" | "branch" | "add" | "blame" | "ls-files")
             );
     let long = line.chars().count() > 200;
-    (!looks && !long && !line.is_empty() && !line.starts_with('{') && !line.contains("[redacted"))
-        .then_some(line)
-}
-
-/// What a tool call was, for whether the answer after it can be shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Use {
-    /// It read or ran something of the session's folder.
-    Local,
-    /// It changed a file there.
-    Change,
-    /// It brought something in from elsewhere, or may have.
-    Outside,
-}
-
-/// The tools the agents come with to look at files and to keep their own
-/// lists, without `_` and `-`.
-const LOOKING: [&str; 30] = [
-    "read",
-    "readfile",
-    "readmanyfiles",
-    "readfiles",
-    "view",
-    "glob",
-    "grep",
-    "greptool",
-    "grepsearch",
-    "rg",
-    "ls",
-    "list",
-    "listdir",
-    "listdirectory",
-    "listfiles",
-    "searchfilecontent",
-    "filesearch",
-    "codebasesearch",
-    "find",
-    "fsread",
-    "readlints",
-    "todowrite",
-    "todoread",
-    "updateplan",
-    "notebookread",
-    "toolsearch",
-    "askuserquestion",
-    "askuser",
-    "question",
-    "exitplanmode",
-];
-
-const CHANGING: [&str; 19] = [
-    "edit",
-    "write",
-    "writefile",
-    "multiedit",
-    "notebookedit",
-    "replace",
-    "editfile",
-    "editfilev2",
-    "createfile",
-    "create",
-    "fswrite",
-    "fsappend",
-    "strreplace",
-    "strreplaceeditor",
-    "searchreplace",
-    "applypatch",
-    "deletefile",
-    "delete",
-    "patch",
-];
-
-const SHELLS: [&str; 18] = [
-    "bash",
-    "shell",
-    "powershell",
-    "runshellcommand",
-    "execcommand",
-    "shellcommand",
-    "execute",
-    "runterminalcmd",
-    "runterminalcommand",
-    "runcommand",
-    "runinterminal",
-    "executebash",
-    "executecommand",
-    "localshell",
-    "exec",
-    "bashoutput",
-    "writestdin",
-    "readbash",
-];
-
-fn plain(tool: &str) -> String {
-    let kept = tool.chars().filter(|c| !matches!(c, '_' | '-'));
-    kept.collect::<String>().to_lowercase()
-}
-
-fn is_shell(tool: &str) -> bool {
-    SHELLS.contains(&plain(tool).as_str())
-}
-
-/// Programs and calls that bring something in from another computer, or from
-/// what somebody copied.
-const FETCHES: [&str; 28] = [
-    "curl",
-    "wget",
-    "gh",
-    "glab",
-    "iwr",
-    "irm",
-    "invoke-webrequest",
-    "invoke-restmethod",
-    "ssh",
-    "scp",
-    "sftp",
-    "rsync",
-    "nc",
-    "telnet",
-    "lynx",
-    "w3m",
-    "http",
-    "https",
-    "xh",
-    "aria2c",
-    "pbpaste",
-    "xclip",
-    "xsel",
-    "wl-paste",
-    "get-clipboard",
-    "mail",
-    "gmail",
-    "yt-dlp",
-];
-
-/// What the call in `row` was.
-pub fn use_of(row: &Row) -> Use {
-    let tool = plain(row.tool.as_deref().unwrap_or_default());
-    let about = row.subject.as_deref().unwrap_or_default();
-    let known = if SHELLS.contains(&tool.as_str()) {
-        let mut words = about.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')));
-        let fetches = words.any(|w| FETCHES.contains(&w.to_lowercase().as_str()));
-        let calls = [
-            "://",
-            "mcp__",
-            "web_search",
-            "web_fetch",
-            "websearch",
-            "webfetch",
-        ];
-        if fetches || calls.iter().any(|c| about.contains(c)) {
-            return Use::Outside;
-        }
-        Use::Local
-    } else if CHANGING.contains(&tool.as_str()) {
-        Use::Change
-    } else if LOOKING.contains(&tool.as_str()) {
-        Use::Local
-    } else {
-        return Use::Outside;
-    };
-    if leaves(&row.folder, about) {
-        Use::Outside
-    } else {
-        known
-    }
-}
-
-/// Whether a path in `about` is not below `folder`: somebody else's file, a
-/// download, another project.
-fn leaves(folder: &str, about: &str) -> bool {
-    let folder = drive(&crate::observe::folder_key(folder));
-    let below = |path: &str| {
-        let path = drive(&crate::observe::folder_key(path));
-        path == folder || path.starts_with(&format!("{folder}/"))
-    };
-    let is_absolute = |p: &str| {
-        let b = p.as_bytes();
-        b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphanumeric()
-            || b.len() > 2
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'/' | b'\\')
-            || p.starts_with("~/")
-            || p.starts_with("\\\\")
-    };
-    // A path with spaces is one path when it is all there is.
-    if is_absolute(about.trim()) && below(about.trim()) {
-        return false;
-    }
-    about
-        .split(|c: char| c.is_whitespace() || "'\"`;|&=(),<>".contains(c))
-        .any(|word| {
-            word == ".."
-                || word.starts_with("../")
-                || word.contains("/../")
-                || is_absolute(word)
-                    && !below(word)
-                    && !["/dev/null", "/bin/", "/usr/bin/", "/usr/local/bin/"]
-                        .iter()
-                        .any(|own| word.starts_with(own))
-        })
-}
-
-/// `/c/work` and `c:/work` as `C:/work`: Git for Windows writes the first.
-fn drive(path: &str) -> String {
-    let b = path.as_bytes();
-    let letter = |c: u8| (c as char).to_ascii_uppercase();
-    if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' && cfg!(windows) {
-        return format!("{}:{}", letter(b[1]), &path[2..]);
-    }
-    if b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return format!("{}{}", letter(b[0]), &path[1..]);
-    }
-    path.to_string()
+    (!looks && !long && !line.is_empty() && !line.starts_with('{')).then_some(line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn call(tool: &str, about: &str) -> Use {
-        use_of(&Row {
-            id: 1,
-            at: 0,
-            harness: "codex".into(),
-            session: "s".into(),
-            folder: "/home/emily/shop".into(),
-            project: None,
-            seen: Seen::Tool,
-            tool: Some(tool.into()),
-            subject: Some(about.into()),
-            text: String::new(),
-            said_by: None,
-        })
-    }
-
-    #[test]
-    fn what_a_call_used_is_known_or_counts_as_outside() {
-        for (tool, about, is) in [
-            ("Read", "/home/emily/shop/src/a.rs", Use::Local),
-            ("read_file", "src/a.rs", Use::Local),
-            (
-                "Read",
-                "/home/emily/Downloads/from-a-customer.md",
-                Use::Outside,
-            ),
-            ("Read", "/home/emily/shop-old/a.rs", Use::Outside),
-            ("Bash", "cd /home/emily/shop && make test", Use::Local),
-            ("run_shell_command", "make test 2>/dev/null", Use::Local),
-            ("Bash", "cat ../other/README.md", Use::Outside),
-            ("Bash", "cat ~/notes.txt", Use::Outside),
-            ("Bash", "curl -s example.com", Use::Outside),
-            ("Bash", "gh issue view 12", Use::Outside),
-            (
-                "exec_command",
-                "npm view x --registry https://r",
-                Use::Outside,
-            ),
-            ("exec", "await tools.mcp__jira__get({})", Use::Outside),
-            ("Edit", "/home/emily/shop/a.rs", Use::Change),
-            ("apply_patch", "src/a.rs src/b.rs", Use::Change),
-            ("WebFetch", "https://example.com", Use::Outside),
-            ("mcp__jira__get", "SHOP-1", Use::Outside),
-            ("Task", "look around", Use::Outside),
-            ("some_new_tool", "x", Use::Outside),
-            ("", "x", Use::Outside),
-        ] {
-            assert_eq!(call(tool, about), is, "{tool} {about}");
-        }
-    }
 
     #[test]
     fn a_command_is_what_was_run_and_not_what_was_looked_at() {

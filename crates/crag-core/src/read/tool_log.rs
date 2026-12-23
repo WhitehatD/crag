@@ -38,7 +38,12 @@ pub fn record_call(
     subject: Option<&str>,
     ok: Option<bool>,
 ) -> Result<i64> {
+    // What the reading of the first notes hands over is not kept a second time.
     let subject = subject
+        .map(|s| match crate::first::reads::is_call(s) {
+            true => "crag first-notes",
+            false => s,
+        })
         .map(|s| crate::read::redact::scrub_capped(s, SUBJECT_CAP))
         .filter(|s| !s.is_empty());
     conn.execute(

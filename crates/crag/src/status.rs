@@ -98,10 +98,20 @@ fn render(db: &Path, install: &Install, daemon_url: &str) -> String {
 
     let asked = crate::answer::lines(&crag_core::asked::load(&crate::crag_home()));
     out.push_str(&under("asked", &asked));
+    if crate::import::is_broken_off(db) {
+        out.push_str(&under(
+            "import",
+            &[
+                "The old sessions are not all in: bringing them in was stopped before its end. It \
+               goes on by itself when crag starts next, or now with `crag import`"
+                    .to_string(),
+            ],
+        ));
+    }
     let first = crag_core::first::ledger::notes(&conn).unwrap_or_default();
     if !first.is_empty() {
         let line = format!(
-            "{}. `crag first-notes` lists them, `crag first-notes undo` takes them back",
+            "{}. `crag first-notes show` shows them whole, `crag first-notes undo` takes them back",
             crag_core::words::plural(first.len(), "note")
         );
         out.push_str(&under("first", &[line]));

@@ -16,12 +16,13 @@
 //! as the session of the agent it came from.
 
 use super::places::{files, name, stamp};
-use super::talk::Moment;
+use super::talk::{subject, Moment};
 use super::{
     decoded, lines, parts_text, text, uri_path, when, Found, Places, Reader, Readout, Record, Sink,
     Source, Stores, Talk, SUBAGENT,
 };
-use crate::observe::OPERATOR;
+use crate::first::outside::{Judged, Watch};
+use crate::observe::{Row, OPERATOR};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,249 @@ impl Reader for Codex {
             .as_ref()
             .and_then(|t| originals(&root(at)).remove(t));
         rollout(path, source, original.as_deref(), out)
+    }
+
+    fn judged(
+        &self,
+        _: &Places,
+        _: &Stores,
+        source: &Source,
+        may: &dyn Fn(&Row) -> bool,
+    ) -> Option<Judged> {
+        let path = Path::new(&source.id);
+        // The first releases wrote no time with what happened.
+        let is_old = name(path).ends_with(".json");
+        (source.counted && !is_old).then(|| judged(path, may))?
+    }
+}
+
+/// Events that say how far a turn is, or what it cost.
+const TELLS: [&str; 16] = [
+    "agent_message",
+    "agent_reasoning",
+    "agent_reasoning_raw_content",
+    "agent_reasoning_section_break",
+    "context_compacted",
+    "exec_command_begin",
+    "exec_command_end",
+    "patch_apply_begin",
+    "patch_apply_end",
+    "plan_update",
+    "task_complete",
+    "task_started",
+    "token_count",
+    "turn_aborted",
+    "thread_name_updated",
+    "thread_settings_applied",
+];
+
+/// How what Codex itself puts into a conversation begins: where it runs, what it
+/// may do, and the instructions the person keeps.
+const PUTS: [&str; 15] = [
+    "You are Codex, an agent based on ",
+    "<multi_agent_role>",
+    "<multi_agent_mode>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<model_switch>",
+    "<personality_spec>",
+    "<user_instructions>",
+    "<INSTRUCTIONS>",
+    "# AGENTS.md instructions",
+    "<skills_instructions>",
+    "<turn_aborted>",
+    "<token_budget>",
+    "<current_date>",
+];
+
+/// Reads a rollout for what may have come into it, each record by a short list of
+/// what is known to be harmless. Its own web search runs no hook and is only seen
+/// here.
+fn judged(path: &Path, may: &dyn Fn(&Row) -> bool) -> Option<Judged> {
+    // What the person typed stands in a record of its own, after the message to
+    // the model. Every other message was put there by something else.
+    let mut typed: HashSet<String> = HashSet::new();
+    let mut paginated = false;
+    let mut whole = true;
+    let first = lines::each(path, &|_| false, &mut |n, v| {
+        let p = &v["payload"];
+        if p.is_null() || n == 0 && v["type"] != "session_meta" {
+            whole = false;
+        }
+        if n == 0 {
+            paginated = p["history_mode"] == "paginated";
+            // A thread that goes on from another one repeats it, or only names it.
+            let from = ["forked_from_id", "forked_from_ordinal_exclusive"];
+            whole &= p["source"]["subagent"].is_null()
+                && p["subagent_history_start_ordinal"].is_null()
+                && from.iter().all(|k| p[*k].is_null());
+        }
+        let said = match p["type"].as_str().unwrap_or_default() {
+            "user_message" => &p["message"],
+            "item_completed" if p["item"]["type"] == "UserMessage" => &p["item"]["content"],
+            _ => return Ok(()),
+        };
+        typed.insert(parts_text(said, Some("text")).trim().to_string());
+        Ok(())
+    });
+    if first.ok()?.broken > 0 || !whole {
+        return None;
+    }
+    let mut watch = Watch::new(may);
+    let mut now = 0;
+    let mut folder = String::new();
+    let got = lines::each(path, &|_| false, &mut |_, v| {
+        if watch.is_over() {
+            return Ok(());
+        }
+        now = when(&v["timestamp"]).unwrap_or(now).max(now);
+        let p = &v["payload"];
+        let what = p["type"].as_str().unwrap_or_default();
+        let only_text = |content: &Value| match content {
+            Value::Array(a) => a.iter().all(|b| {
+                b["type"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with("text") || t == "Text")
+            }),
+            other => other.is_string() || other.is_null(),
+        };
+        let none = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+        match v["type"].as_str().unwrap_or_default() {
+            "session_meta" | "turn_context" => {
+                if let Some(cwd) = text(p, "cwd") {
+                    folder = cwd.to_string();
+                }
+                watch.at(now, &folder);
+            }
+            "event_msg" => match what {
+                "user_message" => {
+                    let images = none(&p["images"]) && none(&p["local_images"]);
+                    let said = p["message"].as_str().unwrap_or_default();
+                    match images {
+                        true => watch.said(now, &folder, Some(OPERATOR), super::codex::typed(said)),
+                        false => watch.outside(now),
+                    }
+                }
+                "item_completed" => item(&mut watch, now, &folder, &p["item"], &only_text),
+                "item_started" | "item_updated" => {}
+                what if TELLS.contains(&what) => watch.at(now, ""),
+                _ => watch.outside(now),
+            },
+            "response_item" => match what {
+                "message" if p["role"] == "assistant" => watch.at(now, ""),
+                "message" => {
+                    // Each part by itself: what a hook adds could stand behind one
+                    // of Codex's own.
+                    let whole = parts_text(&p["content"], None);
+                    let puts = |said: &str| {
+                        let said = said.trim_start();
+                        PUTS.iter().any(|t| said.starts_with(t))
+                            // What other servers say of themselves is theirs.
+                            || said.starts_with("<tools>") && !said.contains("mcp__")
+                    };
+                    let parts = p["content"].as_array();
+                    let own = parts.is_some_and(|parts| {
+                        parts.iter().all(|b| b["text"].as_str().is_some_and(puts))
+                    });
+                    if !(own || typed.contains(whole.trim())) || !only_text(&p["content"]) {
+                        watch.outside(now);
+                    }
+                }
+                // What the tools it is given say of themselves. Those of other servers
+                // are theirs.
+                "additional_tools" if !names_a_server(&p["tools"]) => watch.at(now, ""),
+                "reasoning"
+                | "compaction"
+                | "context_compaction"
+                | "ghost_snapshot"
+                | "function_call_output"
+                | "custom_tool_call_output" => watch.at(now, ""),
+                "function_call" | "custom_tool_call" | "local_shell_call" => {
+                    called(&mut watch, now, &folder, p, paginated);
+                }
+                // `web_search_call` among them.
+                _ => watch.outside(now),
+            },
+            "compacted" | "token_usage_record" | "world_state" => watch.at(now, ""),
+            _ => watch.outside(now),
+        }
+        Ok(())
+    });
+    (got.ok()?.broken == 0).then(|| watch.end())
+}
+
+/// Whether one of these tools, or of those inside them, is of another server.
+fn names_a_server(tools: &Value) -> bool {
+    tools.as_array().into_iter().flatten().any(|t| {
+        let name = t["name"].as_str().unwrap_or_default();
+        name.starts_with("mcp__") || names_a_server(&t["tools"])
+    })
+}
+
+/// A finished item of a session whose file has one for everything that finished.
+fn item(
+    watch: &mut Watch<'_>,
+    now: u64,
+    folder: &str,
+    item: &Value,
+    only_text: &dyn Fn(&Value) -> bool,
+) {
+    let cwd = text(item, "cwd").map_or_else(|| folder.to_string(), uri_path);
+    match item["type"].as_str().unwrap_or_default() {
+        "UserMessage" => {
+            let said = parts_text(&item["content"], Some("text"));
+            match only_text(&item["content"]) {
+                true => watch.said(now, folder, Some(OPERATOR), typed(&said)),
+                false => watch.outside(now),
+            }
+        }
+        "AgentMessage" | "Reasoning" | "Plan" | "ContextCompaction" => watch.at(now, ""),
+        "CommandExecution" => {
+            let about = subject(&json!({ "command": item["command"] }));
+            watch.call(now, &cwd, "Bash", about);
+        }
+        "FileChange" => {
+            for file in item["changes"].as_object().into_iter().flatten() {
+                watch.call(now, &cwd, "apply_patch", Some(file.0.clone()));
+            }
+        }
+        _ => watch.outside(now),
+    }
+}
+
+/// A call as the model made it.
+fn called(watch: &mut Watch<'_>, now: u64, folder: &str, p: &Value, paginated: bool) {
+    let arguments = if p["arguments"].is_null() {
+        p["input"].clone()
+    } else {
+        decoded(&p["arguments"])
+    };
+    let name = text(p, "name").unwrap_or("local_shell");
+    let of_server = text(p, "namespace").is_some_and(|n| n != "functions");
+    let cwd = text(&arguments, "workdir").unwrap_or(folder);
+    match name {
+        _ if of_server => watch.outside(now),
+        "update_plan" => watch.at(now, ""),
+        // Waiting for a command that was judged when it began. A `wait` for
+        // another agent names that one.
+        "write_stdin" if arguments["chars"].as_str().unwrap_or_default().is_empty() => {
+            watch.at(now, "");
+        }
+        "wait" if !arguments["cell_id"].is_null() => watch.at(now, ""),
+        // A script. What it calls has an item each where the file has items, and
+        // there alone it can be known.
+        "exec" if paginated => watch.at(now, ""),
+        "exec" => watch.outside(now),
+        "shell" | "shell_command" | "exec_command" | "local_shell" => {
+            let arguments = match p["action"]["command"].is_null() {
+                true => arguments.clone(),
+                false => p["action"].clone(),
+            };
+            // `cmd` here, `command` there.
+            watch.call(now, cwd, "Bash", subject(&arguments));
+        }
+        name => watch.call(now, cwd, name, subject(&arguments)),
     }
 }
 

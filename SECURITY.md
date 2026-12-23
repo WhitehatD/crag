@@ -37,15 +37,32 @@ crag runs on a developer's machine, as the user who installed it.
 - **crag keeps what sessions saw.** The hooks record every prompt, the
   agent's replies and each tool call with its output, by folder, and agents
   save notes. All of it stays in the ledger on this machine. Before anything
-  is stored, lines that look like credentials (cloud keys, API tokens,
-  private keys, passwords in URLs) are replaced, but a secret the scrubber
-  does not recognise is kept as it was typed or printed. Treat the ledger
-  like your shell history.
+  is stored, what looks like a credential is blacked out where it stands: the key
+  forms of the big providers, private keys, passwords in addresses, and values
+  beside a name or a word that says password, token, secret or key. A note that
+  holds one is refused. The same check runs again on what crag hands to an agent.
+  It cannot know every secret: a password that is an ordinary word in an ordinary
+  sentence is kept as it was typed. Treat the ledger like your shell history.
 - **Earlier sessions come in only with your yes.** `crag init` counts them and
   asks once about each agent, and `crag import` does it when you run it. It
   reads the files where your agents keep their sessions, never writes there,
   and puts what it reads through the same replacing of credentials. Files and
   tables that hold an agent's sign-in are never read for it.
+- **First notes send old text to your agent's model, only after your yes.** What
+  you typed in recent sessions is sent. Answers and often-run commands are added
+  only from sessions whose own file shows that nothing from outside had come in by
+  then, so that an instruction on a web page or in somebody else's file does not
+  become a note. crag knows a short list of harmless tools and commands and takes
+  everything else for outside. What it cannot see: a short passage you pasted
+  without a mark looks typed, and a hostile file inside your own project is read as
+  yours. A note that gives an order you did not type is refused, but crag judges
+  words here, not meaning. Look the notes through; `crag first-notes undo` takes
+  all of them back.
+- **An agent's yes is the agent's word.** crag writes down which agent passed it
+  on. It cannot see whether you were asked. A shell that does not say which agent
+  it belongs to is given nothing until you typed the yes for that agent in a
+  terminal, and crag then writes that it does not know who typed it: another agent
+  that names itself nowhere could use the same name.
 - **A database an agent has open is copied to be counted or read**, into
   `~/.crag/import`, readable by your account alone. The copy is of the whole
   file, which for some agents holds their sign-in too. It is deleted as soon as

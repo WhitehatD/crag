@@ -24,8 +24,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sessions, how many tokens and where the text goes, and nothing is read before
   a yes. The person's own agent does it with `crag first-notes`, in any of the
   eleven agents and in the same chat that installed crag. A note says when it was
-  written and which session it is from, is kept in the personal core, and
-  `crag first-notes undo` takes all of them back.
+  written and which session it is from, is kept in the personal core,
+  `crag first-notes show` shows it whole, and `crag first-notes undo` takes all of
+  them back.
+- What the first notes are written from is what you typed. Answers of the agent
+  and commands it ran are shown only of a session whose own file shows that
+  nothing from outside had come into it by then: no web page, no other server, no
+  file from outside the project, no command crag does not know. Only the files of
+  Claude Code and Codex can show that so far, so in the other nine agents it is
+  your own words alone. Pasted and long texts are left out.
+- A first note that tells later agents to do something is refused unless you typed
+  that yourself, and one that sends them to an address always is. The newest thing
+  you said on a subject stands, however old the session is it was said in.
+- An agent whose shell does not say its name (Kiro and Devin) reads nothing until
+  you type `crag first-notes --agent <name>` in a terminal of your own.
+- When there is much more to read than you were told, crag asks once more. After a
+  no or an undo nobody asks again; `crag first-notes ask` does.
+- An import of old sessions that was killed goes on by itself when crag starts or
+  the next part is read, and `crag status` says it is not finished.
 - An agent that runs `crag init` gets the open questions to put to the person,
   with one command for each answer. An answer given anywhere closes the question
   everywhere, `crag answer` asks again, and `crag status` says who answered. A
@@ -47,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- One check for secrets in everything crag keeps and hands out. It knows the forms
+  of many more providers, passwords in addresses, and what stands beside a name or
+  a word like `password`, `token` or `key`, in several languages. In what a session
+  saw, the secret alone is blacked out and its line stays. A note that holds one is
+  refused, by every agent and in every core, and crag says in which part it is
+  without repeating it. What older notes and sessions hold is blacked out when it
+  is handed to an agent.
 - Nobody at a terminal is no answer any more. An empty line was a yes to the
   question about old sessions and is now no answer, and the question stays open
   until somebody types yes or no.

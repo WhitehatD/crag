@@ -11,10 +11,11 @@ use crate::answer::{self, Here, Said, Terminal};
 use crate::harness::Harness;
 use crate::import::{self, Writer};
 use anyhow::{bail, Context, Result};
-use crag_core::asked::{self, Answer, Answers, Question, State, BY_PERSON};
+use crag_core::asked::{self, Answer, Answers, Question, State, BY_UNKNOWN};
 use crag_core::first::ledger::{self, Reading};
+use crag_core::first::outside::Files;
 use crag_core::first::part::Ask;
-use crag_core::first::{measure, Measured, LEAST_SESSIONS, LOOKED_AT, SESSIONS};
+use crag_core::first::{may_read, measure, Measured, Rules, LEAST_SESSIONS, LOOKED_AT, SESSIONS};
 use crag_core::import::Places;
 use crag_core::observe::Row;
 use crag_core::store::{DeviceRoots, Store};
@@ -36,8 +37,15 @@ USAGE:
                                 the notes that were written
     crag first-notes save [--agent <name>] [--file <path>]
                                 Save the notes of a part and get the next one
+    crag first-notes show [<number>...]
+                                The notes whole, or only the ones named
     crag first-notes undo [<number>...]
                                 Take them all back, or only the ones named
+    crag first-notes ask [--agent <name>]
+                                Ask about them again after a no
+    crag first-notes --agent <name>, at a terminal
+                                Say yes for one tool. A tool whose shell does not
+                                say its name reads nothing until you typed this
     crag first-notes --sessions <name> --agent <name>
                                 Let a tool read the sessions of another one. They
                                 then go to that tool's AI company, so only you can
@@ -55,11 +63,6 @@ const COUNTING: Duration = Duration::from_secs(10);
 /// What the model writes for one note, with looking at the file it is about, in
 /// tokens. An estimate: a scripted model cannot show it.
 const A_NOTE: (usize, usize) = (600, 2_000);
-/// What a conversation holds before the reading begins, in tokens. A new one in
-/// the tools' own programs begins with 31 to 83 thousand bytes, so 8,000 to
-/// 28,000 (tests/install/first_notes.py). A person's own servers, instructions
-/// and what was said before come on top.
-const START: (usize, usize) = (8_000, 60_000);
 /// Text that is not known when it is counted: the subjects that have a note by
 /// the time a part is shown.
 const MORE_PER_PART: usize = 1_000;
@@ -99,15 +102,9 @@ impl Offer {
         )
     }
 
-    /// What a tool's own counter can come to: at every step the whole
-    /// conversation is sent again.
-    fn counter(&self) -> (usize, usize) {
-        let parts = self.m.parts.len();
-        let (low, high) = self.tokens();
-        (
-            (2 * parts + 2) * (START.0 + low / 2),
-            (3 * parts + 4) * (START.1 + high / 2),
-        )
+    /// The most of it, as it is remembered with an answer.
+    pub fn most(&self) -> u64 {
+        self.tokens().1 as u64
     }
 
     /// `26,000 to 50,000 tokens`.
@@ -147,11 +144,10 @@ impl Offer {
     }
 }
 
-/// `300,000 to 1,100,000`, over all of these.
-pub fn counter_words(offers: &[Offer]) -> String {
-    let low = offers.iter().map(|o| o.counter().0).min().unwrap_or(0);
-    let high = offers.iter().map(|o| o.counter().1).max().unwrap_or(0);
-    format!("{} to {}", grouped(round(low, 1)), grouped(round(high, 2)))
+/// Whether what was told is no longer what it takes: it has come to more than half
+/// as much again.
+pub fn has_grown(told: u64, now: u64) -> bool {
+    now * 2 > told * 3
 }
 
 /// The ledger, read only. `None` before there is one.
@@ -215,11 +211,20 @@ pub fn offers(places: &Places, agents: &[Harness], answers: &Answers, db: &Path)
             &project,
             until,
         );
-        if let Some((m, of)) = found.filter(|(m, _)| m.is_enough()) {
-            out.push(Offer::new(agent, m, of));
+        if let Some(found) = found.filter(|f| f.m.is_enough()) {
+            out.push(Offer::new(agent, found.m, found.of));
         }
     }
     out
+}
+
+/// What there is to read of one tool.
+struct Found {
+    m: Measured,
+    /// How many times that much there is.
+    of: f64,
+    /// What the sessions' own files show of them.
+    files: Files,
 }
 
 /// What `reader` would read of the sessions of `agent`. `None` when there is a
@@ -232,14 +237,21 @@ fn measured(
     store: Option<&Store>,
     project: &dyn Fn(&str) -> Option<String>,
     until: Instant,
-) -> Option<(Measured, f64)> {
+) -> Option<Found> {
     let conn = store.map(Store::conn);
     let name = agent.name();
     if conn.is_some_and(|c| ledger::reading_of(c, name).ok().flatten().is_some()) {
         return None;
     }
-    let (mut sessions, of) = match answers.history(name) {
-        State::No => (Vec::new(), 1.0),
+    let import::Recent {
+        mut sessions,
+        of,
+        files,
+    } = match answers.history(name) {
+        State::No => import::Recent {
+            of: 1.0,
+            ..import::Recent::default()
+        },
         _ => import::recent(agent, places, LOOKED_AT, until, project),
     };
     let there: HashSet<String> = sessions.iter().map(|s| s[0].session.clone()).collect();
@@ -249,14 +261,19 @@ fn measured(
     let taken = conn.and_then(|c| ledger::taken(c, name).ok());
     let (crag, folder) = (answer::crag(), temp("crag-first-00000000"));
     let ask = ask_of(&crag, reader, agent, &folder);
+    let rules = Rules {
+        taken: &taken.unwrap_or_default(),
+        files: &files,
+        may: &may_read,
+    };
     let m = measure(
         &sessions,
-        &taken.unwrap_or_default(),
+        &rules,
         crag_core::store::stamp::now_micros(),
         reader.dialect().part_bytes,
         &ask,
     );
-    Some((m, of))
+    Some(Found { m, of, files })
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +309,8 @@ pub fn command(argv: &[String], db: &Path, url: &str) -> Result<()> {
     let done = match rest.split_first() {
         None => read(agent, other, db, url),
         Some((what, [])) if what == "save" => save(agent, other, file.as_deref(), db, url),
+        Some((what, [])) if what == "ask" => ask_again(agent, db),
+        Some((what, which)) if what == "show" => show(which, db),
         Some((what, which)) if what == "undo" => undo(which, agent, db, url),
         _ => bail!("unknown argument {:?}\n\n{USAGE}", rest.join(" ")),
     };
@@ -329,12 +348,21 @@ fn read(agent: Option<Harness>, other: Option<Harness>, db: &Path, url: &str) ->
     if person && other.is_some() {
         return allow(agent, other, db);
     }
-    if person && agent.is_none() {
-        return at_a_terminal(db);
+    if person {
+        return match agent {
+            Some(me) => let_in(me, db),
+            None => at_a_terminal(db),
+        };
     }
     let me = answer::caller(agent)?;
     let of = other.unwrap_or(me);
     let answers = asked::load(&crag_home);
+    if let Some(why) = not_named(me, &answers) {
+        println!("{why}");
+        return Ok(());
+    }
+    // One that something killed goes on beside this.
+    import::go_on(db, url);
     if !answers.may_read(me.name(), of.name()) {
         bail!(
             "what {} kept would go to another AI company than before, so only the person can say yes to it, \
@@ -346,6 +374,7 @@ fn read(agent: Option<Harness>, other: Option<Harness>, db: &Path, url: &str) ->
     }
     let conn = ledger_at(db).context("crag has no memory here yet: run `crag init`")?;
     let there = ledger::reading_of(&conn, of.name())?;
+    let mut files = Files::new();
     match &there {
         Some(r) if r.is_finished() => {
             print!("{}", list(&conn)?);
@@ -370,6 +399,10 @@ fn read(agent: Option<Harness>, other: Option<Harness>, db: &Path, url: &str) ->
             return Ok(());
         }
         Some(_) => {}
+        None if of == me && answers.first_notes(of.name()) == State::No => {
+            println!("{}", said_no(&answers, Some(me)));
+            return Ok(());
+        }
         None => {
             // To read another tool's sessions is agreed to by itself.
             let agreed = of != me || answers.first_notes(of.name()) == State::Yes;
@@ -379,8 +412,34 @@ fn read(agent: Option<Harness>, other: Option<Harness>, db: &Path, url: &str) ->
                 }
                 return Ok(());
             }
-            if answers.history(of.name()) == State::Yes {
-                bring_what_is_read(&answers, of, me, db, url)?;
+            let places = Places::here(&crate::home_dir());
+            let store = Store::open_readonly(db).ok();
+            let until = Instant::now() + COUNTING * 3;
+            // What is not in the memory is not read, so its files are not either.
+            let brings = answers.history(of.name()) == State::Yes;
+            let mut wanted = answers.clone();
+            if !brings {
+                let no = Answer::now(false, BY_UNKNOWN);
+                wanted.answer_history(&[of.name().to_string()], &no);
+            }
+            let found = measured(&places, of, me, &wanted, store.as_ref(), &|_| None, until);
+            drop(store);
+            if let Some(found) = found {
+                let told = answers.first_notes.as_ref().filter(|_| of == me);
+                let told = told.and_then(|f| f.told.get(of.name()).copied());
+                let most = Offer::new(of, found.m.clone(), 1.0).most();
+                if told.is_some_and(|told| found.m.is_enough() && has_grown(told, most)) {
+                    asked::change(&crag_home, |a| a.ask_again(of.name()))?;
+                    println!("{}", answer::GROWN);
+                    answer::put_first_notes(Some(of), db)?;
+                    return Ok(());
+                }
+                let chosen: HashSet<String> = found.m.choice.sessions.into_iter().collect();
+                if brings {
+                    bring_what_is_read(&answers, &places, of, &chosen, url)?;
+                }
+                files = found.files;
+                files.retain(|session, _| chosen.contains(session));
             }
         }
     }
@@ -400,6 +459,7 @@ fn read(agent: Option<Harness>, other: Option<Harness>, db: &Path, url: &str) ->
             "agreed_by": agreed.map(|a| a.by.clone()),
             "crag": answer::crag(),
             "temp": temp(""),
+            "files": files,
         }),
     )?;
     let Some(text) = got["text"].as_str() else {
@@ -421,26 +481,144 @@ fn was_stopped(answers: &Answers, me: Harness, of: Harness) -> bool {
 /// this.
 fn bring_what_is_read(
     answers: &Answers,
+    places: &Places,
     of: Harness,
-    me: Harness,
-    db: &Path,
+    sessions: &HashSet<String>,
     url: &str,
 ) -> Result<()> {
-    let places = Places::here(&crate::home_dir());
-    let store = Store::open_readonly(db).ok();
-    let until = Instant::now() + COUNTING * 3;
-    let m = measured(&places, of, me, answers, store.as_ref(), &|_| None, until);
-    drop(store);
-    let sessions: HashSet<String> = m
-        .map(|(m, _)| m.choice.sessions.into_iter().collect())
-        .unwrap_or_default();
-    import::bring_sessions(url, &places, of, &sessions)?;
+    import::bring_sessions(url, places, of, sessions)?;
     let yes = answers.history_all().filter(|(_, a)| a.yes);
     let all: Vec<Harness> = yes.filter_map(|(t, _)| Harness::parse(t)).collect();
     if let Err(e) = import::start(&all, url) {
         eprintln!("the other old sessions are not brought in yet ({e:#}): `crag import` does it");
     }
     Ok(())
+}
+
+/// Why a shell that says of no tool that it is its own gets nothing to read, unless
+/// the person typed the yes for the tool it calls itself. What it is given with
+/// `--agent` is only its word.
+fn not_named(me: Harness, answers: &Answers) -> Option<String> {
+    if answer::is_named() || answers.is_let_in(me.name()) {
+        return None;
+    }
+    let (display, name) = (me.dialect().display, me.name());
+    let crag = answer::crag();
+    Some(format!(
+        "This shell does not say which tool it is of, so crag cannot know that this is {display}, and \
+         nothing is shown. Ask the person to open a terminal of their own, outside any tool, and type\n\n   \
+         {crag} first-notes --agent {name}\n\nIt asks them for a yes for {display}. Do not type it for \
+         them. After that, run this again."
+    ))
+}
+
+/// What stands where the first notes were answered with no: nobody asks again
+/// unless the person wants it.
+fn said_no(answers: &Answers, me: Option<Harness>) -> String {
+    let when = answers.first_notes.as_ref().map(|f| f.answer.at.as_str());
+    let when = when.and_then(crag_core::store::stamp::parse_iso_micros);
+    let on = when.map(|at| format!(" on {}", crag_core::clock::day_in_words(at)));
+    let of = me.map(|h| format!(" --agent {}", h.name()));
+    format!(
+        "There are no first notes to write: they were answered with no{}. Nobody asks again by itself. \
+         To be asked again, run `{} first-notes ask{}`.",
+        on.unwrap_or_default(),
+        answer::crag(),
+        of.unwrap_or_default()
+    )
+}
+
+/// `crag first-notes ask`: the question again, because the person wants it.
+fn ask_again(agent: Option<Harness>, db: &Path) -> Result<()> {
+    let of = match answer::here() {
+        Here::Person => agent,
+        _ => Some(answer::caller(agent)?),
+    };
+    if !answer::put_first_notes(of, db)? {
+        println!("{}", nothing_to_read(of, &asked::load(&crate::crag_home())));
+    }
+    Ok(())
+}
+
+fn nothing_to_read(of: Option<Harness>, answers: &Answers) -> String {
+    match of {
+        Some(of) => too_little(answers, of),
+        None => format!(
+            "There is too little to read. First notes take at least {LEAST_SESSIONS} sessions of one tool \
+             from the last three months that are over."
+        ),
+    }
+}
+
+/// `crag first-notes --agent <name>` where a person types: the yes for that one
+/// tool. It is asked for whatever was answered before, and it alone lets a shell
+/// that names no tool read as this one.
+fn let_in(me: Harness, db: &Path) -> Result<()> {
+    let crag_home = crate::crag_home();
+    let display = me.dialect().display;
+    let conn = ledger_at(db).context("crag has no memory here yet: run `crag init`")?;
+    let there = ledger::reading_of(&conn, me.name())?;
+    drop(conn);
+    if there.as_ref().is_some_and(Reading::is_finished) {
+        println!(
+            "{display} has done this. `{} first-notes` lists the notes.",
+            answer::crag()
+        );
+        return Ok(());
+    }
+    let places = Places::here(&crate::home_dir());
+    let offer = first_of(&places, me, db);
+    let brings = asked::load(&crag_home).history(me.name()) == State::Open;
+    if there.is_none() && offer.is_none() {
+        println!("{}", too_little(&asked::load(&crag_home), me));
+        return Ok(());
+    }
+    if let Some(offer) = &offer {
+        print!("{}", answer::one_tool_words(offer));
+    }
+    if brings {
+        println!(
+            "  For that its sessions from before crag are added to crag's memory. They stay on this\n  \
+             computer."
+        );
+    }
+    if me.dialect().shell_env.is_empty() {
+        println!(
+            "  {display} does not say its name where it runs commands. After a yes any tool here that\n  \
+             does not either could call itself {display} and be given this. crag cannot tell them apart."
+        );
+    }
+    let ask = format!("Let {display} read them?");
+    let said = answer::ask(&mut Terminal::open(), &mut std::io::stdout(), &ask)?;
+    if said != Said::Yes {
+        println!("  Nothing is read.");
+        return Ok(());
+    }
+    // A tool that names itself nowhere can hold this terminal as well, so nobody is
+    // written down as the one who typed.
+    let yes = Answer::now(true, BY_UNKNOWN);
+    asked::change(&crag_home, |a| {
+        a.unnamed.insert(me.name().into(), yes.clone());
+        let told = offer.iter().map(|o| (me.name().to_string(), o.most()));
+        a.put_with(Question::FirstNotes, vec![me.name().into()], told.collect());
+        a.answer_first_notes(&[me.name().into()], &yes);
+        if brings {
+            a.answer_history(&[me.name().into()], &yes);
+        }
+    })?;
+    println!(
+        "\nAgreed. Nothing is read until you say so in {display}. Open it in one of your projects and say\n\n    \
+         Run {} first-notes --agent {} and do what it says.\n",
+        answer::crag(),
+        me.name()
+    );
+    Ok(())
+}
+
+/// What `me` would read of its own sessions, when that is enough.
+fn first_of(places: &Places, me: Harness, db: &Path) -> Option<Offer> {
+    let answers = asked::load(&crate::crag_home());
+    offers(places, &[me], &answers, db).pop()
 }
 
 /// Makes the folder for the notes, for this account alone.
@@ -530,6 +708,10 @@ fn save(
     let me = answer::caller(agent)?;
     let of = other.unwrap_or(me);
     let crag = answer::crag();
+    if let Some(why) = not_named(me, &asked::load(&crate::crag_home())) {
+        bail!("{why}");
+    }
+    import::go_on(db, url);
     let begun = ledger_at(db).and_then(|c| ledger::reading_of(&c, of.name()).ok().flatten());
     let Some(r) = begun.filter(|r| r.reader == me.name()) else {
         bail!(
@@ -597,6 +779,14 @@ fn saved_words(got: &Value, part: usize, crag: &str, folder: &str) -> String {
             out += &format!("  #{} {}\n", note["id"], text(&note["headline"]));
         }
     }
+    let replaced = list("replaced");
+    if !replaced.is_empty() {
+        let of: Vec<String> = replaced.iter().map(|n| format!("#{n}")).collect();
+        out += &format!(
+            "  In the place of {}, on something said before that.\n",
+            of.join(", ")
+        );
+    }
     let refused = list("refused");
     let finished = got["finished"] == true;
     if !refused.is_empty() {
@@ -625,11 +815,13 @@ fn saved_words(got: &Value, part: usize, crag: &str, folder: &str) -> String {
     }
     let all = got["notes"].as_u64().unwrap_or(0) as usize;
     out += &match all {
+        0 if !refused.is_empty() => "\nThat was the last part, and no note was saved.\n".into(),
         0 => "\nThat was the last part, and there was nothing worth a note. Tell the person so.\n".into(),
         _ => format!(
-            "\nThat was the last part. There are {} now. List their headlines to the person and ask them to \
-             look them through. Say that they were written from old sessions, that `{crag} first-notes undo` \
-             takes all of them back, and that a number behind it takes back one.\n",
+            "\nThat was the last part. That makes {} now. List their headlines to the person and ask them to \
+             look them through. Say that they were written from old sessions, that `{crag} first-notes show` \
+             shows them whole, that `{crag} first-notes undo` takes all of them back, and that a number \
+             behind either is about one.\n",
             plural(all, "first note")
         ),
     };
@@ -652,21 +844,70 @@ fn list(conn: &Connection) -> Result<String> {
         plural(notes.len(), "first note")
     );
     for n in &notes {
-        let at = crag_core::store::stamp::parse_iso_micros(&n.happened_at).unwrap_or(0);
         let project = n.project.as_deref().map(printable).unwrap_or_default();
         let replaced = if n.replaced { "  (replaced since)" } else { "" };
         out += &format!(
-            "  #{:<5} {:<16} {:<18} {}{replaced}\n",
+            "  #{:<5} {:<16} {:<11} {}{replaced}\n",
             n.id,
             clip(&project, 16),
-            crag_core::clock::day_in_words(at),
+            n.happened_on,
             printable(&n.headline),
         );
     }
     out += &format!(
-        "`{crag} first-notes undo` takes all of them back, `{crag} first-notes undo {}` only that one.\n",
+        "`{crag} first-notes show` shows them whole. `{crag} first-notes undo` takes all of them back, \
+         `{crag} first-notes undo {}` only that one.\n",
         notes[0].id
     );
+    Ok(out)
+}
+
+/// The numbers a command was given.
+fn numbers(which: &[String]) -> Result<Vec<i64>> {
+    let numbers = which.iter().map(|n| n.trim_start_matches('#').parse());
+    numbers
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("{:?} is not a note's number", which.join(" ")))
+}
+
+/// `crag first-notes show`: the notes whole, as they are kept.
+fn show(which: &[String], db: &Path) -> Result<()> {
+    let numbers = numbers(which)?;
+    let conn = ledger_at(db).context("crag has no memory here yet: run `crag init`")?;
+    print!("{}", whole(&ledger::notes(&conn)?, &numbers)?);
+    Ok(())
+}
+
+fn whole(notes: &[ledger::Note], which: &[i64]) -> Result<String> {
+    if let Some(n) = which
+        .iter()
+        .find(|n| !notes.iter().any(|note| note.id == **n))
+    {
+        bail!("#{n} is not one of the first notes: `crag first-notes` lists them");
+    }
+    if notes.is_empty() {
+        return Ok("There are no first notes.\n".into());
+    }
+    let mut out = String::new();
+    for n in notes
+        .iter()
+        .filter(|n| which.is_empty() || which.contains(&n.id))
+    {
+        let project = n.project.as_deref().map(printable);
+        let project = project.map(|p| format!(", {p}")).unwrap_or_default();
+        let replaced = if n.replaced { ", replaced since" } else { "" };
+        out += &format!(
+            "#{}{project}{replaced}\n{}\n\n",
+            n.id,
+            printable(&n.headline)
+        );
+        // Each line by itself, so nothing in it can pass for the lines around it.
+        for line in n.story.lines() {
+            out += format!("  {}", crag_core::words::harmless(line)).trim_end();
+            out.push('\n');
+        }
+        out.push('\n');
+    }
     Ok(out)
 }
 
@@ -680,7 +921,17 @@ fn at_a_terminal(db: &Path) -> Result<()> {
         print!("{}", list(&conn)?);
     }
     let crag = answer::crag();
+    let is_no = answers.first_notes.as_ref().is_some_and(|f| !f.answer.yes);
     for r in readings.iter().filter(|r| !r.is_finished()) {
+        if is_no {
+            println!(
+                "{} stopped at part {} of {}, because you said no. `{crag} first-notes undo` takes back                  what is there.",
+                shown(&r.reader),
+                r.part,
+                r.parts
+            );
+            continue;
+        }
         println!(
             "{} is at part {} of {}. Say there: Run {crag} first-notes and do what it says.",
             shown(&r.reader),
@@ -702,11 +953,14 @@ fn at_a_terminal(db: &Path) -> Result<()> {
         );
     }
     drop(conn);
-    if readings.is_empty() && waiting.is_empty() && !answer::put_first_notes(None, db)? {
-        println!(
-            "There is too little to read. First notes take at least {LEAST_SESSIONS} sessions of one tool \
-             from the last three months that are over."
-        );
+    if !readings.is_empty() || !waiting.is_empty() {
+        return Ok(());
+    }
+    // A look is no question: after a no, or after they were taken back, none comes.
+    if is_no {
+        println!("{}", said_no(&answers, None));
+    } else if !answer::put_first_notes(None, db)? {
+        println!("{}", nothing_to_read(None, &answers));
     }
     Ok(())
 }
@@ -728,7 +982,7 @@ fn allow(agent: Option<Harness>, other: Option<Harness>, db: &Path) -> Result<()
     let store = Store::open_readonly(db).ok();
     let until = Instant::now() + COUNTING;
     let found = measured(&places, of, me, &answers, store.as_ref(), &|_| None, until);
-    let Some((m, scale)) = found.filter(|(m, _)| m.is_enough()) else {
+    let Some(Found { m, of: scale, .. }) = found.filter(|f| f.m.is_enough()) else {
         println!(
             "{} has nothing to read, or it was read already.",
             of.dialect().display
@@ -739,12 +993,11 @@ fn allow(agent: Option<Harness>, other: Option<Harness>, db: &Path) -> Result<()
     let offer = Offer::new(of, m, scale);
     println!(
         "\n{reads} would read {}.\n\
-         \x20 That is {} of new text, and {} on its own counter.\n\
+         \x20 That is {} of new text. Its own counter shows more.\n\
          \x20 It goes to the model you have set in {reads} now. That can be another AI company than the\n\
          \x20 one {kept} sent it to.",
         offer.of_words(),
         offer.tokens_words(),
-        counter_words(std::slice::from_ref(&offer))
     );
     let said = answer::ask(
         &mut Terminal::open(),
@@ -757,7 +1010,10 @@ fn allow(agent: Option<Harness>, other: Option<Harness>, db: &Path) -> Result<()
     }
     asked::change(&crag_home, |a| {
         let of_me = a.may_read.entry(me.name().into()).or_default();
-        of_me.insert(of.name().into(), Answer::now(true, BY_PERSON));
+        of_me.insert(
+            of.name().into(),
+            Answer::now(true, answer::at_the_terminal()),
+        );
     })?;
     println!(
         "\nAgreed. Open {reads} in one of your projects and say\n\n    \
@@ -770,32 +1026,47 @@ fn allow(agent: Option<Harness>, other: Option<Harness>, db: &Path) -> Result<()
 
 /// Takes them back: all, or the ones named. After all of them, the answer is a no
 /// until the person asks again.
+///
+/// The no is written first. Ended between the two, the notes are still there and
+/// nothing is read again. The other way round the old sessions would be read once
+/// more on a yes that was taken back.
 fn undo(which: &[String], agent: Option<Harness>, db: &Path, url: &str) -> Result<()> {
-    let numbers = which
-        .iter()
-        .map(|n| n.trim_start_matches('#').parse::<i64>())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("{:?} is not a note's number", which.join(" ")))?;
+    let numbers = numbers(which)?;
+    let crag_home = crate::crag_home();
     let begun = ledger_at(db).and_then(|c| ledger::readings(&c).ok());
-    if begun.is_none_or(|r| r.is_empty()) {
-        println!("There are no first notes to take back.");
-        return Ok(());
-    }
-    let got = Writer::at(url).call("first/undo", &json!({ "notes": numbers }))?;
-    let gone = got["gone"].as_u64().unwrap_or(0) as usize;
-    if numbers.is_empty() {
+    let nothing = begun.is_none_or(|r| r.is_empty());
+    let answers = asked::load(&crag_home);
+    let agreed = answers.first_notes.as_ref().is_some_and(|f| f.answer.yes);
+    if numbers.is_empty() && (!nothing || agreed) {
         let by = match answer::here() {
-            Here::Person => BY_PERSON.to_string(),
+            Here::Person => answer::at_the_terminal().to_string(),
+            _ if !answer::is_named() => BY_UNKNOWN.into(),
             _ => match answer::caller(agent) {
                 Ok(h) => format!("{} for the person", h.dialect().display),
-                Err(_) => "crag first-notes undo".into(),
+                Err(_) => BY_UNKNOWN.into(),
             },
         };
-        asked::change(&crate::crag_home(), |a| {
+        asked::change(&crag_home, |a| {
             a.answer_first_notes(&[], &Answer::now(false, &by));
             a.may_read.clear();
         })?;
     }
+    if nothing {
+        match agreed && numbers.is_empty() {
+            true => println!("Nothing was read yet. The yes is taken back, and nothing will be."),
+            false => println!("There are no first notes to take back."),
+        }
+        return Ok(());
+    }
+    let got = Writer::at(url)
+        .call("first/undo", &json!({ "notes": numbers }))
+        .map_err(|e| match numbers.is_empty() {
+            true => e.context(
+                "nothing more is read, but the notes are still there: run this again to take them back",
+            ),
+            false => e,
+        })?;
+    let gone = got["gone"].as_u64().unwrap_or(0) as usize;
     println!(
         "{} taken back. Every other note is untouched.",
         match gone {

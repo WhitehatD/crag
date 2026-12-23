@@ -28,9 +28,31 @@ impl Home {
     }
 
     fn write(&self, words: &str, me: Option<&str>) -> Written {
+        self.write_with(words, me, true, &|_, _| both().notes)
+    }
+
+    fn write_with(
+        &self,
+        words: &str,
+        me: Option<&str>,
+        is_named: bool,
+        recount: &dyn Fn(&[Harness], &Answers) -> Vec<Offer>,
+    ) -> Written {
         let argv: Vec<String> = words.split(' ').map(str::to_string).collect();
         let present = [h("claude-code"), h("codex")];
-        write_down(&self.0, &given(&argv).unwrap(), me.map(h), "crag", &present).unwrap()
+        let by = me.map(|m| format!("{} for the person", h(m).dialect().display));
+        let from = From {
+            me: me.map(h),
+            by: match is_named {
+                true => by.unwrap_or(BY_PERSON.into()),
+                false => BY_UNKNOWN.into(),
+            },
+            is_named,
+            crag: "crag",
+            recount,
+            is_begun: &|_| false,
+        };
+        write_down(&self.0, &given(&argv).unwrap(), &from, &present).unwrap()
     }
 }
 
@@ -102,7 +124,8 @@ fn at_terminal(home: &Home, asking: Asking, lines: &[&'static str]) -> (Answered
     let mut out = Vec::new();
     home.put(&asking);
     let mut person = Types(lines.iter().copied().collect());
-    let got = ask_person(asking, &mut person, &mut out, &home.0, &|_| Vec::new()).unwrap();
+    let none = |_: &Answers| Vec::new();
+    let got = ask_person(asking, &mut person, &mut out, &home.0, BY_PERSON, &none).unwrap();
     (got, String::from_utf8(out).unwrap())
 }
 
@@ -401,4 +424,160 @@ fn no_words_for_a_person_or_an_agent_have_a_stray_blank_or_an_overlong_line() {
             assert_eq!(line.trim_end(), line, "{text}");
         }
     }
+}
+
+#[test]
+fn a_shell_that_names_no_tool_says_yes_for_none() {
+    let home = Home::new("unnamed");
+    home.put(&both());
+    let got = home.write_with("yes", Some("codex"), false, &|_, _| both().notes);
+    assert!(
+        got.words
+            .contains("Nothing was written down about first notes"),
+        "{}",
+        got.words
+    );
+    assert!(got
+        .words
+        .contains("`crag first-notes --agent codex` in a terminal of their own"));
+    let now = home.answers();
+    assert_eq!(now.first_notes("codex"), State::Open);
+    assert!(!now.is_let_in("codex"));
+    // The old sessions stay on this computer, and who said so is not known.
+    let (_, history) = now.history_all().next().unwrap();
+    assert_eq!((history.yes, history.by.as_str()), (true, BY_UNKNOWN));
+    let said = lines(&now).join("\n");
+    assert!(said.contains("crag does not know by whom"), "{said}");
+    // A no is taken from anybody.
+    home.write_with("first-notes=no", Some("kiro"), false, &|_, _| both().notes);
+    assert_eq!(home.answers().first_notes("codex"), State::No);
+}
+
+#[test]
+fn who_types_at_a_terminal_is_not_known_where_a_tool_never_says_its_name() {
+    assert_eq!(typed_by(&[h("claude-code"), h("codex")]), BY_PERSON);
+    assert_eq!(typed_by(&[h("claude-code"), h("kiro")]), BY_UNKNOWN);
+    assert_eq!(typed_by(&[h("devin")]), BY_UNKNOWN);
+    let words = agreed_words(&[h("codex"), h("kiro")], "crag");
+    assert!(
+        words.contains("first type `crag first-notes --agent kiro` here"),
+        "{words}"
+    );
+    assert!(!agreed_words(&[h("codex")], "crag").contains("--agent"));
+}
+
+#[test]
+fn a_yes_to_what_has_grown_by_more_than_half_is_asked_once_more() {
+    let small = || Asking {
+        history: Vec::new(),
+        notes: vec![offer("claude-code", 6, 8_000, 1)],
+        have: 0,
+    };
+    let large = |_: &[Harness], _: &Answers| vec![offer("claude-code", 40, 40_000, 2)];
+    let home = Home::new("grown");
+    home.put(&small());
+    let got = home.write_with("first-notes=yes", Some("claude-code"), true, &large);
+    assert!(got.words.starts_with(GROWN), "{}", got.words);
+    assert!(
+        got.words.contains("the 40 recent Claude Code sessions"),
+        "{}",
+        got.words
+    );
+    assert_eq!(home.answers().first_notes("claude-code"), State::Open);
+    // Put with what it takes now, the second yes is one to that.
+    let got = home.write_with("first-notes=yes", Some("claude-code"), true, &large);
+    assert!(got.words.starts_with("Written down."), "{}", got.words);
+    let told = home.answers().first_notes.unwrap().told["claude-code"];
+    assert_eq!(told, large(&[], &Answers::default())[0].most());
+    // A little more is the same question.
+    let home = Home::new("grown-little");
+    home.put(&small());
+    let little = |_: &[Harness], _: &Answers| vec![offer("claude-code", 8, 10_000, 1)];
+    let got = home.write_with("first-notes=yes", Some("claude-code"), true, &little);
+    assert!(got.words.starts_with("Written down."), "{}", got.words);
+    // And the same for a person at a terminal.
+    let home = Home::new("grown-person");
+    let mut out = Vec::new();
+    home.put(&small());
+    let mut person = Types(["yes", "no"].into_iter().collect());
+    let again = |_: &Answers| large(&[], &Answers::default());
+    ask_person(small(), &mut person, &mut out, &home.0, BY_PERSON, &again).unwrap();
+    let said = String::from_utf8(out).unwrap();
+    assert_eq!(said.matches("Write them?").count(), 2, "{said}");
+    assert_eq!(home.answers().first_notes("claude-code"), State::No);
+}
+
+#[test]
+fn a_yes_with_nothing_to_read_is_not_written_down() {
+    let home = Home::new("nothing-to-read");
+    home.put(&both());
+    let got = home.write_with(
+        "first-notes=yes history=no",
+        Some("codex"),
+        true,
+        &|_, answers| match answers.history("codex") {
+            State::No => Vec::new(),
+            _ => both().notes,
+        },
+    );
+    assert!(
+        got.words.contains("There is too little to read"),
+        "{}",
+        got.words
+    );
+    assert_eq!(home.answers().first_notes("codex"), State::Open);
+}
+
+#[test]
+fn a_question_asked_again_after_a_no_is_not_brought_up_by_itself() {
+    let home = Home::new("no-again");
+    home.put(&both());
+    home.write("no", Some("codex"));
+    home.put(&Asking {
+        history: Vec::new(),
+        ..both()
+    });
+    let yes = || true;
+    assert!(home.answers().any_open());
+    assert_eq!(reminder(&home.0, h("codex"), &yes, &|| false), None);
+}
+
+#[test]
+fn the_question_says_what_is_sent_and_no_figure_nobody_can_use() {
+    for text in [
+        notes_words(&both().notes, 0),
+        block(&both(), Some(h("codex")), "crag"),
+        one_tool_words(&both().notes[0]),
+    ] {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for what in [
+            "the start and end of the answers and the commands that ran often",
+            "blacked out",
+            "counter shows more",
+        ] {
+            assert!(flat.contains(what), "{what:?} is not in\n{text}");
+        }
+        assert!(!flat.contains("counter can show"), "{text}");
+    }
+}
+
+#[test]
+fn a_yes_after_a_no_goes_on_with_what_has_begun() {
+    let home = Home::new("goes-on");
+    home.put(&Asking {
+        history: Vec::new(),
+        ..both()
+    });
+    let from = From {
+        me: Some(h("codex")),
+        by: "Codex for the person".into(),
+        is_named: true,
+        crag: "crag",
+        recount: &|_, _| Vec::new(),
+        is_begun: &|_| true,
+    };
+    let given = given(&["first-notes=yes".to_string()]).unwrap();
+    let got = write_down(&home.0, &given, &from, &[h("codex")]).unwrap();
+    assert!(got.words.starts_with("Written down."), "{}", got.words);
+    assert_eq!(home.answers().first_notes("codex"), State::Yes);
 }

@@ -12,6 +12,7 @@
 use crate::harness::Harness;
 use anyhow::{bail, Context, Result};
 use crag_core::asked::{self, Answer};
+use crag_core::first::outside::Files;
 use crag_core::import::ledger::{Added, Done, Import};
 use crag_core::import::{Entry, Found, Places, Reader, Source, Stores, READERS};
 use crag_core::observe::Row;
@@ -187,11 +188,17 @@ fn stop_with(folder: &Path) {
                 .enable_all()
                 .build();
             let Ok(rt) = rt else { return };
-            rt.block_on(async {
-                if asked_to_end().await.is_err() {
-                    std::future::pending::<()>().await;
+            let by_hand = rt.block_on(async {
+                match asked_to_end().await {
+                    Ok(by_hand) => by_hand,
+                    Err(_) => std::future::pending().await,
                 }
             });
+            // Ctrl-C is the person's: it goes on when they say so. Everything else
+            // that ends this is not, and then it goes on by itself.
+            if by_hand && std::io::stdout().is_terminal() {
+                let _ = File::create(paused_file());
+            }
             STOPPING.store(true, Ordering::SeqCst);
             let asked = Instant::now();
             // Without copies, only what is said last is waited for.
@@ -210,32 +217,31 @@ fn stop_with(folder: &Path) {
 /// What a process ended with Ctrl-C exits with.
 const STOPPED: i32 = 130;
 
+/// Whether it was asked for with Ctrl-C.
 #[cfg(windows)]
-async fn asked_to_end() -> std::io::Result<()> {
+async fn asked_to_end() -> std::io::Result<bool> {
     use tokio::signal::windows as on;
     let (mut c, mut b) = (on::ctrl_c()?, on::ctrl_break()?);
     let (mut closed, mut down) = (on::ctrl_close()?, on::ctrl_shutdown()?);
-    tokio::select! {
-        _ = c.recv() => {}
-        _ = b.recv() => {}
-        _ = closed.recv() => {}
-        _ = down.recv() => {}
-    }
-    Ok(())
+    Ok(tokio::select! {
+        _ = c.recv() => true,
+        _ = b.recv() => false,
+        _ = closed.recv() => false,
+        _ = down.recv() => false,
+    })
 }
 
 #[cfg(unix)]
-async fn asked_to_end() -> std::io::Result<()> {
+async fn asked_to_end() -> std::io::Result<bool> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut c = signal(SignalKind::interrupt())?;
     let mut end = signal(SignalKind::terminate())?;
     let mut closed = signal(SignalKind::hangup())?;
-    tokio::select! {
-        _ = c.recv() => {}
-        _ = end.recv() => {}
-        _ = closed.recv() => {}
-    }
-    Ok(())
+    Ok(tokio::select! {
+        _ = c.recv() => true,
+        _ = end.recv() => false,
+        _ = closed.recv() => false,
+    })
 }
 
 /// End here when that was asked for, now that nothing is open.
@@ -385,6 +391,7 @@ impl Progress {
 /// Bring in everything `agents` kept, through the daemon at `url`.
 pub fn bring(url: &str, places: &Places, agents: &[Harness]) -> Result<()> {
     crate::idle_priority();
+    let _ = std::fs::remove_file(paused_file());
     // For [`is_running`]. Two that run at once do no harm: nothing is recorded
     // twice.
     let mark = File::create(running_file());
@@ -479,6 +486,37 @@ fn running_file() -> PathBuf {
     crate::crag_home().join("import.lock")
 }
 
+/// There when a person stopped an import by hand.
+fn paused_file() -> PathBuf {
+    crate::crag_home().join("import.paused")
+}
+
+/// Whether an import in the ledger at `db` was stopped before its end, and none is
+/// at it now.
+pub fn is_broken_off(db: &Path) -> bool {
+    let open = || -> Option<bool> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = rusqlite::Connection::open_with_flags(db, flags).ok()?;
+        let sql = "SELECT EXISTS(SELECT 1 FROM imports WHERE state = 'open')";
+        conn.query_row(sql, [], |r| r.get(0)).ok()
+    };
+    open() == Some(true) && !is_running()
+}
+
+/// Goes on with an import that something killed, in a process of its own. One the
+/// person stopped by hand waits for them.
+pub fn go_on(db: &Path, url: &str) {
+    if !is_broken_off(db) || paused_file().exists() {
+        return;
+    }
+    let answers = asked::load(&crate::crag_home());
+    let yes = answers.history_all().filter(|(_, a)| a.yes);
+    let agents: Vec<Harness> = yes.filter_map(|(t, _)| Harness::parse(t)).collect();
+    if let Err(e) = start(&agents, url) {
+        eprintln!("crag: the old sessions are not brought in yet ({e:#}): `crag import` does it");
+    }
+}
+
 /// Whether an import is going on, in this process or another.
 pub fn is_running() -> bool {
     File::open(running_file())
@@ -511,23 +549,38 @@ fn newest(reader: &dyn Reader, places: &Places, stores: &Stores, n: usize) -> Ve
     all
 }
 
-/// The recent sessions `agent` kept, each as its rows, and how many times that
-/// much there is: 1 unless `until` came before the last of them was read.
+/// What an agent kept of its recent sessions.
+#[derive(Default)]
+pub struct Recent {
+    /// Each session as its rows.
+    pub sessions: Vec<Vec<Row>>,
+    /// How many times that much there is: 1 unless the time was over before the
+    /// last of them was read.
+    pub of: f64,
+    /// Until when each one's own file shows that nothing came in from outside.
+    pub files: Files,
+}
+
+/// The recent sessions `agent` kept, read until `until`.
 pub fn recent(
     agent: Harness,
     places: &Places,
     n: usize,
     until: Instant,
     project: &dyn Fn(&str) -> Option<String>,
-) -> (Vec<Vec<Row>>, f64) {
+) -> Recent {
     let folder = copies();
     stop_with(&folder);
     let Some(reader) = READERS.iter().find(|r| r.agent() == agent.name()) else {
-        return (Vec::new(), 1.0);
+        return Recent {
+            of: 1.0,
+            ..Recent::default()
+        };
     };
     let stores = Stores::looking(&folder);
     let sources = newest(*reader, places, &stores, n);
     let (mut rows, mut read) = (Vec::new(), 0);
+    let mut files = Files::new();
     for source in &sources {
         if stopping() || Instant::now() >= until && read >= crag_core::first::LEAST_SESSIONS {
             break;
@@ -543,9 +596,21 @@ pub fn recent(
             let from = -1_000_000_000 + rows.iter().map(Vec::len).sum::<usize>() as i64;
             rows.push(crag_core::first::rows(entries, from, project));
         }
+        let may = crag_core::first::may_read;
+        let judged = reader.judged(places, &stores, source, &may);
+        let session = source.session.clone().unwrap_or_default();
+        // Two files of one session: both have to show it.
+        let judged = judged.unwrap_or_default();
+        files
+            .entry(session)
+            .and_modify(|j| j.own_until = j.own_until.min(judged.own_until))
+            .or_insert(judged);
     }
-    let of = sources.len().max(1) as f64 / read.max(1) as f64;
-    (rows, of)
+    Recent {
+        sessions: rows,
+        of: sources.len().max(1) as f64 / read.max(1) as f64,
+        files,
+    }
 }
 
 /// Brings in these sessions of `agent` and no others. The import stays open for
@@ -975,17 +1040,19 @@ mod tests {
         let places = Places::new(&dir, crag_core::import::Os::Linux, []);
         let claude = Harness::parse("claude-code").unwrap();
         let recent = |until| recent(claude, &places, 120, until, &|_| Some("shop".into()));
-        let (all, of) = recent(Instant::now() + Duration::from_secs(60));
-        assert_eq!((all.len(), of), (8, 1.0));
+        let got = recent(Instant::now() + Duration::from_secs(60));
+        let all = got.sessions;
+        assert_eq!((all.len(), got.of), (8, 1.0));
+        assert!(got.files.len() == 8 && got.files.values().all(|j| j.own_until > 0));
         let ids: HashSet<i64> = all.iter().flatten().map(|r| r.id).collect();
         assert_eq!(ids.len(), 8, "no two rows have one number");
         assert!(all
             .iter()
             .flatten()
             .all(|r| r.project.as_deref() == Some("shop")));
-        let (some, of) = recent(Instant::now());
+        let some = recent(Instant::now());
         assert_eq!(
-            (some.len(), of),
+            (some.sessions.len(), some.of),
             (5, 1.6),
             "the fewest there can be a reading of"
         );

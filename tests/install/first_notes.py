@@ -570,6 +570,10 @@ class Test:
             self.facts["crag's tools in the chat that installed it"] = bool(re.search(r"crag[_.\-]+(save|recall)", tools))
             self.check("it says what the reading takes, before the yes", re.search(r"[\d,]+ to [\d,]+ tokens", seen) and "does not know the price" in " ".join(seen.split()), seen[-1200:])
             self.whole(m, script)
+            # Only their own files can show that nothing came in from outside.
+            proves = self.args.agent in ("claude-code", "codex")
+            answers = len(re.findall(r"^ +after +> ", seen, re.M))
+            self.check(f"answers are shown only where its own files prove them harmless ({answers})", answers >= 5 if proves else not answers, seen[-1500:])
             notes = self.ledger(m, "SELECT i.id, i.type, i.content, i.headline, i.project, f.happened_at, i.created_at FROM insights i LEFT JOIN first_notes f ON f.note_id = i.id WHERE i.status = 'active'")
             self.check(f"there are notes ({len(notes)})", notes, f"{script.read[-1][-600:]}\nafter it ran {script.ran[-1][-800:]}")
             self.check("every one is marked as written afterwards", notes and all(n["type"] == "first-note" and "\nWritten afterwards on " in n["content"] for n in notes), [tuple(n) for n in notes])
@@ -583,16 +587,28 @@ class Test:
             self.check("the rest of the old sessions came in beside it", states and all(s == "done" for _, s in states), states)
             status = m.run([m.exe, "status"]).out
             self.check("status says who agreed", "First notes were agreed to by" in status, status)
-            listed = m.run([m.exe, "first-notes", "--agent", self.args.agent]).out
+            listed = m.run([m.exe, "first-notes", "--agent", self.args.agent], env=self.own()).out
             self.check("the notes can be looked through", all(f"#{n['id']}" in listed for n in notes), listed)
+            whole = m.run([m.exe, "first-notes", "show"]).out
+            self.check("and shown whole", whole.count("Written afterwards on ") == len(notes), whole)
+            kept = self.ledger(m, "SELECT tool, subject, text FROM observations WHERE import_id IS NULL AND (text LIKE '%First notes, part%' OR subject LIKE '%crag-first-%')")
+            self.check("the chat that did the reading is recorded without what it read", not kept, [tuple(k) for k in kept][:2])
             _, later = self.chat(m, "How do refunds round? What was decided?", ["Half up."])
             if self.tool.with_prompt and self.real_prompt():
                 self.check("a later session is given one of them, with both dates", any("written afterwards on" in s for r in later for s in strings(r)), "it is in no request")
-            undone = m.run([m.exe, "first-notes", "undo", "--agent", self.args.agent])
+            undone = m.run([m.exe, "first-notes", "undo", "--agent", self.args.agent], env=self.own())
             left = self.ledger(m, "SELECT COUNT(*) n FROM insights WHERE status = 'active'")[0]["n"]
+            again = m.run([m.exe, "first-notes", "--agent", self.args.agent], env=self.own()).out
+            self.check("and nobody asks again", "Nobody asks again" in again and "[put" not in (m.home / ".crag/answers.toml").read_text(), again)
             self.check("one step takes them all back", left == 0 and f"{len(notes)} first note" in undone.out, undone.out + undone.err)
         finally:
             m.close(self.args.keep)
+
+    def own(self, agent=None):
+        """What the shell of a tool sets, so that crag knows whose it is. Nothing
+        for one that says its name nowhere."""
+        said = next(a for a in json.loads(self.catalogue)["agents"] if a["id"] == (agent or self.args.agent))
+        return {v: "1" for v in said["shell_env"][:1]}
 
     def real_prompt(self):
         """Whether this crag's own catalogue says that notes come with a prompt."""
@@ -728,23 +744,34 @@ class Test:
             conn.commit()
             conn.close()
 
-            def crag(*args):
-                ran = m.run([m.exe, *args], cwd=m.project)
+            def crag(*args, env=self.own()):
+                ran = m.run([m.exe, *args], cwd=m.project, env=env)
                 return ran.out + ran.err
 
-            block = crag("answer")
+            block = crag("answer", env={})
             self.check("its shell says nothing of it, or is not known, so it is asked for its name", "--agent <your name>" in block, block[-1200:])
             self.check("a line is given once, at the second thing typed", self.line_at_second(m), "it did not come, or it came again")
+            def typed_yes():
+                return m.terminal(f"{m.exe} first-notes --agent {me}", [("read them?", "yes")])
+
             told = crag("answer", "first-notes=yes", "--agent", me)
-            self.check("it passes a yes on", f"crag first-notes --agent {me}" in told, told)
+            if self.own():
+                self.check("it passes a yes on", f"crag first-notes --agent {me}" in told, told)
+            else:
+                shown = crag("first-notes", "--agent", me)
+                closed = "Nothing was written down about first notes" in told and "nothing is shown" in shown
+                self.check("a shell that does not say its name gets nothing on its word", closed and "the person  >" not in shown, told + shown)
+                typed = typed_yes()
+                self.check("the person types the yes for it", "Agreed." in typed.out, typed.out[-900:])
+                self.check("and who that was is not known", 'by = "not known"' in (m.home / ".crag/answers.toml").read_text(), "it says so")
             part = crag("first-notes", "--agent", me)
             script = Reads(me, "", "yes")
             file, text, save = script.notes(part, "1")
             Path(file).write_text(text, encoding="utf-8")
             crag("answer", "first-notes=no", "--agent", me)
             stopped = crag("first-notes", "save", "--agent", me) + crag("first-notes", "--agent", me)
-            self.check("a no after it has begun stops it", "nothing of this part is saved" in stopped and "nothing more is read" in stopped and not self.ledger(m, "SELECT 1 FROM insights"), stopped)
-            crag("answer", "first-notes=yes", "--agent", me)
+            self.check("a no after it has begun stops it", (not self.own() or "nothing of this part is saved" in stopped and "nothing more is read" in stopped) and "the person  >" not in stopped and not self.ledger(m, "SELECT 1 FROM insights"), stopped)
+            crag("answer", "first-notes=yes", "--agent", me) if self.own() else typed_yes()
             done = crag("first-notes", "save", "--agent", me)
             notes = self.ledger(m, "SELECT type, content FROM insights WHERE status = 'active'")
             self.check(f"it gets the part and saves {len(notes)} notes", len(notes) == 3 and all(n["type"] == "first-note" for n in notes) and "That was the last part." in done, part[-600:] + done)
@@ -798,10 +825,10 @@ class Test:
             self.check("and is told that nothing is read until they say so", "Nothing is read until you say so in the tool." in ran.out and block not in ran.out, ran.out[-1500:])
             self.check("the old sessions came in while they watched", self.ledger(m, "SELECT 1 FROM observations WHERE import_id IS NOT NULL"), ran.out[-900:])
             self.check("and no note was written", not self.ledger(m, "SELECT 1 FROM insights"), "one was")
-            told = m.run([m.exe, "first-notes", "--agent", me], cwd=m.project)
+            told = m.run([m.exe, "first-notes", "--agent", me], cwd=m.project, env=self.own())
             self.check("an agent that runs the command then gets the first part", "First notes, part 1 of" in told.out, told.out + told.err)
             other = "codex" if me != "codex" else "claude-code"
-            refused = m.run([m.exe, "first-notes", "--sessions", me, "--agent", other])
+            refused = m.run([m.exe, "first-notes", "--sessions", me, "--agent", other], env=self.own(other))
             self.check("another tool may not read them on an agent's word", refused.exit != 0 and "only the person can say yes to it" in refused.err, refused.out + refused.err)
         finally:
             m.close(self.args.keep)
@@ -815,7 +842,7 @@ class Test:
             self.check("an empty line leaves both open", len(ran.asked) == 4 and "[put.history]" in answers(m) and "[put.first-notes]" in answers(m), f"{ran.asked}\n{answers(m)}")
             other = "codex" if me != "codex" else "claude-code"
             let = m.terminal(f"{m.exe} first-notes --sessions {me} --agent {other}", [("Let ", "yes")])
-            got = m.run([m.exe, "first-notes", "--sessions", me, "--agent", other], cwd=m.project)
+            got = m.run([m.exe, "first-notes", "--sessions", me, "--agent", other], cwd=m.project, env=self.own(other))
             self.check("a person at a terminal can let another tool read them", "may-read" in answers(m) and "too little" in got.out, let.out[-900:] + got.out + got.err)
         finally:
             m.close(self.args.keep)

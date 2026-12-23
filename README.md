@@ -88,10 +88,17 @@ first ones.
   in it. Another tool may read them only after you say so at a terminal.
 - crag calls no model. In the tool you say "Run crag first-notes and do what it
   says", or the agent that installed crag goes on by itself after your yes.
-- The agent gets short pieces of what you typed and of the answers. It does not
-  get files, web pages or results of tools, or an answer that may rest on one.
+- The agent gets short pieces of what you typed. Of a session that took in nothing
+  from outside it also gets pieces of the answers and the commands that ran often.
+  Only Claude Code and Codex keep a record that can show that, so the others get
+  your words alone. Files, web pages and long or pasted texts are left out, and
+  passwords and keys crag knows by their form are blacked out.
+- A note that tells later agents to do something is refused unless you typed it.
+- Kiro and Devin do not say their name where they run commands. For them you type
+  the yes yourself: `crag first-notes --agent kiro`, in a terminal.
 - Every note says when it was written and which session it is from.
-  `crag first-notes` lists them, and `crag first-notes undo` takes them all back.
+  `crag first-notes` lists them, `crag first-notes show` shows them whole, and
+  `crag first-notes undo` takes them all back.
 - Stopped half way, the same words go on from there. No session is read twice.
 
 `crag init --first-notes` and `--no-first-notes` answer beforehand.
@@ -227,7 +234,7 @@ crag init | uninstall          set up or remove crag on this machine
   [--import | --no-import]     bring in earlier sessions, or don't, without asking
   [--first-notes | --no-first-notes]
 crag answer                    what crag asked and nobody has answered yet
-crag first-notes [undo]        the first notes, from your own earlier sessions
+crag first-notes [show | undo] the first notes, from your own earlier sessions
 crag import                    bring in the sessions your agents kept before crag
   [--dry-run | --list]         say what is there; list the imports made
   [--undo [<n>]]               take one back whole
