@@ -434,7 +434,9 @@ def places(program, args):
 class Here:
     """This machine, whatever it is: Windows, macOS, FreeBSD or any Linux."""
 
-    within = "900"
+    # A process takes far longer to start on Windows: killed sooner, on a busy machine
+    # none ever gets as far as the first note.
+    within = "5000" if os.name == "nt" else "900"
 
     def __init__(self, folder, args):
         end = ".exe" if os.name == "nt" else ""
@@ -567,7 +569,7 @@ def main():
     p.add_argument("--with-home", action="store_true",
                    help="give crag a home folder, but for the places that are about having none: to judge one that cannot do without")
     p.add_argument("--probe", help="a probe for this machine's processor, to use an emulated crag with")
-    p.add_argument("--compare", help="answers another run wrote, on another machine perhaps: these have to be the same")
+    p.add_argument("--compare", help="answers another run wrote, on another machine of the same time zone perhaps: these have to be the same")
     p.add_argument("--answers", help="write the answers to this file")
     p.add_argument("--json", help="write the results to this file")
     p.add_argument("--kernel", default=os.path.expanduser("~/.cache/crag-devices/vmlinuz"), help="a Linux kernel, for the wrong clock")

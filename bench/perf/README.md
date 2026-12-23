@@ -132,6 +132,9 @@ It does catch a worse memory: today's crag built without its model
 
 ## Baseline
 
+What the same scoreboard says of the crag without a daemon that followed is in `docs/design/footprint.md`,
+under "What joining everything settled".
+
 crag 1.0.8 at `16150a3`, 22 Dec 2026: Windows 11, 32 cores 57% busy, a 488 MB ledger of 5,600 notes.
 Two runs of the same binary; where they differ, both.
 

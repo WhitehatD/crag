@@ -1,9 +1,9 @@
 # crag with almost no footprint
 
-The design that replaces the daemon and the neural model, the measurements that decided it, and how
-it is built. Status: decided on 22 December 2026. Steps 1 to 3 of 8 are built and judged, and steps
-2 to 8 are built at the same time ("Who builds what").
-What is measured here comes from throwaway prototypes, except where it says "built".
+The design that replaces the daemon and the neural model, the measurements that decided it, and what
+building it settled. Decided on 22 December 2026 and built the same day in eight steps, which are one
+program since; "What joining everything settled" has the numbers of the whole. The sections up to "What
+step 1 settled" speak of the prototypes that decided it, except where they say "built".
 
 ## The decision
 
@@ -286,9 +286,7 @@ both. crag-core has no copy of either any more.
 
 Checks on every change:
 
-- **Size**: no device program over 8,388,608 bytes. The measured slice is 7,262,104 bytes on Linux x64,
-  7,191,552 on Windows x64 and 6,891,136 on ARM64. It lacks `init`, cores, sync and TLS, which
-  *save-time* had in 8,259,984 bytes with axum and tokio still inside. The room is real but small.
+- **Size**: no device program over 8,388,608 bytes.
 - **Same answers**: one public ledger built and asked on every target must give the same bytes.
 - **Almost nothing**: an empty image, 64 MB, a tenth of a core, read-only root, no network, an unknown
   user, no home. Also Alpine, Debian 10, Amazon Linux and the AWS Lambda base image.
@@ -336,11 +334,10 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
   cutoff on similarity, which AGENTS.md rules out, and the score could not carry one: silencing 80% of
   off-topic prompts would cost 8% of the right answers with one prototype's score, and silencing 95%
   would silence 80% of real prompts with the other's.
-- **Ten prompts at once on a tenth of a core**: 400 to 450 ms against 100. They need about 30 ms of
-  processor and get 10 ms in every 100.
-- **Peak memory while moving a ledger**: 65 MB against 40 in the prototype, which finished inside a 64 MB
-  container. Built, reading and folding the notes peaks at 38 MB (step 2, below), and reading what was said and
-  packing what was seen at 15 MB (step 3). Step 6 has to show it for the whole move.
+- **A prompt within 10 ms**, see "What joining everything settled".
+- **Ten prompts at once on a tenth of a core**: 2.0 to 3.7 s at the p95. Each needs about 17 ms of processor
+  and all ten share 10 ms in every 100.
+- **40 MB for a hook**: 40.8 at the most, in a run with many saves; without them 36.7.
 - **Silence about strangers**: of 80 questions about people it was never told of, crag names some note at
   every one, and today's crag stayed silent at two. That too would need a cutoff.
 
@@ -350,9 +347,8 @@ other branches; this work has 65 to 68 and is renumbered at the merge.
   only numbers learned from what another network says of it. Whether a licence reaches that far is not
   settled in law, and is the owner's call before release. That other network was itself trained on
   ELI5, GooAQ and MS MARCO, and is published under Apache-2.0.
-- The chosen build was not timed on Windows. *no-daemon*, which does the same work, had an own p95 of
-  7.7 ms for a prompt there.
-- macOS, FreeBSD, Windows ARM64, Termux, Lambda, Cloud Run and real ARM hardware: nothing has run there.
+- Real ARM and RISC-V hardware, a phone, macOS, Windows on ARM, and Lambda or Cloud Run themselves: nothing
+  has run there. CI runs Windows and macOS on GitHub's machines; none of its workflows has run yet.
 
 ## What step 1 settled
 
@@ -827,7 +823,7 @@ Two more faults came to light:
   what it saw and does not say when that was not enough.
 - **ARMv7 stops when its clock passes 2038.** Rust's own library asks for the time in 32 bits there and panics
   ("Value too large for data type"). crag has to ask the kernel itself (`clock_gettime64`) in `store/stamp.rs`, and
-  nothing else in it may ask Rust.
+  nothing else in it may ask Rust. Done when everything was joined, see below.
 
 Before a release all of these have to pass; most of them are step 5's.
 
@@ -854,108 +850,141 @@ is until the whole program can be measured.
 **Not tried:** real ARM and RISC-V processors, Windows itself, macOS, a phone, and a loss of power. The
 workflows try ARM64, Windows and macOS on GitHub's own machines.
 
-## The steps
+## What joining everything settled
 
-Each leaves crag working with every gate green, and is one engineer's work. They are built at the same
-time; the next section says how. Quality is judged by
-`bench/perf/perf.py` after steps 2, 3, 5 and 7.
+The numbers of the one program, taken on 23 December 2026. "Linux" is a Daytona sandbox with 4 vCPU and a made-up
+ledger in the format of crag 1.0 (150 MB, 5,590 notes, 38,892 things seen). "Laptop" is Windows 11 with a copy of the
+owner's ledger (511 MB, 5,590 notes). "Before" is the commit the steps began from.
 
-1. **`crag-find`** (built): the finder as a crate of its own, with the encoder's training tools. Nothing
-   uses it.
-2. **Notes by the new index**, inside today's daemon.
-3. **What was seen and said by the new index**, inside today's daemon. ONNX and the model go.
-4. **The calls as plain functions.** The daemon becomes a thin shell around them; `serve` moves behind
-   its feature.
-5. **No daemon.** Hooks and bridge call the functions themselves; `tidy` takes over the daemon's jobs.
-6. **Moving over**: the old service ended, retired tables packed, space given back, `unpack`.
-7. **Tokens**: the prompt block, the recall reply and the fixed text.
-8. **Everywhere**: targets, CI, installers, benchmarks and documentation.
+### The limits
 
-## Who builds what
+| | Limit | Measured | Met |
+|---|---|---|---|
+| Largest program (FreeBSD; the others below) | 8,388,608 bytes | 8,360,864 | yes, by 27,744 bytes |
+| Fully offline | same answers | all 20, nothing asked of the network | yes |
+| When nobody uses it | nothing runs | no process | yes |
+| Peak memory of a hook, Linux | 40 MB | 27 at the middle, 35 in 200 prompts; **40.4 to 40.8** in 1,200 hooks amid saves | **no**, by 0.8 |
+| Correct in 64 MB | same answers | the same, at 26 MB; in 32 MB too | yes |
+| A prompt, own time p95, Linux | 10 ms | **17 to 20** (359 before, without its model) | **no** |
+| A prompt, own time p95, laptop | 10 ms | 16 at the middle; no p95 could be told, see below | **no** |
+| The other hooks, own time p95, Linux | 10 ms | after a tool 4.6, before one 2.7, turn end 5.5 | yes |
+| A prompt with a tenth of a core and 64 MB, p95 | 100 ms | **104 to 106** | **no**, just |
+| 10 at once | same order of magnitude | 4 to 5 times one | yes |
+| 10 at once with a tenth of a core and 64 MB, p95 | same order of magnitude | **2.0 to 3.7 s** | **no** |
+| Tokens a session | 300 | 299 (1,441 before) | yes |
+| Tokens a prompt | 150 on average | 133 over all, 150.2 when it speaks (owner's sessions) | yes, just |
+| Tokens when nothing is useful | none | speaks on 40 of 40 off-topic prompts, 163 each (782 before) | **no** |
+| Ledger | a quarter, nothing lost | owner's: 511.2 to 108.6 MB, **21.2%** | yes |
+| Network | none unless shared | 0 attempts | yes |
+| Quality | no worse | no guarded measure worse, see below | yes |
 
-Steps 2 to 8 are built at the same time, each on a branch of its own from the commit that added this
-section. What one step needs of another is in the code already: the module, the signatures and the types.
-A body that is not there yet returns `crag_core::not_built(step, what)`. **Code against the signature,
-never around it.** Whoever has to change one says so in their result, and changes it on both sides.
+The made-up ledger ends at 65%: it never held the model's vectors.
 
-| Step | Owns these files | Migration and tables |
+**Nothing lost.** `crag unpack` wrote the owner's ledger back in 14 s. All 229,569 rows of every table that holds what
+somebody said, saved or did are the same. Left out are what is worked out from them, as designed: the vectors of notes
+and sentences, and the vector column of `passages`.
+
+**Programs, in bytes**, every one built by `tools/build/build.sh` on Linux:
+
+| Linux x64 | ARM64 | ARMv7 | RISC-V | Windows x64 | Windows ARM64 | Mac Intel | Mac Apple | FreeBSD |
+|---|---|---|---|---|---|---|---|---|
+| 8,350,064 | 7,642,592 | 7,551,280 | 7,546,296 | 8,350,208 | 7,543,296 | 7,904,800 | 7,431,968 | 8,360,864 |
+
+The first merge of all steps was 11,710,032 (Linux x64). What brought it down: libraries built for size and only the
+search, zstd and `main` for speed; no regular expressions; parts of SQLite and zstd crag never calls; host names
+in ASCII only. The margin is thin: a new dependency will not fit. A release builds the Windows and Mac programs with
+the compilers of GitHub's machines, whose sizes are not known yet; `pack.py --size` refuses one that is too large.
+
+### Quality
+
+Against crag 1.0.8 with its neural model. `own`, `seen` and `offtopic` on the laptop, the rest on Linux.
+
+| Guarded measure | n | crag 1.0.8 | Now | 95% interval | |
+|---|---|---|---|---|---|
+| own+LoCoMo, right note in the first 3 | 981 | 57.3% | 61.8% | +1.9 to +6.9 | better |
+| own+LoCoMo, 1/rank | 981 | 52.0% | 53.9% | -0.1 to +4.0 | no worse |
+| own, first 3 | 351 | 33.9% | 39.9% | +2.0 to +10.3 | better |
+| own, 1/rank | 351 | 28.7% | 31.5% | -0.5 to +6.2 | no worse |
+| own-tool, the agent's own searches | 204 | 51.0% | 61.3% | +3.4 to +17.2 | better |
+| LoCoMo, first 3 | 630 | 70.3% | 74.0% | +0.5 to +7.0 | better |
+| LoCoMo, 1/rank | 630 | 65.0% | 66.4% | -1.1 to +4.1 | no worse |
+| locomo-tool | 630 | 76.2% | 79.0% | 0.0 to +5.7 | no worse |
+| seen | 150 | 92.0% | 97.3% | +1.3 to +10.0 | better |
+| past, a prompt quotes what was said | 759 | 29.4% | 39.7% | +6.1 to +14.5 | better |
+| past-tool | 759 | 17.8% | 53.6% | +32.1 to +39.5 | better |
+| current | 20 | 70.0% | 100% | +10.0 to +50.0 | better |
+| offtopic, silent | 40 | 0% | 0% | | no worse |
+| stranger, no note | 80 | 2.5% | 0% | -6.2 to 0.0 | **cannot tell** (2 questions) |
+
+Two measures that are not guarded are worse, as was decided with five notes a prompt instead of eight and a list of
+numbers: own, shown or numbered, 53.0 to 43.9%; LoCoMo, shown at all, 82.2 to 79.0%.
+
+Joining changed no search: against steps 2 and 3 alone the first note is the same on all 630 LoCoMo questions, and the
+whole reply on 204 of 204 of the agent's own.
+
+**The fit again**, on the owner's prompts with the judge of this tree: 37.3% / 29.0% / 61.3% held out, as the shipped weights
+had (37.3 / 28.9 / 61.3). The weights it gives are close and not the same (0.548 for 0.454, 1.392 for 1.515 at the most):
+the shipped ones were fitted on the notes as they were read just before `lists.rs` took its last form. They score the same,
+so they stay.
+
+### Speed
+
+Five rounds on Linux, own time in ms, p50 and p95 where two numbers stand; ten at once in brackets.
+
+| | Before, no model | Now |
 |---|---|---|
-| 2 | `crates/crag-find/`, `crag-core/src/index/mod.rs`, `index/notes*`, `recall/mod.rs`, `recall/sentences.rs`, `subject.rs`, `bench/perf/` | 65: `note_part`, `note_list`, `note_new`, `note_changed`, `note_project` |
-| 3 | `crag-core/src/index/seen.rs`, `observe/`, `store/pack.rs`, `recall/embed.rs` and `recall/engine.rs` (deletes both), `crag/src/calls/past.rs` | 66: `seen_*` |
-| 4 | `crag/src/calls/` but for `past.rs`, `crag/src/arrival.rs`, `daemon.rs`, `serve.rs`, `auth.rs` | none |
-| 5 | `crag-core/src/session.rs`, `store/open.rs`, `deadline.rs`, `crag/src/hook.rs`, `standing.rs`, `mcp.rs`, `tidy.rs`, `status.rs`, `telemetry.rs`, `account.rs`, `sync.rs`, `core_cmd.rs` | 67: `session_now` |
-| 6 | `crag-core/src/moving.rs`, `crag/src/moving.rs`, `service.rs`, `harness.rs`, `gates.rs`, and `init` and `uninstall` in `main.rs` | 68: `attic` |
-| 7 | `crag/src/say.rs`, `crag-core/src/text.rs`, `crag/src/instructions.rs` | none |
-| 8 | `.github/`, `install.*`, `npm/`, `deploy/`, `tools/`, build profiles, the allocator, `README.md`, `AGENTS.md`, `CHANGELOG.md`, the rest of `bench/` | none |
+| prompt, p95 | 359 (1,517) | 17 (76) |
+| after a tool, p95 | 11.6 (24) | 4.3 (8) |
+| before a tool, p95 | 8.1 (18) | 1.9 (3) |
+| turn end, p95 | 9.7 (26) | 5.5 (27) |
+| recall in a new process, p95 | 145 (1,006) | 47 (186) |
+| recall in an open bridge, p95 | 164 (1,000) | 49 (176) |
+| save in an open bridge, p50 / p95 | 15 / 36 (54 / 160) | **29 / 36 (199 / 302)** |
 
-`crag-core` and `crag` stand for `crates/crag-core` and `crates/crag`. In `main.rs`, `store/schema.rs` and
-`lib.rs` everything the steps add is there already; nobody owns them, and nobody should need to edit more
-than the arm of a command of theirs.
+A save alone is slower at the middle, and ten at once are two to three times slower: the encoder reads the note there and
+then, where the daemon left it for later.
 
-### The seams
+**The Windows program on the laptop**, on throwaway copies of the owner's ledger, with the laptop 56% busy with other work.
+Starting an empty program took 142 ms at the middle and 510 at the p95, against 10 and 18 when the baseline was taken, so
+only the middle says something about crag. Less an empty program, in ms:
 
-| Whoever needs | calls | provided by |
-|---|---|---|
-| notes about a question | `crag_core::recall(conn, &Ask, most)` | 2, built |
-| the encoder to read notes | `crag_core::index::read_some(conn, &encoder, most, hands)` | 2, built |
-| what changed indexed, in the same transaction | `crag_core::index::settle(conn)` | 2, built |
-| what was seen, what was said | `index::seen::search`, `index::seen::said` | 3, built |
-| the encoder to read what was said; how much it has yet to read; rows packed | `index::seen::read_some`, `unread_count`, `fold(conn, waiting)` | 3, built |
-| how many passages have each word of a question | `index::seen::held(conn, question)` | 3, built |
-| every row seen, packed or not | `index::seen::each(conn, after, f)` | 3, built |
-| bytes packed | `store::pack::{pack, unpack}` | 3, built |
-| the last reply, the last prompt's time, an agent's folders | `observe::{last_reply, last_prompt_at, folders_of}` | 3, built |
-| a save | `calls::save::save(Ledger, &Caller, &Save, Deadline)` | 4, built |
-| a recall | `calls::recall::recall(Ledger, &Caller, &Recall, Deadline)`, then `calls::moments::shown` | 4, built |
-| the past beside a recall's notes | `calls::past::find(conn, &Ask)` | 3, built |
-| a moment read or recorded | `calls::moments::{begun, handoff, touch, observe, before, after, edited, delivered, sighting}`, `Authors` | 4, built |
-| the ledger open | `store::open::open(path, Who)`, and `empty_log` after a write | 5, built |
-| a session's row | `crag_core::session::{read, before, write}` | 5, built |
-| background work | `tidy::JOBS` runs one function of each step | 5 runs it; 2, 3 and 6 fill it |
-| `tidy` started | `tidy::due(conn)`, `tidy::start(db)` | 5, built |
-| a ledger moved, and back | `crag_core::moving::{stage, step, unpack}` | 6, built; packs nothing until 3 is in |
-| the old service gone | `moving::{end_service, daemon_left, remove_model}` | 6, built |
-| the words of a block | `say::{prompt, after_tool, before_tool, left_off_paragraph, handoff_paragraph}` | 7; built with today's words |
-| how much a prompt asks for | `say::PROMPT_ASKS` | 7 |
-| what the server says of itself | `say::{INSTRUCTIONS, tool_defs}` | 7 |
+| prompt | after a tool | before a tool | turn end | recall, open bridge | save, open bridge |
+|---|---|---|---|---|---|
+| 16 | 0 | 0 | 0 | 293 | 69 |
 
-### Rules at the seams
+(A 0 is less than the noise. crag 1.0.8 took 474, 47, 36, not measured, not measured and 97.) A recall starts git to
+say what became of a note's files, and each start costs what an empty program does, which is likely most of its time here. Of 800 hooks ten at once, 2 after a
+tool gave up at the 3 seconds a hook may take, in each of two runs. This has to be measured again on a laptop at rest before anybody quotes a p95 for Windows.
 
-1. **Reading and writing are apart.** A function that reads writes nothing. One that writes joins the
-   transaction its caller has open (`crag_core::store::together`), so a hook prints, then does all its
-   writing in one transaction. Nothing below a call may use `unchecked_transaction` for itself.
-2. **Only `observe` and `index::seen` name the table `observations`,** or any `seen_` table. A row may be in
-   either place.
-3. **A recall and a save answer in the JSON they answer in today.** `say::Hit`, `say::Said` and
-   `crag_core::text` read it. A field may be added; one is taken away only with its reader. One is
-   agreed on: step 3 adds `part` to each of `said`, the up to 200 characters that answer, and drops
-   `similarity`. Step 7 quotes `part` where it is there, the start of `text` where it is not, and reads
-   `similarity` no more.
-4. **What is shown is decided in `say` alone:** how many notes, how long, which are passed over, and which
-   count as shown. A hook hands over everything that was found.
-5. **`calls` never prints words for an agent**, and never knows of HTTP or of a model.
-6. **A list several steps add to is complete already:** the migrations, the test's list of tables,
-   `tidy::JOBS` and the commands in `main.rs`. Fill in the function, not the list. A step may still change
-   its own tables, in place: no ledger outside a temp folder has them.
-7. **Dependencies.** Step 3 takes out `fastembed`, `ort` and the feature `embed`. `axum` and `tokio`
-   come only with the feature `server`, for `crag serve`. A conflict in `Cargo.lock` is settled by building again, never by hand.
-8. **Documents.** Only step 8 edits `README.md`, `AGENTS.md` and `CHANGELOG.md`. The others put the lines
-   they want there in their result, and report their numbers here, under a heading of their own.
-9. An `#[allow(dead_code)]` with a reason goes with the call it waits for.
+Windows gives the same 30 answers as Linux, and loses nothing with ten sessions at once or killed for a minute (203 of 268
+processes).
 
-### In what order they are merged
+**Many at once and killed at any moment** (Linux). 1,200 hooks, 200 at a time: none failed, all 960 things seen were kept,
+the slowest took 1.5 s (before: 448 failed, 175 kept). Of 10,038 processes in a minute 4,984 were killed: 0 of 3,826 answered
+saves lost, nothing left running.
 
-**2, 3, 4, 7, 5, 6, 8.** Each is brought up to the branch before it is merged, and the four gates run again.
+### Places
 
-- 2 first: it is in the code, and what is left of it is judging and whatever that turns up.
-- 3 before 4: the model is gone before recall leaves the daemon. In `daemon.rs`, where both changed
-  `recall` or `search`, step 4's text stands.
-- 7 before 5: it touches nothing 5 does, and 5's timings are then taken with the final blocks. It may go
-  in at any time after this section.
-- 5 needs 3 and 4 merged to be tried end to end. Until then it can be built and tested against the
-  functions marked built.
-- 6 needs 5: an old service may only be ended once nothing asks it anything.
-- 8 can put its build and CI work in early, and finishes last, with the final scoreboard.
+All 41 places on Linux pass with the final programs, all 3 on FreeBSD (a virtual machine) and all 32 cases of the installers.
+ARM64, ARMv7 and RISC-V are emulated. Every place gives the same 30 answers. Among them: an empty image, no home folder, a
+home that cannot be written, a full disk, 64 and 32 MB with a tenth of a core (p95 97 to 99 ms), AWS Lambda's image, a
+processor from before 2008, and a clock between 1970 and 2099. Killed for a minute on x64: 24,829 processes started,
+2,494 killed, none of 7,592 acknowledged notes and 7,944 prompts lost. The golden test gives the same bytes on all four
+processors.
 
-The branch `fix/daemon-hang` also rewrites `daemon.rs`. If it reaches this branch first, step 4 takes its
-deadlines and load test over and drops the rest. The failure it repairs cannot happen once step 5 is in.
+### What came to light
+
+- **ARMv7 stopped in 2038**, as step 8 had found. crag asks the kernel for the time (`clock_gettime64`), and the clock
+  that jumps between 1970 and 2099 passes there too. TLS still asks Rust, so on ARMv7 what needs the network
+  (`crag login`, shared cores) will stop then until Rust does better.
+- **Any `crag tidy` ended the user's own service.** On Windows one run on a scratch ledger would have ended the scheduled
+  task of the crag that is installed. It ends only the one that serves the ledger it was given.
+- **A ledger of crag 1.0 is silent at first.** The new tables take some 20 seconds on 511 MB, on a laptop with other work,
+  and until then a hook says nothing. A bridge waits for them. From then on every prompt was answered while the ledger moved
+  over, also after the move was killed half way. The whole move took 39 minutes of low priority on a laptop that was busy.
+- **The scoreboard measured the move** where it meant a ledger at rest, in `weight` and `offline`. It no longer does.
+- **`crag mcp --json`** gives scripts whole replies with every number. The benchmarks that spoke HTTP to the daemon use it,
+  and all 16 were run to their end on made-up data with a stand-in for the model. Their published scores are crag 1.0's.
+
+**Not done.** Nothing ran on real ARM or RISC-V, on macOS, or on Windows on ARM. The workflows never ran on GitHub. Whether agents save
+as well with the shorter tool texts was not measured: that takes a paid model.
