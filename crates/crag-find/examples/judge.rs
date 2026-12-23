@@ -89,6 +89,7 @@ fn main() {
             record: q["record"].as_str().filter(|r| !r.trim().is_empty()),
             here: &here,
             now: q["now"].as_u64().unwrap() as u32,
+            during: &[],
         };
         let gone: std::collections::HashSet<u32> = numbers("gone").into_iter().collect();
         let later: HashMap<u32, u32> = q["later"]

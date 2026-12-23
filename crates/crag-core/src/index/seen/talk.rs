@@ -10,12 +10,12 @@
 
 use super::parts::{gather, stored, Of, Part};
 use super::rows::{self, get, put, Rows};
-use super::{again, at_one_moment, Ask, Found, Row};
+use super::{again, asked_for, at_one_moment, Ask, Found, Row};
 use crate::observe::{folder_key, Seen, OPERATOR};
 use crate::store::together;
 use anyhow::Result;
 use crag_find::maths::ln_1p;
-use crag_find::{lists, rank, words, Doc, Encoder, Index, Note};
+use crag_find::{lists, rank, when, words, Doc, Encoder, Index, Note};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
@@ -30,8 +30,36 @@ const PIECES: i64 = 64;
 /// How many passages the encoder has read wait before they are folded.
 const FOLDED: usize = 64;
 
-/// The most characters of what was said that are quoted.
-const QUOTED: usize = 200;
+/// The most characters of what was said that are quoted beside a prompt, ...
+pub(super) const QUOTED: usize = 200;
+/// ... and in the answer to a search: a number or a name often stands a sentence
+/// away from the words that were asked for.
+pub(super) const TOLD: usize = 400;
+
+/// Where the words are wanted whole, a turn of up to this many characters is given
+/// whole for any passage of it, ...
+const OPEN: usize = 3_000;
+/// ... of the first so many passages. The others are given as they are.
+const OPENED: usize = 12;
+
+/// The most characters of how a list opens that are said before the item of it
+/// that was asked for.
+const OPENS: usize = 120;
+
+/// Where the words are wanted whole, for each passage this many more of the
+/// operator's own messages follow. What an agent says is long and mostly known to
+/// any agent; what the operator said of himself is short, and stands nowhere else.
+const MESSAGES: usize = 2;
+/// The most characters of one that is given for the reply it was answered with.
+const MESSAGE: usize = 1_200;
+
+/// How many rows before a reply the message it answers is looked for in: between
+/// them is what was done for it. And the most characters that are given of it.
+const ANSWERS: i64 = 40;
+const ANSWERED: usize = 600;
+
+/// What stands for what was left out between two stretches of a turn.
+const GAP: &str = "\n...\n";
 
 /// Where a row of `seen_new` stands. A trigger marked a turn: it is to be cut.
 const MARKED: i64 = -2;
@@ -103,13 +131,13 @@ impl Passage {
     }
 
     /// It, read from its rows; none when they are gone. When `named`, a turn that
-    /// is not the operator's says whose it is.
-    fn said(&self, rows: &mut Rows, named: bool) -> Result<Option<Said>> {
-        let by = |r: &Row| match (r.seen.as_str(), r.said_by.as_deref()) {
-            _ if !named => String::new(),
-            (seen, _) if seen == Seen::Reply.as_str() => "reply: ".to_string(),
-            (_, Some(by)) if by != OPERATOR => format!("{by}: "),
-            _ => String::new(),
+    /// is not the operator's says whose it is, and when `each`, one of the
+    /// operator's that comes after another turn does too.
+    fn said(&self, rows: &mut Rows, named: bool, each: bool) -> Result<Option<Said>> {
+        let by = |r: &Row, after: bool| match named {
+            true if after && each => joined(r),
+            true => by(r),
+            false => String::new(),
         };
         let Some(mut row) = rows.get(self.number / PIECES)? else {
             return Ok(None);
@@ -118,18 +146,113 @@ impl Passage {
         let Some(own) = pieces(&row.text).get(piece).map(|p| p.to_string()) else {
             return Ok(None);
         };
-        let mut text = if piece == 0 { by(&row) } else { String::new() };
+        let mut text = if piece == 0 {
+            by(&row, false)
+        } else {
+            String::new()
+        };
         text.push_str(&own);
         let mut until = row.seen_at.clone();
         for turn in &self.turns {
             if let Some(r) = rows.get(*turn)? {
                 let first = pieces(&r.text).first().copied().unwrap_or_default();
-                text.push_str(&format!("\n{}{first}", by(&r)));
+                text.push_str(&format!("\n{}{first}", by(&r, true)));
                 until = r.seen_at;
             }
         }
         row.text = text;
         Ok(Some(Said { row, until }))
+    }
+
+    /// What there is to say of it when its words are wanted whole and it is one
+    /// piece of a longer turn: all of a turn of up to [`OPEN`] characters, else the
+    /// pieces beside it too, and the one with item `item` of the list the turn is.
+    /// With it the numbers of the passages it gives, without those `given` before.
+    /// None when it is a whole turn.
+    fn opened(
+        &self,
+        rows: &mut Rows,
+        item: Option<u32>,
+        given: &HashSet<i64>,
+    ) -> Result<Option<(String, Vec<i64>)>> {
+        let turn = self.number / PIECES;
+        let Some(row) = rows.get(turn)? else {
+            return Ok(None);
+        };
+        let all = pieces(&row.text);
+        let at = (self.number % PIECES) as usize;
+        if all.len() < 2 || at >= all.len() {
+            return Ok(None);
+        }
+        let mut give = vec![row.text.chars().count() <= OPEN; all.len()];
+        give[at.saturating_sub(1)..(at + 2).min(all.len())].fill(true);
+        let begins = |p: &str| p.as_ptr() as usize - row.text.as_ptr() as usize;
+        if let Some(from) = item.and_then(|n| when::item(&row.text, n)) {
+            let of = all.iter().rposition(|p| begins(p) <= from);
+            give[of.unwrap_or(0)] = true;
+        }
+        for (i, g) in give.iter_mut().enumerate() {
+            *g &= i == at || !given.contains(&(turn * PIECES + i as i64));
+        }
+        // Whose turn it is is said where it begins.
+        let mut text = if give[0] { by(&row) } else { String::new() };
+        let mut last: Option<usize> = None;
+        for i in (0..all.len()).filter(|i| give[*i]) {
+            match last {
+                Some(before) if before + 1 == i => {
+                    let end = begins(all[before]) + all[before].len();
+                    text.push_str(&row.text[end..begins(all[i])]);
+                }
+                None if i == 0 => {}
+                _ => text.push_str(GAP),
+            }
+            text.push_str(all[i]);
+            last = Some(i);
+        }
+        if last != Some(all.len() - 1) {
+            text.push_str(GAP.trim_end());
+        }
+        for turn in &self.turns {
+            if let Some(r) = rows.get(*turn)? {
+                text.push_str(&format!("\n{}{}", joined(&r), r.text.trim()));
+            }
+        }
+        let gives = (0..all.len()).filter(|i| give[*i]);
+        let gives = gives.map(|i| turn * PIECES + i as i64).collect();
+        Ok(Some((text.trim_start().to_string(), gives)))
+    }
+
+    /// The message its first turn answers, when that is a reply.
+    fn answered(&self, rows: &mut Rows, reply: &Row) -> Result<Option<Row>> {
+        if reply.seen != Seen::Reply.as_str() || reply.session_id.is_none() {
+            return Ok(None);
+        }
+        for id in (reply.id - ANSWERS..reply.id).rev() {
+            let Some(r) = rows.get(id)? else { continue };
+            if r.session_id == reply.session_id && r.seen == Seen::Message.as_str() {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Item `n` of the list that its first turn is, after how the turn opens, in at
+    /// most `most` characters on one line. None when the turn is no such list.
+    fn listed(&self, rows: &mut Rows, n: u32, most: usize) -> Result<Option<String>> {
+        let Some(row) = rows.get(self.number / PIECES)? else {
+            return Ok(None);
+        };
+        let Some(at) = when::item(&row.text, n) else {
+            return Ok(None);
+        };
+        let opens = row.text[..at].trim_start().lines().next();
+        let mut out = crate::text::cut(opens.unwrap_or_default(), OPENS);
+        if !out.is_empty() {
+            out.push_str(" ... ");
+        }
+        let left = most.saturating_sub(out.chars().count());
+        out.push_str(&crate::text::cut(&row.text[at..], left));
+        Ok(Some(out))
     }
 
     /// It as it is found. None when its number is too large for the index.
@@ -148,7 +271,7 @@ impl Passage {
     fn put(&self, conn: &Connection, now: bool) -> Result<()> {
         let mut doc = None;
         if now {
-            let said = self.said(&mut Rows::new(conn), false)?;
+            let said = self.said(&mut Rows::new(conn), false, false)?;
             doc = said.as_ref().and_then(|s| self.doc(s, None)).zip(said);
         }
         let doc = match doc {
@@ -167,6 +290,24 @@ impl Passage {
             doc,
         ])?;
         Ok(())
+    }
+}
+
+/// Whose turn `r` is, where it is not the operator's.
+fn by(r: &Row) -> String {
+    match (r.seen.as_str(), r.said_by.as_deref()) {
+        (seen, _) if seen == Seen::Reply.as_str() => "reply: ".to_string(),
+        (_, Some(by)) if by != OPERATOR => format!("{by}: "),
+        _ => String::new(),
+    }
+}
+
+/// Whose turn `r` is, after another one.
+fn joined(r: &Row) -> String {
+    let by = by(r);
+    match by.is_empty() {
+        true => "operator: ".to_string(),
+        false => by,
     }
 }
 
@@ -242,7 +383,7 @@ fn cut_one(conn: &Connection, row: &Row, now: bool) -> Result<()> {
         .optional()?;
     let mut joined = 0;
     if let Some(mut p) = last {
-        let long = p.said(&mut Rows::new(conn), false)?;
+        let long = p.said(&mut Rows::new(conn), false, false)?;
         let long = long.map_or(PASSAGE, |s| s.row.text.chars().count());
         if long + 1 + first.chars().count() <= PASSAGE {
             p.turns.push(row.id);
@@ -313,7 +454,7 @@ pub(super) fn read_some(conn: &Connection, encoder: &Encoder, most: usize) -> Re
         let mut out = Vec::new();
         for p in of {
             let p = p?;
-            let said = p.said(&mut rows, false)?;
+            let said = p.said(&mut rows, false, false)?;
             out.push((p, said));
         }
         Ok(out)
@@ -437,11 +578,14 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
 /// A passage that was found, with the rows of the turns joined to its first.
 pub(super) type Talk = (Found, HashSet<i64>);
 
-pub(super) fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
+/// The best `most` passages, with at most `quoted` characters of each as its part;
+/// or whole, and after them the best [`MESSAGES`] times as many of the operator's own
+/// messages. A message is found by its own words or by those of its reply.
+pub(super) fn said(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<Talk>> {
     if most == 0 || ask.query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    at_one_moment(conn, |conn| find(conn, ask, most))
+    at_one_moment(conn, |conn| find(conn, ask, most, quoted))
 }
 
 struct Folded {
@@ -450,7 +594,7 @@ struct Folded {
     who: Vec<u8>,
 }
 
-fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
+fn find(conn: &Connection, ask: &Ask, most: usize, quoted: usize) -> Result<Vec<Talk>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, facts, who FROM seen_part WHERE said = 1 AND rows > 0 ORDER BY id",
     )?;
@@ -471,10 +615,12 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
         .map(|p| short(p.id))
         .collect();
     let now = crate::store::stamp::now().as_secs();
+    let prompt = asked_for(ask.query, ask.during);
     let question = crag_find::Ask {
-        prompt: ask.query,
+        prompt: &prompt,
         here: &here,
         now: u32::try_from(now).unwrap_or(u32::MAX),
+        during: ask.during,
         ..Default::default()
     };
     let facts: Vec<&[u8]> = parts.iter().map(|p| p.facts.as_slice()).collect();
@@ -523,17 +669,58 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
     let may_take = ask.may_take();
     let mut rows = Rows::new(conn);
     let mut out: Vec<Talk> = Vec::new();
+    // A prompt is not answered with one item of a list: it asks for something else
+    // too often.
+    let item = when::place(ask.query).filter(|_| quoted != QUOTED);
+    // The passages that a turn given whole has given, and the turns that an item
+    // was quoted of.
+    let (mut given, mut listed) = (HashSet::new(), HashSet::new());
+    // The turns that were given, by themselves or before their reply, and those of
+    // them that were given before one and are whole there.
+    let mut told: HashSet<i64> = HashSet::new();
+    let mut whole_before: HashSet<i64> = HashSet::new();
+    let operators = |r: &Row| {
+        r.seen == Seen::Message.as_str() && r.said_by.as_deref().is_none_or(|b| b == OPERATOR)
+    };
+    let all = if ask.whole {
+        most * (1 + MESSAGES)
+    } else {
+        most
+    };
     for (number, score) in ranked {
-        if out.len() == most {
+        if out.len() == all {
             break;
+        }
+        if given.contains(&i64::from(number)) {
+            continue;
         }
         let Some(p) = passage(i64::from(number)).filter(|p| may_take(p.session)) else {
             continue;
         };
-        let Some(Said { row, until }) = p.said(&mut rows, true)? else {
+        let Some(Said { row, until }) = p.said(&mut rows, true, ask.whole)? else {
             continue;
         };
         if !ask.takes(row.session_id.as_deref()) {
+            continue;
+        }
+        if whole_before.contains(&row.id) && p.turns.is_empty() {
+            continue;
+        }
+        if out.len() >= most && !operators(&row) {
+            let asked = p.answered(&mut rows, &row)?;
+            if let Some(asked) = asked.filter(|a| operators(a) && told.insert(a.id)) {
+                if asked.text.chars().count() <= MESSAGE {
+                    whole_before.insert(asked.id);
+                }
+                let found = Found {
+                    part: crate::text::cut(&asked.text, MESSAGE),
+                    score,
+                    also: Vec::new(),
+                    until: asked.seen_at.clone(),
+                    row: asked,
+                };
+                out.push((found, HashSet::new()));
+            }
             continue;
         }
         // The very same said again is given once, with when else.
@@ -541,8 +728,31 @@ fn find(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Talk>> {
             again(&mut before.0, row.seen_at);
             continue;
         }
+        let mut part = None;
+        if ask.whole {
+            if out.len() < OPENED {
+                part = p.opened(&mut rows, item, &given)?.map(|(text, of)| {
+                    given.extend(of);
+                    text
+                });
+            }
+            let mut text = part.unwrap_or_else(|| row.text.clone());
+            // A reply says little without what it answers.
+            if let Some(asked) = p.answered(&mut rows, &row)?.filter(|a| told.insert(a.id)) {
+                if asked.text.chars().count() <= ANSWERED {
+                    whole_before.insert(asked.id);
+                }
+                let asked = crate::text::cut(&asked.text, ANSWERED);
+                text.insert_str(0, &format!("answering: {asked}\n"));
+            }
+            told.insert(row.id);
+            told.extend(&p.turns);
+            part = Some(text);
+        } else if let Some(n) = item.filter(|_| listed.insert(row.id)) {
+            part = p.listed(&mut rows, n, quoted)?;
+        }
         let found = Found {
-            part: quote.from(&row.text),
+            part: part.unwrap_or_else(|| quote.from(&row.text, quoted)),
             score,
             also: Vec::new(),
             until,
@@ -615,8 +825,8 @@ impl Quote {
         out
     }
 
-    /// At most [`QUOTED`] characters of `text`, on one line.
-    fn from(&self, text: &str) -> String {
+    /// At most `n` characters of `text`, on one line.
+    fn from(&self, text: &str, n: usize) -> String {
         let all = self.words(text);
         let sum = |has: &[bool]| {
             let has = self.asked.iter().zip(has).filter(|h| *h.1);
@@ -632,7 +842,7 @@ impl Quote {
         let most = sum(&has(&all)).max(1e-9);
         let (mut best, mut end) = ((-1.0, 0), 0);
         for (i, first) in all.iter().enumerate() {
-            while end < all.len() && all[end].to <= first.from + QUOTED {
+            while end < all.len() && all[end].to <= first.from + n {
                 end += 1;
             }
             let score = sum(&has(&all[i..end.max(i)])) / most + first.begins;
@@ -640,8 +850,12 @@ impl Quote {
                 best = (score, first.byte);
             }
         }
-        let line = crate::words::one_line(&text[best.1..]);
-        let Some((end, _)) = line.char_indices().nth(QUOTED) else {
+        // What is left is shorter than there is room for: from an earlier sentence on.
+        let all_of_it = text.chars().count();
+        let to_the_end = |w: &&Word| all_of_it - w.from <= n && w.begins > 0.0;
+        let from = all.iter().find(to_the_end).map_or(best.1, |w| w.byte);
+        let line = crate::words::one_line(&text[from.min(best.1)..]);
+        let Some((end, _)) = line.char_indices().nth(n) else {
             return line;
         };
         // Whole words, unless one alone is longer.
@@ -695,7 +909,7 @@ mod tests {
 
     #[test]
     fn a_quote_is_the_stretch_with_the_most_of_the_question_from_where_it_begins() {
-        let quote = |q: &str, text: &str| Quote::of(q, 100, |_| 3).from(text);
+        let quote = |q: &str, text: &str| Quote::of(q, 100, |_| 3).from(text, QUOTED);
         let filler = "Nothing of note was said about anything else that day. ".repeat(6);
         let text =
             format!("{filler}\nThe kettle went to Berlin in May, with the teapot.\n{filler}");
@@ -725,7 +939,7 @@ mod tests {
         };
         let filler = "Then the kettle was boiled for the guests and boiled again. ".repeat(5);
         let text = format!("{filler}Somebody broke the teapot. {filler}");
-        let got = Quote::of("boiled kettle teapot", 100, having).from(&text);
+        let got = Quote::of("boiled kettle teapot", 100, having).from(&text, QUOTED);
         assert!(got.contains("teapot"), "{got}");
     }
 }

@@ -35,6 +35,10 @@ pub(crate) struct Ask<'a> {
     /// How many things seen, and how many things said, are wanted.
     pub(crate) seen: usize,
     pub(crate) said: usize,
+    /// The times the question names, and whether what was said is wanted whole
+    /// ([`seen::Ask`]).
+    pub(crate) during: &'a [(u32, u32)],
+    pub(crate) whole: bool,
 }
 
 /// What of the past a recall answers with, each best first.
@@ -60,6 +64,8 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         here: ask.here,
         but: ask.but,
         only: ask.only,
+        during: ask.during,
+        whole: ask.whole,
     };
     let or_none = |what: &str, found: Result<Vec<Found>>| {
         found.unwrap_or_else(|e| {
@@ -68,6 +74,11 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         })
     };
     let seen = or_none("seen", seen::search(conn, &past, ask.seen));
+    // Whoever reads these cuts them for itself.
+    let past = seen::Ask {
+        whole: false,
+        ..past
+    };
     let said = or_none("said", seen::said(conn, &past, ask.said));
     let mut disk = Disk::default();
     let home = crag_core::paths::slash(crate::home_dir());
@@ -75,7 +86,13 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         seen: seen
             .into_iter()
             .enumerate()
-            .map(best_first)
+            .map(|found| {
+                if ask.whole {
+                    found.1
+                } else {
+                    best_first(found)
+                }
+            })
             .map(|f| row(f, &home, &mut disk))
             .collect(),
         said: said.into_iter().map(passage).collect(),
@@ -87,7 +104,8 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
 /// words beside those it was given.
 const BEST_CHARS: usize = 600;
 
-/// The best of what was found is given with more around what answers.
+/// The best of what was found is given with more around what answers. Not where all
+/// is given whole.
 fn best_first((n, mut f): (usize, Found)) -> Found {
     if n == 0 {
         f.part = crag_core::text::wider(&f.row.text, &f.part, BEST_CHARS);
@@ -96,11 +114,27 @@ fn best_first((n, mut f): (usize, Found)) -> Found {
 }
 
 /// One thing seen, whole, by its number: what was sent and what came back, as it
-/// was kept.
+/// was kept; and `beside`, the few before and after it in its session, each as a
+/// search gives it.
 pub(crate) fn whole(conn: &Connection, id: i64) -> Result<Option<Value>> {
-    let Some(r) = seen::one(conn, id)? else {
+    let mut rows = seen::moment(conn, id)?;
+    let Some(asked) = rows.iter().position(|r| r.id == id) else {
         return Ok(None);
     };
+    let r = rows.remove(asked);
+    let mut disk = Disk::default();
+    let home = crag_core::paths::slash(crate::home_dir());
+    let beside = rows.into_iter().map(|r| {
+        let found = Found {
+            part: r.text.clone(),
+            until: r.seen_at.clone(),
+            row: r,
+            score: 0.0,
+            also: Vec::new(),
+        };
+        row(found, &home, &mut disk)
+    });
+    let beside: Vec<Value> = beside.collect();
     Ok(Some(json!({
         "id": r.id,
         "seen_at": r.seen_at,
@@ -111,6 +145,7 @@ pub(crate) fn whole(conn: &Connection, id: i64) -> Result<Option<Value>> {
         "tool": r.tool,
         "subject": r.subject,
         "text": r.text,
+        "beside": beside,
     })))
 }
 

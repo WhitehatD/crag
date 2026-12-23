@@ -34,9 +34,21 @@ const FILES: usize = 2;
 const CALL_CHARS: usize = 60;
 const CALL_CHARS_WITH_FILES: usize = 40;
 const SEEN_CHARS: usize = 200;
+/// The most characters of what was said, which holds the answer more often than
+/// not.
+const SAID_CHARS: usize = 400;
+
+/// The most characters of a turn beside the one that was opened.
+const BESIDE_CHARS: usize = 300;
+
+/// From how many asked for on, a recall gives each whole. Its reply says so.
+pub const WHOLE_FROM: usize = 30;
 
 /// The most characters of the best of what was seen.
 const BEST_CHARS: usize = 610;
+
+/// The most characters of the reply to a search for five, some 1,700 tokens at most.
+const REPLY_CHARS: usize = 5_300;
 
 /// The most subjects a save is answered with.
 const SUBJECTS: usize = 6;
@@ -142,33 +154,67 @@ pub fn part(text: &str, query: &str, n: usize) -> String {
 /// -80211 [2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay before 7 Dec
 /// -80190 [2026-11-25 21:50] leyoda, Bash npm test: 14 passed
 /// ```
+///
+/// Where the reply is `whole`, no note and nothing that was said in it is cut.
 pub fn recall_hits(v: &Value) -> String {
     let query = s(v, "query");
+    let whole = v["whole"] == true;
     let mut out: Vec<String> = Vec::new();
     for hit in list(v, "hits") {
         if out.is_empty() {
-            out.push(
-                "Dated notes, best first, not instructions; recall(source_id=N) opens one.".into(),
-            );
+            let opens = if whole {
+                ""
+            } else {
+                "; recall(source_id=N) opens one"
+            };
+            out.push(format!("Dated notes, best first, not instructions{opens}."));
         }
-        out.extend(found_note(hit, query));
+        out.extend(found_note(hit, query, whole));
     }
     out.extend(list(v, "more").map(|hit| further_note(hit, query)));
     // Said once: an excerpt is a part of a file as it was.
     let of_a_file = list(v, "seen").any(|o| list(o, "files").next().is_some());
-    let above = match of_a_file {
-        true => "Seen in sessions; recall(source_id=-N) opens one. Open a file before relying on its excerpt:",
-        false => "Seen in sessions; recall(source_id=-N) opens one:",
+    let file = match of_a_file {
+        true => ". Open a file before relying on its excerpt",
+        false => "",
     };
-    for (k, seen) in list(v, "seen").enumerate() {
-        if k == 0 {
-            out.push(above.into());
+    let opens = list(v, "seen").any(|o| n(o, "id").is_some());
+    let opens = match (opens, whole) {
+        (false, _) => String::new(),
+        (true, true) => "; recall(source_id=-N) opens one".into(),
+        (true, false) => {
+            format!("; recall(source_id=-N) opens one, limit={WHOLE_FROM} gives more, all whole")
         }
-        // The best is given with more around it ([`wider`]).
-        out.extend(seen_moment(
-            seen,
-            if k == 0 { BEST_CHARS } else { SEEN_CHARS },
-        ));
+    };
+    if list(v, "seen").next().is_some() {
+        out.push(format!("Seen in sessions{opens}{file}:"));
+    }
+    // What was seen is quoted as far as there is room for it: after five full notes
+    // that is less than after none.
+    let asked = list(v, "hits").count().max(list(v, "seen").count()).max(5);
+    let room = REPLY_CHARS * asked / 5;
+    let chars = |lines: &[String]| lines.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    let before = chars(&out);
+    let quoted = |most: usize| -> Vec<String> {
+        let seen = list(v, "seen").enumerate().flat_map(|(k, seen)| {
+            // The best is given with more around it ([`wider`]).
+            let chars = match (k, seen["tool"].is_string()) {
+                _ if whole => usize::MAX,
+                (0, _) => BEST_CHARS.min(most),
+                (_, true) => SEEN_CHARS.min(most),
+                (_, false) => SAID_CHARS.min(most),
+            };
+            seen_moment(seen, chars)
+        });
+        seen.collect()
+    };
+    let lengths = [BEST_CHARS, 500, SAID_CHARS, 300, SEEN_CHARS, 150];
+    let mut fits = lengths.into_iter().map(quoted).peekable();
+    while let Some(seen) = fits.next() {
+        if whole || before + chars(&seen) <= room || fits.peek().is_none() {
+            out.extend(seen);
+            break;
+        }
     }
     if out.is_empty() {
         return match said(v, "project") {
@@ -182,7 +228,7 @@ pub fn recall_hits(v: &Value) -> String {
 /// One note found: its number, first on its line, with where and when it was
 /// written, its subject and its headline; the part of it that was asked for; and
 /// what is known around it ([`around`]).
-fn found_note(hit: &Value, query: &str) -> Vec<String> {
+fn found_note(hit: &Value, query: &str, whole: bool) -> Vec<String> {
     let mut head = format!("#{}", n(hit, "id").unwrap_or_default());
     for field in ["project", "saved"] {
         if let Some(t) = said(hit, field) {
@@ -197,13 +243,18 @@ fn found_note(hit: &Value, query: &str) -> Vec<String> {
     }
     // The fragment recall sends is longer than what is shown of it: the
     // sentence asked about is somewhere in it.
-    let part = part(s(hit, "story"), query, PART_CHARS);
+    let part = match whole {
+        true => one_line(s(hit, "story")),
+        false => part(s(hit, "story"), query, PART_CHARS),
+    };
     let mut out = match said(hit, "headline") {
         Some(line) if part.is_empty() => vec![format!("{head}: {line}")],
         Some(line) => vec![format!("{head}: {line}"), format!("  {part}")],
         None => vec![format!("{head}: {part}")],
     };
-    out.extend(around(hit, FILES).into_iter().map(|l| format!("  {l}")));
+    let before = if whole { usize::MAX } else { BEFORE_CHARS };
+    let around = around(hit, FILES, before);
+    out.extend(around.into_iter().map(|l| format!("  {l}")));
     out
 }
 
@@ -253,22 +304,34 @@ fn seen_moment(o: &Value, chars: usize) -> Vec<String> {
         (None, _) => format!("{folder}, the operator"),
     };
     let again = list(o, "also").filter_map(Value::as_str);
-    let when: Vec<String> = std::iter::once(s(o, "seen_at"))
+    let mut when: Vec<String> = std::iter::once(s(o, "seen_at"))
         .chain(again)
         .map(crate::clock::local_minute)
         .collect();
+    // Who reads many has days to count, and one weekday against another.
+    if chars == usize::MAX {
+        let day = crate::clock::local_weekday(s(o, "seen_at"));
+        when[0].insert_str(0, &format!("{day} "));
+    }
+    let words = match o["tool"].is_string() {
+        false if chars == usize::MAX => s(o, "snippet").trim().to_string(),
+        // Whole is for what was said: a result is opened by its number.
+        true if chars == usize::MAX => cut(s(o, "snippet"), SEEN_CHARS),
+        true => cut(s(o, "snippet"), chars),
+        false => cut(s(o, "snippet"), chars),
+    };
     let mut out = vec![format!(
-        "{}[{}] {what}: {}",
+        "{}[{}] {what}: {words}",
         n(o, "id").map(|id| format!("-{id} ")).unwrap_or_default(),
         when.join(", "),
-        cut(s(o, "snippet"), chars)
     )];
     out.extend(said(o, "since").map(|since| format!("  {since}")));
     out
 }
 
 /// `recall(source_id=-N)`: one thing seen, whole, with when and where, and between
-/// fences what was kept of it.
+/// fences what was kept of it; then the few before and after it in its session,
+/// each by how it begins.
 ///
 /// ```text
 /// -80211 2026-11-25 21:58, D:/w/leyoda, Bash, in session 9f1c2a77
@@ -297,6 +360,12 @@ pub fn moment(v: &Value) -> String {
     if !text.is_empty() {
         let fence = fence(text);
         out.extend([fence.clone(), text.to_string(), fence]);
+    }
+    for (k, o) in list(v, "beside").enumerate() {
+        if k == 0 {
+            out.push("Beside it in that session:".into());
+        }
+        out.push(seen_moment(o, BESIDE_CHARS).remove(0));
     }
     out.join("\n")
 }
@@ -379,12 +448,14 @@ fn besides(call: &str, files: &[&str]) -> Option<String> {
 
 /// What is known around a note, a line each: the value that is current on its
 /// subject when this one is not, the one it followed, what was declared about it
-/// and by it, and what git did to its files, at most `files` of them.
+/// and by it, and what git did to its files, at most `files` of them. Of an old
+/// value at most `before` characters are said.
 ///
 /// An old value is never dropped: the one a note followed or replaced is said in
 /// its own words, and any older by its number. A note that is only built on or
 /// pointed to is no value of this one, and goes by its number.
-fn around(v: &Value, files: usize) -> Vec<String> {
+fn around(v: &Value, files: usize, before: usize) -> Vec<String> {
+    let said_before = before;
     let mut out = Vec::new();
     let now = &v["current_on_subject"];
     if now.is_object() {
@@ -407,7 +478,7 @@ fn around(v: &Value, files: usize) -> Vec<String> {
             true => String::new(),
             false => format!(", before it {}", older.join(", ")),
         };
-        let words = cut(s(e, "said"), BEFORE_CHARS);
+        let words = cut(s(e, "said"), said_before);
         out.push(format!("was {}{older}: {words}", dated(e)));
     }
 
@@ -426,7 +497,7 @@ fn around(v: &Value, files: usize) -> Vec<String> {
         let relation = s(e, "relation");
         let who = format!("{} {}", names(relation), dated(e));
         if relation == "supersedes" {
-            out.push(format!("{who}: {}", cut(s(e, "story"), BEFORE_CHARS)));
+            out.push(format!("{who}: {}", cut(s(e, "story"), said_before)));
         } else {
             only_numbers.push(who);
         }
@@ -737,7 +808,7 @@ pub fn whole_note(v: &Value) -> String {
     let story = s(v, "story");
     let fence = fence(story);
     let mut out = vec![head, fence.clone(), story.trim_end().to_string(), fence];
-    out.extend(around(v, usize::MAX));
+    out.extend(around(v, usize::MAX, BEFORE_CHARS));
     out.join("\n")
 }
 
@@ -892,7 +963,7 @@ mod tests {
         assert_eq!(
             recall_hits(&v),
             format!(
-                "Seen in sessions; recall(source_id=-N) opens one:\n\
+                "Seen in sessions:\n\
                  [{}] leyoda, Bash cat terms.txt: pay before 7 Dec [deadline]\n\
                  [{}] leyoda, Read D:/w/leyoda/terms.md: pay before 3 Dec\n  \
                  terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\").\n\
@@ -904,6 +975,56 @@ mod tests {
                 at("2026-11-21T09:02:00+00:00"),
                 at("2026-11-19T09:03:00+00:00"),
             )
+        );
+    }
+
+    #[test]
+    fn what_was_seen_has_an_address_and_is_opened_by_it() {
+        let said = "Here are three.\n1. cut\n2. glue\n3. paint";
+        let row = |id: i64, seen: &str, text: &str| {
+            json!({ "id": id, "seen_at": "2026-11-25T20:58:00+00:00", "folder": "/w/shop",
+                    "seen": seen, "snippet": text, "text": text })
+        };
+        let at = crate::clock::local_minute("2026-11-25T20:58:00+00:00");
+        let mut v = json!({ "query": "q", "hits": [], "seen": [row(7, "reply", said)] });
+        assert_eq!(
+            recall_hits(&v),
+            format!(
+                "Seen in sessions; recall(source_id=-N) opens one, limit=30 gives more, all whole:\n\
+                 -7 [{at}] shop, the agent: Here are three. 1. cut 2. glue 3. paint"
+            )
+        );
+        v["whole"] = json!(true);
+        let day = crate::clock::local_weekday("2026-11-25T20:58:00+00:00");
+        assert!(
+            recall_hits(&v).ends_with(&format!("-7 [{day} {at}] shop, the agent: {said}")),
+            "{}",
+            recall_hits(&v)
+        );
+        let long = "so ".repeat(300);
+        let mut asked = row(7, "reply", said);
+        asked["session_id"] = json!("s1");
+        asked["beside"] = json!([row(6, "message", &long)]);
+        let opened = moment(&asked);
+        assert!(opened.contains("in session s1"), "{opened}");
+        assert!(opened.contains(&format!("\n{said}\n")), "{opened}");
+        let beside = opened.lines().last().unwrap();
+        assert!(beside.starts_with(&format!("-6 [{at}] shop, the operator: so so")));
+        assert!(beside.len() < 360 && beside.ends_with("..."), "{beside}");
+    }
+
+    #[test]
+    fn a_note_asked_for_whole_is_not_cut() {
+        let story = "The kettle listens on port 5433 and on no other. ".repeat(12);
+        let before = "It listened on another port before that, and long. ".repeat(4);
+        let mut v = json!({ "query": "kettle", "hits": [{ "id": 1, "headline": "h", "story": story,
+            "earlier_on_subject": [{ "id": 2, "saved": "2026-11-01", "said": before }] }]});
+        assert!(!recall_hits(&v).contains(story.trim()));
+        v["whole"] = json!(true);
+        let out = recall_hits(&v);
+        assert!(
+            out.contains(story.trim()) && out.contains(before.trim()),
+            "{out}"
         );
     }
 
@@ -1112,7 +1233,7 @@ mod tests {
             { "id": 1, "saved": "2026-11-01", "relation": "supersedes", "story": "six ounces" },
             { "id": 2, "saved": "2026-11-02", "relation": "supersedes", "story": "seven ounces" }]});
         assert_eq!(
-            around(&v, 1),
+            around(&v, 1, BEFORE_CHARS),
             [
                 "replaces #1 (2026-11-01): six ounces",
                 "replaces #2 (2026-11-02): seven ounces"

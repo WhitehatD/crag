@@ -1062,14 +1062,32 @@ mod tests {
                 "also": if k == 1 { vec!["2026-11-26T20:58:00+00:00"] } else { vec![] },
             })
         };
-        let reply = json!({
-            "query": "when does the export run",
-            "hits": (6_001..=6_005).map(note).collect::<Vec<_>>(),
-            "more": (6_006..=6_008).map(note).collect::<Vec<_>>(),
-            "seen": (1..=5).map(seen).collect::<Vec<_>>(),
-        });
-        let spent = tokens(&crag_core::text::recall_hits(&reply));
-        println!("{spent}");
-        assert!(spent <= 1_700, "{spent}");
+        // Talk is quoted at more length, and the first of all at most.
+        let said = |k: i64| {
+            json!({
+                "id": k, "seen_at": "2026-11-25T20:58:00+00:00", "folder": tree, "seen": "reply",
+                "snippet": long(k).repeat(3),
+            })
+        };
+        for seen in [
+            (1..=5).map(seen).collect::<Vec<_>>(),
+            (1..=5).map(said).collect(),
+        ] {
+            let reply = json!({
+                "query": "when does the export run",
+                "hits": (6_001..=6_005).map(note).collect::<Vec<_>>(),
+                "more": (6_006..=6_008).map(note).collect::<Vec<_>>(),
+                "seen": seen,
+            });
+            let text = crag_core::text::recall_hits(&reply);
+            let spent = tokens(&text);
+            println!("{spent} tokens, {} characters", text.chars().count());
+            assert!(
+                spent <= 1_700,
+                "{spent} of {} characters",
+                text.chars().count()
+            );
+            assert_eq!(text.lines().filter(|l| l.starts_with('-')).count(), 5);
+        }
     }
 }

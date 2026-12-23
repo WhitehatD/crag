@@ -464,6 +464,31 @@ fn what_was_said_is_among_what_was_seen_and_given_once() {
 }
 
 #[test]
+fn what_was_said_is_given_as_a_passage_unless_its_own_words_are_asked_for() {
+    let conn = ledger();
+    let long = "Which games are like the last one? It was a good one to play in the evening,         with a slow start, a fine middle and an end nobody saw coming at all, and I would         like more of that. By the way, I finished it on the hard setting in 25 hours.";
+    keep(&conn, &seen("/w", "a", Seen::Message, long));
+    keep(&conn, &seen("/w", "a", Seen::Tool, "a list of games"));
+    read_all(&conn);
+    for _ in 0..2 {
+        let got = search(&conn, &ask("how many hours did the games take?"), 5).unwrap();
+        let said: Vec<&Found> = got.iter().filter(|f| f.row.tool.is_none()).collect();
+        assert_eq!(said.len(), 1, "{got:?}");
+        // The number stands far from the words asked for.
+        assert!(said[0].part.contains("like the last one"), "{said:?}");
+        assert!(said[0].part.contains("25 hours"), "{said:?}");
+        assert!(got.iter().any(|f| f.row.tool.is_some()), "{got:?}");
+        // A prompt has room for less of it.
+        let quoted = super::said(&conn, &ask("how many hours did the games take?"), 1).unwrap();
+        assert!(quoted[0].part.chars().count() <= 200, "{quoted:?}");
+        // Asked for in its own words, the turn itself is the answer.
+        let got = search(&conn, &ask("slow start fine middle end nobody saw"), 5).unwrap();
+        assert!(got[0].part.contains("slow start, a fine middle"), "{got:?}");
+        fold_all(&conn);
+    }
+}
+
+#[test]
 fn a_passage_that_was_read_and_grows_is_read_again() {
     let conn = ledger();
     keep(&conn, &seen("/w", "a", Seen::Message, "the kettle is blue"));
@@ -604,4 +629,212 @@ fn what_is_packed_is_still_where_a_session_and_a_folder_stood() {
     assert_eq!(folders, ["/w/crag/src"]);
     let reply = observe::last_reply(&conn, "old").unwrap();
     assert_eq!(reply.as_deref(), Some("Fixed again."));
+}
+
+/// A plan of forty steps, longer than one passage.
+fn plan(steps: usize, long: &str) -> String {
+    let step = |n| format!("{n}. Paint wall {n} {long}\n");
+    format!(
+        "Here is the plan for painting the kitchen in {steps} steps.\n{}",
+        (1..=steps).map(step).collect::<String>()
+    )
+}
+
+#[test]
+fn the_step_of_a_plan_that_is_asked_for_is_what_is_quoted() {
+    let conn = ledger();
+    let text = plan(40, "twice, and let it dry for an hour");
+    let id = keep(&conn, &seen("/w", "s", Seen::Reply, &text));
+    let asked = ask("what was the 27th step of the plan for painting the kitchen?");
+    for _ in 0..2 {
+        let got = found(&conn, &asked);
+        assert_eq!(got[0].0, id);
+        assert!(got[0].1.starts_with("Here is the plan"), "{got:?}");
+        assert!(got[0].1.contains(" ... 27. Paint wall 27 "), "{got:?}");
+        assert!(got[0].1.chars().count() <= 400);
+        // Beside a prompt nothing is made of the number.
+        let beside = said(&conn, &asked, 3).unwrap();
+        assert!(beside
+            .iter()
+            .all(|f| crate::words::one_line(&f.row.text).contains(&f.part)));
+        read_all(&conn);
+        fold_all(&conn);
+    }
+}
+
+#[test]
+fn words_wanted_whole_bring_the_whole_turn_or_what_is_around_and_the_step() {
+    let conn = ledger();
+    let whole = |query| Ask {
+        whole: true,
+        ..ask(query)
+    };
+    let short = plan(40, "twice, for an hour");
+    assert!(short.len() < 3_000);
+    keep(&conn, &seen("/w", "a", Seen::Reply, &short));
+    let got = search(&conn, &whole("plan for painting the kitchen"), 5).unwrap();
+    assert_eq!(got[0].part, format!("reply: {}", short.trim()));
+    assert_eq!(got.len(), 1, "its other passages are in it");
+
+    let conn = ledger();
+    let long = plan(150, "twice, and let it dry for about an hour or two");
+    keep(&conn, &seen("/w", "a", Seen::Reply, &long));
+    let got = search(
+        &conn,
+        &whole("step 97 of the plan for painting the kitchen"),
+        1,
+    )
+    .unwrap();
+    let text = &got[0].part;
+    assert!(text.starts_with("reply: Here is the plan"), "{text}");
+    assert!(text.contains("\n97. Paint wall 97 ") || text.contains("\n...\n97. "));
+    assert!(
+        text.contains("\n...\n") && text.ends_with("\n..."),
+        "{text}"
+    );
+    assert!(!text.contains("Paint wall 60 ") && text.len() < 3_000);
+    // Asked for all, no word of it is given twice, and none is left out.
+    let got = search(&conn, &whole("plan for painting the kitchen wall"), 50).unwrap();
+    let hours: usize = got.iter().map(|f| f.part.matches("hour").count()).sum();
+    assert_eq!(hours, 150);
+}
+
+#[test]
+fn a_reply_given_whole_comes_with_what_it_answers_and_that_is_not_said_twice() {
+    let conn = ledger();
+    let asked = "I signed the lease today. What do I do about the old flat?";
+    keep(&conn, &seen("/w", "a", Seen::Message, asked));
+    keep(&conn, &seen("/w", "b", Seen::Message, "and the weather?"));
+    keep(&conn, &seen("/w", "a", Seen::Tool, "calendar opened"));
+    let reply = format!(
+        "Give notice to the landlord. {}",
+        "Clean it well. ".repeat(40)
+    );
+    keep(&conn, &seen("/w", "a", Seen::Reply, &reply));
+    let all = Ask {
+        whole: true,
+        ..ask("notice to the landlord of the old flat")
+    };
+    let got = search(&conn, &all, 9).unwrap();
+    let text: Vec<&str> = got.iter().map(|f| f.part.as_str()).collect();
+    let times = |of: &str| text.iter().map(|t| t.matches(of).count()).sum::<usize>();
+    assert_eq!(
+        (times("signed the lease"), times("Give notice")),
+        (1, 1),
+        "{text:?}"
+    );
+    let want = format!("answering: {asked}\nreply: Give notice");
+    assert!(
+        text[0].starts_with(asked) || text[0].starts_with(&want),
+        "{text:?}"
+    );
+    // Who says what is said where the operator speaks after another.
+    keep(&conn, &seen("/w", "c", Seen::Reply, "The zebra is fed."));
+    keep(&conn, &seen("/w", "c", Seen::Message, "And the lion?"));
+    let zebra = Ask {
+        query: "zebra",
+        ..all
+    };
+    let got = search(&conn, &zebra, 9).unwrap();
+    assert_eq!(
+        got[0].part,
+        "reply: The zebra is fed.\noperator: And the lion?"
+    );
+    let got = search(
+        &conn,
+        &Ask {
+            query: "notice landlord",
+            ..all
+        },
+        9,
+    )
+    .unwrap();
+    assert!(got[0].part.starts_with(&want), "{got:?}");
+}
+
+#[test]
+fn what_the_operator_said_follows_what_was_found_best() {
+    let conn = ledger();
+    let long = "A garden wants water, light and patience in every season. ".repeat(20);
+    for i in 0..30 {
+        let session = format!("s{i}");
+        let mine = format!("My garden has {i} roses, and I water them on my own.");
+        keep(&conn, &seen("/w", &session, Seen::Message, &mine));
+        keep(&conn, &seen("/w", &session, Seen::Reply, &long));
+        let mut hook = seen("/w", &session, Seen::Message, "garden task done");
+        hook.said_by = Some("task-notification".into());
+        keep(&conn, &hook);
+    }
+    let all = Ask {
+        whole: true,
+        ..ask("water, light and patience for a garden in every season")
+    };
+    for _ in 0..2 {
+        let got = search(&conn, &all, 5).unwrap();
+        assert_eq!(got.len(), 15);
+        let mine = |f: &Found| f.row.seen == "message" && f.part.starts_with("My garden has");
+        assert!(got[5..].iter().all(mine), "{got:?}");
+        let mut told: Vec<&str> = got.iter().map(|f| f.part.as_str()).collect();
+        told.sort_unstable();
+        told.dedup();
+        assert_eq!(told.len(), 15, "each once");
+        let cut = Ask {
+            whole: false,
+            ..all
+        };
+        assert!(search(&conn, &cut, 5).unwrap().len() <= 5);
+        fold_all(&conn);
+    }
+}
+
+#[test]
+fn what_was_said_on_the_day_asked_about_comes_first() {
+    let conn = ledger();
+    for day in 1..=20 {
+        for n in 0..3 {
+            let mut o = seen("/w", &format!("d{day}-{n}"), Seen::Message, "");
+            o.text = format!("we moved the release to another date, meeting {day}.{n}");
+            let at = format!("2026-01-{day:02}T1{n}:00:00Z");
+            record_at(&conn, &o, &at).unwrap().unwrap();
+        }
+    }
+    let from = crate::clock::unix_seconds("2026-01-05T00:00:00Z").unwrap() as u32;
+    let during = [(from, from + 86_399)];
+    let asked = Ask {
+        during: &during,
+        ..ask("what did we decide about the release?")
+    };
+    for _ in 0..2 {
+        let got = search(&conn, &asked, 5).unwrap();
+        let days = |f: &Found| f.row.seen_at.starts_with("2026-01-05");
+        assert!(got[..3].iter().all(days), "{got:?}");
+        assert_eq!(got.len(), 5, "and the others come after");
+        read_all(&conn);
+        fold_all(&conn);
+    }
+    // Nothing of its words is needed.
+    let asked = Ask {
+        query: "what happened then?",
+        ..asked
+    };
+    assert_eq!(search(&conn, &asked, 9).unwrap().len(), 3);
+}
+
+#[test]
+fn a_moment_is_opened_with_what_is_beside_it_in_its_session() {
+    let conn = ledger();
+    for i in 0..12 {
+        let session = if i % 2 == 0 { "a" } else { "b" };
+        keep(
+            &conn,
+            &seen("/w", session, Seen::Message, &format!("turn {i}")),
+        );
+    }
+    for _ in 0..2 {
+        let got = moment(&conn, 7).unwrap();
+        let turns: Vec<&str> = got.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(turns, ["turn 2", "turn 4", "turn 6", "turn 8", "turn 10"]);
+        assert!(moment(&conn, 99).unwrap().is_empty());
+        fold_all(&conn);
+    }
 }

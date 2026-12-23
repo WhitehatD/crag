@@ -24,6 +24,9 @@ pub struct Ask<'a> {
     pub here: &'a [u16],
     /// The time, in seconds since 1970.
     pub now: u32,
+    /// The first and the last second of each stretch of time the question names
+    /// ([`crate::when::days`]).
+    pub during: &'a [(u32, u32)],
 }
 
 /// Every note there is: the facts of each part, and the notes in no part yet.
@@ -68,6 +71,11 @@ pub const WEIGHTS: [f32; SIGNS] = [
 /// which is shown for it ([`best`]): it was the older one's words that were
 /// asked for. Fitted with the weights.
 pub const FOLLOWED: f32 = 1.0;
+
+/// What it is worth to be of the time the question names, when nothing else is.
+/// The more there is of that time, the less it says, as with a word that many
+/// have. Not fitted: hardly any real prompt names a day.
+pub const DATED: f32 = 3.0;
 
 /// What a question finds in every note.
 #[derive(Debug, Clone, Default)]
@@ -270,6 +278,31 @@ pub fn signs<E>(
     Ok(out)
 }
 
+/// Which notes are of the time the question names, and what that is worth.
+fn dated(ask: &Ask, index: &Index) -> (Vec<bool>, f32) {
+    if ask.during.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    let of_parts = index.parts.iter().flat_map(|p| p.as_chunks().0);
+    let of_new = index
+        .new
+        .iter()
+        .map(|n| n.first_chunk().unwrap_or(&[0; lists::FACTS]));
+    let (mut then, mut there, mut have) = (Vec::new(), 0, 0);
+    for d in of_parts.chain(of_new).map(Doc::of_facts) {
+        let is = d.number != 0
+            && ask
+                .during
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(&d.saved_at));
+        there += usize::from(d.number != 0);
+        have += usize::from(is);
+        then.push(is);
+    }
+    let rare = |have: f32| ln_1p((there as f32 - have + 0.5).max(0.0) / (have + 0.5));
+    (then, DATED * rare(have as f32) / rare(1.0).max(1e-9))
+}
+
 /// What is known of a note whatever is asked.
 fn standing(d: &Doc, ask: &Ask) -> [f32; SIGNS] {
     let mut s = [0.0; SIGNS];
@@ -326,13 +359,16 @@ pub fn rank<E>(
 ) -> Result<Ranked, E> {
     let found = signs(ask, index, lists)?;
     let score = |s: &[f32; SIGNS]| s.iter().zip(&WEIGHTS).fold(0.0, |a, (s, w)| a + s * w);
+    let (then, worth) = dated(ask, index);
+    let then = |i: usize| then.get(i) == Some(&true);
     let all = found
         .numbers
         .iter()
         .zip(&found.signs)
         .zip(&found.shares)
-        .filter(|((n, _), shares)| **n != 0 && **shares)
-        .map(|((n, s), _)| Place(score(s), *n));
+        .enumerate()
+        .filter(|(i, ((n, _), shares))| **n != 0 && (**shares || then(*i)))
+        .map(|(i, ((n, s), _))| Place(score(s) + if then(i) { worth } else { 0.0 }, *n));
     // Made a heap at once, which takes less than adding one after another.
     Ok(Ranked(BinaryHeap::from(all.collect::<Vec<_>>())))
 }
@@ -532,6 +568,7 @@ mod tests {
             record: Some("src kettle port"),
             here: &[1],
             now: NOW,
+            during: &[(NOW - 7 * DAY, NOW - 6 * DAY)],
         };
         let bits = |v: Vec<(u32, f32)>| -> Vec<(u32, u32)> {
             v.into_iter().map(|(n, s)| (n, s.to_bits())).collect()
@@ -571,6 +608,31 @@ mod tests {
         let got = ask_of(&notes(), 5, 5, &early);
         assert!(got.len() >= 3);
         assert!(got.iter().all(|x| x.1.is_finite()));
+    }
+
+    #[test]
+    fn what_is_of_the_day_asked_about_comes_first_and_nothing_is_left_out() {
+        let at = |days: u32| NOW - days * DAY;
+        let mut ask = Ask {
+            prompt: "what did we agree about the kettle?",
+            here: &[1],
+            now: NOW,
+            ..Default::default()
+        };
+        let before = ask_of(&notes(), 2, 2, &ask);
+        assert_ne!(before[0].0, 4);
+        let during = [(at(6), at(6))];
+        ask.during = &during;
+        let got = ask_of(&notes(), 2, 2, &ask);
+        assert!(got.len() >= before.len() && got.iter().any(|n| n.0 == 4));
+        let place = |of: &[(u32, f32)], n| of.iter().position(|x| x.0 == n).unwrap_or(9);
+        assert!(place(&got, 4) < place(&before, 4), "{got:?} {before:?}");
+        // A time that all of them are of says nothing.
+        let all = [(0, NOW)];
+        ask.during = &all;
+        let got = ask_of(&notes(), 2, 2, &ask);
+        let order = |of: &[(u32, f32)]| of.iter().map(|n| n.0).collect::<Vec<_>>();
+        assert_eq!(order(&got)[..before.len()], order(&before)[..]);
     }
 
     #[test]

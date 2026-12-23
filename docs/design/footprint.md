@@ -721,6 +721,94 @@ memory under its limit, and the time not by itself.
 Two gaps no step owned are closed. **A git that hangs is ended after 10 s**; before, it held an open bridge's call for
 ever. **The end of a reply in `session_now` loses its lines with credentials**, like all else that is recorded.
 
+## What a search gives of what was said
+
+Two changes to the reply of `recall`, tried on 118 questions of LongMemEval_S that may be looked at and then
+run once on the other 382. Each question has a ledger of its own with about 48 chats and the notes a small
+model wrote of them. No model answers: the reply is read for the facts the answer needs, each by its numbers
+and names, or by its rarest words where it has fewer than three. That is a stand-in for a reader, and says
+nothing of whether an answer would be right.
+
+- **A turn that was said is found as a passage.** It is given as a row beside them only when the question
+  quotes it: nine tenths of what is asked, by weight, close together. Before, the same talk filled places twice.
+- **A passage is quoted up to 400 characters**, not 200. A prompt still quotes 200.
+
+| | n | Before | After | 95% interval |
+|---|---|---|---|---|
+| LongMemEval_S, untouched: every fact is in the reply | 367 | 73.6% | 78.7% | +2.5 to +8.2 |
+| the same: every chat that holds the answer is in it | 382 | 92.9% | 92.1% | -2.1 to +0.5 |
+| the same: tokens a reply | 382 | 909 | 1,055 | |
+| `past-tool` | 759 | 54.2% | 73.1% | +15.8 to +22.1 |
+| the same: tokens a reply | 759 | 302 | 569 | |
+| `past`, `locomo`, `locomo-tool`, `current`, `stranger` | | | no worse | |
+| eight words out of an old turn find it again (looked-at chats) | 590 | 588 | 587 | |
+
+- On `past-tool` each change alone is worth between 5 and 6 points, and both together 19.
+- **It finds no more chats, and costs tokens.** For the same tokens a sixth note and a sixth moment put every
+  chat in 94.0% of the replies and every fact in 76.6%. Asking for more finds chats, quoting more keeps what they say.
+- **Not run: `own`, `own-tool`, `seen` and the tokens of real replies**, which need the owner's ledger. The
+  order of the notes is untouched, so the first two cannot move. A real reply was estimated at about 1,600 tokens
+  against a limit of 1,700. Here, where all that was seen is talk, five moments cost 146 more.
+
+**The test itself asks for 20 notes and 30 passages, whole, and neither change touches that.** There the new
+finder is about as good as crag 1.0.8 with its model: every fact is handed over on 347 of the 367 untouched
+questions against 349 (12 gained, 14 lost). Of the 23 questions crag answered wrongly in December it now hands
+over what was missing in three. Three are still short (the 27th of a list of 100, a concert, a contract
+signed "four weeks ago"), and one is newly short.
+
+The measure is a little kind: on the contract it took a passage about contracts for the fact.
+
+**Tried and dropped, on the questions looked at:** a line for each chat not in the reply yet (more chats, but
+fewer of the facts than the next notes by rank), passages lifted or lowered by the chat they are of, notes
+lifted by a subject shared with the first ones (two questions of 112), other weights for passages (the shipped
+ones are at the best of the range).
+
+## Days, places in a list, and all of it whole
+
+What the wrong answers on LongMemEval_S showed, built in general form. Tuned on the 121 of its 500 questions that may be
+looked at; the ledgers now have each chat's own date as its time.
+
+- **A day the question names or counts back to** (`crag-find/src/when.rs`): "four weeks ago", "last Saturday", "in the past
+  two months", "since May 3", "between January 3 and February 5", 2023-05-20. What was saved, seen or said then comes up,
+  the more so the less there is of that time, as with a rare word. Nothing is left out for it. Words that only count
+  back are not looked for: an old "three weeks ago" counted from another day. English and dates in figures only, and only
+  in an agent's own search: in a prompt a day is mostly beside the point.
+- **A place in a list**: "the 27th", "step 7". The search quotes how the list opens and that line of it.
+- **What was seen is opened with what is beside it**: `recall(source_id=-81234)` gives that turn or result whole, and under it
+  how the few before and after it in its session begin.
+- **`limit=30` or more gives every word whole.** A long turn is opened around what was found (all of it up to 3,000
+  characters, for the first twelve), a reply comes with the message it answers, and for each passage two more of the
+  operator's own messages follow. The reply to a normal search says so; the tools' descriptions are as they were (299 tokens).
+
+| | n | Before | After | 95% interval |
+|---|---|---|---|---|
+| `locomo`, first 3 and 1/rank; `current`; `stranger` | 730 | | the same | 0.0 to 0.0 |
+| `locomo-tool` | 630 | 79.0% | 79.0% | 0.0 to 0.0 |
+| `past` | 759 | 39.0% | 39.7% | -0.4 to +1.7 |
+| `past-tool` | 759 | 72.9% | 72.6% | -1.6 to +1.1 |
+| tokens a reply, `locomo-tool` / `past-tool` | | 555 / 568 | 582 / 599 | |
+| the fullest normal reply of the test in `say.rs`, tokens (limit 1,700) | | | 1,637 | |
+| looked-at questions, a normal search: every fact in the reply | 115 | 87 | 90 | 3 gained, none lost |
+
+Before is 3e1dc98. Nothing a prompt is answered with has changed, so what moved in `past` is noise. **Not run: `own`,
+`own-tool`, `seen` and the tokens of real replies**, which need the owner's ledger.
+
+**How much is worth handing over.** Each fact has to stand in the reply word for word, or in a note with all its numbers
+and names. That is stricter than the measure further up, which counted a person's age as handed over when it was not.
+
+| `limit` | Tokens | Questions with every fact, of 115 | Facts word for word, of 224 |
+|---|---|---|---|
+| 40 passages, without the operator's further messages | 14,586 | 110 | |
+| 60 passages, without them | 20,326 | 112 | |
+| 30 | 15,980 | 113 | 219 |
+| 40 | 20,348 | 114 | 221 |
+| 60 | 28,942 | 115 | 223 |
+| 80 | 37,285 | 115 | 224 |
+
+So the operator's own words are worth more than more of everything. The test's contexts are the replies to `limit=60`, word for word.
+
+**Not timed yet:** `limit=60` on a ledger of the size of a used one. It opens more packed blocks than a normal search.
+
 ## What step 7 settled
 
 What crag puts in front of an agent, counted with `o200k_base` as the scoreboard does.

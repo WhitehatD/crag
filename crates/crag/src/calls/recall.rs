@@ -62,7 +62,9 @@ pub(crate) struct Recall {
     /// projects its conversation touched. Takes precedence over `project`.
     #[serde(default)]
     pub(crate) projects: Vec<String>,
-    /// How many notes; when nothing is said, 5 and [`MORE`] in a line each.
+    /// How many notes, and how many things seen; when nothing is said, 5, and
+    /// [`MORE`] notes in a line each. Who asks for [`text::WHOLE_FROM`] or more is
+    /// given their words whole.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// The caller shows only some hits and says which itself
@@ -81,6 +83,12 @@ impl Recall {
     /// says how many it wants.
     pub(crate) fn more(&self) -> usize {
         self.limit.map_or(MORE, |_| 0)
+    }
+
+    /// Whether what is found is given whole: an agent that asks for so much wants to
+    /// read it all, and not to open one after another. A hook shows what it chooses.
+    pub(crate) fn whole(&self) -> bool {
+        self.limit() >= text::WHOLE_FROM && !self.reports_shown && !self.notes_only
     }
 }
 
@@ -140,12 +148,19 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         false => Scope::within(&ask.projects),
     };
     let here = scope.projects();
+    // Only an agent's own search is read for the days it names. In a prompt they
+    // are mostly beside the point: "fix what broke yesterday".
+    let during = match ask.reports_shown {
+        true => Vec::new(),
+        false => clock::during(query),
+    };
     let question = crag_core::Ask {
         prompt: query,
         with_reply: ask.with_reply.as_deref(),
         record: ask.record.as_deref(),
         here,
         as_ranked: ask.as_ranked,
+        during: &during,
     };
 
     // A caller asking for notes only gets what was said when it names how much.
@@ -163,6 +178,8 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         only: None,
         seen: if ask.notes_only { 0 } else { ask.limit() },
         said,
+        during: &during,
+        whole: ask.whole(),
     };
     // It takes longer than the notes do, so a second thread looks for it
     // meanwhile, where there is a processor for one.
@@ -205,6 +222,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         // The notes that rank after them, a line each.
         "more": more,
         "seen": past.seen,
+        "whole": ask.whole(),
     });
     Ok(Answer { reply, shown })
 }
@@ -238,11 +256,12 @@ fn notes(
         hit["shown"] != true && hit["historical"].is_null() && hit["superseded_by_newer"].is_null()
     };
     let full = ask.full.unwrap_or(ask.limit());
+    let chars = if ask.whole() { usize::MAX } else { STORY_CHARS };
     for (i, hit) in hits.iter_mut().filter(showable).enumerate() {
         if i < full {
-            detail_hit(hit, conn, asked, until);
+            detail_hit(hit, conn, asked, chars, until);
         } else if hit["headline"].as_str().is_none_or(|h| h.trim().is_empty()) {
-            tell(hit, conn, asked);
+            tell(hit, conn, asked, STORY_CHARS);
         }
     }
     Ok((hits, more))
@@ -293,6 +312,7 @@ fn within(
     until: Deadline,
 ) -> Result<Answer> {
     let session = whole_id(conn, session)?;
+    let during = clock::during(query);
     let of_it = past::Ask {
         asked: query,
         folder: None,
@@ -301,13 +321,16 @@ fn within(
         only: Some(&session),
         seen: ask.limit(),
         said: 0,
+        during: &during,
+        whole: ask.whole(),
     };
     let past = past::find(conn, &of_it);
     if past.seen.is_empty() {
         return record(conn, &session, until);
     }
     Ok(Answer {
-        reply: json!({ "ok": true, "query": query, "within": session, "seen": past.seen }),
+        reply: json!({ "ok": true, "query": query, "within": session, "seen": past.seen,
+            "whole": ask.whole() }),
         ..Default::default()
     })
 }
@@ -464,26 +487,22 @@ pub(crate) fn hit_json(h: &Hit, conn: &Connection) -> Value {
     hit
 }
 
-/// Fill in the fragment of a hit that answers `query`.
-fn tell(hit: &mut Value, conn: &Connection, query: &str) {
+/// Fill in the fragment of a hit that answers `query`, at most `chars` of it.
+fn tell(hit: &mut Value, conn: &Connection, query: &str, chars: usize) {
     let content = conn.query_row(
         "SELECT content FROM insights WHERE id = ?1",
         [hit["id"].as_i64()],
         |r| r.get::<_, String>(0),
     );
     if let Ok(content) = content {
-        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
+        let story = crag_core::recall::sentences::answering(&content, query, chars);
         hit["story"] = json!(story);
     }
 }
 
 /// A note given one line: its number, its day and its headline, or, when it has
 /// none, the part of it the query is about.
-pub(crate) fn line_json(
-    h: &Hit,
-    conn: &Connection,
-    query: &str,
-) -> Value {
+pub(crate) fn line_json(h: &Hit, conn: &Connection, query: &str) -> Value {
     let mut hit = json!({
         "id": h.id,
         "project": h.project,
@@ -510,12 +529,18 @@ fn headline(conn: &Connection, id: i64) -> Option<String> {
 /// Fill in what a hit shows in full: its fragment, what was declared about
 /// it since, what it named, and what git did to its declared files, asked until
 /// `until`. Only for the hits a reply shows whole; the rest go by headline and
-/// subject.
-pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until: Deadline) {
+/// subject. Of its story at most `chars`.
+pub(crate) fn detail_hit(
+    hit: &mut Value,
+    conn: &Connection,
+    query: &str,
+    chars: usize,
+    until: Deadline,
+) {
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
-    tell(hit, conn, query);
+    tell(hit, conn, query, chars);
     // What was saved after this note about the same things: said with the
     // note, never as a verdict on it.
     if let Ok(later) = later::later(conn, id, RELATIONS_PER_HIT) {
@@ -538,7 +563,7 @@ pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until:
 
 /// How much of a note's story a recall hit carries: the fragment around
 /// the query's words.
-const STORY_CHARS: usize = 320;
+pub(crate) const STORY_CHARS: usize = 320;
 
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@
 //! Whether a note still stands is not kept here. That is asked of
 //! [`crate::subject`], once a question has ranked them.
 
-use super::{at_one_moment, together};
+use super::{asked_for, at_one_moment, together};
 use crate::recall::sentences::flat_body;
 use anyhow::Result;
 use crag_find::{best, lists, rank, Doc, Index, Note, Ranked};
@@ -495,6 +495,9 @@ pub struct Ask<'a> {
     /// The notes as they rank, an older value of a subject beside its newest:
     /// what plain search would give, for a comparison.
     pub as_ranked: bool,
+    /// The times the question names ([`crate::clock::during`]): what was saved
+    /// then comes up.
+    pub during: &'a [(u32, u32)],
 }
 
 /// A note a question found.
@@ -562,12 +565,14 @@ fn ranked(conn: &Connection, ask: &Ask) -> Result<Ranked> {
     let facts: Vec<&[u8]> = parts.iter().map(|p| p.1.as_slice()).collect();
     let new: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
     let now = crate::store::stamp::now().as_secs();
+    let prompt = asked_for(ask.prompt, ask.during);
     let ask = crag_find::Ask {
-        prompt: ask.prompt,
+        prompt: &prompt,
         with_reply: ask.with_reply,
         record: ask.record,
         here: &here,
         now: u32::try_from(now).unwrap_or(u32::MAX),
+        during: ask.during,
     };
     let index = Index {
         parts: &facts,

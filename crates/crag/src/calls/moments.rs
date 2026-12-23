@@ -128,7 +128,7 @@ pub(crate) fn after(
         if let Some(h) = crag_core::recall::by_id(conn, id)? {
             let mut hit = super::recall::hit_json(&h, conn);
             let until = Deadline::within(super::recall::RECALL_WAIT);
-            super::recall::detail_hit(&mut hit, conn, &t.path, until);
+            super::recall::detail_hit(&mut hit, conn, &t.path, super::recall::STORY_CHARS, until);
             return Ok(Some(hit));
         }
     }
