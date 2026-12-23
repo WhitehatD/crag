@@ -152,6 +152,9 @@ pub(crate) struct Delivered {
     /// The notes shown.
     #[serde(default)]
     pub(crate) notes: Vec<i64>,
+    /// What else it was given ([`crag_core::session::given::key`]).
+    #[serde(default)]
+    pub(crate) else_given: Vec<i64>,
     /// `prompt` when a prompt's block showed them: counted as a prompt that
     /// carried memory ([`crag_core::usage`]).
     #[serde(default)]
@@ -183,13 +186,13 @@ pub(crate) fn shown(conn: &Connection, by: &Caller, notes: &[i64]) -> Result<()>
     }
 }
 
-/// A hook's block was put in front of a session: recorded, so that no note is
+/// A hook's block was put in front of a session: recorded, so that nothing is
 /// shown to it twice, and counted. Writes.
 pub(crate) fn delivered(conn: &Connection, by: &Caller, block: &Delivered) -> Result<()> {
     together(conn, |conn| {
         shown(conn, by, &block.notes)?;
         let now = stamp::utcnow_iso();
-        for note in &block.notes {
+        for note in block.notes.iter().chain(&block.else_given) {
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
             )?

@@ -413,8 +413,9 @@ impl Run {
         self.recalled = true;
         let hits: Vec<say::Hit> = serde_json::from_value(found["hits"].clone())
             .map_err(|_| Failed("what was recalled was not understood".into()))?;
-        let said: Vec<say::Said> =
+        let mut said: Vec<say::Said> =
             serde_json::from_value(found["said"].clone()).unwrap_or_default();
+        said.retain(|said| self.may_quote(conn, here, typed, said, &asked));
         let opening = opening.said();
         let block = say::prompt(&say::Prompt {
             opening: &opening,
@@ -427,15 +428,31 @@ impl Run {
             checked: &checked,
         });
         let first_with_memory = self.first && !(block.shown.is_empty() && opening.is_empty());
-        if here.identified() && (!block.shown.is_empty() || first_with_memory) {
+        let gave = !(block.shown.is_empty() && block.given.is_empty());
+        if here.identified() && (gave || first_with_memory) {
             self.delivered = Some(Delivered {
                 session_id: here.session_id.clone(),
                 notes: block.shown,
+                else_given: block.given,
                 moment: Some("prompt".into()),
                 first_with_memory,
             });
         }
         Ok(block.text)
+    }
+
+    /// Whether what was `said` elsewhere may be put in front of the session: it was
+    /// not yet, or what was `typed` is about it.
+    fn may_quote(
+        &self,
+        conn: &Connection,
+        here: &Standing,
+        typed: &str,
+        said: &say::Said,
+        asked: &str,
+    ) -> bool {
+        let given = session::given::before(conn, &here.session_id, &said.keys(asked));
+        !given.unwrap_or(false) || session::given::about(conn, typed, &said.text).unwrap_or(false)
     }
 
     /// What a session's first prompt opens with: where the last session in the

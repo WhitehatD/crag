@@ -10,6 +10,7 @@
 //! once. So a hook never writes back the row it read before it answered: it
 //! says what happened ([`Did`]), and that is applied to the row as it is then.
 
+pub mod given;
 mod goes_on;
 
 pub use goes_on::goes_on;

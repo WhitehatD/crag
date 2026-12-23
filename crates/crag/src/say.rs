@@ -9,6 +9,7 @@
 //! with the tokenizer bench/perf counts with.
 
 use crate::calls::moments::Changed;
+use crag_core::session::given;
 use crag_core::text::{cut, part};
 use serde_json::{json, Value};
 
@@ -19,6 +20,8 @@ pub(crate) struct Block {
     /// Empty when there is nothing to say.
     pub(crate) text: String,
     pub(crate) shown: Vec<i64>,
+    /// What else it put there, by what it goes by ([`given::key`]).
+    pub(crate) given: Vec<i64>,
 }
 
 /// How much of a recall a prompt asks for ([`crate::calls::recall::Recall`]).
@@ -103,22 +106,26 @@ pub(crate) struct Prompt<'a> {
 /// </crag-memory>
 /// ```
 ///
-/// A note this session was shown keeps its place and is not said again, and no
-/// lower one takes the place: what ranks sixth is right for 3 prompts in 100.
+/// A note this session was shown keeps its place and is not said again, unless the
+/// prompt names it ([`Hit::named`]), and no lower one takes the place: what ranks
+/// sixth is right for 3 prompts in 100. What was said and was quoted to it before is
+/// taken out by the hook, by the same rule.
 pub(crate) fn prompt(p: &Prompt) -> Block {
     let mut lines = p.opening.to_vec();
     let mut shown = Vec::new();
-    for hit in best(p).into_iter().filter(|h| !h.shown) {
+    for hit in best(p).into_iter().filter(|h| !h.shown || h.named(p.query)) {
         // The project is said where it is not the one the agent stands in.
         let home = p.names.first();
         let project = hit.project.as_ref().filter(|p| Some(*p) != home);
         lines.push(note_line(hit, project, p.query, p.checked, NOTE_CHARS));
         shown.push(hit.id);
     }
-    lines.extend(quote_line(p));
+    let quoted = p.said.iter().find(|s| s.is_from_another(p.session_id));
+    lines.extend(quoted.map(|s| quote_line(s, p)));
     Block {
         text: block(&lines),
         shown,
+        given: quoted.map_or_else(Vec::new, |s| s.keys(p.asked)),
     }
 }
 
@@ -221,22 +228,12 @@ fn day(saved: &str, checked: &str) -> String {
 /// `[20 Nov] another session: "..."`: the best of what was said that this
 /// session did not say itself. What nobody saved as a note is still put in front
 /// of the agent.
-fn quote_line(p: &Prompt) -> Option<String> {
-    let other = |s: &&Said| s.session_id.as_deref() != Some(p.session_id);
-    let said = p
-        .said
-        .iter()
-        .filter(other)
-        .find(|s| !s.words().trim().is_empty())?;
-    let words = match said.part.as_deref() {
-        Some(answers) => cut(answers, QUOTE_CHARS),
-        None => part(&said.text, p.asked, QUOTE_CHARS),
-    };
-    Some(format!(
+fn quote_line(said: &Said, p: &Prompt) -> String {
+    format!(
         "[{}] another session: {}",
         day(&said.first_at, p.checked),
-        crag_core::words::quote(&words)
-    ))
+        crag_core::words::quote(&said.quoted(p.asked))
+    )
 }
 
 /// `lines` as what a hook prints; nothing when there are none. What is quoted may
@@ -260,6 +257,7 @@ pub(crate) fn after_tool(hit: &Hit, checked: &str) -> Block {
     Block {
         text: block(&[line]),
         shown: vec![hit.id],
+        ..Default::default()
     }
 }
 
@@ -398,6 +396,29 @@ impl Said {
     fn words(&self) -> &str {
         self.part.as_deref().unwrap_or(&self.text)
     }
+
+    /// Whether it says anything `session` did not say itself.
+    fn is_from_another(&self, session: &str) -> bool {
+        self.session_id.as_deref() != Some(session) && !self.words().trim().is_empty()
+    }
+
+    /// What a prompt quotes of it, where `asked` is the prompt with the reply it
+    /// answers.
+    fn quoted(&self, asked: &str) -> String {
+        match self.part.as_deref() {
+            Some(answers) => cut(answers, QUOTE_CHARS),
+            None => part(&self.text, asked, QUOTE_CHARS),
+        }
+    }
+
+    /// What it goes by among what a session was given: all of it, since another part
+    /// of it is the same thing said, and the words quoted, since a session that goes
+    /// on adds to what it is part of.
+    pub(crate) fn keys(&self, asked: &str) -> Vec<i64> {
+        [&*self.text, &*self.quoted(asked)]
+            .map(|words| given::key("said", words))
+            .to_vec()
+    }
 }
 
 /// What the blocks read of a note recall found.
@@ -440,6 +461,17 @@ pub(crate) struct Hit {
 impl Hit {
     fn headline(&self) -> Option<&str> {
         self.headline.as_deref().filter(|l| !l.trim().is_empty())
+    }
+
+    /// Whether `prompt` names it, by its number or its subject.
+    fn named(&self, prompt: &str) -> bool {
+        let id = self.id.to_string();
+        // `#12`, or a number long enough to be no amount or count.
+        let number = prompt
+            .split(|c: char| !c.is_ascii_digit() && c != '#')
+            .any(|n| n.strip_prefix('#') == Some(&id) || n == id && n.len() > 3);
+        let subject = self.subject.as_deref().filter(|s| s.contains('.'));
+        number || subject.is_some_and(|s| prompt.to_lowercase().contains(&s.to_lowercase()))
     }
 
     /// Whether nothing of the note is there to be shown.

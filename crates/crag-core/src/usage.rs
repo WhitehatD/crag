@@ -313,7 +313,9 @@ pub fn report(conn: &Connection, day: &str, who: &Reporter) -> Result<Value> {
         }
     }
     let count = |sql: &str| -> i64 { conn.query_row(sql, [day], |r| r.get(0)).unwrap_or(0) };
-    let shown = count("SELECT COUNT(*) FROM notes_shown WHERE substr(shown_at, 1, 10) = ?1");
+    let shown = count(
+        "SELECT COUNT(*) FROM notes_shown WHERE note_id > 0 AND substr(shown_at, 1, 10) = ?1",
+    );
     let mut refused = Map::new();
     for (outcome, name) in REFUSALS {
         let n: i64 = conn

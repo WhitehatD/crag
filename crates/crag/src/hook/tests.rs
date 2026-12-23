@@ -157,6 +157,76 @@ fn a_prompt_is_answered_with_what_is_known_and_then_kept() {
 }
 
 #[test]
+fn what_was_said_elsewhere_is_quoted_again_only_to_a_prompt_about_it() {
+    let (db, _conn, w) = workspace("quoted");
+    let at = w.join("crag");
+    let says = |session: &str, text: &str| {
+        hook(
+            Event::Prompt,
+            "claude-code",
+            &db,
+            &prompt_at(&at, session, text),
+        )
+    };
+    says("s0", "The warehouse export runs at 03:40 since the index build overran, so check it before the reports");
+    // Enough else was said to tell a common word from a rare one.
+    for (k, of) in "kettle invoice gateway login carousel payroll scanner voucher compass                     garden bakery harbour tractor lantern orchard puzzle violin museum"
+        .split_whitespace()
+        .enumerate()
+    {
+        let text = format!("Look at the {of} so that it is done before the page is built");
+        says(&format!("t{k}"), &text);
+    }
+    let quoted = |out: &str| out.contains("export runs at 03:40");
+    let first = says("s1", "when does the warehouse export run");
+    assert!(quoted(&first), "{first}");
+    // Prompts about something else, that share a word with it.
+    for other in [
+        "check the colours of the logo so they match before tomorrow",
+        "is it done, so I can build on it",
+        "the reports look nice",
+    ] {
+        let out = says("s1", other);
+        assert!(!quoted(&out), "{other}: {out}");
+    }
+    let about = says(
+        "s1",
+        "did the warehouse export overrun the index build again",
+    );
+    assert!(quoted(&about), "{about}");
+    // Another session was not given it.
+    let new = says("s2", "the reports look nice");
+    assert!(quoted(&new), "{new}");
+}
+
+#[test]
+fn a_note_that_was_given_comes_again_when_its_number_or_its_subject_is_named() {
+    let (db, conn, w) = workspace("named-again");
+    let new = crag_core::recall::New {
+        story: "We moved the meeting slot to Tuesday at ten.",
+        project: Some("crag"),
+        note_type: "decision",
+        headline: Some("The meeting slot is Tuesday at ten"),
+        subject: Some("meeting.slot"),
+        ..Default::default()
+    };
+    let id = crag_core::recall::save(&conn, &new).unwrap();
+    let says = |text: &str| {
+        let out = hook(
+            Event::Prompt,
+            "claude-code",
+            &db,
+            &prompt_at(&w.join("crag"), "s1", text),
+        );
+        out.contains(&format!("#{id} "))
+    };
+    assert!(says("when is the meeting slot"));
+    assert!(!says("when is the meeting slot"));
+    assert!(says(&format!("the meeting in #{id}, who comes to it")));
+    assert!(says("is meeting.slot still right"));
+}
+
+#[test]
 fn a_prompt_is_asked_with_the_reply_it_answers_and_what_the_session_did() {
     let (db, conn, w) = workspace("context");
     let at = w.join("crag");
