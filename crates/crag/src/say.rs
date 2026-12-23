@@ -9,6 +9,7 @@
 //! with the tokenizer bench/perf counts with.
 
 use crate::calls::moments::About;
+use crag_core::session::given;
 use crag_core::text::{ask_lines, cut, part};
 use crag_core::words::printable;
 use serde_json::{json, Value};
@@ -20,6 +21,8 @@ pub(crate) struct Block {
     /// Empty when there is nothing to say.
     pub(crate) text: String,
     pub(crate) shown: Vec<i64>,
+    /// What else it put there, by what it goes by ([`given::key`]).
+    pub(crate) given: Vec<i64>,
 }
 
 /// How much of a recall a prompt asks for ([`crate::calls::recall::Recall`]).
@@ -55,7 +58,7 @@ pub(crate) const ELSEWHERE: usize = 3;
 const OTHERS: usize = 2;
 
 /// The most characters of what a note says a prompt shows.
-const NOTE_CHARS: usize = 80;
+const NOTE_CHARS: usize = crag_core::text::LINE_CHARS;
 
 /// The most characters of the one thing said elsewhere that a prompt quotes. On
 /// LoCoMo one quote of this length holds the evidence for 36% of questions,
@@ -64,6 +67,10 @@ const QUOTE_CHARS: usize = 200;
 
 /// The most characters of the note a tool call is given: a whole headline.
 const TOOL_NOTE_CHARS: usize = 200;
+
+/// The most characters of the last session's answer where the prompt was not found
+/// to go on with it.
+const BRIEF_CHARS: usize = 240;
 
 /// The most characters of a handoff a session's first prompt opens with.
 const HANDOFF_CHARS: usize = 200;
@@ -105,12 +112,14 @@ pub(crate) struct Prompt<'a> {
 ///
 /// Who asked to be asked before one of them changes has a line under it.
 ///
-/// A note this session was shown keeps its place and is not said again, and no
-/// lower one takes the place: what ranks sixth is right for 3 prompts in 100.
+/// A note this session was shown keeps its place and is not said again, unless the
+/// prompt names it ([`Hit::named`]), and no lower one takes the place: what ranks
+/// sixth is right for 3 prompts in 100. What was said and was quoted to it before is
+/// taken out by the hook, by the same rule.
 pub(crate) fn prompt(p: &Prompt) -> Block {
     let mut lines = p.opening.to_vec();
     let mut shown = Vec::new();
-    for hit in best(p).into_iter().filter(|h| !h.shown) {
+    for hit in best(p).into_iter().filter(|h| !h.shown || h.named(p.query)) {
         // The project is said where it is not the one the agent stands in.
         let home = p.names.first();
         let project = hit.project.as_ref().filter(|p| Some(*p) != home);
@@ -118,10 +127,12 @@ pub(crate) fn prompt(p: &Prompt) -> Block {
         lines.extend(ask_lines(&hit.ask_first));
         shown.push(hit.id);
     }
-    lines.extend(quote_line(p));
+    let quoted = p.said.iter().find(|s| s.is_from_another(p.session_id));
+    lines.extend(quoted.map(|s| quote_line(s, p)));
     Block {
         text: block(&lines),
         shown,
+        given: quoted.map_or_else(Vec::new, |s| s.keys(p.asked)),
     }
 }
 
@@ -240,22 +251,12 @@ fn day(saved: &str, checked: &str) -> String {
 /// `[20 Nov] another session: "..."`: the best of what was said that this
 /// session did not say itself. What nobody saved as a note is still put in front
 /// of the agent.
-fn quote_line(p: &Prompt) -> Option<String> {
-    let other = |s: &&Said| s.session_id.as_deref() != Some(p.session_id);
-    let said = p
-        .said
-        .iter()
-        .filter(other)
-        .find(|s| !s.words().trim().is_empty())?;
-    let words = match said.part.as_deref() {
-        Some(answers) => cut(answers, QUOTE_CHARS),
-        None => part(&said.text, p.asked, QUOTE_CHARS),
-    };
-    Some(format!(
+fn quote_line(said: &Said, p: &Prompt) -> String {
+    format!(
         "[{}] another session: {}",
         day(&said.first_at, p.checked),
-        crag_core::words::quote(&words)
-    ))
+        crag_core::words::quote(&said.quoted(p.asked))
+    )
 }
 
 /// `lines` as what a hook prints; nothing when there are none. Whoever writes to a
@@ -281,6 +282,7 @@ pub(crate) fn after_tool(hit: &Hit, checked: &str) -> Block {
     Block {
         text: block(&lines),
         shown: vec![hit.id],
+        ..Default::default()
     }
 }
 
@@ -308,23 +310,53 @@ pub(crate) struct Handoff {
     pub(crate) opens: String,
 }
 
+/// Where the last session here left its work: who it was and until when, then a
+/// line for each thing that says where the work stands ([`crag_core::text::left_off`]).
+///
 /// ```text
-/// Last session here: claude-code, last seen 2026-11-25 21:58; recall(session="9f1c…") has its record.
+/// Last session here: claude-code, until 2026-11-25 21:58; recall(session="9f1c2a77") has more.
+///   asked last: "now the booking links"
+///   answered last: "The meetings page is live. ... Building now: booking links."
 /// ```
 ///
-/// A pointer, not the record: the same for whatever the first prompt asks,
-/// and the agent opens the record when its work picks that session up.
-pub(crate) fn left_off_paragraph(left: &crag_core::observe::LeftOff) -> String {
-    let who = left
-        .harness
-        .as_deref()
-        .map(|h| format!("{h}, "))
-        .unwrap_or_default();
-    format!(
-        "Last session here: {who}last seen {}; recall(session=\"{}\") has its record.",
-        crag_core::clock::local_minute(&left.last_seen_at),
-        left.session_id.as_deref().unwrap_or_default()
-    )
+/// It is handed over, not only pointed to: an agent that has to go and look up
+/// where it stands does so in several calls, or not at all.
+///
+/// `goes_on` says whether the prompt was found to go on with it. Where it was not,
+/// it still may, in words nobody can foresee ("that agent has been at it for an
+/// hour now"): then less of the answer is given, and nobody is sent to read more.
+pub(crate) fn left_off_paragraph(
+    left: &crag_core::observe::LeftOff,
+    here: &str,
+    goes_on: bool,
+) -> String {
+    let who = left.harness.as_deref().filter(|h| *h != "unknown");
+    let who = who.map(|h| format!("{h}, ")).unwrap_or_default();
+    let id = short(left.session_id.as_deref().unwrap_or_default());
+    let (more, most) = match goes_on {
+        true => (
+            format!("; recall(session=\"{id}\") has more."),
+            crag_core::text::ANSWER_CHARS,
+        ),
+        false => (String::new(), BRIEF_CHARS),
+    };
+    let until = crag_core::clock::local_minute(&left.last_seen_at);
+    let mut out = format!("Last session here: {who}until {until}{more}");
+    let stood = crag_core::text::left_off(left, Some(here), most);
+    for line in stood {
+        out.push_str(&format!("\n  {line}"));
+    }
+    out
+}
+
+/// As much of a session's id as names it: of a UUID its first part, a fifth of its
+/// tokens. `recall` takes the start of an id where one session has it.
+fn short(id: &str) -> &str {
+    let is_uuid = id.len() == 36 && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    match id.split_once('-') {
+        Some((first, _)) if is_uuid => first,
+        _ => id,
+    }
 }
 
 /// `Last handoff here, #5422 2026-10-18: ...`, the paragraph a session's first
@@ -396,6 +428,29 @@ impl Said {
     fn words(&self) -> &str {
         self.part.as_deref().unwrap_or(&self.text)
     }
+
+    /// Whether it says anything `session` did not say itself.
+    fn is_from_another(&self, session: &str) -> bool {
+        self.session_id.as_deref() != Some(session) && !self.words().trim().is_empty()
+    }
+
+    /// What a prompt quotes of it, where `asked` is the prompt with the reply it
+    /// answers.
+    fn quoted(&self, asked: &str) -> String {
+        match self.part.as_deref() {
+            Some(answers) => cut(answers, QUOTE_CHARS),
+            None => part(&self.text, asked, QUOTE_CHARS),
+        }
+    }
+
+    /// What it goes by among what a session was given: all of it, since another part
+    /// of it is the same thing said, and the words quoted, since a session that goes
+    /// on adds to what it is part of.
+    pub(crate) fn keys(&self, asked: &str) -> Vec<i64> {
+        [&*self.text, &*self.quoted(asked)]
+            .map(|words| given::key("said", words))
+            .to_vec()
+    }
 }
 
 /// What the blocks read of a note recall found.
@@ -448,6 +503,17 @@ impl Hit {
         self.headline.as_deref().filter(|l| !l.trim().is_empty())
     }
 
+    /// Whether `prompt` names it, by its number or its subject.
+    fn named(&self, prompt: &str) -> bool {
+        let id = self.id.to_string();
+        // `#12`, or a number long enough to be no amount or count.
+        let number = prompt
+            .split(|c: char| !c.is_ascii_digit() && c != '#')
+            .any(|n| n.strip_prefix('#') == Some(&id) || n == id && n.len() > 3);
+        let subject = self.subject.as_deref().filter(|s| s.contains('.'));
+        number || subject.is_some_and(|s| prompt.to_lowercase().contains(&s.to_lowercase()))
+    }
+
     /// Whether nothing of the note is there to be shown.
     fn says_nothing(&self) -> bool {
         self.headline().is_none() && self.story.trim().is_empty() && self.subject.is_none()
@@ -462,7 +528,7 @@ pub(crate) struct SubjectEarlier {
 
 /// What the server tells a client about itself at `initialize`: all the guidance
 /// there is for an agent whose harness has no instruction file.
-pub(crate) const INSTRUCTIONS: &str = "Shared memory: recall first, save what is decided.";
+pub(crate) const INSTRUCTIONS: &str = "Shared memory: recall first, save decisions.";
 
 /// Asks a client that defers tools behind a search step to load this one
 /// with the session instead. Claude Code defers every MCP tool by default and
@@ -481,7 +547,10 @@ pub(crate) const AGENT_TOOLS: [&str; 2] = ["save", "recall"];
 /// a call left out or got wrong is said in the refusal, once, to the agent it
 /// happened to, instead of to every session beforehand.
 ///
-/// A headline is asked for in twelve words because a prompt shows the first
+/// A story is asked to open with the moments it will be needed in, since what is
+/// asked for later seldom uses the words of what was decided: a rule about paying
+/// is needed by a prompt that says a bill came. What holds is said by the
+/// headline, asked for in twelve words because a prompt shows the first
 /// [`NOTE_CHARS`] characters of it.
 pub(crate) fn tool_defs() -> Vec<Value> {
     let text = || json!({ "type": "string" });
@@ -506,7 +575,7 @@ pub(crate) fn tool_defs() -> Vec<Value> {
     let mut all = vec![
         tool(
             "save",
-            "Keep one decision, result or preference, with dates and numbers.",
+            "Keep one thing. Story: \"When X or Y: ...\", dates, numbers.",
             json!({
                 "story": text(),
                 "headline": said("12 words"),
@@ -844,27 +913,84 @@ Emily Carter asked to be asked before this changes (2026-12-22).
     }
 
     #[test]
-    fn where_work_stopped_is_a_pointer_to_the_last_sessions_record() {
-        let mut left = crag_core::observe::LeftOff {
-            session_id: Some("old".into()),
+    fn a_new_session_is_handed_where_the_last_one_left_its_work() {
+        let long = format!(
+            "The meetings page is live. {} Building now: links.",
+            "It works. ".repeat(90)
+        );
+        let git = |branch: &str, uncommitted, ahead| {
+            Some(crag_core::read::checkout::Checkout {
+                branch: Some(branch.into()),
+                uncommitted,
+                ahead: Some(ahead),
+                ..Default::default()
+            })
+        };
+        let open = |at: &str, git, changed: &[&str]| crag_core::observe::Open {
+            at: at.into(),
+            unread: at.ends_with("old"),
+            late: at.ends_with("large"),
+            git,
+            changed: changed.iter().map(|c| c.to_string()).collect(),
+        };
+        let left = crag_core::observe::LeftOff {
+            session_id: Some("9f1c2a77-1b01-4d4e-b72c-054224108b2c".into()),
             harness: Some("codex".into()),
             last_seen_at: "2026-11-25T20:58:00+00:00".into(),
-            said: vec!["add observations".into()],
+            asked: Some("now the booking links".into()),
+            replied: vec!["You've hit your limit".into(), long],
+            running: vec!["Booking links".into(), "Backend tests".into()],
+            open: vec![
+                open("D:/w/crm", git("main", 0, 0), &["a.rs"]),
+                open("D:/w/crm-links", git("links", 17, 2), &["V174.sql"]),
+                open("D:/w/looked-at", git("main", 0, 0), &[]),
+                open("D:/Downloads/offer.docx", None, &[]),
+                open("D:/w/crm-old", None, &["a.java", "b.java"]),
+                open("D:/w/very-old", None, &[]),
+                open("D:/w/large", None, &["d.java"]),
+                open("D:/w/crm/gone", None, &["c.java"]),
+            ],
             ..Default::default()
         };
-        let p = left_off_paragraph(&left);
+        let p = left_off_paragraph(&left, "D:/w/crm", true);
+        let lines: Vec<&str> = p.lines().collect();
         assert!(
-            p.starts_with("Last session here: codex, last seen 2026-11-2"),
+            lines[0].starts_with("Last session here: codex, until 2026-11-2")
+                && lines[0].ends_with("; recall(session=\"9f1c2a77\") has more."),
             "{p}"
         );
+        assert_eq!(lines[1], "  asked last: \"now the booking links\"");
+        assert_eq!(lines[2], "  answered last: \"You've hit your limit\"");
         assert!(
-            p.ends_with("; recall(session=\"old\") has its record."),
+            lines[3].starts_with("  answered before that: \"The meetings page is live.")
+                && lines[3].ends_with("Building now: links.\""),
             "{p}"
         );
-        assert!(!p.contains("add observations"), "{p}");
-        left.harness = None;
-        let p = left_off_paragraph(&left);
-        assert!(p.starts_with("Last session here: last seen "), "{p}");
+        assert_eq!(
+            lines[4..],
+            [
+                "  started, no end seen: Booking links; Backend tests",
+                "  D:/w/crm-links [links]: 17 files not committed (last changed V174.sql), 2 commits not pushed",
+                "  D:/w/large: last changed d.java; git was too slow to say more",
+                "  changed outside git: D:/Downloads/offer.docx",
+                "  also worked in, not readable just now: D:/w/crm-old/a.java and 1 more place",
+            ],
+            "nothing is said of a place where nothing waits"
+        );
+        // Paid once a session.
+        assert!(tokens(&p) <= 350, "{} tokens", tokens(&p));
+        let brief = left_off_paragraph(&left, "D:/w/crm", false);
+        assert!(!brief.contains("recall("), "{brief}");
+        assert!(brief.contains("Building now: links."), "{brief}");
+        assert!(tokens(&brief) <= 230, "{} tokens", tokens(&brief));
+
+        let bare = crag_core::observe::LeftOff {
+            session_id: Some("ses_1".into()),
+            ..Default::default()
+        };
+        let p = left_off_paragraph(&bare, "", true);
+        assert!(p.starts_with("Last session here: until "), "{p}");
+        assert!(p.ends_with("recall(session=\"ses_1\") has more."), "{p}");
     }
 
     #[test]
@@ -917,6 +1043,17 @@ Emily Carter asked to be asked before this changes (2026-12-22).
             let one = json!([{ "note": 1, "rel": rel }]);
             assert!(crag_core::refs::structured(&one).is_ok(), "{rel}");
         }
+    }
+
+    #[test]
+    fn a_story_is_asked_to_open_with_when_it_is_needed() {
+        // What is asked later seldom has the words of what was decided. Without
+        // this no agent wrote the moment down; the headline still says what holds.
+        let save = &tool_defs()[0];
+        let what = save["description"].as_str().unwrap();
+        assert!(what.contains("Story: \"When X or Y: ...\""), "{what}");
+        let takes = &save["inputSchema"]["properties"];
+        assert_eq!(takes["headline"]["description"], "12 words");
     }
 
     #[test]
@@ -1018,13 +1155,32 @@ Emily Carter asked to be asked before this changes (2026-12-22).
                 "also": if k == 1 { vec!["2026-11-26T20:58:00+00:00"] } else { vec![] },
             })
         };
-        let reply = json!({
-            "query": "when does the export run",
-            "hits": (6_001..=6_005).map(note).collect::<Vec<_>>(),
-            "seen": (1..=5).map(seen).collect::<Vec<_>>(),
-        });
-        let spent = tokens(&crag_core::text::recall_hits(&reply));
-        println!("{spent}");
-        assert!(spent <= 1_700, "{spent}");
+        // Talk is quoted at more length, and the first of all at most.
+        let said = |k: i64| {
+            json!({
+                "id": k, "seen_at": "2026-11-25T20:58:00+00:00", "folder": tree, "seen": "reply",
+                "snippet": long(k).repeat(3),
+            })
+        };
+        for seen in [
+            (1..=5).map(seen).collect::<Vec<_>>(),
+            (1..=5).map(said).collect(),
+        ] {
+            let reply = json!({
+                "query": "when does the export run",
+                "hits": (6_001..=6_005).map(note).collect::<Vec<_>>(),
+                "more": (6_006..=6_008).map(note).collect::<Vec<_>>(),
+                "seen": seen,
+            });
+            let text = crag_core::text::recall_hits(&reply);
+            let spent = tokens(&text);
+            println!("{spent} tokens, {} characters", text.chars().count());
+            assert!(
+                spent <= 1_700,
+                "{spent} of {} characters",
+                text.chars().count()
+            );
+            assert_eq!(text.lines().filter(|l| l.starts_with('-')).count(), 5);
+        }
     }
 }

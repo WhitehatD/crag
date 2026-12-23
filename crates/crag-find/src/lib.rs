@@ -42,10 +42,13 @@ pub mod maths;
 mod note;
 mod rank;
 pub mod sentences;
+pub mod when;
 pub mod wordpiece;
 pub mod words;
 
 pub use encoder::{Encoder, HEAVIEST, LONGEST};
 pub use lists::Doc;
 pub use note::{pieces_of, Note};
-pub use rank::{best, rank, signs, Ask, Found, Index, Ranked, Shown, FOLLOWED, SIGNS, WEIGHTS};
+pub use rank::{
+    best, rank, signs, Ask, Found, Index, Ranked, Shown, DATED, FOLLOWED, SIGNS, WEIGHTS,
+};

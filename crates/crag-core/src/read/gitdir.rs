@@ -129,6 +129,61 @@ impl Repo {
         })
     }
 
+    /// The other working trees of this repository, with when git last changed
+    /// anything of each, in seconds since 1970, the last first.
+    pub fn others(&self) -> Vec<(PathBuf, i64)> {
+        let kept = std::fs::read_dir(self.common.join("worktrees"));
+        let changed = |file: PathBuf| {
+            let at = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
+            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(since.as_secs() as i64)
+        };
+        let tree = |kept: std::fs::DirEntry| {
+            let own = kept.path();
+            // It names the `.git` file of the working tree.
+            let at = std::fs::read_to_string(own.join("gitdir")).ok()?;
+            // Newer gits may write it relative to the folder it is kept in.
+            let work = match Path::new(at.trim()).parent()? {
+                work if work.is_relative() && !is_drive_path(at.trim()) => own.join(work),
+                work => work.to_path_buf(),
+            };
+            let work = PathBuf::from(crate::files::named::full(&crate::paths::slash(&work), ""));
+            let last = [own.join("index"), own.join("logs/HEAD"), own.join("HEAD")];
+            let last = last.into_iter().filter_map(changed).max()?;
+            (work != self.work).then_some((work, last))
+        };
+        let mut out: Vec<(PathBuf, i64)> = Vec::new();
+        // There are few, so each is put in its place.
+        for (work, at) in kept.into_iter().flatten().flatten().filter_map(tree) {
+            out.insert(out.partition_point(|o| o.1 >= at), (work, at));
+        }
+        out
+    }
+
+    /// Whether a remote of it has a branch called `branch`, as far as was last
+    /// heard. `None` when it has no remotes, and when its refs cannot be read here.
+    pub fn on_a_remote(&self, branch: &str) -> Option<bool> {
+        if self.reftable() {
+            return None;
+        }
+        let mut refs = Vec::new();
+        walk_refs(&self.common.join("refs/remotes"), "refs/remotes", &mut refs);
+        let mut names: Vec<String> = refs.into_iter().map(|r| r.0).collect();
+        let packed = std::fs::read_to_string(self.common.join("packed-refs"));
+        let packed = packed.unwrap_or_default();
+        let named = packed.lines().filter_map(|l| Some(l.split_once(' ')?.1));
+        names.extend(
+            named
+                .filter(|n| n.starts_with("refs/remotes/"))
+                .map(str::to_string),
+        );
+        let of_a_remote = |n: &String| {
+            let name = n.strip_prefix("refs/remotes/")?.split_once('/')?.1;
+            Some(name == branch)
+        };
+        (!names.is_empty()).then(|| names.iter().filter_map(of_a_remote).any(|is| is))
+    }
+
     /// Every ref and what it holds, and HEAD, as one fingerprint: it moves
     /// when and only when a commit, a checkout, a fetch, a branch or a tag
     /// changes what history is reachable. `None` when the refs cannot be read
@@ -249,6 +304,40 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_repository_knows_its_other_working_trees_however_git_wrote_where_they_are() {
+        let dir = scratch("others");
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let mut made = Vec::new();
+        for tree in ["one", "two"] {
+            let at = dir.with_file_name(format!("{name}-{tree}"));
+            let _ = std::fs::remove_dir_all(&at);
+            git(
+                &dir,
+                &["worktree", "add", "-q", "-b", tree, at.to_str().unwrap()],
+            );
+            made.push(at);
+        }
+        let kept = dir.join(format!(".git/worktrees/{name}-two/gitdir"));
+        std::fs::write(&kept, format!("../../../../{name}-two/.git\n")).unwrap();
+        let slash = |p: &Path| crate::paths::slash(p);
+        let others = |at: &Path| {
+            let mut all: Vec<String> = discover(at)
+                .unwrap()
+                .others()
+                .iter()
+                .map(|o| slash(&o.0))
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(others(&dir), [slash(&made[0]), slash(&made[1])]);
+        assert_eq!(others(&made[0]), [slash(&made[1])], "but not itself");
+        for at in made.iter().chain([&dir]) {
+            let _ = std::fs::remove_dir_all(at);
+        }
     }
 
     #[test]

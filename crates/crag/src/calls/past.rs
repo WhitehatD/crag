@@ -30,9 +30,15 @@ pub(crate) struct Ask<'a> {
     /// The session that what is found is put in front of unasked: what was said in
     /// it is passed over, since its agent has that already.
     pub(crate) but: Option<&'a str>,
+    /// The one session that is asked about.
+    pub(crate) only: Option<&'a str>,
     /// How many things seen, and how many things said, are wanted.
     pub(crate) seen: usize,
     pub(crate) said: usize,
+    /// The times the question names, and whether what was said is wanted whole
+    /// ([`seen::Ask`]).
+    pub(crate) during: &'a [(u32, u32)],
+    pub(crate) whole: bool,
 }
 
 /// What of the past a recall answers with, each best first.
@@ -57,6 +63,9 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         folder: ask.folder,
         here: ask.here,
         but: ask.but,
+        only: ask.only,
+        during: ask.during,
+        whole: ask.whole,
     };
     let or_none = |what: &str, found: Result<Vec<Found>>| {
         found.unwrap_or_else(|e| {
@@ -65,13 +74,79 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
         })
     };
     let seen = or_none("seen", seen::search(conn, &past, ask.seen));
+    // Whoever reads these cuts them for itself.
+    let past = seen::Ask {
+        whole: false,
+        ..past
+    };
     let said = or_none("said", seen::said(conn, &past, ask.said));
     let mut disk = Disk::default();
     let home = crag_core::paths::slash(crate::home_dir());
     Past {
-        seen: seen.into_iter().map(|f| row(f, &home, &mut disk)).collect(),
+        seen: seen
+            .into_iter()
+            .enumerate()
+            .map(|found| {
+                if ask.whole {
+                    found.1
+                } else {
+                    best_first(found)
+                }
+            })
+            .map(|f| row(f, &home, &mut disk))
+            .collect(),
         said: said.into_iter().map(passage).collect(),
     }
+}
+
+/// The most characters given of the best of what was seen: a whole passage of what
+/// was said, or as much of a result. With less of it an agent asks again for the
+/// words beside those it was given.
+const BEST_CHARS: usize = 600;
+
+/// The best of what was found is given with more around what answers. Not where all
+/// is given whole.
+fn best_first((n, mut f): (usize, Found)) -> Found {
+    if n == 0 {
+        f.part = crag_core::text::wider(&f.row.text, &f.part, BEST_CHARS);
+    }
+    f
+}
+
+/// One thing seen, whole, by its number: what was sent and what came back, as it
+/// was kept; and `beside`, the few before and after it in its session, each as a
+/// search gives it.
+pub(crate) fn whole(conn: &Connection, id: i64) -> Result<Option<Value>> {
+    let mut rows = seen::moment(conn, id)?;
+    let Some(asked) = rows.iter().position(|r| r.id == id) else {
+        return Ok(None);
+    };
+    let r = rows.remove(asked);
+    let mut disk = Disk::default();
+    let home = crag_core::paths::slash(crate::home_dir());
+    let beside = rows.into_iter().map(|r| {
+        let found = Found {
+            part: r.text.clone(),
+            until: r.seen_at.clone(),
+            row: r,
+            score: 0.0,
+            also: Vec::new(),
+        };
+        row(found, &home, &mut disk)
+    });
+    let beside: Vec<Value> = beside.collect();
+    Ok(Some(json!({
+        "id": r.id,
+        "seen_at": r.seen_at,
+        "folder": r.folder,
+        "seen": r.seen,
+        "said_by": r.said_by,
+        "session_id": r.session_id,
+        "tool": r.tool,
+        "subject": r.subject,
+        "text": r.text,
+        "beside": beside,
+    })))
 }
 
 /// One thing seen: the record the notes were made from, and everything no note
@@ -140,13 +215,8 @@ fn files_of(r: &Row, home: &str, disk: &mut Disk) -> Vec<String> {
 /// shorter says what the call was about. They may have been cut short, so each is
 /// looked for by its name.
 fn arguments(json: &str) -> Vec<String> {
-    let value = |name: &str| {
-        let (_, after) = json.split_once(&format!("\"{name}\":"))?;
-        let mut values = serde_json::Deserializer::from_str(after).into_iter::<Value>();
-        let value = values.next()?.ok()?;
-        value.as_str().filter(|v| !v.is_empty()).map(str::to_string)
-    };
     let names = harness::path_arguments();
+    let value = |name: &str| named::argument(json, name);
     names.into_iter().filter_map(value).collect()
 }
 

@@ -119,7 +119,7 @@ pub struct Same {
     pub headline: Option<String>,
 }
 
-/// A note of a subject, with how it opens.
+/// A note of a subject, with how it opens ([`crate::words::headed`]).
 #[derive(Debug, Clone, Serialize)]
 pub struct Quoted {
     pub id: i64,
@@ -298,11 +298,13 @@ impl<'c> Slots<'c> {
     }
 
     fn quoted(&self, id: i64) -> Result<Quoted> {
-        let (saved, content): (Option<String>, String) = self
+        type Row = (Option<String>, Option<String>, String);
+        let (saved, headline, story): Row = self
             .conn
-            .prepare_cached("SELECT created_at, content FROM insights WHERE id = ?1")?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let said = crate::recall::sentences::flat_body(&content);
+            .prepare_cached("SELECT created_at, headline, content FROM insights WHERE id = ?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let story = crate::recall::sentences::flat_body(&story);
+        let said = crate::words::headed(headline.as_deref(), &story);
         let said = crate::words::clip(&said, SAID_CHARS);
         Ok(Quoted {
             id,
@@ -462,7 +464,10 @@ mod tests {
         let [earlier] = &of_new.earlier[..] else {
             panic!("{of_new:?}");
         };
-        assert_eq!((earlier.id, earlier.said.as_str()), (mid, "user.device"));
+        assert_eq!(
+            (earlier.id, earlier.said.as_str()),
+            (mid, "a headline. user.device")
+        );
         assert_eq!(used(&conn, Some("p"), 5).unwrap()[0], "user.device");
         // Two of its notes are gone, one way and the other.
         drop(slots);
@@ -542,6 +547,33 @@ mod tests {
             machine: Some("laptop".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_older_value_is_said_first_however_its_story_opens() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        let story = "When a van is loaded or a round is planned: at most 40 crates go in it.";
+        for (id, headline) in [
+            (1, None),
+            (2, Some("40 crates a van")),
+            (3, Some("36 a van")),
+        ] {
+            conn.execute(
+                "INSERT INTO insights (id, project, type, content, headline, subject, created_at)
+                 VALUES (?1, 'p', 'decision', ?2, ?3, 'van.load', '2026-01-01T00:00:00Z')",
+                params![id, story, headline],
+            )
+            .unwrap();
+        }
+        let said: Vec<String> = slot(3, 3, &mut Slots::new(&conn).unwrap())
+            .unwrap()
+            .unwrap()
+            .earlier
+            .into_iter()
+            .map(|e| e.said)
+            .collect();
+        assert_eq!(said, [format!("40 crates a van. {story}"), story.into()]);
     }
 
     #[test]

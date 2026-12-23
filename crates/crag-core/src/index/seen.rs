@@ -23,7 +23,8 @@ pub(crate) use imported::{came_with, has_imported, Imported};
 pub use imported::{entries, forget_import, imported_rows, spans};
 pub(crate) use rows::{by_id, last_in_folders, newest, sign, Which};
 
-use super::at_one_moment;
+use super::{asked_for, at_one_moment};
+use crate::observe::Seen;
 use crate::store::together;
 use anyhow::Result;
 use crag_find::{words, Encoder};
@@ -113,6 +114,28 @@ pub struct Ask<'a> {
     pub here: &'a [String],
     /// A session whose own rows are passed over: it has them already.
     pub but: Option<&'a str>,
+    /// The one session whose rows are wanted.
+    pub only: Option<&'a str>,
+    /// The times the question names ([`crate::clock::during`]): what was seen and
+    /// said then comes up.
+    pub during: &'a [(u32, u32)],
+    /// Of what was said, give the words whole, and more of a long turn than the
+    /// passage of it that was found.
+    pub whole: bool,
+}
+
+impl Ask<'_> {
+    /// Whether what `session` saw may be an answer.
+    fn takes(&self, session: Option<&str>) -> bool {
+        self.but.is_none_or(|but| session != Some(but))
+            && self.only.is_none_or(|only| session == Some(only))
+    }
+
+    /// The same, by the number a session goes by: two may share one.
+    fn may_take(&self) -> impl Fn(u32) -> bool {
+        let (but, only) = (self.but.map(rows::number), self.only.map(rows::number));
+        move |session| but != Some(session) && only.is_none_or(|only| only == session)
+    }
 }
 
 /// A row a search found; of what was said, a passage: the row of its first turn,
@@ -141,17 +164,21 @@ fn again(f: &mut Found, at: String) {
 
 /// The best `most` of all that was seen: rows by their words, and by turns with
 /// them passages of what was said ([`said`]), which are found by more than that.
+/// Where they are wanted whole, more of what the operator said follows.
 pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
         let rows = search::search(conn, ask, most)?;
-        Ok(by_turns(rows, talk::said(conn, ask, most)?, most))
+        let talk = talk::said(conn, ask, most, talk::TOLD)?;
+        Ok(by_turns(rows, talk, most, ask.whole))
     })
 }
 
 /// Rows and passages by turns, a row first. Nothing is given twice: a passage with
 /// a turn that was given as a row is passed over, and so is a row that a passage
-/// has given.
-fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize) -> Vec<Found> {
+/// has given. Of a long turn one passage is enough, unless its words are wanted
+/// `whole`: then no turn is among the rows, the passages repeat nothing, and the
+/// operator's messages that are over come after the `most`.
+fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize, whole: bool) -> Vec<Found> {
     let mut given = std::collections::HashSet::new();
     let (mut rows, mut talk) = (rows.into_iter(), talk.into_iter());
     let mut out = Vec::new();
@@ -161,14 +188,19 @@ fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize) -> Vec<Found> 
             given.insert(r.row.id);
             out.push(r);
         }
-        let new = |t: &talk::Talk| !given.contains(&t.0.row.id) && given.is_disjoint(&t.1);
+        let new = |t: &talk::Talk| whole || !given.contains(&t.0.row.id) && given.is_disjoint(&t.1);
         if let Some((passage, turns)) = talk.find(new) {
             given.insert(passage.row.id);
             given.extend(turns);
             out.push(passage);
         }
         if out.len() >= most || out.len() == before {
-            out.truncate(most);
+            if whole {
+                let messages = talk.filter(|t| t.0.row.seen == Seen::Message.as_str());
+                out.extend(messages.map(|t| t.0));
+            } else {
+                out.truncate(most);
+            }
             return out;
         }
     }
@@ -177,7 +209,7 @@ fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize) -> Vec<Found> 
 /// The best `most` passages of what was said, prompts and replies, by their words
 /// and by the pieces the encoder gave them. There is no floor on the score.
 pub fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
-    let talk = talk::said(conn, ask, most)?;
+    let talk = talk::said(conn, ask, most, talk::QUOTED)?;
     Ok(talk.into_iter().map(|t| t.0).collect())
 }
 
@@ -186,6 +218,29 @@ pub fn said(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
 /// older ledger count once the encoder has read them.
 pub fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
     at_one_moment(conn, |conn| talk::held(conn, question))
+}
+
+/// Row `id`, with the few rows before and after it in its session, in order; or
+/// nothing when there is no such row.
+pub fn moment(conn: &Connection, id: i64) -> Result<Vec<Row>> {
+    /// How many rows to each side are looked at. Other sessions write among them.
+    const BESIDE: i64 = 4;
+    at_one_moment(conn, |conn| {
+        let mut rows = rows::Rows::new(conn);
+        let Some(asked) = rows.get(id)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for beside in id - BESIDE..=id + BESIDE {
+            if let Some(r) = rows.get(beside)? {
+                let same = r.session_id.is_some() && r.session_id == asked.session_id;
+                if beside == id || same {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// Make what was just recorded findable, in the transaction that recorded it:

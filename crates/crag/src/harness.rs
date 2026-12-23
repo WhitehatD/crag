@@ -393,6 +393,10 @@ pub struct Dialect {
     /// that much of a command's output whole (tests/install/first_notes.py
     /// measures it); 9,000 where nobody could look.
     pub part_bytes: usize,
+    /// How this harness says that a call goes on by itself, and that one has ended
+    /// ([`Background`]). `None` where it has no such calls, or was not seen to say
+    /// so: nothing is then said of any.
+    pub background: Option<Background>,
     /// How this harness records who wrote a prompt ([`Author`]). Declared
     /// from what the harness was seen to record, never assumed:
     /// [`Author::Unrecorded`] until it is.
@@ -415,6 +419,52 @@ pub enum Refuses {
 
 /// What a refusal begins with that crag's OpenCode plugin passes on as one.
 pub const REFUSED: &str = "crag-refuses: ";
+/// How a harness speaks of what it runs in the background: another agent, a
+/// command nobody waits for. Part of the payload contract, like [`Dialect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Background {
+    /// Where a call's answer names the run that goes on, each with the field and
+    /// the value that say it does, where a run that ended has a name too.
+    pub id_at: &'static [(&'static str, Option<(&'static str, &'static str)>)],
+    /// Where a call says what it is for.
+    pub what_at: &'static [&'static str],
+    /// What stands before the name of a run in a notice that it ended, and in a
+    /// call that ended it: in a prompt, in a call's arguments, in the transcript.
+    pub ended_by: &'static [&'static str],
+}
+
+impl Background {
+    /// The run that the call of payload `v` left going, and what it is for.
+    pub fn started(&self, v: &Value) -> Option<(String, String)> {
+        let goes_on = |(id_at, when): &(&str, Option<(&str, &str)>)| {
+            let does = when.is_none_or(|(field, is)| at(v, field).as_deref() == Some(is));
+            at(v, id_at).filter(|id| does && !id.is_empty())
+        };
+        let id = self.id_at.iter().find_map(goes_on)?;
+        Some((id, first(v, self.what_at).unwrap_or_default()))
+    }
+
+    /// Add to `ended` the runs that `text`, anything the harness writes, says ended.
+    pub fn ended(&self, text: &[u8], ended: &mut Vec<String>) {
+        for mark in self.ended_by {
+            // Looked for by the byte of it that is rarest in a transcript.
+            let rare = mark.bytes().position(|b| b == b'_' || b == b'<');
+            let rare = rare.unwrap_or(0);
+            for at in memchr::memchr_iter(mark.as_bytes()[rare], text) {
+                let from = at.checked_sub(rare).map(|from| &text[from..]);
+                let Some(id) = from.and_then(|t| t.strip_prefix(mark.as_bytes())) else {
+                    continue;
+                };
+                let of_a_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-';
+                let end = id.iter().position(|b| !of_a_name(b)).unwrap_or(id.len());
+                let id = String::from_utf8_lossy(&id[..end]).into_owned();
+                if !id.is_empty() && !ended.contains(&id) {
+                    ended.push(id);
+                }
+            }
+        }
+    }
+}
 
 /// How a harness records who wrote a prompt: a person, or the harness itself
 /// (a subagent handing back, a background task finishing, an inserted
@@ -569,6 +619,32 @@ impl Harness {
                 also_sets: &[],
                 asks_with: Some("AskUserQuestion"),
                 part_bytes: 24_000,
+                // An agent (`Agent`, `Workflow`) that goes on by itself says so in its
+                // `status`; one that was waited for has an `agentId` too. Its end is
+                // told in a `<task-notification>`, which opens a turn or, while the
+                // agent works, is only written to the transcript (2.1.x, seen in 548
+                // runs: 109 opened a turn).
+                background: Some(Background {
+                    id_at: &[
+                        ("tool_response.backgroundTaskId", None),
+                        (
+                            "tool_response.taskId",
+                            Some(("tool_response.status", "async_launched")),
+                        ),
+                        // An entry of its to-do list has a `taskId` as well.
+                        ("tool_response.taskId", Some(("tool_name", "Monitor"))),
+                        (
+                            "tool_response.agentId",
+                            Some(("tool_response.status", "async_launched")),
+                        ),
+                    ],
+                    what_at: &[
+                        "tool_input.description",
+                        "tool_response.workflowName",
+                        "tool_input.command",
+                    ],
+                    ended_by: &["<task-id>", "\"task_id\":\"", "\"shell_id\":\""],
+                }),
                 author: Author::Recorded(CLAUDE_CODE_RECORD),
             },
             Harness::Codex => Dialect {
@@ -669,6 +745,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: None,
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Recorded(CODEX_RECORD),
             },
             Harness::Cursor => Dialect {
@@ -797,6 +874,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: None,
                 part_bytes: 9_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // Pinned from xai-org/grok-build's own source (crates/codegen/
@@ -914,6 +992,7 @@ impl Harness {
                 also_sets: &["CURSOR_AGENT"],
                 asks_with: Some("AskQuestion"),
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // docs.github.com/en/copilot/reference/hooks-configuration, read
@@ -998,6 +1077,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: None,
                 part_bytes: 16_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // google-gemini/gemini-cli's source (packages/core/src/hooks/),
@@ -1082,6 +1162,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: Some("ask_user"),
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // kiro.dev/docs/hooks.md, hooks/types.md, hooks/actions.md,
@@ -1167,6 +1248,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: None,
                 part_bytes: 9_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // Devin Desktop (formerly Windsurf) and Devin CLI share one
@@ -1257,6 +1339,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: None,
                 part_bytes: 9_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // qwenlm.github.io/qwen-code-docs/en/users/features/hooks,
@@ -1346,6 +1429,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: Some("ask_user_question"),
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Recorded(QWEN_CODE_RECORD),
             },
             // docs.factory.com/cli/configuration/hooks-guide, /mcp,
@@ -1422,6 +1506,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: Some("AskUser"),
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Unrecorded,
             },
             // OpenCode 1.x and 2.x, the CLI and the desktop app alike
@@ -1530,6 +1615,7 @@ impl Harness {
                 also_sets: &[],
                 asks_with: Some("question"),
                 part_bytes: 24_000,
+                background: None,
                 author: Author::Typed(Some(OPENCODE_RECORD)),
             },
         }

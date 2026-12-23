@@ -90,15 +90,16 @@ pub fn later(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Later>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A note this one's refs line named, with how it opens, verbatim.
+/// A note this one's refs line named, with what it says, verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Earlier {
     pub id: i64,
     pub saved: String,
     /// How this note relates to it: `supersedes`, `builds on` or `see`.
     pub relation: String,
-    /// The part of the earlier note's story, without its refs line, that
-    /// carries the most of the query's words, at most `chars` long.
+    /// The earlier note's headline and the part of its story, without its refs
+    /// line, that carries the most of the query's words
+    /// ([`crate::words::headed`]), at most `chars` long.
     pub story: String,
 }
 
@@ -168,8 +169,8 @@ pub fn window(text: &str, query: Option<&str>, n: usize) -> String {
 }
 
 /// The notes `id` declared a relation to, the ones it replaces first, then
-/// the newest; at most `limit`, each with the up to `chars` of its own
-/// words that carry the most of `query` ([`window`]). A replaced note is never delivered alone, so the note that
+/// the newest; at most `limit`, each with what it says in up to `chars`
+/// ([`Earlier::story`]). A replaced note is never delivered alone, so the note that
 /// replaced it carries what it said: the old value stays in front of the
 /// agent with its date, under the new one. A note the record does not count
 /// ([`crate::record`]) is never quoted, and one whose words were erased has
@@ -191,7 +192,7 @@ pub fn earlier(
               WHERE c.relation = 'supersedes' AND r.relation = 'supersedes'
                 AND r.ref_id != ?1 AND c.depth < 8
          )
-         SELECT c.ref_id, i.created_at, c.relation, i.content FROM chain c
+         SELECT c.ref_id, i.created_at, c.relation, i.content, i.headline FROM chain c
            JOIN insights i ON i.id = c.ref_id
           WHERE COALESCE(i.status, '') NOT IN ('waiting', 'refused', 'deleted')
           GROUP BY c.ref_id
@@ -202,6 +203,7 @@ pub fn earlier(
     )?;
     let rows = stmt.query_map(params![id, limit as i64], |r| {
         let content: String = r.get(3)?;
+        let headline: Option<String> = r.get(4)?;
         let body: String = content
             .lines()
             .filter(|l| crate::refs::body_of(l).is_none())
@@ -211,7 +213,10 @@ pub fn earlier(
             id: r.get(0)?,
             saved: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             relation: r.get(2)?,
-            story: window(&body, query, chars),
+            story: crate::words::clip(
+                &crate::words::headed(headline.as_deref(), &window(&body, query, chars)),
+                chars,
+            ),
         })
     })?;
     rows.map(|earlier| {
@@ -402,6 +407,17 @@ refs: supersedes #{old} · see #{ctx}"
         assert_eq!(got[0].story, "one tablespoon per 6 oz of water");
         assert_eq!(got[1].id, ctx);
         assert!(earlier(&conn, old, 5, 200, None).unwrap().is_empty());
+        // Its headline says what it held, whatever of its story was asked for.
+        conn.execute(
+            "UPDATE insights SET headline = 'a spoon per 6 oz' WHERE id = ?1",
+            [old],
+        )
+        .unwrap();
+        let got = earlier(&conn, new, 5, 200, Some("tablespoon water")).unwrap();
+        assert_eq!(
+            got[0].story,
+            "a spoon per 6 oz. one tablespoon per 6 oz of water"
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod hook;
 mod import;
 mod instructions;
 mod keep_cmd;
+mod left_off;
 #[cfg(any(feature = "server", test))]
 mod load;
 mod mcp;

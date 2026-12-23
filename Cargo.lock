@@ -589,6 +589,7 @@ dependencies = [
  "hyper-util",
  "idna_adapter",
  "libc",
+ "memchr",
  "rusqlite",
  "serde",
  "serde_json",

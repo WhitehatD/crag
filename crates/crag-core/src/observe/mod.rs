@@ -19,8 +19,11 @@
 pub mod author;
 pub mod backfill;
 pub mod call;
+mod left;
 pub mod records;
 pub mod rows;
+
+pub use left::{left_off, session, sessions_beginning, Depth, LeftOff, Open, Place};
 
 use crate::index::seen::{self, newest, Row, Which};
 use crate::keep::{self, Moment, Said, Why};
@@ -438,172 +441,6 @@ pub fn folders_of(
     Ok(out.into_iter().map(|f| f.0).collect())
 }
 
-/// Where work in a folder stopped: the last session that worked there, other
-/// than the one asking, as its own record shows it. Sessions are closed, not
-/// ended, so this is read from what was seen, never from a note someone had
-/// to remember to write.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LeftOff {
-    pub session_id: Option<String>,
-    pub harness: Option<String>,
-    /// When that session last saw anything here.
-    pub last_seen_at: String,
-    /// The operator's last messages there, oldest first: those the harness
-    /// recorded as typed by a person.
-    pub said: Vec<String>,
-    /// Its last messages whose harness records no author, oldest first.
-    /// Never called the operator's: crag does not know who wrote them.
-    pub unattributed: Vec<String>,
-    /// Its last distinct actions (tool and subject), oldest first.
-    pub did: Vec<String>,
-}
-
-/// How many of a session's last messages [`session`] keeps, of each kind.
-pub const SAID_KEPT: usize = 10;
-/// How many distinct last actions [`session`] keeps.
-pub const DID_KEPT: usize = 15;
-
-/// The most rows of a session [`left_off`] and [`session`] read.
-const ROWS_READ: usize = 400;
-
-/// [`LeftOff`] for `folder`, as the session `asking` would be told it.
-///
-/// `None` when `asking` has already seen something besides its first prompt
-/// (it is not starting, so it already knows), or when no other session ever
-/// worked in this folder or below it.
-pub fn left_off(conn: &Connection, folder: &str, asking: Option<&str>) -> Result<Option<LeftOff>> {
-    let of = |session| Which {
-        session: Some(session),
-        ..Default::default()
-    };
-    if let Some(s) = asking {
-        if some(conn, &of(s), 2)?.len() > 1 {
-            return Ok(None);
-        }
-    }
-    let folder = folder_key(folder);
-    // A session the harness gave no id cannot be told apart from another,
-    // and from the one asking: it never counts as "the last one".
-    let another = Which {
-        under: Some(&folder),
-        not_session: Some(asking.unwrap_or_default()),
-        ..Default::default()
-    };
-    let Some(last) = some(conn, &another, 1)?.pop() else {
-        return Ok(None);
-    };
-    let session = last.session_id.unwrap_or_default();
-    let there = Which {
-        under: Some(&folder),
-        ..of(&session)
-    };
-    let rows = some(conn, &there, ROWS_READ)?;
-    Ok(Some(told(session, last.harness, last.seen_at, &rows)))
-}
-
-/// One session's record, wherever it worked: what was said there and its
-/// last actions. `None` for a session the stream holds nothing of. This is
-/// what [`left_off`] points a new session to, opened whole.
-pub fn session(conn: &Connection, session_id: &str) -> Result<Option<LeftOff>> {
-    let which = Which {
-        session: Some(session_id),
-        ..Default::default()
-    };
-    let rows = some(conn, &which, ROWS_READ)?;
-    let Some(newest) = rows.first() else {
-        return Ok(None);
-    };
-    let (last_seen_at, harness) = (newest.seen_at.clone(), newest.harness.clone());
-    Ok(Some(told(
-        session_id.to_string(),
-        harness,
-        last_seen_at,
-        &rows,
-    )))
-}
-
-/// [`LeftOff`] from a session's rows, newest first. A message goes by who
-/// the harness recorded as saying it: the operator's own words, a message of
-/// no recorded author, or a harness's own turn, which is left out.
-fn told(session: String, harness: Option<String>, last_seen_at: String, rows: &[Row]) -> LeftOff {
-    let mut said = Vec::new();
-    let mut unattributed = Vec::new();
-    let mut did: Vec<String> = Vec::new();
-    for r in rows {
-        if r.seen == Seen::Message.as_str() {
-            let kept = match r.said_by.as_deref() {
-                Some(OPERATOR) => &mut said,
-                None => &mut unattributed,
-                Some(_) => continue,
-            };
-            if kept.len() < SAID_KEPT {
-                kept.push(one_line(&r.text, 200));
-            }
-        } else if did.len() < DID_KEPT {
-            let Some(action) = action(r.tool.as_deref(), r.subject.as_deref()) else {
-                continue;
-            };
-            if !did.contains(&action) {
-                did.push(action);
-            }
-        }
-    }
-    said.reverse();
-    unattributed.reverse();
-    did.reverse();
-    LeftOff {
-        session_id: Some(session),
-        harness,
-        last_seen_at,
-        said,
-        unattributed,
-        did,
-    }
-}
-
-/// What one tool call did, said the way a person would list it, or `None`
-/// for a call that only looked: a file `edited`, a command `ran`. A read or a
-/// search changed nothing and says nothing about where work stood.
-///
-/// A command is its first real step: a leading `cd <dir>` is where it ran,
-/// not what it did, and a heredoc or a second line is cut.
-fn action(tool: Option<&str>, subject: Option<&str>) -> Option<String> {
-    let tool = tool?;
-    let subject = subject.map(str::trim).filter(|s| !s.is_empty())?;
-    let lower = tool.to_lowercase();
-    if crate::files::EDIT_TOOLS.contains(&tool) {
-        let file = subject.rsplit(['/', '\\']).next().unwrap_or(subject);
-        return Some(format!("edited {}", one_line(file, 60)));
-    }
-    if [
-        "bash",
-        "shell",
-        "powershell",
-        "run_shell_command",
-        "exec_command",
-        // Grok Build, Devin, Factory Droid, Kiro
-        "run_terminal_command",
-        "exec",
-        "execute",
-        "execute_bash",
-        "execute_pwsh",
-    ]
-    .contains(&lower.as_str())
-    {
-        let first = subject.lines().next().unwrap_or(subject);
-        // `&&`, `;` and a pipe end a step; a lone `&` is part of `2>&1`.
-        let step = first
-            .split("&&")
-            .flat_map(|s| s.split([';', '|']))
-            .map(str::trim)
-            .find(|s| !s.is_empty() && !s.starts_with("cd ") && *s != "cd")
-            .unwrap_or(first);
-        let step = step.split("<<").next().unwrap_or(step).trim();
-        return Some(format!("ran {}", one_line(step, 60)));
-    }
-    None
-}
-
 /// `text` on one line, cut to `max` characters.
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -701,6 +538,7 @@ pub fn anchored(path: &str) -> Option<Anchored> {
 
 #[cfg(test)]
 mod tests {
+    use super::left::action;
     use super::*;
 
     /// Only what a person typed, only lately, and only where they are asked about.
@@ -999,11 +837,11 @@ mod tests {
         record(&conn, &said("D:/w/crag", "s", "add observations")).unwrap();
         record(&conn, &did("D:/w/crag/crates", "s", "Bash", "cargo test")).unwrap();
         record(&conn, &said("D:/w/leyoda", "s", "and the brief")).unwrap();
-        let got = session(&conn, "s").unwrap().unwrap();
+        let got = session(&conn, "s", None, Depth::WHOLE).unwrap().unwrap();
         assert_eq!(got.said, vec!["add observations", "and the brief"]);
         assert_eq!(got.did, vec!["ran cargo test"]);
         assert_eq!(got.harness.as_deref(), Some("claude-code"));
-        assert_eq!(session(&conn, "nobody").unwrap(), None);
+        assert_eq!(session(&conn, "nobody", None, Depth::WHOLE).unwrap(), None);
     }
 
     fn did(folder: &str, session: &str, tool_: &str, subject: &str) -> Observation {

@@ -120,6 +120,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crag tidy` does the work nobody waits for: hooks start it when enough has
   gathered. `crag unpack <file>` writes a copy of the ledger that crag 1.0 can
   open.
+- A session's first prompt opens with where the last one in the folder left its
+  work: what it was asked and answered, what it started that nobody saw end, and
+  what is not committed or not pushed. `recall(session=...)` says the same, takes
+  the start of an id, and with a query searches that session alone.
+- A search understands days ("last Saturday", "in the past two months",
+  2026-05-20) and places in a list ("the 27th"), gives three more notes a line
+  each, and with `limit=30` or more gives every word whole.
+- Everything seen has a number below zero: `recall(source_id=-80211)` opens it
+  whole, with what stood beside it in its session.
 - `CRAG_RELEASES` names a mirror the installers fetch from.
 - `crag keep-out add <folder>` keeps crag out of a folder and everything in it.
   Nothing there is recorded, no agent gets notes there, and saving and searching are
@@ -172,8 +181,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - crag puts at most 300 tokens in front of an agent per session, down from 1,441. Run
   `crag init` once more to get the short instruction block.
 - A prompt gets up to five notes, a line each, and one quote from another session.
-- A session is pointed to the last one in its folder only when its first prompt
-  goes on with it.
+- What a session was given is not given to it again: a quote only when a prompt is
+  about it, a note only when a prompt names its number or its subject.
+- `save` asks for a story that opens with when it will be needed.
 - On Linux crag is one static file for every distribution, old ones and Alpine
   included. It no longer needs glibc 2.35. The download is called
   `x86_64-unknown-linux-musl`; the old name, `x86_64-unknown-linux-gnu`, stays

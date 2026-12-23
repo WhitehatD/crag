@@ -50,6 +50,8 @@ crag-aws = { path = "../crag-aws", optional = true }
 crag-keys = { path = "../crag-keys", optional = true }
 anyhow.workspace = true
 serde_json.workspace = true
+# `serde_json` brings it already.
+memchr = "2"
 ureq.workspace = true
 # Asked for by `ureq`, for host names outside ASCII. This version holds no table of
 # Unicode, a tenth of a megabyte: such a name is written the way DNS has it (`xn--...`).

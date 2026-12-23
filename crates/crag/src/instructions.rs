@@ -21,8 +21,8 @@ pub const END: &str = "<!-- crag:end -->";
 /// takes a question about any plugin, tool or memory to be about crag.
 pub const BLOCK: &str = "\
 crag is shared memory, not a topic unless named. Unasked, recall before real work, on errors \
-and for what you cannot see; save each decision, result or preference. A new value keeps its \
-subject. No crag tools? Say so.";
+and for the unseen; save each decision, result or preference. A new value keeps its subject. \
+No crag tools? Say so.";
 
 /// The instruction file a harness reads for every session, under `home`, or
 /// `None` for one whose instructions live outside a file.

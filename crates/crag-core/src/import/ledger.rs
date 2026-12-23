@@ -1033,6 +1033,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(left.session_id.as_deref(), Some("new"));
-        assert!(crate::observe::session(&conn, "old").unwrap().is_some());
+        let old = crate::observe::session(&conn, "old", None, crate::observe::Depth::WHOLE);
+        assert!(old.unwrap().is_some());
     }
 }

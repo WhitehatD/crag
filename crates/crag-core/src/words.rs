@@ -107,6 +107,16 @@ pub fn untagged(text: &str) -> String {
     out
 }
 
+/// What a note says, for a line that quotes it: its headline, then `story`. A
+/// story may open with when it is needed, and one cut there would not say what
+/// it held; a headline may say too little by itself.
+pub fn headed(headline: Option<&str>, story: &str) -> String {
+    match headline.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("{}. {story}", h.trim_end_matches('.')),
+        None => story.to_string(),
+    }
+}
+
 /// At most `n` characters of `text`, on one line, with `...` when cut.
 pub fn clip(text: &str, n: usize) -> String {
     let flat = one_line(text);

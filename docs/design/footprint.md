@@ -595,7 +595,8 @@ A bridge's save is slower since each waits until the encoder has read the note b
 each: a prompt has an own p50 of 21 ms, the other hooks 5 to 7. The p95 of a prompt (80 to 120 ms) says more about
 the laptop than about crag, but the limit of 10 ms is not met there either.
 
-**A session is pointed to the last one only when its first prompt goes on with it**
+**A session is pointed to the last one only when its first prompt goes on with it** (changed since: see
+"Where the last session left its work")
 (`crag-core/src/session/goes_on.rs`). Before, every first prompt was, and agents followed the pointer on
 prompts that had nothing to do with it. It is given when the prompt names a file the last session touched,
 shares a word with it that is not common, or has no subject of its own. The index says which words are
@@ -720,13 +721,101 @@ memory under its limit, and the time not by itself.
 Two gaps no step owned are closed. **A git that hangs is ended after 10 s**; before, it held an open bridge's call for
 ever. **The end of a reply in `session_now` loses its lines with credentials**, like all else that is recorded.
 
+## What a search gives of what was said
+
+Two changes to the reply of `recall`, tried on 118 questions of LongMemEval_S that may be looked at and then
+run once on the other 382. Each question has a ledger of its own with about 48 chats and the notes a small
+model wrote of them. No model answers: the reply is read for the facts the answer needs, each by its numbers
+and names, or by its rarest words where it has fewer than three. That is a stand-in for a reader, and says
+nothing of whether an answer would be right.
+
+- **A turn that was said is found as a passage.** It is given as a row beside them only when the question
+  quotes it: nine tenths of what is asked, by weight, close together. Before, the same talk filled places twice.
+- **A passage is quoted up to 400 characters**, not 200. A prompt still quotes 200.
+
+| | n | Before | After | 95% interval |
+|---|---|---|---|---|
+| LongMemEval_S, untouched: every fact is in the reply | 367 | 73.6% | 78.7% | +2.5 to +8.2 |
+| the same: every chat that holds the answer is in it | 382 | 92.9% | 92.1% | -2.1 to +0.5 |
+| the same: tokens a reply | 382 | 909 | 1,055 | |
+| `past-tool` | 759 | 54.2% | 73.1% | +15.8 to +22.1 |
+| the same: tokens a reply | 759 | 302 | 569 | |
+| `past`, `locomo`, `locomo-tool`, `current`, `stranger` | | | no worse | |
+| eight words out of an old turn find it again (looked-at chats) | 590 | 588 | 587 | |
+
+- On `past-tool` each change alone is worth between 5 and 6 points, and both together 19.
+- **It finds no more chats, and costs tokens.** For the same tokens a sixth note and a sixth moment put every
+  chat in 94.0% of the replies and every fact in 76.6%. Asking for more finds chats, quoting more keeps what they say.
+- **Not run: `own`, `own-tool`, `seen` and the tokens of real replies**, which need the owner's ledger. The
+  order of the notes is untouched, so the first two cannot move. A real reply was estimated at about 1,600 tokens
+  against a limit of 1,700. Here, where all that was seen is talk, five moments cost 146 more.
+
+**The test itself asks for 20 notes and 30 passages, whole, and neither change touches that.** There the new
+finder is about as good as crag 1.0.8 with its model: every fact is handed over on 347 of the 367 untouched
+questions against 349 (12 gained, 14 lost). Of the 23 questions crag answered wrongly in December it now hands
+over what was missing in three. Three are still short (the 27th of a list of 100, a concert, a contract
+signed "four weeks ago"), and one is newly short.
+
+The measure is a little kind: on the contract it took a passage about contracts for the fact.
+
+**Tried and dropped, on the questions looked at:** a line for each chat not in the reply yet (more chats, but
+fewer of the facts than the next notes by rank), passages lifted or lowered by the chat they are of, notes
+lifted by a subject shared with the first ones (two questions of 112), other weights for passages (the shipped
+ones are at the best of the range).
+
+## Days, places in a list, and all of it whole
+
+What the wrong answers on LongMemEval_S showed, built in general form. Tuned on the 121 of its 500 questions that may be
+looked at; the ledgers now have each chat's own date as its time.
+
+- **A day the question names or counts back to** (`crag-find/src/when.rs`): "four weeks ago", "last Saturday", "in the past
+  two months", "since May 3", "between January 3 and February 5", 2023-05-20. What was saved, seen or said then comes up,
+  the more so the less there is of that time, as with a rare word. Nothing is left out for it. Words that only count
+  back are not looked for: an old "three weeks ago" counted from another day. English and dates in figures only, and only
+  in an agent's own search: in a prompt a day is mostly beside the point.
+- **A place in a list**: "the 27th", "step 7". The search quotes how the list opens and that line of it.
+- **What was seen is opened with what is beside it**: `recall(source_id=-81234)` gives that turn or result whole, and under it
+  how the few before and after it in its session begin.
+- **`limit=30` or more gives every word whole.** A long turn is opened around what was found (all of it up to 3,000
+  characters, for the first twelve), a reply comes with the message it answers, and for each passage two more of the
+  operator's own messages follow. The reply to a normal search says so; the tools' descriptions are as they were (299 tokens).
+
+| | n | Before | After | 95% interval |
+|---|---|---|---|---|
+| `locomo`, first 3 and 1/rank; `current`; `stranger` | 730 | | the same | 0.0 to 0.0 |
+| `locomo-tool` | 630 | 79.0% | 79.0% | 0.0 to 0.0 |
+| `past` | 759 | 39.0% | 39.7% | -0.4 to +1.7 |
+| `past-tool` | 759 | 72.9% | 72.6% | -1.6 to +1.1 |
+| tokens a reply, `locomo-tool` / `past-tool` | | 555 / 568 | 582 / 599 | |
+| the fullest normal reply of the test in `say.rs`, tokens (limit 1,700) | | | 1,637 | |
+| looked-at questions, a normal search: every fact in the reply | 115 | 87 | 90 | 3 gained, none lost |
+
+Before is 3e1dc98. Nothing a prompt is answered with has changed, so what moved in `past` is noise. **Not run: `own`,
+`own-tool`, `seen` and the tokens of real replies**, which need the owner's ledger.
+
+**How much is worth handing over.** Each fact has to stand in the reply word for word, or in a note with all its numbers
+and names. That is stricter than the measure further up, which counted a person's age as handed over when it was not.
+
+| `limit` | Tokens | Questions with every fact, of 115 | Facts word for word, of 224 |
+|---|---|---|---|
+| 40 passages, without the operator's further messages | 14,586 | 110 | |
+| 60 passages, without them | 20,326 | 112 | |
+| 30 | 15,980 | 113 | 219 |
+| 40 | 20,348 | 114 | 221 |
+| 60 | 28,942 | 115 | 223 |
+| 80 | 37,285 | 115 | 224 |
+
+So the operator's own words are worth more than more of everything. The test's contexts are the replies to `limit=60`, word for word.
+
+**Not timed yet:** `limit=60` on a ledger of the size of a used one. It opens more packed blocks than a normal search.
+
 ## What step 7 settled
 
 What crag puts in front of an agent, counted with `o200k_base` as the scoreboard does.
 
 | Tokens | Limit | Before | After | How the after was counted |
 |---|---|---|---|---|
-| Every session: server text, two tools, instruction file | 300 | 1,441 | **299** (11, 149 and 76, 63) | the scoreboard, on the program |
+| Every session: server text, two tools, instruction file | 300 | 1,441 | **300** (9, 154 and 76, 61) | the scoreboard, on the program |
 | A prompt that speaks, 99 real prompts of 9 sessions | 150 | 834 | **141** | offline, see below |
 | The same, a session's first prompt with nothing shown yet | | | 212 | offline |
 | A reply to a real search, as many notes as asked for (5.8) | 1,700 | 2,594 | **about 1,600** | offline |
@@ -772,9 +861,108 @@ numbered on 42.5% against 53.0%: the list of numbers is gone. This step alone, a
 changes no first note and no reply's notes; it takes 0.4 points off 1/rank and 2.9 off "shown" on LoCoMo, which
 is what the sixth to eighth note were worth.
 
-**Not known:** whether agents save as well from the shorter tool descriptions. The guard measures what is found,
-not what agents write. A headline is now asked for in twelve words, since a prompt shows 80 characters of it: all
-the headlines of the notes shown to real prompts are longer, 165 on average.
+**A search gives three more notes, a line each** (`MORE` in `calls/recall.rs`): number, day and 80 characters of
+the headline, after the five said in full and before what was seen. A caller that names a `limit` gets that many
+and no more, and so does the prompt hook. Nothing else in a reply changes: 115 of 115 real replies were the same but
+for the three lines.
+
+| | n | Five | Five and three | 95% interval of the change | |
+|---|---|---|---|---|---|
+| Real searches, the open part of the owner's prompts: right note in the reply | 109 | 58.7% | 66.1% | +2.8 to +12.8 | 8 won, 0 lost |
+| locomo-tool | 630 | 79.0% | 82.1% | +1.7 to +4.4 | 19 won, 0 lost |
+| The same questions answered by Haiku 5.5 from the reply alone | 629 | 39.7% | 42.9% | +0.3 to +6.0 | 49 won, 29 lost |
+| Tokens of a real reply's notes | 115 | 720 | 811 | | |
+
+More lines can only add a right note, so the first two rows say how many, not whether. The third looks for harm: a
+lower note did not mislead on balance. Whether agents open the sixth to eighth note is not known.
+
+Most of the gain on real searches is the room and not the ranking: the project's three newest notes in the same
+three lines would have given 64.2%, and three of its newest 200 at random 60.0%. The next note an agent uses is often
+one saved lately. LoCoMo's facts have no such lean, and gain 3.1 points.
+
+**The words of the older note that matched are not said in place of the one before the newest.** Tried in the reply
+and at a prompt, where the newest note of a subject stands in for an older one the question found:
+
+- In the reply it won 3 of 109 real searches and lost 1 (-1.8 to +5.5): not more than chance.
+- At a prompt it won 4 of 184, but in three of the four the label is wrong or a note already shown answers as well.
+- On twenty made-up subjects with three values each, asked for today's value in the words of the oldest note, Haiku
+  gave an old value 11 times in 20 from such a reply, and never from today's.
+- It does answer what was decided back then: 20 of 20 against none. The number is still said, and opens it.
+
+A headline is asked for in twelve words, since a prompt shows 80 characters of it: all the headlines of the notes
+shown to real prompts are longer, 165 on average.
+
+## What a note is asked to say
+
+**A story opens with when it will be needed**: `Story: "When X or Y: ..."` in what `save` says of itself, for the
+words `decision, result or preference, with`, which the instruction file says as well. The guard cannot show what
+this does: it measures what is found, not what agents write, and its rows do not move (LoCoMo first 3 74.0%,
+locomo-tool 79.0%, current 100%, stranger 0%, before and after). So agents were given work to save.
+
+The work is invented: 18 sessions of six pieces of work, each saved twice under each wording by Claude Opus 5.6 in
+the normal Claude Code, with crag's own server. Another model, which saw no note, wrote what a person would type
+weeks later: a question, a piece of work, and a remark of a few words. They were asked through the prompt hook of a
+ledger that also held 1,080 other notes about the same work, written the old way.
+
+| 396 questions, two rounds of saving | Before | After | 95% interval of the change |
+|---|---|---|---|
+| Right note in first 3 | 74.7% | 79.3% | +1.4 to +7.7 |
+| Right note shown (first 5) | 80.8% | 85.5% | +2.5 to +7.1 |
+| 1/rank | 66.0% | 70.1% | +1.8 to +6.5 |
+| In the recall reply | 81.4% | 86.5% | +2.8 to +7.5 |
+| First 3, the 113 that share at most one word with what is asked for | 45.1% | 58.4% | +7.1 to +19.5 |
+| First 3, with the other notes written the new way too | 74.7% | 77.9% | +0.1 to +6.2 |
+
+- **The last row is the one to go by.** Once every note is saved this way the others open so too, and the right one
+  no longer stands out by it: +3.2, not +4.5.
+- Of the three kinds of message, a piece of work gains most (first 3 65.9% to 72.0% in that last row, +1.2 to +10.6), a
+  question less (+0.0 to +7.2), and a remark of 3 to 9 words nothing (79.5% both, -4.5 to +4.9). Notes and messages
+  are both written by models that picture the same moment, which people's own words may not do.
+- "Before" is step 7's own short wording. It was not compared with crag 1.0.8's longer one (`save`
+  took 365 tokens there, 149 here).
+- All 377 notes saved the new way open so, and none of 378 saved the old way. A story is 14 to 16 tokens longer,
+  a recall reply 14. A session pays 300 tokens, from 299.
+- Each round alone says the same (first 3 +4.0 and +5.1). Without the other notes there is little to win: 93% are
+  in the first 3 either way.
+- **It costs something:** notes on the cause of a fault are found less often, first 3 92.6% to 86.1% (-13.0 to
+  -0.9, 54 questions). Why was not looked into.
+- An older value is now quoted by its headline and then its story. By the story alone, the 120 characters there
+  are for it would often end before the value.
+- A note on where a day's work stopped no longer has the word `session` in how it opens, by which a handoff is
+  known: 1 of 221 notes was taken for one, from 8 of 222.
+
+- The loss on the causes of faults stays in the last row too: 92.6% to 85.2% (-14.8 to -0.9).
+
+**Not known:** what other models write from these words, and what it does for real notes. Notes that exist are not
+changed by it.
+
+## Judged once, on prompts nobody had looked at
+
+45% of the owner's prompts, by whole session, were put aside before the accuracy work began, and asked once at its
+end: 157 prompts of 50 sessions, and the 88 searches agents made after them. "Accuracy" is steps 2 and 7 with the two
+changes above. The intervals are paired and draw whole sessions.
+
+| | crag 1.0.8 | Step 2 | Accuracy | against 1.0.8 | against step 2 |
+|---|---|---|---|---|---|
+| own, first 3 | 28.7% | 34.4% | 36.9% | +8.3 (+3.1 to +13.5) | +2.5 (+0.6 to +4.9) |
+| own, first 5 | 31.8% | 38.9% | 38.9% | +7.0 (-0.6 to +13.6) | 0.0 (-4.5 to +3.5) |
+| own, all that is shown (7.5, 7.1 and 4.3 notes) | 35.0% | 43.9% | 38.9% | +3.8 (-2.2 to +9.5) | -5.1 (-12.8 to 0.0) |
+| own, 1/rank | 25.8% | 31.6% | 32.3% | +6.5 (+1.4 to +11.1) | +0.8 (-1.7 to +3.1) |
+| own-tool, the reply as it comes (5, 5 and 8 notes) | 48.9% | 63.6% | 69.3% | +20.5 (+9.2 to +31.5) | +5.7 (+1.4 to +10.0) |
+| own-tool, the first 5 | 48.9% | 63.6% | 63.6% | +14.8 (+3.7 to +25.7) | 0.0 |
+| own-tool, each asked for 8 | 56.8% | 69.3% | 69.3% | +12.5 (+2.9 to +22.0) | 0.0 |
+
+- **The weights of step 2 had been fitted on these prompts too.** With weights fitted by the same tool on the other
+  55% alone, first 3 is 37.6% (+3.2 to +14.7 against 1.0.8) and the reply 69.3%, so the gain is not theirs. Which
+  signs are weighed was still chosen with all prompts in view.
+- **Neither accuracy change moves a prompt's notes.** The +2.5 at a prompt is step 7's: a note no longer steps aside
+  for a later one that names it. The +5.7 in a reply is the three lines (5 won, 0 lost). What a note is asked to say
+  cannot show here, since every one of these notes was saved before.
+- The older crag was asked with its model, and again whenever the machine made it late. It showed the same notes as in
+  its earlier run on 245 of 245, and so did step 2.
+- Over both parts, twins once, first 3 is 33.4% for 1.0.8 and 39.9% here (341 prompts), and the reply 50.8% and 67.5%
+  (197 searches). About a fifth of the prompts read have no note that could have been earned, so these are low as
+  numbers and sound as differences.
 
 ## What step 8 settled before the others are in
 
@@ -849,6 +1037,88 @@ is until the whole program can be measured.
 
 **Not tried:** real ARM and RISC-V processors, Windows itself, macOS, a phone, and a loss of power. The
 workflows try ARM64, Windows and macOS on GitHub's own machines.
+
+## Where the last session left its work
+
+Built after the steps. The returns were measured on steps 2 to 7 joined, time, size and the public sets on all eight. A new session used to be told that there was a last one and how
+to read its record. The record held what the person had said and which files and commands the session had touched,
+and left out every answer of the agent: what is done, what still runs and what waits was in none of it. Agents had
+to go and search for it, or did not.
+
+A session's first prompt now opens with it:
+
+```text
+Last session here: claude-code, until 2026-11-25 18:41; recall(session="718d5a17") has more.
+  asked last: "now the booking links, and stop when they are done"
+  answered last: "You've hit your limit"
+  answered before that: "The meetings page is live. ... Building now: booking links."
+  started, no end seen: Booking links; Backend tests
+  D:/w/crm-links [feat/links]: 17 files not committed (last changed V174.sql), branch never pushed
+  changed outside git: D:/Downloads/offer.docx
+```
+
+- **The last answer, and the one before it where the last is only a few words** (under 200 characters). A usage limit or
+  an error is known by its length. There is no list of such messages. Both are given, so nothing is hidden.
+- **An answer is given by how it begins and how it ends**, a third and two thirds of 480 characters: first what came of
+  it, last what is still to do. Where links lead is left out.
+- **What was started and not seen to end.** Which call goes on by itself, and how its end is told, is data in each
+  agent's record (`Dialect::background`). Only Claude Code was seen to say so; of the others nothing is said. A hook alone
+  would be wrong: of 548 runs in the owner's record, 336 have no end that a hook heard of, and for 299 of those the
+  transcript has one. So the transcript is read, once, by whoever goes on. Where it cannot be read nothing is said.
+- **What is open is asked of git at that moment**: the checkouts the session worked in, then other working trees of the
+  repository that git changed something of within a day. Three at most, side by side, 0.3 s at most, while the notes
+  are looked for. A place that cannot be read is said to be not readable just now, never to be gone.
+- **Every new session gets it.** The rule of step 5 (does the prompt go on with that session?) decides how much of the
+  answer is given and whether the agent is told how to read more. In a ledger a few weeks old the rule said no to
+  "keep going with it im back".
+- **`recall(session)` says the same**, takes the first characters of an id, and with a query searches that session alone.
+- **Anything seen has a number**, below zero, and `recall(source_id=-80211)` opens it whole. The best of what was seen
+  comes with 600 characters around the answer, the others with 200.
+
+What it does, before (the joined steps) and after. The returns are the 30 of the pilot, the history played into each
+build in turn; "resumed" are returns after a break inside one session, where a real agent still has the conversation.
+
+| | n | Before | After |
+|---|---|---|---|
+| facts a return needed that the first prompt was handed, all returns | 51 | 13 | 38 |
+| of those, new sessions / resumed | 23 / 28 | 7 / 6 | 18 / 20 |
+| returns handed one of them at least | 21 | 9 | 18 |
+| tokens of a first prompt, mean (most) | 30 | 236 (287) | 388 (541) |
+| sessions the pilot's agents tried to open, and could not | 9 | 6 | 1 |
+| tokens of a recall's reply, the pilot's own searches | 131 | 1,300 | 1,422 |
+| `past-tool`: the reply has the turn that answers | 759 | 53.9% | 61.1% (+5.4 to +9.1) |
+
+- The facts were written down by one reader who had already seen what an early build hands over at 14 of the returns.
+  They are kind to the new build, and say that something is there, not that an agent does better with it.
+- `past-tool` and the other public sets went through the scoreboard in one sandbox (Linux, 4 vCPU): 13 measures, none
+  worse, the notes and their order unchanged.
+- **A first prompt takes longer**, once a session: 38 ms against 23 in the middle on Linux (45 against 33 at p95), with a
+  transcript of 20 MB and two checkouts of 1,500 files. On the owner's Windows laptop, busy with other work, some
+  200 ms more in a large repository. Every other prompt is as it was.
+- **The program grew by 0.1 MB, over the limit on Linux and Windows x64**, so the core is now built at "z" as the app is.
+  No time measured moved for it: a first and a later prompt, a tool hook and a recall, 80 rounds by turns on a made-up
+  ledger of 46 MB. Every program is smaller than before the change:
+
+  | Bytes | Before | With it | And the core at "z" |
+  |---|---|---|---|
+  | Linux x64 | 8,352,480 | 8,440,160 | 8,270,368 |
+  | Windows x64 | 8,352,768 | 8,462,336 | 8,239,104 |
+  | Linux arm64 | 7,644,112 | | 7,534,432 |
+  | macOS arm64 | 7,431,968 | | 7,233,776 |
+
+- **That an agent does better with it is not shown.** Of the 30 returns 28 were run again, one session each before and
+  after, with crag's hooks alone (no tools), in rebuilt copies of the folders. A blind judge marked every reply 1 to 5
+  against what the owner did next, three times, and the middle counts. Three returns had nothing to be marked against.
+
+  | | n | Mark before | After | Difference | Right (3 or more) |
+  |---|---|---|---|---|---|
+  | all | 25 | 2.68 | 2.88 | +0.20 (-0.12 to +0.56) | 13, now 15 |
+  | new sessions | 16 | 2.94 | 3.25 | +0.31 (-0.12 to +0.88) | 11, now 13 |
+  | resumed | 9 | 2.22 | 2.22 | 0 (-0.33 to +0.33) | 2, now 2 |
+
+  Seven got a better mark, four a worse one. The agents looked around as much as before: one call more in the middle,
+  and no fewer tokens. So the first prompt says more, and nothing here says that it saves an agent the asking.
+- Cursor, Grok Build and Copilot drop what a prompt hook prints. There only `recall(session)` has it.
 
 ## What joining everything settled
 
@@ -988,3 +1258,49 @@ processors.
 
 **Not done.** Nothing ran on real ARM or RISC-V, on macOS, or on Windows on ARM. The workflows never ran on GitHub. Whether agents save
 as well with the shorter tool texts was not measured: that takes a paid model.
+
+## What joining the finding side settled
+
+The accuracy work (three more notes a line each, stories that open with when they are needed), the days and places in
+lists, and where the last session left its work, on one branch. Asked once against the lean crag without them, in one
+Daytona sandbox (Linux, 4 vCPU), public sets only:
+
+| | n | Before | Joined | 95% interval of the change |
+|---|---|---|---|---|
+| `locomo`, first 3 and 1/rank; `past`; `current`; `stranger` | 1,489 | | the same, no question moved | 0.0 to 0.0 |
+| `locomo-tool` | 630 | 79.0% | 82.1% | +1.7 to +4.4 |
+| `past-tool` | 759 | 53.9% | 79.6% | +22.4 to +29.0 |
+| tokens of a reply, `locomo-tool` / `past-tool` | | 556 / 302 | 657 / 630 | |
+| tokens of a new session's prompt, `past` / `current` | | 96 / 167 | 151 / 204 | |
+
+**Not run: `own`, `own-tool` and `seen`**, which need the owner's ledger.
+
+- **What was seen has one kind of number**, below zero. `recall(source_id=-N)` opens it whole and says how the few before
+  and after it in its session begin. `recall(session="@N")`, which one of the branches had for the same, is gone.
+- **What was seen is quoted as far as there is room** (`REPLY_CHARS` in `text.rs`). The one quoted at most now takes 600
+  characters and talk 400, which after five full notes would pass the limit of 1,700 tokens. The quotes give way, the notes
+  do not: a reply fuller than any real one is 1,690 tokens. Who asks for more than five has more room, and from
+  `limit=30` on none of this counts.
+- **What every session pays stays at 300 tokens.** Nothing was added to the tools' texts.
+
+**What a session was given does not come again** (`crag-core/src/session/given.rs`). A note never did. A quote of another
+session did, under any prompt that shared a common word with it: some twenty times in one real session. What was quoted
+is now kept with the notes shown, and comes again only to a prompt that is about it: it has more of the prompt's words, the
+rare ones counting for more, than any of all that was said would have by chance. How rare a word is, is asked of the index,
+so there is no list of words and no cutoff on likeness. A note comes again when the prompt has its number or its subject.
+Nothing takes the place of what is left out, and a block with nothing in it is not printed.
+
+Five long sessions on LoCoMo's conversations, 60 questions about them each, with 40 prompts about something else between:
+
+| | n | Before | Now |
+|---|---|---|---|
+| prompts about something else: given a quote | 200 | 200 | 126 |
+| of those, one the session had, word for word | | 52 | 2 |
+| questions: given a quote the session had | 300 | 38 | 17 |
+| questions whose evidence the session was given, then or before | 300 | 169 | 164 |
+
+- The five lost are other parts of a passage that was quoted before, which counts as the same thing said.
+- **A quote a session has not had still comes under a prompt about something else.** To be silent there would need the cutoff
+  that `AGENTS.md` rules out.
+- In a ledger with little in it no word can be told to be rare, and nothing comes again.
+- A page can be kept the same way: `given::key("page", path)`.

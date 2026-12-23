@@ -206,3 +206,102 @@ fn a_sessions_record_is_what_was_said_and_done_in_it() {
     assert_eq!(r["harness"], "codex", "{r}");
     assert!(r["said"].to_string().contains("paint the teapot"), "{r}");
 }
+
+/// A session, a message or an answer a line, in `/w/kitchen`.
+fn lived(bed: &Bed, session: &str, lines: &[(&str, &str)]) {
+    let now = crag_core::session::Now {
+        session: session.into(),
+        folder: "/w/kitchen".into(),
+        ..Default::default()
+    };
+    crag_core::session::write(&bed.conn, &now).unwrap();
+    for (seen, text) in lines {
+        let seen = json!({
+            "folder": "/w/kitchen", "seen": seen, "text": text, "session_id": session,
+            "harness": "codex",
+        });
+        moments::observe(&bed.conn, &serde_json::from_value(seen).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_thing_seen_is_opened_whole_by_the_number_it_is_given_with() {
+    let bed = Bed::new("recall-moment");
+    let filler = "The walls were measured again and nothing was wrong with them. ".repeat(20);
+    let long = format!("{filler}The teapot is painted green, not blue. {filler}The end.");
+    lived(&bed, "s1", &[("message", &long)]);
+    let found = bed.recall(json!({ "query": "teapot painted" }));
+    let text = crag_core::text::recall_hits(&found);
+    let line = text.lines().find(|l| l.starts_with('-')).unwrap();
+    assert!(line.contains("painted green, not blue"), "{text}");
+    // The best is given with what stands around it.
+    assert!((500..800).contains(&line.len()), "{}: {line}", line.len());
+    let number: i64 = line.split(' ').next().unwrap().parse().unwrap();
+    let whole = bed.recall(json!({ "source_id": number }));
+    let text = crag_core::text::moment(&whole["moment"]);
+    assert!(text.contains(long.trim_end()), "{text}");
+    assert!(text.contains("in session s1"), "{text}");
+    let none = bed.recall(json!({ "source_id": -999 }));
+    assert_eq!(none["error"], "nothing seen has the number -999");
+}
+
+#[test]
+fn a_session_is_opened_by_the_start_of_its_id_and_searched_by_a_query() {
+    let bed = Bed::new("recall-start");
+    let answer = "The teapot is green now. The kettle comes next.";
+    lived(
+        &bed,
+        "9f1c-1",
+        &[("message", "paint the teapot"), ("reply", answer)],
+    );
+    lived(&bed, "9f1c-2", &[("message", "the teapot leaks")]);
+    lived(&bed, "77ab-1", &[("message", "sell the teapot")]);
+
+    let r = bed.recall(json!({ "session": "`77ab`" }));
+    assert_eq!(r["session"], "77ab-1", "{r}");
+    let r = bed.recall(json!({ "session": "9f1c" }));
+    let both = "more than one session begins with \"9f1c\": 9f1c-1, 9f1c-2";
+    assert_eq!(r["error"], both);
+    let text = crag_core::text::session(&bed.recall(json!({ "session": "9f1c-1" })));
+    let last = "Where it left off:\n  - answered last: \"The teapot is green now. The kettle comes next.\"";
+    assert!(text.contains(last), "{text}");
+    assert!(
+        !text.contains("asked last"),
+        "said in the list above: {text}"
+    );
+
+    let r = bed.recall(json!({ "session": "9f1c-2", "query": "teapot" }));
+    let seen = r["seen"].as_array().unwrap();
+    assert_eq!(seen.len(), 1, "of that session alone: {r}");
+    assert!(seen[0]["snippet"].as_str().unwrap().contains("leaks"));
+    // Where nothing of it has the words, what it was is still an answer.
+    let r = bed.recall(json!({ "session": "9f1c-2", "query": "carburettor" }));
+    assert_eq!(r["session"], "9f1c-2", "{r}");
+}
+
+#[test]
+fn a_search_that_names_no_number_gives_three_more_notes_a_line_each() {
+    let bed = Bed::new("more");
+    for k in 0..10 {
+        let r = bed.save(json!({
+            "story": format!("The warehouse export number {k} runs before the reports."),
+            "headline": format!("warehouse export {k}"), "subject": format!("warehouse.export-{k}")
+        }));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let more = |r: &Value| -> Vec<i64> {
+        let list = r["more"].as_array().unwrap();
+        list.iter().filter_map(|h| h["id"].as_i64()).collect()
+    };
+    let plain = bed.recall(json!({ "query": "warehouse export" }));
+    let eight = bed.recall(json!({ "query": "warehouse export", "limit": 8 }));
+    assert_eq!(ids(&plain), ids(&eight)[..5]);
+    assert_eq!(more(&plain), ids(&eight)[5..]);
+    // Who says how many gets that many.
+    assert!(more(&eight).is_empty(), "{eight}");
+    let text = crag_core::text::recall_hits(&plain);
+    let line = plain["more"][0]["headline"].as_str().unwrap();
+    assert!(text.contains(&format!(": {line}\n")), "{text}");
+    let notes = text.lines().filter(|l| l.starts_with('#')).count();
+    assert_eq!(notes, 8, "{text}");
+}

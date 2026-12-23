@@ -213,7 +213,7 @@ fn an_open_subject_is_shown_with_every_answer_until_a_note_closes_it() {
         "#2 backend 2026-12-22, written by codex-mcp-client [deploy.key]: h\n  \
          The key is in the CI secrets now.\n  \
          open: 2 answers, neither replaces the other (#2, #1)\n  \
-         or #1 (2026-12-21): The key is in the vault."
+         or #1 (2026-12-21): h. The key is in the vault."
     );
     // The older answer is shown when it is the one that was found.
     let found = of(&ask("vault"));

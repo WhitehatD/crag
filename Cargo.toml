@@ -88,6 +88,10 @@ opt-level = 3
 # What runs once in a while or waits for the network: smaller still.
 [profile.release.package.crag-app]
 opt-level = "z"
+# A prompt, a tool call and a recall take as long as they did at "s", where
+# the Windows program is 0.2 MB larger and over its limit.
+[profile.release.package.crag-core]
+opt-level = "z"
 [profile.release.package.rustls]
 opt-level = "z"
 [profile.release.package.rustls-webpki]

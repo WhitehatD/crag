@@ -472,7 +472,7 @@ fn shown_to(conn: &Connection, by: &Caller) -> Result<Vec<i64>> {
         return Ok(Vec::new());
     };
     let mut shown = conn.prepare_cached(
-        "SELECT note_id FROM notes_shown WHERE session_id = ?1
+        "SELECT note_id FROM notes_shown WHERE session_id = ?1 AND note_id > 0
           ORDER BY shown_at DESC, note_id DESC LIMIT 5",
     )?;
     let ids = shown.query_map([session], |r| r.get(0))?;

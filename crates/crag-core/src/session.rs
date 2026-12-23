@@ -10,6 +10,7 @@
 //! once. So a hook never writes back the row it read before it answered: it
 //! says what happened ([`Did`]), and that is applied to the row as it is then.
 
+pub mod given;
 mod goes_on;
 
 pub use goes_on::goes_on;
@@ -83,7 +84,28 @@ pub struct State {
     /// who asked, the last ones last.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<(i64, String)>,
+    /// What it put in the background and was not heard to end, the last first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub started: Vec<Started>,
+    /// Where its harness writes the session down, once something was started: an
+    /// end that no hook is told of is found there.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub transcript: String,
 }
+
+/// A run that goes on by itself: another agent, a command nobody waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Started {
+    /// What its harness calls it.
+    pub id: String,
+    /// What it is for, in a few words.
+    pub what: String,
+    /// When it began, in seconds since 1970.
+    pub at: i64,
+}
+
+/// How many runs the row keeps.
+const STARTED: usize = 8;
 
 /// How many files, and how many searches, the row keeps.
 const FILES: usize = 12;
@@ -122,6 +144,10 @@ pub struct Did {
     pub unsigned: Option<Option<String>>,
     /// The marks it was told of: the note and who asked.
     pub told: Vec<(i64, String)>,
+    /// A run began that goes on by itself, and where the session is written down.
+    pub started: Option<(Started, String)>,
+    /// The runs that were heard to end.
+    pub ended: Vec<String>,
 }
 
 impl State {
@@ -152,6 +178,21 @@ impl State {
             }
         }
         self.told.drain(..self.told.len().saturating_sub(TOLD));
+        if let Some((run, transcript)) = &did.started {
+            first(&mut self.started, run.clone(), STARTED);
+            self.transcript.clone_from(transcript);
+        }
+        self.started.retain(|s| !did.ended.contains(&s.id));
+    }
+
+    /// Take what session `id` was last asked and last answered from its record.
+    pub fn heard(&mut self, conn: &Connection, id: &str) -> Result<()> {
+        if let Some(left) = crate::observe::session(conn, id, None, crate::observe::Depth::LAST)? {
+            self.prompt = left.asked.unwrap_or_default();
+            let reply = left.replied.last().map(|r| end(r.trim(), REPLY_CHARS));
+            self.reply = reply.unwrap_or_default().to_string();
+        }
+        Ok(())
     }
 
     /// What the session has been doing, as words to search with: its last files,

@@ -50,13 +50,14 @@ use anyhow::Result;
 use crag_core::forget::{self, Saved};
 use crag_core::harness::Reading;
 use crag_core::keep::{self, Moment, Said as Words, Why};
+use crag_core::observe::Depth;
 use crag_core::read::tool_log::{Touch, Touched};
 use crag_core::record::Install;
 use crag_core::session::{self, Did};
 use crag_core::store::open::{self, Who};
 use crag_core::store::{stamp, together, DeviceRoots};
 use crag_core::{usage, Deadline};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -595,6 +596,7 @@ impl Run {
         if let Some(id) = self.identity() {
             self.now = session::read(conn, id)?.unwrap_or_default().state;
         }
+        self.background();
         let said = match self.event {
             Event::Prompt => self.prompt(conn, roots)?,
             Event::PostTool => self.after_tool(conn, roots)?,
@@ -686,17 +688,17 @@ impl Run {
         if !self.speaks().dialect().prompt_context {
             return Ok(String::new());
         }
-        let opening = if self.first {
-            self.opening(conn, here, typed)?
-        } else {
-            Vec::new()
+        // What git is asked for it is answered while the notes are looked for.
+        let opening = match self.first {
+            true => self.opening(conn, here, typed)?,
+            false => Opening::Nothing,
         };
         let checked = crag_core::clock::now_minute();
         // A prompt no person typed (a harness's own notice that a background task
         // finished) is not a question to recall for: nothing is delivered for it.
         if query.trim().is_empty() || keep::is_notice(query) {
             let only = say::Prompt {
-                opening: &opening,
+                opening: &opening.said(),
                 checked: &checked,
                 ..Default::default()
             };
@@ -742,8 +744,10 @@ impl Run {
         self.recalled = true;
         let hits: Vec<say::Hit> = serde_json::from_value(found["hits"].clone())
             .map_err(|_| Failed("what was recalled was not understood".into()))?;
-        let said: Vec<say::Said> =
+        let mut said: Vec<say::Said> =
             serde_json::from_value(found["said"].clone()).unwrap_or_default();
+        said.retain(|said| self.may_quote(conn, here, typed, said, &asked));
+        let opening = opening.said();
         let block = say::prompt(&say::Prompt {
             opening: &opening,
             hits: &hits,
@@ -755,10 +759,12 @@ impl Run {
             checked: &checked,
         });
         let first_with_memory = self.first && !(block.shown.is_empty() && opening.is_empty());
-        if here.identified() && (!block.shown.is_empty() || first_with_memory) {
+        let gave = !(block.shown.is_empty() && block.given.is_empty());
+        if here.identified() && (gave || first_with_memory) {
             self.delivered = Some(Delivered {
                 session_id: here.session_id.clone(),
                 notes: block.shown,
+                else_given: block.given,
                 moment: Some("prompt".into()),
                 first_with_memory,
             });
@@ -766,33 +772,56 @@ impl Run {
         Ok(block.text)
     }
 
-    /// What a session's first prompt opens with, when what was `typed` goes on
-    /// with it ([`session::goes_on`]): where the last session in the folder
-    /// stopped, read from what it did, since it was closed, not ended. A saved
-    /// handoff only where the record has nothing: it says what one session chose to
-    /// write, the record what happened. An agent that is pointed to a session its
-    /// prompt has nothing to do with goes and reads it.
-    fn opening(&self, conn: &Connection, here: &Standing, typed: &str) -> Result<Vec<String>> {
+    /// Whether what was `said` elsewhere may be put in front of the session: it was
+    /// not yet, or what was `typed` is about it.
+    fn may_quote(
+        &self,
+        conn: &Connection,
+        here: &Standing,
+        typed: &str,
+        said: &say::Said,
+        asked: &str,
+    ) -> bool {
+        let given = session::given::before(conn, &here.session_id, &said.keys(asked));
+        !given.unwrap_or(false) || session::given::about(conn, typed, &said.text).unwrap_or(false)
+    }
+
+    /// What a session's first prompt opens with: where the last session in the
+    /// folder stopped, read from what it did, since it was closed, not ended. How
+    /// much of it goes by whether what was `typed` goes on with that session
+    /// ([`session::goes_on`]): an agent that is pointed to one its prompt has nothing
+    /// to do with goes and reads it. A saved handoff only where the record has
+    /// nothing, and only to a prompt that goes on with it: it says what one session
+    /// chose to write, the record what happened.
+    fn opening(&self, conn: &Connection, here: &Standing, typed: &str) -> Result<Opening> {
         let folder = here.folder(self.incoming.cwd.as_deref());
-        if let Some(last) = session::before(conn, &folder, &here.session_id)? {
-            if !session::goes_on(conn, typed, &last.state)? {
-                return Ok(Vec::new());
+        if let Some(mut last) = session::before(conn, &folder, &here.session_id)? {
+            // A session an older crag recorded has a row without words. What it
+            // said was kept all the same.
+            if last.state.prompt.is_empty() && last.state.reply.is_empty() {
+                last.state.heard(conn, &last.session)?;
             }
-            let harness: Option<String> = conn
-                .prepare_cached("SELECT source FROM session_meta WHERE session_uuid = ?1")?
-                .query_row([&last.session], |r| r.get(0))
-                .optional()?;
-            let left = crag_core::observe::LeftOff {
-                session_id: Some(last.session),
-                harness: harness.filter(|h| h != "unknown"),
-                last_seen_at: stamp::iso(Duration::from_secs(last.at.max(0) as u64)),
-                ..Default::default()
-            };
-            return Ok(vec![say::left_off_paragraph(&left)]);
+            let goes_on = session::goes_on(conn, typed, &last.state)?;
+            let ago = stamp::now().as_secs() as i64 - last.at;
+            if !goes_on && ago > moments::HANDOFF_MAX_AGE_DAYS * 86_400 {
+                return Ok(Opening::Nothing);
+            }
+            let left = crate::left_off::begin(
+                conn,
+                &last.session,
+                Some(&folder),
+                Depth::LAST,
+                self.until,
+            )?;
+            return Ok(left.map_or(Opening::Nothing, |left| Opening::LeftOff {
+                left: Box::new(left),
+                here: folder,
+                goes_on,
+            }));
         }
         let projects: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
         let Some(handoff) = moments::handoff(conn, &projects)? else {
-            return Ok(Vec::new());
+            return Ok(Opening::Nothing);
         };
         // What it says is all that is known of what that session did.
         let last = session::State {
@@ -800,10 +829,10 @@ impl Run {
             ..Default::default()
         };
         let goes_on = session::goes_on(conn, typed, &last)?;
-        Ok(goes_on
-            .then(|| say::handoff_paragraph(&handoff))
-            .into_iter()
-            .collect())
+        Ok(match goes_on {
+            true => Opening::Handoff(handoff),
+            false => Opening::Nothing,
+        })
     }
 
     /// After a tool call: what the agent just touched is worked out, to be kept,
@@ -860,6 +889,39 @@ impl Run {
             });
         }
         Ok(block.text)
+    }
+
+    /// What this moment says of runs that go on by themselves: that one began, or
+    /// that some the session started ended.
+    fn background(&mut self) {
+        let Some(ways) = self.speaks().dialect().background else {
+            return;
+        };
+        if !self.now.started.is_empty() {
+            let call = self
+                .incoming
+                .call
+                .as_ref()
+                .and_then(|c| c.subject.as_deref());
+            let said = [self.incoming.prompt.as_deref(), call];
+            for text in said.into_iter().flatten() {
+                ways.ended(text.as_bytes(), &mut self.did.ended);
+            }
+        }
+        if self.event == Event::PostTool {
+            let transcript = harness::field(&self.payload, &["transcript_path"]);
+            let run = ways
+                .started(&self.payload)
+                .map(|(id, what)| session::Started {
+                    id,
+                    what: crag_core::text::cut(
+                        &crag_core::observe::scrub_lines(&what, usize::MAX),
+                        RUN_CHARS,
+                    ),
+                    at: stamp::now().as_secs() as i64,
+                });
+            self.did.started = run.map(|run| (run, transcript.unwrap_or_default()));
+        }
     }
 
     /// Before a tool runs: each note about a file it acts on, when git says the
@@ -1089,6 +1151,36 @@ impl Run {
         }
     }
 }
+
+/// What a session's first prompt opens with.
+enum Opening {
+    Nothing,
+    /// Where the last session left its work, for one that stands in `here`, and
+    /// whether the prompt was found to go on with it.
+    LeftOff {
+        left: Box<crate::left_off::Pending>,
+        here: String,
+        goes_on: bool,
+    },
+    Handoff(say::Handoff),
+}
+
+impl Opening {
+    fn said(self) -> Vec<String> {
+        match self {
+            Opening::Nothing => Vec::new(),
+            Opening::LeftOff {
+                left,
+                here,
+                goes_on,
+            } => vec![say::left_off_paragraph(&left.wait(), &here, goes_on)],
+            Opening::Handoff(handoff) => vec![say::handoff_paragraph(&handoff)],
+        }
+    }
+}
+
+/// The most characters of what a run in the background is for.
+const RUN_CHARS: usize = 60;
 
 /// The harness of a payload with no distinguishing field.
 fn nobody() -> Harness {

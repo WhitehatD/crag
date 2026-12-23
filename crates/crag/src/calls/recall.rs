@@ -3,9 +3,10 @@
 
 use super::{asks, past, refuse, Caller, Ledger};
 use anyhow::Result;
+use crag_core::observe::Depth;
 use crag_core::store::open;
 use crag_core::subject::{Slot, Slots};
-use crag_core::{clock, files, later, record, source, Deadline, Hit, Origin, Scope};
+use crag_core::{clock, files, later, record, source, text, Deadline, Hit, Origin, Scope};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -43,11 +44,14 @@ pub(crate) struct Recall {
     /// for a caller asking for notes only.
     #[serde(default)]
     pub(crate) said: Option<usize>,
-    /// One note whole, instead of searching.
+    /// One note whole, instead of searching; or, below zero, one thing seen: what
+    /// a recall numbers it by.
     #[serde(default)]
     pub(crate) source_id: Option<i64>,
     /// One session's record whole, instead of searching: what was said in it,
-    /// by whom its harness recorded, and what it last did.
+    /// by whom its harness recorded, what it last did, and where it left its work.
+    /// With a query, what was seen in that session about it. The start of an id is
+    /// enough where one session has it.
     #[serde(default)]
     pub(crate) session: Option<String>,
     /// One project to search in. Absent, the project of the repository the
@@ -59,7 +63,9 @@ pub(crate) struct Recall {
     /// projects its conversation touched. Takes precedence over `project`.
     #[serde(default)]
     pub(crate) projects: Vec<String>,
-    /// How many notes; 5 when nothing is said.
+    /// How many notes, and how many things seen; when nothing is said, 5, and
+    /// [`MORE`] notes in a line each. Who asks for [`text::WHOLE_FROM`] or more is
+    /// given their words whole.
     #[serde(default)]
     pub(crate) limit: Option<usize>,
     /// The caller shows only some hits and says which itself
@@ -73,7 +79,24 @@ impl Recall {
     pub(crate) fn limit(&self) -> usize {
         self.limit.unwrap_or(5)
     }
+
+    /// How many notes after those are given a line each: none to a caller that
+    /// says how many it wants.
+    pub(crate) fn more(&self) -> usize {
+        self.limit.map_or(MORE, |_| 0)
+    }
+
+    /// Whether what is found is given whole: an agent that asks for so much wants to
+    /// read it all, and not to open one after another. A hook shows what it chooses.
+    pub(crate) fn whole(&self) -> bool {
+        self.limit() >= text::WHOLE_FROM && !self.reports_shown && !self.notes_only
+    }
 }
+
+/// How many notes a search gives in a line each after the ones it gives in full.
+/// On 109 real searches the note the agent then used is among the first five for
+/// 59% and among the first eight for 66%, for some 30 tokens a line.
+pub(crate) const MORE: usize = 3;
 
 /// What a recall found.
 #[derive(Debug, Default)]
@@ -91,8 +114,10 @@ pub(crate) struct Answer {
 pub(crate) fn recall(on: Ledger, by: &Caller, ask: &Recall, until: Deadline) -> Result<Answer> {
     let mut answer = match (ask.query.as_deref(), ask.source_id, ask.session.as_deref()) {
         (Some(query), None, None) => search(on, by, ask, query, until)?,
+        (None, Some(id), None) if id < 0 => moment(on.conn, -id)?,
         (None, Some(id), None) => whole(on.conn, id, until)?,
-        (None, None, Some(session)) => record_of(on.conn, session)?,
+        (Some(query), None, Some(session)) => within(on.conn, ask, query, session, until)?,
+        (None, None, Some(session)) => record_of(on.conn, session, until)?,
         (None, None, None) => {
             return refuse(
                 "a search needs a query; or give a source_id for one note whole, or a session \
@@ -131,12 +156,19 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         here.extend(shared.filter(|project| !here.contains(project)));
     }
     let here = &here[..];
+    // Only an agent's own search is read for the days it names. In a prompt they
+    // are mostly beside the point: "fix what broke yesterday".
+    let during = match ask.reports_shown {
+        true => Vec::new(),
+        false => clock::during(query),
+    };
     let question = crag_core::Ask {
         prompt: query,
         with_reply: ask.with_reply.as_deref(),
         record: ask.record.as_deref(),
         here,
         as_ranked: ask.as_ranked,
+        during: &during,
     };
 
     // A caller asking for notes only gets what was said when it names how much.
@@ -151,15 +183,18 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         here,
         // A hook puts it in front of a session, which has its own words already.
         but: by.session.as_deref().filter(|_| ask.reports_shown),
+        only: None,
         seen: if ask.notes_only { 0 } else { ask.limit() },
         said,
+        during: &during,
+        whole: ask.whole(),
     };
     // It takes longer than the notes do, so a second thread looks for it
     // meanwhile, where there is a processor for one.
     let wanted = of_the_past.seen + of_the_past.said > 0;
     let two = wanted && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
     let other = two.then(|| open::beside(conn)).flatten();
-    let (hits, past) = std::thread::scope(|threads| -> Result<_> {
+    let ((hits, more), past) = std::thread::scope(|threads| -> Result<_> {
         let in_the_past = other.and_then(|other| {
             let thread = std::thread::Builder::new().stack_size(1 << 20);
             let ask = &of_the_past;
@@ -180,7 +215,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         let ids = std::iter::once(hit).chain(named);
         ids.filter_map(|n| n["id"].as_i64()).collect()
     };
-    let shown = hits.iter().flat_map(named).collect();
+    let shown = hits.iter().chain(&more).flat_map(named).collect();
     let project = match scope.projects() {
         [one] => Some(one),
         _ => None,
@@ -194,22 +229,27 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         "checked": clock::now_minute(),
         "elapsed_ms": started.elapsed().as_millis(),
         "hits": hits,
+        // The notes that rank after them, a line each.
+        "more": more,
         "seen": past.seen,
+        "whole": ask.whole(),
     });
     Ok(Answer { reply, shown })
 }
 
 /// The notes that answer `question`, each as [`hit_json`] has it, and the first of
-/// them as [`detail_hit`] does.
+/// them as [`detail_hit`] does; and those that rank after them, as [`line_json`].
 fn notes(
     conn: &Connection,
     question: &crag_core::Ask,
     by: &Caller,
     ask: &Recall,
     until: Deadline,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Vec<Value>)> {
     let asked = question.with_reply.unwrap_or(question.prompt);
-    let found = crag_core::recall(conn, question, ask.limit())?;
+    let mut found = crag_core::recall(conn, question, ask.limit() + ask.more())?;
+    let after = found.split_off(found.len().min(ask.limit()));
+    let more = after.iter().map(|h| line_json(h, conn, asked)).collect();
     let was_shown = |id: i64| -> Result<bool> {
         let Some(session) = by.session.as_deref() else {
             return Ok(false);
@@ -254,36 +294,109 @@ fn notes(
         hit["shown"] != true && hit["historical"].is_null() && hit["superseded_by_newer"].is_null()
     };
     let full = ask.full.unwrap_or(ask.limit());
+    let chars = if ask.whole() { usize::MAX } else { STORY_CHARS };
     for (i, hit) in hits.iter_mut().filter(showable).enumerate() {
         if i < full {
-            detail_hit(hit, conn, asked, until);
+            detail_hit(hit, conn, asked, chars, until);
         } else if hit["headline"].as_str().is_none_or(|h| h.trim().is_empty()) {
-            tell(hit, conn, asked);
+            tell(hit, conn, asked, STORY_CHARS);
         }
     }
     asks::say_who(conn, &mut hits);
-    Ok(hits)
+    Ok((hits, more))
 }
 
 /// One session's record ([`crag_core::observe::session`]): what was said in it,
-/// by whom, and what it last did.
-fn record_of(conn: &Connection, session: &str) -> Result<Answer> {
-    let Some(r) = crag_core::observe::session(conn, session)? else {
+/// by whom, what it last did and answered, and where it left its work.
+fn record_of(conn: &Connection, session: &str, until: Deadline) -> Result<Answer> {
+    let session = whole_id(conn, session)?;
+    let Some(left) = crate::left_off::begin(conn, &session, None, Depth::WHOLE, until)? else {
         return refuse(format!("no session {session:?} in the record"));
     };
+    let left = left.wait();
     let reply = json!({
         "ok": true,
-        "session": r.session_id,
-        "harness": r.harness,
-        "last_seen_at": r.last_seen_at,
-        "said": r.said,
-        "unattributed": r.unattributed,
-        "did": r.did,
+        "session": left.session_id,
+        "harness": left.harness,
+        "last_seen_at": left.last_seen_at,
+        "said": left.said,
+        "unattributed": left.unattributed,
+        "did": left.did,
+        "left_off": text::left_off(&left, None, text::ANSWER_WHOLE),
     });
     Ok(Answer {
         reply,
         ..Default::default()
     })
+}
+
+/// One thing seen, whole.
+fn moment(conn: &Connection, id: i64) -> Result<Answer> {
+    let Some(moment) = past::whole(conn, id)? else {
+        return refuse(format!("nothing seen has the number -{id}"));
+    };
+    Ok(Answer {
+        reply: json!({ "ok": true, "moment": moment }),
+        ..Default::default()
+    })
+}
+
+/// What was seen in one session about `query`; its record, where nothing of it has
+/// a word of that.
+fn within(
+    conn: &Connection,
+    ask: &Recall,
+    query: &str,
+    session: &str,
+    until: Deadline,
+) -> Result<Answer> {
+    let session = whole_id(conn, session)?;
+    let during = clock::during(query);
+    let of_it = past::Ask {
+        asked: query,
+        folder: None,
+        here: &[],
+        but: None,
+        only: Some(&session),
+        seen: ask.limit(),
+        said: 0,
+        during: &during,
+        whole: ask.whole(),
+    };
+    let past = past::find(conn, &of_it);
+    if past.seen.is_empty() {
+        return record_of(conn, &session, until);
+    }
+    Ok(Answer {
+        reply: json!({ "ok": true, "query": query, "within": session, "seen": past.seen,
+            "whole": ask.whole() }),
+        ..Default::default()
+    })
+}
+
+/// The most sessions named where the start of an id is that of several.
+const LIKE_IT: usize = 5;
+
+/// The id that `given` is, or is the start of: an agent is shown the first part of
+/// one, and often gives back no more of a whole one.
+fn whole_id(conn: &Connection, given: &str) -> Result<String> {
+    // It may be copied with the marks around it.
+    let given = given.trim().trim_matches(['"', '\'', '`', '.', '…']);
+    if given.is_empty() {
+        return refuse("no session was named");
+    }
+    let mut like = crag_core::observe::sessions_beginning(conn, given, LIKE_IT)?;
+    if like.len() > 1 && !like.iter().any(|id| id == given) {
+        return refuse(format!(
+            "more than one session begins with {given:?}: {}",
+            like.join(", ")
+        ));
+    }
+    match like.pop() {
+        Some(one) if like.is_empty() => Ok(one),
+        // The id itself, or one only the record knows.
+        _ => Ok(given.to_string()),
+    }
 }
 
 /// The most notes one note whole names under it in each direction.
@@ -402,22 +515,12 @@ const RELATIONS_PER_HIT: usize = 2;
 /// One recall hit without its words: what it is called, when it was saved, and
 /// its place on its subject. [`detail_hit`] adds what it says.
 pub(crate) fn hit_json(h: &Hit, conn: &Connection, slots: &mut Slots) -> Value {
-    let headline = |id: i64| -> Option<String> {
-        conn.prepare_cached("SELECT headline FROM insights WHERE id = ?1")
-            .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)))
-            .ok()
-            .flatten()
-    };
-    let headline = match is_changed(conn, h.id) {
-        true => Some(record::CHANGED.to_string()),
-        false => headline(h.id),
-    };
     let slot = slot_of(h.id, 3, slots);
     let mut hit = json!({
         "subject": slot.as_ref().map(|s| s.subject.clone()),
         "current_on_subject": slot.as_ref().and_then(|s| s.current.clone()),
         "earlier_on_subject": slot.as_ref().map(|s| s.earlier.clone()).unwrap_or_default(),
-        "headline": headline,
+        "headline": headline(conn, h.id),
         "id": h.id,
         "project": h.project,
         "type": h.note_type,
@@ -491,9 +594,9 @@ fn slot_of(id: i64, n: usize, slots: &mut Slots) -> Option<Slot> {
     })
 }
 
-/// Fill in the fragment of a hit that answers `query`, unless its words are not
-/// the ones that were signed: then its headline says so.
-fn tell(hit: &mut Value, conn: &Connection, query: &str) {
+/// Fill in the fragment of a hit that answers `query`, at most `chars` of it, unless
+/// its words are not the ones that were signed: then its headline says so.
+fn tell(hit: &mut Value, conn: &Connection, query: &str, chars: usize) {
     if hit["id"].as_i64().is_some_and(|id| is_changed(conn, id)) {
         hit["chars"] = json!(0);
         return;
@@ -504,20 +607,56 @@ fn tell(hit: &mut Value, conn: &Connection, query: &str) {
         |r| r.get::<_, String>(0),
     );
     if let Ok(content) = content {
-        let story = crag_core::recall::sentences::answering(&content, query, STORY_CHARS);
+        let story = crag_core::recall::sentences::answering(&content, query, chars);
         hit["story"] = json!(story);
     }
+}
+
+/// A note given one line: its number, its day and its headline, or, when it has
+/// none, the part of it the query is about.
+pub(crate) fn line_json(h: &Hit, conn: &Connection, query: &str) -> Value {
+    let mut hit = json!({
+        "id": h.id,
+        "project": h.project,
+        "saved": h.created_at.as_deref().map(clock::date),
+        "headline": headline(conn, h.id),
+        "superseded_by_newer": h.superseded_by_newer,
+    });
+    if hit["headline"].is_null() {
+        let line = text::LINE_CHARS;
+        let story = crag_core::recall::sentences::answering(&h.content, query, line);
+        hit["story"] = json!(story);
+    }
+    hit
+}
+
+/// The line the saving agent wrote for note `id`, when it wrote one; or that the note
+/// is not as it was signed.
+fn headline(conn: &Connection, id: i64) -> Option<String> {
+    if is_changed(conn, id) {
+        return Some(record::CHANGED.to_string());
+    }
+    let read = conn.query_row("SELECT headline FROM insights WHERE id = ?1", [id], |r| {
+        r.get(0)
+    });
+    read.ok().flatten()
 }
 
 /// Fill in what a hit shows in full: its fragment, what was declared about
 /// it since, what it named, and what git did to its declared files, asked until
 /// `until`. Only for the hits a reply shows whole; the rest go by headline and
-/// subject.
-pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until: Deadline) {
+/// subject. Of its story at most `chars`.
+pub(crate) fn detail_hit(
+    hit: &mut Value,
+    conn: &Connection,
+    query: &str,
+    chars: usize,
+    until: Deadline,
+) {
     let Some(id) = hit["id"].as_i64() else {
         return;
     };
-    tell(hit, conn, query);
+    tell(hit, conn, query, chars);
     // What was saved after this note about the same things: said with the
     // note, never as a verdict on it.
     if let Ok(later) = later::later(conn, id, RELATIONS_PER_HIT) {
@@ -540,7 +679,7 @@ pub(crate) fn detail_hit(hit: &mut Value, conn: &Connection, query: &str, until:
 
 /// How much of a note's story a recall hit carries: the fragment around
 /// the query's words.
-const STORY_CHARS: usize = 320;
+pub(crate) const STORY_CHARS: usize = 320;
 
 #[cfg(test)]
 mod tests;
