@@ -22,7 +22,7 @@ run on it. The old way of scoring is reported beside the new one.
 | The judge took its own folder, tools and date for the agent's | Three replies marked down for "not a git repository" | It is told what the agent had, and that its own surroundings are its own |
 | The judge was asked once | One mark in four moved when it was asked again | Asked three times, the middle counts |
 | Every number a memory had shown for a note was taken out of the reply | 19 pull request numbers became "a note", in the arms with a memory only | A number goes only where the text itself calls it a note, in every arm |
-| The agent was told the day in UTC, and Claude Code told it today's | Seven returns got the day before, and replies hedged between two dates | One date, the local day of the return, in both places |
+| The agent was told the day in UTC, and Claude Code told it today's | Seven returns got the day before, and replies hedged between two dates | The local day of the return. **Not solved:** Claude Code still names today beside it, in every arm. The variable `CLAUDE_CODE_OVERRIDE_DATE` was tried and does nothing in 2.1.354 |
 | 40 tool calls, a memory's look-ups among them | One session in six was cut short | 100 calls and 10 minutes for each message |
 | A save was played without the hooks that go round it, and the stand-in drive was made with `subst`, so git's root was not the folder shown | Parts of a memory that live from either never ran | The hooks run for every memory whose save is a tool; the root is a real folder |
 | Two returns were a script's probes | One gave every arm 5, the other every arm 1 | Not a person at work: out, by rule |
@@ -111,6 +111,18 @@ third from one folder. It prints a digest, and the digest is what is committed.
 Even those are days on which crag was in use, and partly days its ranking was fitted on. What cannot be rebuilt afterwards can be kept from
 now on: [`cc/snapshot.py`](./cc/snapshot.py) keeps, for the folders it is given, what git does not (branches, worktrees, uncommitted and unknown files).
 It has to be started by the owner of the machine; nothing here installs it.
+
+## What the first run showed about the test
+
+22 and 23 December 2026, on the pilot's returns, stopped before its end. The numbers of the arms are not given here: a pilot is never published.
+
+- The lists hold on the returns that were run: the proofs outright reach 95, and an agent with nothing of the past stays far under 50 where memory is needed.
+- **Claude Code's own records on the disk are nearly a perfect memory, for an agent that is asked and may search.** Agents opened them by themselves in most
+  sessions, with a memory installed or not. The lists are proved from the same events, so this is what one should expect. A memory's own
+  worth shows only with the records shut (`crag-alone` beside `blank`), or in what it saves.
+- The marks agree: more than nine facts in ten got the same mark three times, and 30 of 34 marks given by a second reader who did not see the judge's were the same.
+  That reader was a model too, not the owner.
+- "The files the real agents opened are there" is partly made true by the method: a file first seen just after the return is put back from that look.
 
 ## What remains weak
 

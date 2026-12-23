@@ -88,8 +88,6 @@ def set_up(cfg, case, arm, home, cwd, marks, mem=None):
         command.append("--strict-mcp-config")  # none given: no server of any kind
     env = {**base_env(home, path), "CLAUDE_CONFIG_DIR": config, "CLAUDE_SECURESTORAGE_CONFIG_DIR": fill(c["signin"]), "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
            "DISABLE_ERROR_REPORTING": "1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1"}
-    if whole:  # the program tells the agent the day: without this it said today's, and some replies noticed two days and hedged
-        env["CLAUDE_CODE_OVERRIDE_DATE"] = day_of(case["ts"])
     return mem, command, env
 
 
