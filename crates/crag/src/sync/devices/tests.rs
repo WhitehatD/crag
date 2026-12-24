@@ -206,7 +206,7 @@ fn a_lost_computer_is_taken_out_from_another_one_though_it_made_the_core() {
 
 #[test]
 fn a_computer_that_was_taken_out_comes_back_with_a_new_line() {
-    let bed = Bed::new("back");
+    let bed = Bed::new("back-device");
     let laptop = bed.owner();
     let desktop = second(&bed, &laptop);
     done(remove(&laptop.conn, &laptop.install, "desktop").unwrap());

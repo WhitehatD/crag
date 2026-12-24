@@ -148,13 +148,26 @@ class Computer:
     def seen(self, session):
         return self.count("SELECT COUNT(*) FROM observations WHERE session_id = ?", session)
 
+    @staticmethod
+    def bytes_of(file):
+        """Windows lets nobody read what another process holds a lock on: `crag tidy` its own file,
+        for as long as it runs."""
+        until = time.time() + 60
+        while True:
+            try:
+                return file.read_bytes()
+            except PermissionError:
+                if time.time() > until:
+                    raise
+                time.sleep(0.1)
+
     def files_with(self, word):
         """The files of crag's folder with this word in them, however it is written."""
         spelled = [word.encode(), word.upper().encode(), word.encode("utf-16-le")]
         found = []
         for file in self.own.rglob("*"):
             if file.is_file():
-                data = file.read_bytes()
+                data = self.bytes_of(file)
                 if any(s in data for s in spelled) or word in file.name:
                     found.append(file.name)
         return found
