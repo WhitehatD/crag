@@ -1341,11 +1341,17 @@ mod tests {
         assert!(WORKFLOW.contains(&format!("secrets.{KEY} ")));
         assert!(WORKFLOW.contains("\n  id-token: write\n"), "the crag app");
         // Every comment the app writes starts a run, and must not end one that looks.
+        let ticked = format!(
+            "github.event.comment.user.type == 'Bot' && \
+             contains(github.event.comment.body, '{TICKED}')"
+        );
         let own_group = format!(
-            "github.event_name == 'issue_comment' && !contains(github.event.comment.body, \
-             '{TICKED}') && github.run_id || github.event.pull_request.number"
+            "github.event_name == 'issue_comment' && !({ticked}) && github.run_id || \
+             github.event.pull_request.number"
         );
         assert!(WORKFLOW.contains(&own_group));
+        // Nor does one with the same words that somebody else wrote.
+        assert_eq!(WORKFLOW.matches(&ticked).count(), 2);
         // What a pull request can change wakes the other one, and does nothing else.
         for own in ["pull_request:", "pull_request_review:", "merge_group:"] {
             assert!(!WORKFLOW.contains(own), "{own}");

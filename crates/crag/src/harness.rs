@@ -4317,6 +4317,7 @@ mod tests {
 
     /// A hook runs before anybody is asked whether the call may be made, and Windows signs
     /// in to the computer a path names. Nothing answers at that address.
+    #[cfg(windows)]
     #[test]
     fn a_file_on_another_computer_is_nothing_a_call_touches() {
         let started = std::time::Instant::now();

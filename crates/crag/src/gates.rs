@@ -1426,11 +1426,12 @@ mod tests {
 
     #[test]
     fn the_codex_hash_matches_what_codex_wrote_for_a_trusted_hook() {
-        // Taken from a real ~/.codex/config.toml after "Trust all" in Codex 0.167.
+        // From a real ~/.codex/config.toml after "Trust all" in Codex 0.167. The user in the
+        // path has another name here, and the hash is what gave Codex's own for the real one.
         let hook = json!({"type": "command", "command": "C:/Users/ana/.crag/bin/crag.exe hook prompt", "timeout": 8});
         assert_eq!(
             codex_hook_hash("user_prompt_submit", None, &hook),
-            "sha256:d7124eb2021dc6f1986957c697e035b33ece595e45ad0467a74b5a4fb1fe56fe"
+            "sha256:539e0c74b6c53af37886c706d5a29cc7715876020def1c8a6f5fe976501824e1"
         );
     }
 
@@ -1610,7 +1611,7 @@ mod tests {
         let hook = json!({"type": "command", "command": "C:/Users/ana/.crag/bin/crag.exe hook reply", "timeout": 3});
         assert_eq!(
             codex_hook_hash("stop", Some("*"), &hook),
-            "sha256:1a7e975e09fdc6ddcdb9e575038802b346f1c1d09c6aeb76678c0a9663131e97"
+            "sha256:976ea8789d533b2955dabc06ce69fc9d99e01a03630a89013f54b43d327e1065"
         );
     }
 
