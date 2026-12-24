@@ -168,17 +168,74 @@ about. The check is then green at the next push. So an agent that repairs pull r
 can take the change back and find another way, before the person who asked has looked.
 The comment has what it needs, which is the decision, the file and who asked.
 
-It cannot answer for that person. It cannot approve in their name, and a newer note answers
-nothing. What it writes into `.crag/check.toml` counts only once that is merged, and the
-comment says that the file was edited. But the check goes by files. It does not see a
-change that comes to the same thing in a file no note is about, so read what the agent did.
+[`crag-fix.yml`](workflows/crag-fix.yml) does that on GitHub. When a pull request waits, an
+agent gets crag's comment and changes the branch, and crag looks again. `crag check setup`
+does not write this file, so that nobody gets an agent they did not ask for.
 
-To start one from a workflow, use what the action gives. `state` is `waiting` while
-somebody has to be asked, and `waiting-for` names them. The same two are good for a
-message to that person.
+1. **Copy the file** to `.github/workflows/` on your default branch, beside `crag.yml`. At
+   the top of it, `TEST` is the one command the agent may run. Put in what runs your tests.
+   The file says where to add what they need, such as `npm ci`.
 
-Start an agent only for branches of your own repository. Whoever opens a pull request
-from a fork can write into it what your agent then reads.
+2. **Give the agent a key.** It belongs in an environment that only your default branch can
+   use, and not in the one that has `CRAG_CHECK_KEY`.
+
+   ```
+   gh api -X PUT repos/acme/shop/environments/crag-fix -F "deployment_branch_policy[protected_branches]=false" -F "deployment_branch_policy[custom_branch_policies]=true"
+   gh api repos/acme/shop/environments/crag-fix/deployment-branch-policies -f name=main
+   gh secret set ANTHROPIC_API_KEY --env crag-fix --repo acme/shop
+   ```
+
+   The last line asks for the key. Make one for this alone, with a limit on what it may
+   spend. With a Claude subscription, call the secret `CLAUDE_CODE_OAUTH_TOKEN` and paste
+   the line that `claude setup-token` prints.
+
+   Private repositories on GitHub's free plan have no environments. There, add the secret
+   to the repository and take the part called `environment` out of the file.
+
+3. **Or take another agent.** The file starts Claude Code in one step. Any agent that runs
+   in a terminal can take its place, and a comment there says what it gets.
+
+**What it costs.** Every look of crag starts a run, which takes GitHub Actions about a
+minute. A repair takes about three more, and what your tests need. The agent cost about 10
+cents with Sonnet and 1 cent with Haiku, in a sample of a few small files. In a large
+repository it costs more. `--model` in the file says which one it is.
+
+**What it leaves to people.**
+
+- Pull requests from forks, and drafts. Whoever opens one from a fork can write into it what
+  your agent then reads. To keep an agent off a branch of your own, make it a draft.
+- A pull request opened by the person who asked, one they approved in an earlier version,
+  and one where crag does not know who they are on GitHub.
+- Everything after the second try. An agent tries once on a commit and twice on a pull
+  request, and then says so there. Delete its comment to let it start again.
+- `.crag` and `.github`. When the agent changes something in there, nothing is pushed.
+
+It repairs one pull request after each look of crag. So when many wait, or for a second try,
+it can take two hours or more until it is their turn.
+
+**What the agent can do.** It reads your repository, edits files and runs your tests. It has
+no token that can write on GitHub, so it cannot push, approve or change the check. A second
+job, which runs nothing of the pull request, pushes what it changed.
+
+It cannot answer for the person who asked. It cannot approve in their name, and a newer note
+answers nothing. What it writes into `.crag/check.toml` counts only once that is merged, and
+the comment says that the file was edited.
+
+**What to know before you turn it on.**
+
+- **Read what the agent did.** The check goes by files. It does not see a change that comes
+  to the same thing in a file no note is about.
+- **Your other checks wait after the push** until somebody presses "Approve workflows to
+  run" in the pull request. GitHub asks for that when a workflow pushes.
+- **The tests are code of the pull request.** Whoever can push a branch decides what runs
+  next to the agent. Claude Code starts them in a sandbox that keeps its key from them, but
+  they can reach the internet, and no sandbox is perfect. What you add to set up your tests
+  runs without it. Another agent may have none.
+- **In a public repository** crag's comment leaves out what the note says, and then the agent
+  does not know it either. It can still put the file back.
+
+To build your own, use what the action gives. `state` is `waiting` while somebody has to be
+asked, and `waiting-for` names them. The same two are good for a message to that person.
 
 ## Read everything that was decided
 
