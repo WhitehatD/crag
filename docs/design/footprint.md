@@ -1071,7 +1071,7 @@ held the evidence for 39.7% of LoCoMo's questions, and now the agent has to ask.
 
 **The code wins.** Beside its notes crag says that the code as it is now wins over a note, and in a search where a file of a note is known to
 have changed. A published study (arXiv 2610.30571) found agents that followed the code and not an old note at 4% without such a sentence and at 91% with it, on small made-up
-projects and by its authors' own count. It was not measured here. It costs eleven tokens where notes are shown, and nothing elsewhere.
+projects and by its authors' own count. It was not measured here. It costs eight tokens where notes are shown, and nothing elsewhere.
 
 **It says what was tested.** The built rule was asked the 2,552 prompts of the sessions it was learned and first tried on: the
 same notes in the same order at every one. Four things around it are the program's own:

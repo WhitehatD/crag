@@ -194,16 +194,18 @@ fn what_is_written_down_late_counts_as_given_only_where_it_was_heard() {
 
 /// A process that nobody waits for waits for the ledger.
 #[test]
-fn a_late_moment_is_kept_in_a_ledger_that_was_not_there_yet() {
+fn a_late_moment_is_kept_once_the_ledger_can_be_opened() {
     let dir = place("late-ledger");
-    let db = dir.join("not/there/engine.db");
+    let db = dir.join("engine.db");
+    // Nothing opens this as a ledger.
+    std::fs::create_dir(&db).unwrap();
     let payload = prompt_at(&dir, "s1", "when is the meeting slot");
     let late = {
         let (db, payload) = (db.clone(), payload.to_string());
         std::thread::spawn(move || {
             let mut run = Run::new(Event::Prompt, Some("claude-code"));
             run.late = Some(Late { is_unheard: false });
-            let home = db.ancestors().nth(3).unwrap().to_path_buf();
+            let home = db.parent().unwrap().to_path_buf();
             let given = Given {
                 crag_home: &home,
                 db: &db,
@@ -216,7 +218,7 @@ fn a_late_moment_is_kept_in_a_ledger_that_was_not_there_yet() {
     };
     std::thread::sleep(Duration::from_millis(700));
     assert!(!late.is_finished(), "it waits");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::remove_dir(&db).unwrap();
     late.join().unwrap();
     let conn = open::open(&db, Who::Bridge).unwrap().conn;
     assert_eq!(count(&conn, "observations WHERE seen = 'message'"), 1);
@@ -234,6 +236,8 @@ fn what_was_only_said_elsewhere_comes_with_a_search_and_with_no_prompt() {
         "s0",
         "The warehouse export runs at 03:40 since the index build overran",
     );
+    // The first prompt of a session is told where the last one stopped.
+    says("s-between", "look at the kettle");
     let asked = "when does the warehouse export run";
     assert!(!says("s1", asked).contains("03:40"));
     let ask = crag_core::index::seen::Ask {

@@ -244,6 +244,8 @@ fn a_search_is_answered_as_ever() {
     let without_time = |mut v: Value| {
         v["elapsed_ms"] = Value::Null;
         v["checked"] = Value::Null;
+        // A note is a second older by then.
+        v["hits"][0]["relevance"] = Value::Null;
         v
     };
     assert_eq!(before["hits"][0]["id"], first);

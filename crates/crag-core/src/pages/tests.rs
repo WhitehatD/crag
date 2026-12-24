@@ -35,6 +35,8 @@ fn git(dir: &Path, args: &[&str]) {
 fn git_at(dir: &Path, day: &str, args: &[&str]) {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
+        // A worktree has the bytes of the first checkout, whatever this computer is set to.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .env("GIT_COMMITTER_DATE", day)
         .env("GIT_AUTHOR_DATE", day)

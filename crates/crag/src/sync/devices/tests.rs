@@ -134,7 +134,7 @@ fn two_computers_are_one_persons_once_both_say_so() {
 /// desktop nor who came after it.
 #[test]
 fn a_lost_computer_is_taken_out_from_another_one_though_it_made_the_core() {
-    let bed = Bed::new("lost");
+    let bed = Bed::new("lost-device");
     let laptop = bed.owner();
     let josh = bed.member(&laptop, "josh");
     let desktop = second(&bed, &laptop);

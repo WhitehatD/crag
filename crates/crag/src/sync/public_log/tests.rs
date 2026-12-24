@@ -729,7 +729,7 @@ fn a_server_that_shows_less_or_the_future_is_late() {
 /// to what it said.
 #[test]
 fn the_times_of_a_list_without_witnesses_do_not_go_back() {
-    let (_bed, laptop, codes) = shares("back");
+    let (_bed, laptop, codes) = shares("times-back");
     let mut keeper = Keeper::new(1);
     keeper.add(&codes[..2], THEN);
     told(&laptop, |ask| keeper.says(ask)).unwrap();
