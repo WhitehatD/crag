@@ -867,12 +867,7 @@ impl Here<'_> {
         };
         sync::has_owner(name)?;
         let conn = self.open_to_sign()?;
-        let core = match cores::find(&conn, name)? {
-            Some(core) => core,
-            None => cores::make(&conn, self.install, name)?.0,
-        };
-        self.sign(&conn, Scope::Core(core))?;
-        let name = cores::name_of(&conn, core)?;
+        let name = cores::normalise(name)?;
         let admin = given.admin.map(String::from);
         let admin = admin.or_else(|| std::env::var("CRAG_SERVE_ADMIN_TOKEN").ok());
         let server = given.server.map(String::from);
@@ -885,9 +880,27 @@ impl Here<'_> {
                 (server.unwrap_or(theirs), grant)
             }
         };
-        self.keep_private(&name)?;
-        let done = sync::share(&conn, self.install, core, &server, &grant)?;
-        Ok(shared_text(&name, &server, &done))
+        // Whoever may not share it is told so before anything is made.
+        let known = cores::find(&conn, &name)?;
+        let core = match known {
+            Some(core) => core,
+            None => cores::make(&conn, self.install, &name)?.0,
+        };
+        let name = cores::name_of(&conn, core)?;
+        let share = || {
+            self.sign(&conn, Scope::Core(core))?;
+            self.keep_private(&name)?;
+            sync::share(&conn, self.install, core, &server, &grant)
+        };
+        match share() {
+            Ok(done) => Ok(shared_text(&name, &server, &done)),
+            Err(why) => {
+                if known.is_none() {
+                    cores::take_back(&conn, core)?;
+                }
+                Err(why)
+            }
+        }
     }
 
     fn invite(&self, args: &[String]) -> Result<String> {
@@ -2749,7 +2762,31 @@ mod tests {
         let share = |name: &str| ana.here().share(&all(&[&[name], &at[..]].concat()));
         assert!(why(share("backend")).contains("is named owner/name, for example acme/backend"));
         assert_eq!(cores::find(&ana.conn(), "backend").unwrap(), None);
+        // Whoever is refused is left with nothing they did not have.
+        let refused = |at: &[&str]| {
+            let shared = ana.here().share(&all(&[&["acme/other"], at].concat()));
+            assert!(shared.is_err());
+            assert_eq!(cores::find(&ana.conn(), "acme/other").unwrap(), None);
+        };
+        let left = "SELECT (SELECT COUNT(*) FROM record_entries) + (SELECT COUNT(*) FROM cores)";
+        let left = || -> i64 { ana.conn().query_row(left, [], |r| r.get(0)).unwrap() };
+        let before = left();
+        refused(&[]);
+        refused(&["--server", &url, "--admin-token", "not the one"]);
+        refused(&["--server", "no address", "--admin-token", "x"]);
+        assert_eq!(left(), before);
         ana.here().make(&args("acme/backend")).unwrap();
+        refused(&["--server", &url, "--admin-token", "not the one"]);
+        let wrong = [
+            "acme/backend",
+            "--server",
+            &url,
+            "--admin-token",
+            "not the one",
+        ];
+        assert!(ana.here().share(&all(&wrong)).is_err());
+        let there = cores::find(&ana.conn(), "acme/backend").unwrap();
+        assert!(there.is_some(), "it was there before");
         ana.save("s", "the first");
         ana.here().move_notes(&args("acme/backend #1")).unwrap();
         assert_eq!(

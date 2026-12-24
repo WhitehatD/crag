@@ -282,6 +282,26 @@ pub fn make(conn: &Connection, install: &Install, name: &str) -> Result<(i64, Id
     Ok((n, id))
 }
 
+/// Takes back core `n`, which was made a moment ago for something that did not come about.
+/// One that has more than its first entry and who made it, or that a server can have, stays.
+pub fn take_back(conn: &Connection, n: i64) -> Result<()> {
+    let change = record::begin(conn)?;
+    let is_bare: bool = change.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM record_entries WHERE core = ?1 AND kind NOT IN (0, 6))
+            AND NOT EXISTS (SELECT 1 FROM note_origin WHERE core = ?1)
+            AND NOT EXISTS (SELECT 1 FROM core_remotes WHERE core = ?1)",
+        [n],
+        |r| r.get(0),
+    )?;
+    if is_bare {
+        for table in ["record_seats", "record_writers", "record_entries"] {
+            change.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [n])?;
+        }
+        change.execute("DELETE FROM cores WHERE n = ?1", [n])?;
+    }
+    change.commit()
+}
+
 /// Make core `name` known on this machine, without an entry yet. Making one that
 /// exists changes nothing.
 pub(crate) fn add(conn: &Connection, name: &str) -> Result<i64> {
