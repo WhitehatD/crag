@@ -22,7 +22,7 @@ use crag_core::words::{grouped, many, plural};
 use rusqlite::Connection;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry as Slot;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -325,13 +325,26 @@ impl Writer {
         project
     }
 
-    fn add(&self, import: i64, source: &str, all: &[Entry], done: Option<&Done>) -> Result<Added> {
+    /// `still` is asked when nobody else can write any more, whether all of it may go in.
+    fn add(
+        &self,
+        import: i64,
+        source: &str,
+        all: &[Entry],
+        done: Option<&Done>,
+        still: &dyn Fn() -> Result<()>,
+    ) -> Result<Added> {
         // The disk is asked before the writer's place is.
         for e in all {
             self.project(&e.seen.folder);
         }
         let project = |folder: &str| self.project(folder);
-        let added = self.step(|conn| ledger::add(conn, import, source, all, done, &project))?;
+        let added = self.step(|conn| {
+            crag_core::store::together(conn, |conn| {
+                still()?;
+                ledger::add(conn, import, source, all, done, &project)
+            })
+        })?;
         crate::tidy::pack_gathered(&self.conn, &self.db)?;
         open::empty_log(&self.conn, &self.db, open::Who::Bridge);
         Ok(added)
@@ -409,8 +422,53 @@ impl Progress {
     }
 }
 
+/// Somebody told crag something about what it leaves alone while an import ran, which had
+/// asked before. It begins again, and finds what it brought in already there.
+#[derive(Debug)]
+struct Changed;
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what crag leaves alone was changed meanwhile")
+    }
+}
+
+impl std::error::Error for Changed {}
+
+/// How often an import begins again for that.
+const AGAIN: usize = 20;
+
+/// Whether it was that an import ended with.
+fn has_changed(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Changed>().is_some()
+}
+
 /// Bring in everything `agents` kept, into the ledger at `db`.
 pub fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
+    let started = Instant::now();
+    let mut total = Added::default();
+    let mut left = AGAIN;
+    while let Err(e) = bring_all(db, places, agents, &mut total) {
+        if !has_changed(&e) || left == 0 {
+            return Err(e);
+        }
+        left -= 1;
+    }
+    // The encoder reads what was said, a process of its own that ends.
+    let _ = crate::tidy::start(db);
+    if total.added == 0 {
+        println!("Nothing new: everything there was already in the memory.");
+        return Ok(());
+    }
+    println!(
+        "Brought in {} in {}. They are found by their words now. What was said is found by\nmore than its words once crag has read it, over your next sessions and at low\npriority. `crag import --undo` takes them back.",
+        crag_core::words::many(total.added, "entry"),
+        seconds(started.elapsed())
+    );
+    Ok(())
+}
+
+fn bring_all(db: &Path, places: &Places, agents: &[Harness], total: &mut Added) -> Result<()> {
     crate::tidy::idle_priority();
     let rules = rules()?;
     let writer = Writer::at(db)?;
@@ -421,8 +479,6 @@ pub fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
         .collect();
     let folder = copies();
     stop_with(&folder);
-    let started = Instant::now();
-    let mut total = Added::default();
     let mut progress = Progress::new();
     let run = Run {
         writer: &writer,
@@ -458,18 +514,23 @@ pub fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
         if now.is_empty() {
             continue;
         }
-        let mut tally = run.all(reader, display, &stores, &now, &mut progress)?;
+        let mut tally = Tally::default();
+        let read = run.all(reader, display, &stores, &now, &mut progress, &mut tally);
+        *total += tally.added;
+        read?;
         tally.took = begun.elapsed();
         progress.done(&summed(display, sessions, &tally));
         for line in trouble(&tally) {
             println!("    {line}");
         }
-        total += tally.added;
     }
     // Every agent's logs of prompts, for what no session above had.
     for (reader, display, late) in logs {
         let stores = Stores::reading(&folder);
-        let tally = run.all(reader, display, &stores, &late, &mut progress)?;
+        let mut tally = Tally::default();
+        let read = run.all(reader, display, &stores, &late, &mut progress, &mut tally);
+        *total += tally.added;
+        read?;
         if tally.added.added > 0 {
             progress.done(&format!(
                 "{display}: {} from its log of prompts, of sessions or parts of them kept nowhere else",
@@ -479,21 +540,9 @@ pub fn bring(db: &Path, places: &Places, agents: &[Harness]) -> Result<()> {
         for line in trouble(&tally) {
             progress.done(&format!("{display}'s log of prompts: {line}"));
         }
-        total += tally.added;
     }
     let _ = std::fs::remove_dir(all_copies());
     writer.step(|conn| ledger::finish(conn, import))?;
-    // The encoder reads what was said, a process of its own that ends.
-    let _ = crate::tidy::start(db);
-    if total.added == 0 {
-        println!("Nothing new: everything there was already in the memory.");
-        return Ok(());
-    }
-    println!(
-        "Brought in {} in {}. They are found by their words now. What was said is found by\nmore than its words once crag has read it, over your next sessions and at low\npriority. `crag import --undo` takes them back.",
-        crag_core::words::many(total.added, "entry"),
-        seconds(started.elapsed())
-    );
     Ok(())
 }
 
@@ -621,14 +670,14 @@ pub fn bring_sessions(
     let Some(reader) = READERS.iter().find(|r| r.agent() == agent.name()) else {
         return Ok(());
     };
-    let rules = rules()?;
     let stores = Stores::reading(&folder);
     let wanted = |s: &Source| s.session.as_ref().is_some_and(|s| sessions.contains(s));
     // A session's own file and those of its subagents, in one order.
     let found = reader.find(places, &stores).sources;
     let sources: Vec<Source> = found.into_iter().filter(wanted).collect();
     // One that goes on beside this may end the import meanwhile. Then it is begun again.
-    for again in [true, true, false] {
+    for again in [true, true, true, false] {
+        let rules = rules()?;
         let (import, done) = writer.step(ledger::begin)?;
         let run = Run {
             writer,
@@ -642,9 +691,10 @@ pub fn bring_sessions(
             past: RefCell::new(Past::new(&rules)),
         };
         let display = agent.dialect().display;
-        match run.all(*reader, display, &stores, &sources, &mut Progress::quiet()) {
-            Ok(_) => return Ok(()),
-            Err(e) if again && format!("{e:#}").contains("is not open") => {}
+        let (mut quiet, mut tally) = (Progress::quiet(), Tally::default());
+        match run.all(*reader, display, &stores, &sources, &mut quiet, &mut tally) {
+            Ok(()) => return Ok(()),
+            Err(e) if again && (has_changed(&e) || format!("{e:#}").contains("is not open")) => {}
             Err(e) => return Err(e),
         }
     }
@@ -671,11 +721,9 @@ impl Run<'_> {
         stores: &Stores,
         sources: &[Source],
         progress: &mut Progress,
-    ) -> Result<Tally> {
-        let mut tally = Tally {
-            sources: sources.len(),
-            ..Default::default()
-        };
+        tally: &mut Tally,
+    ) -> Result<()> {
+        tally.sources = sources.len();
         let is_new = |source: &&Source| {
             let key = (reader.agent().to_string(), source.id.clone());
             self.read.get(&key) != Some(&source.stamp)
@@ -692,8 +740,8 @@ impl Run<'_> {
                     grouped(tally.added.added)
                 ));
                 let whole = AssertUnwindSafe(|| match of[..] {
-                    [source] => one(self, reader, stores, source, &mut tally),
-                    _ => family(self, reader, stores, &of, &new, &mut tally),
+                    [source] => one(self, reader, stores, source, tally),
+                    _ => family(self, reader, stores, &of, &new, tally),
                 });
                 // A fault of crag's own in one session ends that session, not the
                 // import. It is not marked read, so a crag without the fault reads it.
@@ -708,7 +756,7 @@ impl Run<'_> {
             }
             seen += of.len();
         }
-        Ok(tally)
+        Ok(())
     }
 
     /// The import was asked to stop.
@@ -718,6 +766,17 @@ impl Run<'_> {
 
     fn may(&self, e: &Entry) -> bool {
         e.may(&mut self.past.borrow_mut())
+    }
+
+    /// Whether nothing was said since [`Run::may`] that these would not be let in by.
+    fn still_may(&self, all: &[Entry]) -> Result<()> {
+        let rules = self.past.borrow().rules();
+        let places = rules.places();
+        let folders: BTreeSet<&str> = all.iter().map(|e| e.seen.folder.as_str()).collect();
+        let mut folders = folders.into_iter().filter(|folder| !folder.is_empty());
+        let is_let_in = folders.all(|folder| places.may(Path::new(folder)));
+        ensure!(rules.still_hold() && is_let_in, Changed);
+        Ok(())
     }
 }
 
@@ -778,7 +837,9 @@ impl Gave {
         let began = Instant::now();
         *added += run
             .writer
-            .add(run.import, &source.id, &self.held, done.as_ref())?;
+            .add(run.import, &source.id, &self.held, done.as_ref(), &|| {
+                run.still_may(&self.held)
+            })?;
         self.held.clear();
         self.chars = 0;
         std::thread::sleep(began.elapsed().max(Duration::from_millis(1)));
@@ -1316,8 +1377,9 @@ mod tests {
         };
         let sources = history("codex", 3, None).found.sources;
         let stores = Stores::reading(Path::new("/none/copies"));
-        let tally = run.all(&Faulty, "Codex", &stores, &sources, &mut Progress::quiet());
-        let tally = tally.unwrap();
+        let (mut quiet, mut tally) = (Progress::quiet(), Tally::default());
+        let read = run.all(&Faulty, "Codex", &stores, &sources, &mut quiet, &mut tally);
+        read.unwrap();
         assert_eq!(tally.added.added, 2);
         assert_eq!(
             trouble(&tally),
@@ -1354,7 +1416,10 @@ mod tests {
             .collect();
         for some in all.chunks(BATCH) {
             assert_eq!(
-                writer.add(import, "f", some, None).unwrap().added,
+                writer
+                    .add(import, "f", some, None, &|| Ok(()))
+                    .unwrap()
+                    .added,
                 some.len()
             );
         }
@@ -1364,7 +1429,8 @@ mod tests {
             waiting < 200,
             "{waiting} rows wait: a hook looks through them"
         );
-        assert_eq!(writer.add(import, "f", &all[..9], None).unwrap().known, 9);
+        let again = writer.add(import, "f", &all[..9], None, &|| Ok(()));
+        assert_eq!(again.unwrap().known, 9);
         writer.step(|conn| ledger::finish(conn, import)).unwrap();
         let there = imports(&writer.db).unwrap();
         assert_eq!((there.len(), there[0].entries), (1, 400));
@@ -1395,7 +1461,7 @@ mod tests {
         let_go.join().unwrap();
         writer.step(|conn| ledger::finish(conn, import)).unwrap();
         let refused = writer
-            .add(import, "f", &[said("a", "x")], None)
+            .add(import, "f", &[said("a", "x")], None, &|| Ok(()))
             .unwrap_err();
         assert!(refused.to_string().contains("is not open"), "{refused:#}");
     }
@@ -1445,6 +1511,7 @@ mod tests {
                 &stores,
                 &found.sources,
                 &mut Progress::new(),
+                &mut Tally::default(),
             )
             .err()
             .unwrap();
@@ -1571,15 +1638,16 @@ mod tests {
         let reader = *READERS.iter().find(|r| r.agent() == "claude-code").unwrap();
         let stores = Stores::reading(&dir.join("copies"));
         let found = reader.find(&places, &stores);
-        let tally = run
-            .all(
-                reader,
-                "Claude Code",
-                &stores,
-                &found.sources,
-                &mut Progress::new(),
-            )
-            .unwrap();
+        let (mut quiet, mut tally) = (Progress::quiet(), Tally::default());
+        let read = run.all(
+            reader,
+            "Claude Code",
+            &stores,
+            &found.sources,
+            &mut quiet,
+            &mut tally,
+        );
+        read.unwrap();
         let mut stmt = writer
             .conn
             .prepare("SELECT text FROM observations ORDER BY seen_at")
@@ -1602,6 +1670,67 @@ mod tests {
             .unwrap();
         assert_eq!(done, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What somebody says while an import runs holds for what it has yet to write, of
+    /// which it had asked before.
+    #[test]
+    fn an_import_that_runs_heeds_what_it_is_told_meanwhile() {
+        let home = Home::new("meanwhile");
+        home.transcript(ONE, &[("09:00:00", "the first secret")]);
+        let there = home.dir.join("there");
+        std::fs::create_dir_all(there.join(".crag")).unwrap();
+        let places = Places::new(&home.dir, crag_core::import::Os::Linux, []);
+        let reader = *READERS.iter().find(|r| r.agent() == "claude-code").unwrap();
+        let stores = Stores::reading(&home.dir.join("copies"));
+        let sources = reader.find(&places, &stores).sources;
+        let (import, _) = home.writer.step(ledger::begin).unwrap();
+        let bring = |then: &dyn Fn(&Run)| {
+            let rules = keep::load(&home.crag);
+            let run = Run {
+                writer: &home.writer,
+                import,
+                places: &places,
+                read: HashMap::new(),
+                stop: &AtomicBool::new(false),
+                past: RefCell::new(Past::new(&rules)),
+            };
+            then(&run);
+            let (mut quiet, mut tally) = (Progress::quiet(), Tally::default());
+            run.all(
+                reader,
+                "Claude Code",
+                &stores,
+                &sources,
+                &mut quiet,
+                &mut tally,
+            )
+        };
+        let told = |f: &dyn Fn(&mut keep::Kept)| {
+            let ended = bring(&|_| keep::change(&home.crag, |kept| f(kept)).unwrap());
+            assert!(has_changed(&ended.unwrap_err()));
+            assert_eq!(home.texts(), Vec::<String>::new());
+            // It begins again, and is let in to nothing.
+            bring(&|_| {}).unwrap();
+            assert_eq!(home.texts(), Vec::<String>::new());
+        };
+        told(&|kept| kept.forget_sessions(&[ONE.to_string()]));
+        std::fs::remove_dir_all(&home.crag).unwrap();
+        told(&|kept| {
+            kept.add_folder(keep::Folder::named("/work"));
+        });
+        std::fs::remove_dir_all(&home.crag).unwrap();
+        // A repository says it for itself, and that is in no list.
+        bring(&|run| {
+            let mut one = said("k", "x");
+            one.seen.folder = there.to_string_lossy().into();
+            let all = [one];
+            run.still_may(&all).unwrap();
+            std::fs::write(there.join(".crag/keep-out"), "").unwrap();
+            assert!(has_changed(&run.still_may(&all).unwrap_err()));
+        })
+        .unwrap();
+        assert_eq!(home.texts(), ["the first secret"]);
     }
 
     /// The home of somebody who uses Claude Code, with transcripts in it.
@@ -1694,6 +1823,7 @@ mod tests {
                     &stores,
                     &sources,
                     &mut Progress::quiet(),
+                    &mut Tally::default(),
                 )
                 .unwrap();
             }

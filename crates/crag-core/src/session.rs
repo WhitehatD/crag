@@ -264,7 +264,8 @@ impl State {
             first(&mut self.files, file.clone(), FILES);
         }
         if let Some(query) = did.asked.as_ref().filter(|q| !q.trim().is_empty()) {
-            first(&mut self.asked, query.clone(), ASKED);
+            let query = crate::observe::scrub_lines(query, usize::MAX);
+            first(&mut self.asked, query, ASKED);
         }
         if let Some(typed) = did.typed.as_ref().filter(|t| !t.trim().is_empty()) {
             self.prompt = start(typed.trim(), PROMPT_CHARS);
@@ -356,11 +357,10 @@ fn start(text: &str, most: usize) -> String {
     kept.chars().take(most).collect()
 }
 
-/// The last `most` characters of `text`, kept as [`start`] keeps the first.
+/// The last `most` characters of `text`, kept as [`start`] keeps the first. All of it is
+/// looked at: a key is known by its first line, which can be long before its last.
 fn last(text: &str, most: usize) -> String {
-    let cut = text.len() - end(text, most).len();
-    let line = text[..cut].rfind('\n').map_or(0, |n| n + 1);
-    let kept = crate::observe::scrub_lines(&text[line..], usize::MAX);
+    let kept = crate::observe::scrub_lines(text, usize::MAX);
     end(&kept, most).to_string()
 }
 
@@ -374,9 +374,15 @@ fn end(text: &str, most: usize) -> &str {
 /// where work stopped.
 const PASSED_OVER: usize = 8;
 
-/// The last session heard of in `folder` or below it, other than `id`. One in which nothing
-/// was done is passed over: work did not stop there.
-pub fn before(conn: &Connection, folder: &str, id: &str) -> Result<Option<Now>> {
+/// The last session heard of in `folder` or below it, other than `id`, whose own folder
+/// crag `may` look into. One in which nothing was done is passed over: work did not stop
+/// there.
+pub fn before(
+    conn: &Connection,
+    folder: &str,
+    id: &str,
+    may: &dyn Fn(&str) -> bool,
+) -> Result<Option<Now>> {
     // What is below a folder sorts between its name with a slash and its name
     // with the character after one. Both halves are read from the index alone.
     let mut last = conn.prepare_cached(
@@ -386,7 +392,7 @@ pub fn before(conn: &Connection, folder: &str, id: &str) -> Result<Option<Now>> 
     )?;
     let last = last.query_map(params![folder, id, PASSED_OVER as i64], |r| r.get(0))?;
     for session in last.collect::<rusqlite::Result<Vec<String>>>()? {
-        let Some(mut now) = read(conn, &session)? else {
+        let Some(mut now) = read(conn, &session)?.filter(|now| may(&now.folder)) else {
             continue;
         };
         // A session an older crag recorded has a row without words. What it said was
@@ -487,6 +493,46 @@ mod tests {
         }
     }
 
+    /// A key is known by its first line, and an agent can search for one.
+    #[test]
+    fn a_secret_in_the_end_of_a_reply_or_in_a_search_is_not_kept() {
+        let (begin, end) = ("BEGIN RSA PRIVATE KEY", "END RSA PRIVATE KEY");
+        let line = "MIIEpAIBAAKCAQEA7bq1T5cVYxk9m2Zr0pWnE4sUoGh8LdQyJfRt3iXvBaNcKz6M";
+        let key = format!("{line}\n").repeat(40);
+        let mut state = State::default();
+        let token = format!("sk-ant-{}", "a1B2".repeat(12));
+        state.take(&Did {
+            replied: Some(format!("Here:\n-----{begin}-----\n{key}-----{end}-----")),
+            asked: Some(format!("where is {token} used")),
+            ..Default::default()
+        });
+        assert!(!state.reply.contains(line), "{}", state.reply);
+        assert!(state.reply.starts_with("Here:"), "{}", state.reply);
+        assert!(!state.asked[0].contains("a1B2"), "{}", state.asked[0]);
+        assert!(state.asked[0].starts_with("where is "));
+    }
+
+    #[test]
+    fn the_last_session_is_not_one_of_a_folder_that_was_kept_out_later() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::store::schema::ensure(&conn).unwrap();
+        for (at, id, folder) in [(1, "a", "/w"), (2, "b", "/w/acme")] {
+            let said = Did {
+                typed: Some("x".into()),
+                replied: Some("y".into()),
+                ..Default::default()
+            };
+            did(&conn, id, folder, at, &said).unwrap();
+        }
+        let last = |may: &dyn Fn(&str) -> bool| {
+            let last = before(&conn, "/w", "c", may).unwrap();
+            last.map(|now| now.session)
+        };
+        assert_eq!(last(&|_| true).as_deref(), Some("b"));
+        assert_eq!(last(&|f| f != "/w/acme").as_deref(), Some("a"));
+        assert_eq!(last(&|_| false), None);
+    }
+
     #[test]
     fn a_session_is_read_as_it_was_written_and_the_one_before_it_is_found() {
         let conn = ledger();
@@ -495,8 +541,11 @@ mod tests {
         }
         assert_eq!(read(&conn, "b").unwrap(), Some(at("b", "/w", 4)));
         assert_eq!(read(&conn, "z").unwrap(), None);
-        assert_eq!(before(&conn, "/w", "b").unwrap(), Some(at("c", "/w", 3)));
-        assert_eq!(before(&conn, "/elsewhere", "b").unwrap(), None);
+        assert_eq!(
+            before(&conn, "/w", "b", &|_| true).unwrap(),
+            Some(at("c", "/w", 3))
+        );
+        assert_eq!(before(&conn, "/elsewhere", "b", &|_| true).unwrap(), None);
     }
 
     #[test]
@@ -513,7 +562,12 @@ mod tests {
         write(&conn, &opened("a", 2, "/resume")).unwrap();
         write(&conn, &opened("b", 3, " /plugin:login ")).unwrap();
         write(&conn, &opened("c", 3, "")).unwrap();
-        let last = || before(&conn, "/w", "new").unwrap().unwrap().session;
+        let last = || {
+            before(&conn, "/w", "new", &|_| true)
+                .unwrap()
+                .unwrap()
+                .session
+        };
         assert_eq!(last(), "worked");
         // Something was asked, though nobody answered.
         for (n, asked) in ["/review the last commit", "/", "go on"].iter().enumerate() {
@@ -596,7 +650,12 @@ mod tests {
         ] {
             write(&conn, &at(id, folder, when)).unwrap();
         }
-        let last = |asking| before(&conn, "/w/shop", asking).unwrap().unwrap().session;
+        let last = |asking| {
+            before(&conn, "/w/shop", asking, &|_| true)
+                .unwrap()
+                .unwrap()
+                .session
+        };
         assert_eq!(last("me"), "below");
         assert_eq!(last("below"), "here");
         let plan: Vec<String> = conn
@@ -728,7 +787,9 @@ mod tests {
         .unwrap();
         ensure(&conn).unwrap();
         crate::store::schema::add_column_if_missing(&conn, "session_now", "meant", "BLOB").unwrap();
-        let last = before(&conn, "D:/w/shop", "new").unwrap().unwrap();
+        let last = before(&conn, "D:/w/shop", "new", &|_| true)
+            .unwrap()
+            .unwrap();
         assert_eq!(last.session, "old");
         assert_eq!(
             Some(last.at),

@@ -667,6 +667,8 @@ pub struct Rules {
     moved: HashMap<String, String>,
     /// The home folder, which `~` stands for.
     home: String,
+    /// The folder the file is in.
+    crag_home: PathBuf,
 }
 
 /// Reads the rules in crag's folder.
@@ -691,7 +693,13 @@ impl Rules {
             spelled,
             moved,
             home,
+            crag_home: crag_home.to_path_buf(),
         }
+    }
+
+    /// Whether the file still says what it said when it was read.
+    pub fn still_hold(&self) -> bool {
+        read(&self.crag_home) == self.kept
     }
 
     /// The rules of a computer that keeps crag out of this one folder.
@@ -953,6 +961,10 @@ impl<'r> Past<'r> {
         done.map_err(|(why, _)| why)
     }
 
+    pub fn rules(&self) -> &'r Rules {
+        self.rules
+    }
+
     /// How it stands with a session after its last moment.
     pub(crate) fn held(&self, session: &str) -> Held {
         self.held.get(session).copied().unwrap_or_default()
@@ -973,10 +985,26 @@ pub fn may(crag_home: &Path, m: &Moment) -> std::result::Result<(), Why> {
 /// [`may`] where a moment first reaches crag, a hook. What it comes to is written
 /// down for the rest of the session, and for its family.
 pub fn may_begin(crag_home: &Path, m: &Moment) -> std::result::Result<(), Why> {
-    let mut held = held(crag_home, m);
-    let was_turn = held.turn;
+    begins(crag_home, m, &load(crag_home), true)
+}
+
+/// [`may_begin`] once more for a moment that is about to be written down. A prompt ends
+/// what was refused before it and not what was refused since: it can be written long
+/// after the turn went on. `was` is when the moment was, where that is some time ago.
+pub fn may_be_kept(crag_home: &Path, m: &Moment, was: Option<u64>) -> std::result::Result<(), Why> {
     let rules = load(crag_home);
-    let done = held.next(&rules, m, &Look::new(&rules, Reach::Whole));
+    let is_forgotten = |place: &PathBuf| was.is_some_and(|at| rules.was_forgotten(place, None, at));
+    if m.places.iter().any(is_forgotten) {
+        return Err(Why::Forgotten);
+    }
+    begins(crag_home, m, &rules, false)
+}
+
+/// `ends` is whether what a person typed ends the turn before.
+fn begins(crag_home: &Path, m: &Moment, rules: &Rules, ends: bool) -> std::result::Result<(), Why> {
+    let mut held = held(crag_home, m);
+    let was_turn = held.turn && ends;
+    let done = held.next(rules, m, &Look::new(rules, Reach::Whole));
     let Some(session) = m.session.filter(|_| m.at.is_none()) else {
         return done.map_err(|(why, _)| why);
     };
@@ -1000,7 +1028,7 @@ pub fn may_begin(crag_home: &Path, m: &Moment) -> std::result::Result<(), Why> {
                 mark_began(crag_home, session, &hash(&folder));
             }
             if matches!(why, Why::Paused(_)) {
-                see_clock(crag_home, &rules);
+                see_clock(crag_home, rules);
             }
             Err(why)
         }

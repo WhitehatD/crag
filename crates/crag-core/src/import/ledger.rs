@@ -1817,7 +1817,7 @@ mod tests {
         ];
         put(&conn, id, &old);
         let last = |asking: &str| {
-            let last = session::before(&conn, "D:/w/shop", asking).unwrap();
+            let last = session::before(&conn, "D:/w/shop", asking, &|_| true).unwrap();
             last.map(|now| (now.session, now.state.prompt))
         };
         let is = ("old".to_string(), "the March launch plan".to_string());

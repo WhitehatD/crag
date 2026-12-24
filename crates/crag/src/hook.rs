@@ -49,7 +49,7 @@ use crate::calls::{Caller, Ledger, Refused};
 use crate::harness::{self, Event, Harness, Incoming};
 use crate::say;
 use crate::standing::*;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use crag_core::forget::{self, Saved};
 use crag_core::harness::Reading;
 use crag_core::index::meant;
@@ -168,6 +168,15 @@ static KEEPING: AtomicU8 = AtomicU8::new(WAITS);
 const WAITS: u8 = 0;
 const WRITES: u8 = 1;
 const DONE: u8 = 2;
+/// Another process writes it.
+const GIVEN: u8 = 3;
+
+/// This process writes it down now, unless another one was given it.
+fn is_ours_to_write() -> bool {
+    let order = Ordering::SeqCst;
+    let is = KEEPING.load(order);
+    is != GIVEN && KEEPING.compare_exchange(is, WRITES, order, order).is_ok()
+}
 
 /// This hook cannot write down what it was told, for as long as it may take. Whether that
 /// is written all the same, by a process that can wait. `is_unheard` says that the harness
@@ -227,7 +236,9 @@ fn give_up_after(patience: Duration, event: Event, harness: Harness) {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        if KEEPING.load(Ordering::SeqCst) != DONE && !hand_over(!has_answered) {
+        // Whoever comes first writes it: it would be there twice.
+        let is_kept = KEEPING.swap(GIVEN, Ordering::SeqCst) == DONE;
+        if !is_kept && !hand_over(!has_answered) {
             usage::count_unkept(&crate::crag_home());
         }
         std::process::exit(0);
@@ -434,8 +445,8 @@ impl Run {
             Some(_) => Err(anyhow::anyhow!("the ledger can only be read")),
             None => Err(anyhow::anyhow!("the ledger was not opened")),
         };
-        KEEPING.store(DONE, Ordering::SeqCst);
-        if let Err(e) = kept {
+        let was = KEEPING.swap(DONE, Ordering::SeqCst);
+        if let Err(e) = kept.or_else(|e| if was == GIVEN { Ok(()) } else { Err(e) }) {
             // Not of a ledger that can only be read: that does not pass.
             let passes = match &ledger {
                 Some(l) => l.keeps && (!l.ready || open::is_busy(&e)),
@@ -586,7 +597,11 @@ impl Run {
     /// not opened, and nothing is counted.
     fn left_alone(&mut self, crag_home: &Path, db: &Path, install: Signer) -> Option<String> {
         self.about = self.about(crag_home);
-        let why = keep::may_begin(crag_home, &self.moment()).err()?;
+        let may = match self.late {
+            None => keep::may_begin(crag_home, &self.moment()),
+            Some(_) => keep::may_be_kept(crag_home, &self.moment(), Some(stamp::now_micros())),
+        };
+        let why = may.err()?;
         let (harness, event) = (self.speaks(), self.event);
         if why == Why::Uninstalled {
             return Some(self.render(""));
@@ -920,7 +935,11 @@ impl Run {
     /// chose to write, the record what happened.
     fn opening(&self, conn: &Connection, here: &Standing, typed: &str) -> Result<Opening> {
         let folder = here.folder(self.incoming.cwd.as_deref());
-        if let Some(last) = session::before(conn, &folder, &here.session_id)? {
+        // Work in a folder that was kept out later is not said outside it.
+        let rules = keep::load(&self.crag_home);
+        let places = rules.places();
+        let may = |folder: &str| places.may(Path::new(folder));
+        if let Some(last) = session::before(conn, &folder, &here.session_id, &may)? {
             let goes_on = session::goes_on(conn, typed, &last.state)?;
             let ago = stamp::now().as_secs() as i64 - last.at;
             if !goes_on && ago > moments::HANDOFF_MAX_AGE_DAYS * 86_400 {
@@ -1138,10 +1157,13 @@ impl Run {
         let mut refused = None;
         let mut did = self.did.clone();
         let due = together(conn, |conn| {
-            KEEPING.store(WRITES, Ordering::SeqCst);
+            if !is_ours_to_write() {
+                bail!("another process writes this down");
+            }
             // Asked once more now that nobody else can write: a session that is being
             // forgotten is either refused here, or is erased with the rest.
-            if let Err(why) = keep::may_begin(crag_home, &self.moment()) {
+            let was = self.late.map(|_| stamp::now_micros());
+            if let Err(why) = keep::may_be_kept(crag_home, &self.moment(), was) {
                 refused = Some(why);
                 return Ok(false);
             }
@@ -1196,8 +1218,13 @@ impl Run {
                 return Ok(false);
             }
             moments::sighting(conn, &self.sighting(took))?;
-            crate::tidy::due(conn)
+            let due = crate::tidy::due(conn)?;
+            if !is_ours_to_write() {
+                bail!("another process writes this down");
+            }
+            Ok(due)
         })?;
+        KEEPING.store(DONE, Ordering::SeqCst);
         // One that was only marked is another session's.
         let new = self.incoming.response.as_deref().and_then(number_saved);
         if let (Some(why), Some(note), Some((.., install))) = (refused, new, &saved) {

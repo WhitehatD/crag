@@ -845,6 +845,46 @@ fn what_is_too_much_to_look_at_ends_a_turn_only_where_a_folder_was_named() {
     assert_eq!(at(&load(&named)), [Some(Why::TooMany), Some(Why::Turn)]);
 }
 
+/// A prompt is written down when the ledger is free, which can be after the agent went
+/// where crag is kept out of. What it says then is still about that.
+#[test]
+fn a_prompt_that_is_written_down_late_ends_no_refusal_that_came_after_it() {
+    let dir = scratch("late-turn");
+    let crag = dir.join(".crag");
+    change(&crag, |kept| {
+        kept.add_folder(Folder::named("/clients/acme"))
+    })
+    .unwrap();
+    let (work, acme) = (PathBuf::from("/work"), PathBuf::from("/clients/acme"));
+    let moment = |typed, place| Moment {
+        session: Some("s"),
+        places: std::slice::from_ref(place),
+        typed,
+        ..Moment::default()
+    };
+    let (prompt, reply) = (moment(true, &work), moment(false, &work));
+    assert_eq!(may_begin(&crag, &prompt), Ok(()));
+    assert!(may_begin(&crag, &moment(false, &acme)).is_err());
+    assert_eq!(may_be_kept(&crag, &prompt, None), Ok(()));
+    assert_eq!(may_be_kept(&crag, &prompt, Some(5)), Ok(()));
+    assert_eq!(may_begin(&crag, &reply), Err(Why::Turn));
+    // The next one does.
+    assert_eq!(may_begin(&crag, &prompt), Ok(()));
+    assert_eq!(may_begin(&crag, &reply), Ok(()));
+
+    // Nor does it come back to a folder that was forgotten after it.
+    change(&crag, |kept| {
+        kept.forget_folder(&Folder::named("/work"), 1000)
+    })
+    .unwrap();
+    assert_eq!(may_be_kept(&crag, &prompt, Some(999)), Err(Why::Forgotten));
+    let below = PathBuf::from("/work/src");
+    let below = moment(true, &below);
+    assert_eq!(may_be_kept(&crag, &below, Some(999)), Err(Why::Forgotten));
+    assert_eq!(may_be_kept(&crag, &prompt, Some(1001)), Ok(()));
+    assert_eq!(may_be_kept(&crag, &prompt, None), Ok(()));
+}
+
 #[test]
 fn the_rest_of_a_turn_goes_with_what_was_refused_in_it() {
     let dir = scratch("turn");
