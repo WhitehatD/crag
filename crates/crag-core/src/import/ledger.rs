@@ -407,15 +407,9 @@ fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<S
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
         })
         .optional()?;
-    let mut window: Option<Stretch> = erased;
-    seen::newest(conn, &of_live(agent, Some(session)), |r| {
-        if let Some(at) = parse_iso_micros(&r.seen_at) {
-            let w = window.get_or_insert((at, at));
-            *w = (w.0.min(at), w.1.max(at));
-        }
-        Ok(true)
-    })?;
-    Ok(window)
+    let seen = seen::span(conn, &of_live(agent, Some(session)))?;
+    let both = erased.into_iter().chain(seen);
+    Ok(both.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
 }
 
 // --- What was erased one by one

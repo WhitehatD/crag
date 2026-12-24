@@ -400,6 +400,36 @@ impl Which<'_> {
         })
     }
 
+    /// Whether a row with this number came from where it is wanted from.
+    fn is_from(&self, conn: &Connection) -> Result<impl Fn(i64) -> bool> {
+        let imported = match self.imported {
+            Some(is) => Some((is, super::Imported::of(conn)?)),
+            None => None,
+        };
+        Ok(move |id| imported.as_ref().is_none_or(|(is, all)| all.has(id) == *is))
+    }
+
+    /// Whether a packed row may be one, by what its part knows of it.
+    fn may_be_packed(&self, conn: &Connection) -> Result<impl Fn(&Fact) -> bool + '_> {
+        let here = places(conn)?.into_iter().filter(|p| {
+            self.under.is_none_or(|f| under(&p.folder, f))
+                && self.harness.is_none_or(|h| h == p.harness)
+        });
+        let here: HashSet<u32> = here.map(|p| p.id).collect();
+        let session = self.session.map(number);
+        let sessions = self.sessions.map(|all| {
+            let numbers = all.iter().map(|session| number(session));
+            numbers.collect::<HashSet<u32>>()
+        });
+        Ok(move |r: &Fact| {
+            session.is_none_or(|s| s == r.session)
+                && sessions.as_ref().is_none_or(|all| all.contains(&r.session))
+                && self.may_be(r.seen)
+                && self.may_be_during(r.at)
+                && here.contains(&r.place)
+        })
+    }
+
     /// Whether a packed row may be one, by the second it was seen in.
     fn may_be_during(&self, at: u32) -> bool {
         let second = |micros: u64| micros / 1_000_000;
@@ -422,6 +452,66 @@ impl Which<'_> {
     }
 }
 
+/// The wanted rows that are not packed yet, the newest first, until `f` says that is
+/// enough. Whether it never did.
+fn waiting(
+    conn: &Connection,
+    which: &Which,
+    is_from: &dyn Fn(i64) -> bool,
+    f: &mut dyn FnMut(Row) -> Result<bool>,
+) -> Result<bool> {
+    let (tests, args) = which.sql();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM observations WHERE {tests} ORDER BY id DESC"
+    ))?;
+    let mut waiting = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(r) = waiting.next()? {
+        let r = row(r)?;
+        if is_from(r.id) && which.is_among(&r) && which.is_during(&r) && !f(r)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// When the first and the last of the wanted rows were seen, in microseconds since the
+/// epoch. What a part knows of its rows says it to the second, so that of a session of
+/// any length only two rows are unpacked.
+pub(crate) fn span(conn: &Connection, which: &Which) -> Result<Option<(u64, u64)>> {
+    let at = |r: &Row| crate::store::stamp::parse_iso_micros(&r.seen_at);
+    at_one_moment(conn, |conn| {
+        let is_from = which.is_from(conn)?;
+        let mut ends = Vec::new();
+        waiting(conn, which, &is_from, &mut |r| {
+            ends.extend(at(&r));
+            Ok(true)
+        })?;
+        let may_be = which.may_be_packed(conn)?;
+        let mut some = Vec::new();
+        let mut parts =
+            conn.prepare_cached("SELECT facts FROM seen_part WHERE said = 0 AND rows > 0")?;
+        let mut parts = parts.query([])?;
+        while let Some(p) = parts.next()? {
+            let facts = facts(p.get_ref(0)?.as_blob()?);
+            some.extend(facts.filter(|r| may_be(r) && is_from(i64::from(r.id))));
+        }
+        some.sort_unstable_by_key(|r| (r.at, r.id));
+        let mut rows = Rows::new(conn);
+        let mut first = |some: &mut dyn Iterator<Item = &Fact>| -> Result<Option<u64>> {
+            for r in some {
+                let found = rows.packed(i64::from(r.id))?.filter(|r| which.is(r));
+                if let Some(at) = found.as_ref().and_then(at) {
+                    return Ok(Some(at));
+                }
+            }
+            Ok(None)
+        };
+        ends.extend(first(&mut some.iter())?);
+        ends.extend(first(&mut some.iter().rev())?);
+        Ok(ends.iter().min().copied().zip(ends.iter().max().copied()))
+    })
+}
+
 /// Every row that is wanted, the newest first, until `f` says that is enough.
 pub(crate) fn newest(
     conn: &Connection,
@@ -429,49 +519,19 @@ pub(crate) fn newest(
     mut f: impl FnMut(Row) -> Result<bool>,
 ) -> Result<()> {
     at_one_moment(conn, |conn| {
-        let imported = match which.imported {
-            Some(is) => Some((is, super::Imported::of(conn)?)),
-            None => None,
-        };
-        let is_from = |id: i64| imported.as_ref().is_none_or(|(is, all)| all.has(id) == *is);
-        let (tests, args) = which.sql();
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM observations WHERE {tests} ORDER BY id DESC"
-        ))?;
-        let mut waiting = stmt.query(rusqlite::params_from_iter(args))?;
-        while let Some(r) = waiting.next()? {
-            let r = row(r)?;
-            if is_from(r.id) && which.is_among(&r) && which.is_during(&r) && !f(r)? {
-                return Ok(());
-            }
+        let is_from = which.is_from(conn)?;
+        if !waiting(conn, which, &is_from, &mut f)? {
+            return Ok(());
         }
-        let here: HashMap<u32, bool> = places(conn)?
-            .iter()
-            .map(|p| {
-                let is = which.under.is_none_or(|f| under(&p.folder, f))
-                    && which.harness.is_none_or(|h| h == p.harness);
-                (p.id, is)
-            })
-            .collect();
-        let session = which.session.map(number);
-        let sessions = which.sessions.map(|all| {
-            let numbers = all.iter().map(|session| number(session));
-            numbers.collect::<HashSet<u32>>()
-        });
+        let may_be = which.may_be_packed(conn)?;
         let mut rows = Rows::new(conn);
         let mut parts = conn.prepare_cached(
             "SELECT facts FROM seen_part WHERE said = 0 AND rows > 0 ORDER BY first DESC",
         )?;
         let mut parts = parts.query([])?;
         while let Some(p) = parts.next()? {
-            let some = facts(p.get_ref(0)?.as_blob()?).rev().filter(|r| {
-                session.is_none_or(|s| s == r.session)
-                    && sessions.as_ref().is_none_or(|all| all.contains(&r.session))
-                    && which.may_be(r.seen)
-                    && which.may_be_during(r.at)
-                    && here.get(&r.place) == Some(&true)
-                    && is_from(i64::from(r.id))
-            });
+            let some = facts(p.get_ref(0)?.as_blob()?).rev();
+            let some = some.filter(|r| may_be(r) && is_from(i64::from(r.id)));
             for r in some {
                 let found = rows.packed(i64::from(r.id))?.filter(|r| which.is(r));
                 if let Some(r) = found {

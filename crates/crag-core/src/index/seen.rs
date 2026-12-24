@@ -24,7 +24,7 @@ pub(crate) use gone::PACKED_LATE;
 pub(crate) use gone::{take_out_these, Ahead};
 pub(crate) use imported::{came_with, has_imported, import_of, Imported};
 pub use imported::{entries, forget_import, imported_rows, spans};
-pub(crate) use rows::{by_id, by_ids, last_in_folders, newest, sign, Which};
+pub(crate) use rows::{by_id, by_ids, last_in_folders, newest, sign, span, Which};
 
 use super::{asked_for, at_one_moment};
 use crate::observe::Seen;

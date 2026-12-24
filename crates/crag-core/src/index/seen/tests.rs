@@ -120,6 +120,58 @@ fn few_rows_wait_and_many_are_folded() {
     assert!(!fold(&ledger(), 1).unwrap(), "nothing to fold");
 }
 
+/// An import asks this of a session again for every few entries it brings in, while nobody
+/// else can write.
+#[test]
+fn when_a_session_began_and_ended_is_known_without_unpacking_it() {
+    let conn = ledger();
+    fill(&conn, 300);
+    // Its first and its last row came with an import, and one row has no time at all.
+    let mut odd = seen("/w/crag", "s0", Seen::Tool, "no time");
+    record_at(&conn, &odd, "lately").unwrap();
+    odd.harness = Some("grok".into());
+    record_at(&conn, &odd, "2027-01-01T00:00:00Z").unwrap();
+    conn.execute_batch(
+        "INSERT INTO imports (started_at, state) VALUES ('t', 'open');
+         INSERT INTO import_rows (import_id, first, last) VALUES (1, 1, 1), (1, 298, 298);",
+    )
+    .unwrap();
+    let whole = |which: &Which| {
+        let mut all = Vec::new();
+        newest(&conn, which, |r| {
+            all.extend(crate::store::stamp::parse_iso_micros(&r.seen_at));
+            Ok(true)
+        })
+        .unwrap();
+        all.iter().min().copied().zip(all.iter().max().copied())
+    };
+    let same = || {
+        for (session, imported) in [
+            (Some("s0"), Some(false)),
+            (Some("s0"), Some(true)),
+            (Some("s1"), None),
+            (Some("nobody"), None),
+            (None, None),
+        ] {
+            let which = Which {
+                harness: Some("codex"),
+                session,
+                imported,
+                ..Default::default()
+            };
+            let found = span(&conn, &which).unwrap();
+            assert_eq!(found, whole(&which), "{session:?} {imported:?}");
+            assert_eq!(found.is_some(), session != Some("nobody"));
+        }
+    };
+    same();
+    assert!(fold(&conn, WAITING).unwrap());
+    assert!(count(&conn, "observations") > 0, "some packed, some not");
+    same();
+    fold_all(&conn);
+    same();
+}
+
 /// The originals leave only when what the block gives back is what they are.
 #[test]
 fn rows_that_do_not_come_back_as_they_were_stay() {
