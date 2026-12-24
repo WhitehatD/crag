@@ -1063,16 +1063,17 @@ after three days without a word from the session. Neither is signed or sent, no 
 **What it costs.** Measured on the owner's laptop while other work kept a fifth of it busy, the program before and this one by
 turns, each on its own copy of a ledger with 5,481 notes:
 
-| median | before | with the rule |
-|---|---|---|
-| a prompt, pages on, 80 each | 74.5 ms | 77.2 ms (pair by pair +1.3) |
-| a prompt, pages paused, 70 each | 83.3 ms | 83.9 ms (pair by pair +1.6) |
-| the hook after a reply, pages on | 22.6 ms | 33.5 ms |
-| the hook after a reply, pages paused | 28.5 ms | 42.2 ms |
-| a save through `crag mcp`, 10 each | 23 ms | 22 ms |
+| | before, median | with the rule | more, pair by pair |
+|---|---|---|---|
+| a prompt, pages on, 80 and 60 each | 74.5 and 72.9 ms | 77.2 and 71.7 ms | +1.3 and -0.3 ms |
+| a prompt, pages paused, 70, 50 and 120 each | 83.3, 75.8 and 58.4 ms | 83.9, 80.4 and 62.9 ms | +1.6, +4.5 and +5.2 ms |
+| the hook after a reply, as many | 19.4 to 28.5 ms | 28.2 to 42.2 ms | +8.2 to +13.7 ms |
+| a save through `crag mcp`, 10 each | 23 ms | 22 ms | |
 
-The slowest prompts were 540 ms against 404 with pages on, and 576 against 691 without. That goes both ways, so it is more
-likely the busy laptop than the rule. On an idle one nothing was measured. What a reply costs more is the start of the process that
+With pages paused that is over the 3 ms it was meant to stay under. It is the network: it reads the prompt for the pages
+anyway, and with those paused for the notes alone. Without it the new program took 0.6 ms more than the old one, and on one, two or three
+threads 3.6 to 4.6 (80 prompts each). The slowest prompt took 540 ms against 404, 589 against 600, 576 against 691, 465 against 410 and 574
+against 552, which is the laptop. On an idle one nothing was measured. What a reply costs more is the start of the process that
 reads it. That one is done 0.12 to 0.25 s later and takes 0.11 s of a processor. A saved note had its vector by the
 time the next call was answered.
 
@@ -1081,7 +1082,9 @@ time the next call was answered.
 question is about them, so this says that the rule loses nothing there, and nothing about silence.
 
 **Where it still speaks.** Asked again in the order they came, 23% to 36% of the owner's prompts bring a note. Of the first prompts
-of a session 78% to 90% do. Much of the silence is that a session has the best notes already.
+of a session 78% to 90% do, and in a folder with many notes even a made-up "go on" got five there, as before. Much of the silence is that
+a session has the best notes already. A session that asks one thing again and again is told more than before, since what
+it has gives up its place: of ten made-up questions asked four times over, crag was silent at 9 of 40, and had been at 27.
 
 ## What step 8 settled before the others are in
 
