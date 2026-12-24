@@ -150,11 +150,10 @@ pub(crate) fn beside(f: impl FnOnce() + Send + 'static) -> Option<()> {
     thread.spawn(f).ok().map(drop)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vectors"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "vectors")]
     #[test]
     fn whoever_asks_gets_what_reading_it_alone_gives_and_it_is_read_once() {
         let text = "on which port does the kettle listen?";
@@ -168,7 +167,6 @@ mod tests {
         assert!(Reading::begin(" \n").is_none());
     }
 
-    #[cfg(feature = "vectors")]
     #[test]
     fn a_reading_that_came_to_nothing_is_made_up_for() {
         let reading = Reading {
