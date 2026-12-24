@@ -604,21 +604,23 @@ fn initialize() -> Value {
 fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
     use crag_core::text;
     let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
-    match (tool, ok) {
+    // Whatever is quoted in it was written by somebody else.
+    let safe = |text: String| crag_core::words::untagged(&text);
+    safe(match (tool, ok) {
         (_, false) => text::refused(body),
         ("recall", true) if body["moment"].is_object() => text::moment(&body["moment"]),
         ("recall", true) if given("source_id") => text::whole_note(body),
         ("recall", true) if given("session") && body["within"].is_null() => text::session(body),
         ("recall", true) => {
-            let found = text::recall_hits(body);
-            match pages(body["pages"].as_str().unwrap_or_default()) {
+            let found = safe(text::recall_hits(body));
+            return match pages(body["pages"].as_str().unwrap_or_default()) {
                 pages if pages.is_empty() => found,
                 pages => format!("{found}\n{pages}"),
-            }
+            };
         }
         ("save", true) => text::saved(body),
         _ => body.to_string(),
-    }
+    })
 }
 
 /// Why a call is refused for an argument its tool does not take, or `None`.

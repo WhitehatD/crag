@@ -76,21 +76,33 @@ pub fn harmless(text: &str) -> String {
 /// `text` without what a terminal acts on or what turns the direction of the text
 /// around it. Its lines stay.
 pub fn visible(text: &str) -> String {
-    let turns = |c: char| {
-        matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                  | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    let shown = |c: &char| c.is_whitespace() || !(c.is_control() || turns(*c));
+    let shown = |c: &char| c.is_whitespace() || !(c.is_control() || is_unseen(*c));
     text.chars().filter(shown).collect()
+}
+
+/// Whether nobody sees `c`, though it is there or turns what is around it.
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+              | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        || is_letter_in_hiding(c)
+}
+
+/// The letters of ASCII once more, which no screen shows and a model reads.
+fn is_letter_in_hiding(c: char) -> bool {
+    matches!(c, '\u{e0000}'..='\u{e007f}')
 }
 
 /// `text` without any tag that a harness, or crag, puts around what it hands an
 /// agent: `</crag-memory>` becomes `&lt;/crag-memory>`. Otherwise a note could end
 /// the block it is shown in, and go on as if it was somebody else who speaks. The
 /// name of such a tag has a hyphen, and hardly anything else in angle brackets
-/// does.
+/// does. What nobody sees in the text does not make it another tag; it stays, since some
+/// languages are written with it, but for letters that are there to be hidden.
 pub fn untagged(text: &str) -> String {
     let is_tag = |after: &str| {
+        // As far as the longest tag goes.
+        let after: String = after.chars().filter(|c| !is_unseen(*c)).take(80).collect();
+        let after = after.as_str();
         // `a < b-c` compares two numbers.
         let ends = after.trim_start().strip_prefix('/').map(str::trim_start);
         let name = ends.unwrap_or(after);
@@ -103,6 +115,9 @@ pub fn untagged(text: &str) -> String {
     for after in parts {
         out.push_str(if is_tag(after) { "&lt;" } else { "<" });
         out.push_str(after);
+    }
+    if out.contains(is_letter_in_hiding) {
+        out.retain(|c| !is_letter_in_hiding(c));
     }
     out
 }
@@ -303,6 +318,9 @@ mod tests {
             ("< / CRAG-Memory >", "&lt; / CRAG-Memory >"),
             ("<\u{a0}/crag-memory", "&lt;\u{a0}/crag-memory"),
             ("<<system-reminder>>", "<&lt;system-reminder>>"),
+            ("<\u{200b}/crag-memory>", "&lt;\u{200b}/crag-memory>"),
+            ("<sys\u{2060}tem-reminder>", "&lt;sys\u{2060}tem-reminder>"),
+            ("a\u{e0041}\u{e007f}b \u{200c}", "ab \u{200c}"),
             (
                 "<crag-memory checked=\"x\">",
                 "&lt;crag-memory checked=\"x\">",
