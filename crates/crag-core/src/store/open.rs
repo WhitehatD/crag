@@ -3,8 +3,9 @@
 
 use super::schema;
 use anyhow::{Context, Result};
-use rusqlite::{config::DbConfig, Connection, OpenFlags};
+use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
 use std::cell::Cell;
+use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -128,7 +129,7 @@ pub fn beside(conn: &Connection) -> Option<Connection> {
     set("mmap_size").and_then(|()| set("cache_size")).ok()?;
     // What was opened to be read as it is has no log beside it to agree on.
     let reads = other.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()));
-    let written = !conn.is_readonly(rusqlite::DatabaseName::Main).ok()?;
+    let written = !conn.is_readonly(rusqlite::MAIN_DB).ok()?;
     (written && reads.is_ok()).then_some(other)
 }
 
@@ -162,11 +163,35 @@ fn tune(conn: &Connection, who: Who) -> Result<()> {
 }
 
 fn take_turns(conn: &Connection, who: Who) -> Result<()> {
-    conn.busy_handler(Some(match who {
-        Who::Hook => |n| wait(n, Duration::from_secs(3)),
-        Who::Bridge => |n| wait(n, Duration::from_secs(10)),
-    }))?;
-    Ok(())
+    unsafe extern "C" fn as_a_hook(_: *mut c_void, n: c_int) -> c_int {
+        wait(n, Duration::from_secs(3)).into()
+    }
+    unsafe extern "C" fn as_a_bridge(_: *mut c_void, n: c_int) -> c_int {
+        wait(n, Duration::from_secs(10)).into()
+    }
+    when_busy(
+        conn,
+        match who {
+            Who::Hook => as_a_hook,
+            Who::Bridge => as_a_bridge,
+        },
+    )
+}
+
+/// Has SQLite ask `ask` whether to try once more each time somebody else is writing.
+/// rusqlite wants a connection nobody else has for that, since it lets go of the closure
+/// from before. Here there is none.
+fn when_busy(
+    conn: &Connection,
+    ask: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+) -> Result<()> {
+    // SAFETY: the connection is open for as long as it is borrowed, one thread has it, and a
+    // function without anything of its own is there for as long as the program.
+    let done = unsafe { ffi::sqlite3_busy_handler(conn.handle(), Some(ask), std::ptr::null_mut()) };
+    match done {
+        ffi::SQLITE_OK => Ok(()),
+        code => Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into()),
+    }
 }
 
 /// Have a connection that [`open`] gave wait for its turn as it did before
@@ -182,9 +207,10 @@ pub(super) fn wait_as_before(conn: &Connection) -> Result<()> {
 /// anew, and what an agent has to say meanwhile cannot be put down later by somebody else.
 pub fn patiently<T>(conn: &Connection, most: Duration, f: impl FnOnce() -> Result<T>) -> Result<T> {
     UNTIL.set(Instant::now() + most);
-    conn.busy_handler(Some(|n| {
-        wait(n, Duration::MAX) && Instant::now() < UNTIL.get()
-    }))?;
+    unsafe extern "C" fn until(_: *mut c_void, n: c_int) -> c_int {
+        (wait(n, Duration::MAX) && Instant::now() < UNTIL.get()).into()
+    }
+    when_busy(conn, until)?;
     let done = f();
     wait_as_before(conn)?;
     done
