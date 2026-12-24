@@ -7,7 +7,7 @@
 <p align="center">crag remembers what you decided and tells every AI coding agent you use,<br>so the next one doesn't undo it.</p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily tells Claude Code to keep the table customers_old, because 3,000 customers are only in there, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to clean up the database, and Codex keeps the table. Three weeks later another agent opens a pull request that deletes it. crag asks Emily first, she says no, and nothing is lost.">
+  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Three weeks later another agent opens a pull request that does it anyway. crag asks Emily first, she says no, and the live data is safe.">
 </p>
 
 Your coding agents don't know what you told another one last week. They ask again, or

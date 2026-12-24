@@ -14,7 +14,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="./assets/ask-first.png">
-    <img src="./assets/ask-first.webp" width="830" alt="Emily tells Claude Code to keep the table customers_old, because 3,000 customers are only in there, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to clean up the database, and Codex keeps the table. Three weeks later another agent opens a pull request that deletes it. crag asks Emily first, she says no, and nothing is lost.">
+    <img src="./assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Three weeks later another agent opens a pull request that does it anyway. crag asks Emily first, she says no, and the live data is safe.">
   </picture>
 </p>
 
@@ -23,9 +23,9 @@
 Your coding agents don't know what you told another one last week. They ask again, or
 they change back something you had already settled.
 
-crag is a small program that keeps your decisions for them. You tell one agent, "Keep
-customers_old. 3,000 customers are only in there." It saves that as a short note, with
-the date and who said it. From then on every agent you use is handed the note when it
+crag is a small program that keeps your decisions for them. You tell one agent, "Tests
+never run on the live database. They delete everything." It saves that as a short note,
+with the date and who said it. From then on every agent you use is handed the note when it
 matters, in whatever tool, without you saying it again.
 
 If a decision should not change without you, add "ask me first". With crag's check on
