@@ -7,6 +7,7 @@
 //! indexes what is marked; and a question asked before that reads the marked
 //! notes as they are, so an answer never waits for a write.
 
+pub mod meant;
 pub mod notes;
 pub mod seen;
 

@@ -10,7 +10,7 @@
 //! ```
 
 use crag_find::lists::part;
-use crag_find::{rank, Ask, Doc, Encoder, Index, Note};
+use crag_find::{rank, unasked, Ask, Doc, Encoder, Index, Note, Ranked};
 use std::fmt::Write;
 
 /// Public domain texts and invented ones, a paragraph each: a headline, then
@@ -72,6 +72,7 @@ fn said(encoder: &Encoder) -> String {
             with_reply: (i % 2 == 1).then_some(&before),
             record: (i % 3 == 1).then_some("src kettle.rs port"),
             here: &[1, 3],
+            nowhere: &[],
             now: 1_795_000_000,
             during: &[],
         };
@@ -79,19 +80,27 @@ fn said(encoder: &Encoder) -> String {
             parts: &[&p.facts],
             new: &[],
         };
-        let found = rank(&ask, &index, |_, term, read| {
+        let lists = |_: usize, term: u32, read: &mut dyn FnMut(&[u8])| {
             if let Ok(at) = p.lists.binary_search_by_key(&term, |l| l.0) {
                 read(&p.lists[at].1);
             }
             Ok::<_, ()>(())
-        });
-        let found: Vec<(u32, f32)> = found.unwrap().collect();
-        write!(out, "asked {i}: {} found:", found.len()).unwrap();
-        for (n, s) in found.iter().take(5) {
-            write!(out, " {n} {:08x}", s.to_bits()).unwrap();
-        }
-        let bits: Vec<u8> = found.iter().flat_map(|x| x.1.to_le_bytes()).collect();
-        writeln!(out, " all {:016x}", sum(&bits)).unwrap();
+        };
+        let mut say = |how: &str, found: Ranked| {
+            let found: Vec<(u32, f32)> = found.collect();
+            write!(out, "{how} {i}: {} found:", found.len()).unwrap();
+            for (n, s) in found.iter().take(5) {
+                write!(out, " {n} {:08x}", s.to_bits()).unwrap();
+            }
+            let bits: Vec<u8> = found.iter().flat_map(|x| x.1.to_le_bytes()).collect();
+            writeln!(out, " all {:016x}", sum(&bits)).unwrap();
+        };
+        say("asked", rank(&ask, &index, lists).unwrap());
+        // How near a note is, is the caller's to say; of every seventh it is not known.
+        let near =
+            |n: u32| (!n.is_multiple_of(7)).then_some([n as f32 / 60.0, 0.5 + n as f32 / 90.0]);
+        let likely = unasked::likely(&ask, &index, lists, near);
+        say("unasked", likely.unwrap());
     }
     out
 }

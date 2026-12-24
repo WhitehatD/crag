@@ -411,6 +411,12 @@ impl Read {
             text: prompt.to_string(),
         }
     }
+
+    /// What it means, for whoever holds something else than pages against it.
+    #[cfg(feature = "vectors")]
+    pub fn vector(&self) -> &vectors::Vector {
+        &self.vector
+    }
 }
 
 /// Threads that read one prompt together. They are the caller's: each calls

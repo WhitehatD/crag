@@ -9,8 +9,9 @@ step 1 settled" speak of the prototypes that decided it, except where they say "
 
 - **No process stays alive.** Each hook opens the ledger, answers, records what it saw and exits.
   `crag mcp` lives as long as its agent session.
-- **No model runs when a note is looked for.** (One does for the pages of a project since 1.1, see `pages.md`: a
-  network of 13.5 MB inside the program reads the prompt.) A 2.5 MB encoder inside the program reads each note
+- **No model runs when a note is looked for.** (One does with a prompt since 1.1: a network of 13.5 MB inside the
+  program reads it, for the pages of a project, see `pages.md`, and to say nothing where no note fits, see "Silence
+  when no note fits". A search still runs none.) A 2.5 MB encoder inside the program reads each note
   once, when it is saved, and adds the word pieces a question about it would use. A question is
   looked up in lists of words and pieces, and the matches are added up.
 - **One SQLite file, with its own compact index.** Old text is packed. Nothing is deleted.
@@ -104,6 +105,7 @@ on other LoCoMo conversations; the shipped one may not be (see above). Built, an
 weights, it finds as much: see "What step 3 settled".
 
 So the feature stays, needs no model, costs less, and loses the one similarity cutoff crag still had.
+Tried again on 24 December 2026 and not built: a quote only where its words hold a tenth of what was asked. On 204 other prompts it was quiet at 57.6% of those the quote did not help, but it lost 2 of the 6 quotes that help, where 1 was allowed.
 
 ### Cost
 
@@ -964,6 +966,139 @@ changes above. The intervals are paired and draw whole sessions.
 - Over both parts, twins once, first 3 is 33.4% for 1.0.8 and 39.9% here (341 prompts), and the reply 50.8% and 67.5%
   (197 searches). About a fifth of the prompts read have no note that could have been earned, so these are low as
   numbers and sound as differences.
+
+## Notes found by what they mean
+
+The network that finds pages (`crag_find::vectors`) gives each note one vector: of its subject, headline, tags and
+body, the first 256 entries. `rank_near` weighs how near that is to the question beside the eleven signs. The program
+does not rank by it, for a prompt or for a search. What it does with the vectors, and with the reply read ahead, is in the
+next section, with weights of their own.
+
+The open part of the owner's prompts, twins once: 184 prompts and 109 searches of 64 sessions. Weights fitted without the
+session they are judged on, for today's signs as well; ten divisions into five parts, and the mean of them. The
+intervals draw whole sessions. The bar was set before: +3 points of first 3, and searches no worse.
+
+| Change against today's signs | read at a prompt | own, first 3 (38.4%) | own, 1/rank (28.8%) | a search's first 5 (58.1%) | its first 8 (65.3%) |
+|---|---|---|---|---|---|
+| the prompt alone | 32 entries, as for pages | +2.1 (-1.2 to +5.9) | +3.4 (+1.5 to +5.8) | +1.3 (-2.6 to +4.7) | +0.6 (-3.2 to +4.3) |
+| **`TOGETHER`**: and the prompt with the reply | 64 and 64 | +4.4 (+0.7 to +8.8) | +4.7 (+2.1 to +7.8) | +2.6 (-2.3 to +7.0) | +1.7 (-2.8 to +6.3) |
+| the same | 32 and 32 | +2.7 (-1.1 to +6.8) | +3.5 (+1.3 to +6.2) | +1.7 (-2.3 to +5.2) | +1.4 (-2.7 to +5.5) |
+| the same | 256 and 256 | +4.8 (+1.3 to +9.1) | +5.2 (+2.7 to +7.6) | +2.5 (-2.5 to +6.9) | +1.2 (-3.2 to +5.5) |
+| **`AHEAD`**: and the reply alone, read before the prompt comes | 32 | +3.6 (-0.4 to +8.5) | +4.0 (+1.8 to +6.5) | +1.7 (-3.1 to +5.9) | +1.7 (-2.7 to +6.0) |
+
+- **The reply is what wins.** The prompt alone does not meet the bar.
+- `AHEAD` was thought of after the others had been scored, so its figure is worth less.
+- The nearest passage and the nearest few sentences of a note in place of the whole, at 256 entries: +1.6 for the prompt alone, +4.7
+  with the reply. No better than one vector a note, for nine times the room and several times the reading.
+- In a search the right note is found a little more often and stands a little lower: 1/rank -1.2 (-4.5 to +1.6).
+- LoCoMo, 630 questions without a reply: first 3 74.0% to 74.6% for `TOGETHER` (-1.1 to +2.5, no worse) and 73.8% for `AHEAD` (-2.1 to
+  +1.7, cannot tell); the recall reply 79.0% to 78.7% for both (-2.1 to +1.6, cannot tell).
+- On a Windows laptop a thread reads 32 entries in 10.8 ms, 64 in 21.7 and 256 in 110. So at a prompt `TOGETHER` adds 33 ms of a thread to
+  what pages take already, and `AHEAD` nothing but the comparing, for 110 ms in the background after each reply. A note takes
+  about as long as a reply, once, and 384 bytes.
+- **The right notes were found by an older crag**, which ranked by vectors as well as by words. That may favour vectors here. Only
+  a test where every candidate was read can say.
+
+## Silence when no note fits
+
+With every prompt an agent was given the five best notes, whatever they were worth, and most prompts want none. The
+owner asked for silence there. Nothing said unasked had a floor until now, since a plain one under the old score had failed: chosen on other prompts it
+lost as many right notes as it was worth. A floor under a score that was learned for the purpose passed.
+
+**The rule** (`crag_find::unasked`). Each note gets a sum of the eleven signs a search goes by, weighed anew, of its place
+on its subject, and of two likenesses of its vector: to the prompt (32 entries) and to the agent's last reply alone (its last
+800 characters, 256 entries). Said are at most five notes that come to the floor, three of them from elsewhere, and otherwise
+nothing. Where there is no reply, or none was read, the prompt stands in for it.
+
+**Where the weights come from.** 300 real prompts of 86 sessions of one person, whose ledger had more than 3,500 notes.
+Readers, which were models, said of each note that could be shown how much it would have helped, not knowing who would
+show it. 295 of them were used: a logistic fit with nothing set against its sense, the form, the cost and the floor chosen on
+sessions left out of the fit. Those prompts stay on the owner's machine; only the weights are here.
+
+**Judged once**, on 114 other prompts of 29 sessions that nobody had looked at, with the bar written down before: quiet up
+by at least 10 points with its interval above zero, and right notes not down by more than 3.
+
+| | a right note, of 63 prompts that want one | quiet, of 51 that want none | notes shown that help | notes that mislead | tokens a prompt |
+|---|---|---|---|---|---|
+| crag before | 32 (50.8%) | 11 (21.6%) | 26 of 255 (10.2%) | 2 | 90 |
+| **this rule** | 32 (50.8%) | 36 (70.6%) | 33 of 156 (21.2%) | 6 | 54 |
+| change, whole sessions drawn | 0.0 (-17.0 to +16.7) | **+49.0** (+28.3 to +68.8) | | | |
+
+What this does not show:
+
+- **More right notes.** It is the same number at other prompts, 9 won and 9 lost. The interval reaches far to both sides.
+  One reader scored the notes that no reader of the test had seen; with all of those counted as wrong it is 30 against 32.
+- **Silence in a small ledger.** The prompts were asked again of ledgers cut down to 20 to 2,000 notes. For that the floor lies lower with fewer
+  notes, or nothing would be said. Then a right note comes at 97.6 of 132 prompts against 92.1 before, and it is quiet at 110.7
+  of 163 against 99.8, the mean of all sizes. With fewer than about 1,000 notes there is no gain in silence to speak of.
+- **Fewer notes that mislead.** 6 against 2. All of them were old states of work, hand-offs, reports and prices, that
+  nobody had replaced. A floor does not tell what is out of date. Saving over an older note does.
+- **Other people.** It is one person's work, in English and by one agent for the most part.
+- **Other languages.** Notes in English are found less by prompts in another language once there are many. Of 2,500 made-up
+  notes, 20 questions in each language brought the right one at 19 in English (20 before), 15 in German (14), 12 in Dutch (14) and 8 in
+  Romanian (13). Nothing at all came at 7 Dutch and 4 Romanian prompts, before at 2 and 0. With 200 notes Romanian still lost (12 for 14), with 20 no
+  language did. The network was trained for English, German and Dutch. A search with `recall` has no floor and loses nothing.
+
+**It says what was tested.** The built rule was asked the 2,552 prompts of the sessions it was learned and first tried on: the
+same notes in the same order at every one. Four things around it are the program's own:
+
+- Once the context of a session was folded, a note it was shown before may be said again, and so may one it saved or was
+  given. The test let only the latter be said again. That changes 105 of the first 1,973 prompts and 3 of the other 579.
+- A note the prompt names by its whole subject, or by `#number` with four digits or more, is said whatever it is worth, also where
+  the session has it. That does not hold for one that gives up its place as below, nor for a fourth from elsewhere. A shorter number is more often an issue, and
+  names nothing that would not have been said to a new session. `[Image #1]`, which a tool writes for a picture, names no note.
+- A hand-off that a newer one follows, and a note that names a tool that is no more, give up their place, as before.
+- A note nobody has read yet is taken to be as near as the nearest quarter of them begins. As near as they are on average, which is what
+  a ranking without a floor can take, would keep half of the fresh notes that belong over the floor under it (992 of 2,051
+  said); so it is one in ten (1,864), and for every two that belong there one comes that does not (1,071). It lasts for a second after a save.
+
+**Until most are read** (nine in ten), and in a program without the network, the old weights rank without a floor. Two plain
+changes hold there as well: a note the session has by itself gives up its place to the next, and a project nobody knows
+a folder for counts as no project. On 44 prompts these two met 27 where crag met 22, with nothing fitted.
+
+**What a session has** is what a hook showed it, what it saved, and what a reply of `recall` gave it the words of: thirty
+letters of the headline or forty of the story, not only a number. What a subagent reads in the session of its agent does not count. All of
+it counts until the context is folded, which is read from the transcript (Claude Code, Codex). A prompt looks through at most the last
+1 MB of what was added to that, and the hook after a reply through 8 MB, and through 8 MB more of what was passed over before, until
+nothing is. Where an agent writes no such line, it counts for the whole session.
+
+**What is kept.** `note_meant` has 384 bytes a note, made by `crag tidy` for the notes there were (5,481 in five minutes, four
+threads at the lowest priority of a busy laptop, thirteen on another day) and by a process of its own after a save. They go when a
+note changes or goes, whichever crag does that: a trigger in the ledger sees to it, since a session that was open during an update keeps
+the older program, and what that one saves has to be read too. The vector of a session's last reply lies in the session's row, with a mark that says which reply it is of: the row is
+only ever written with a vector of the reply it has. (An older crag that still runs leaves the one before in it. Nobody uses that, and `crag tidy` takes it out
+within an hour.) It is made from private talk, so only the newest is kept, it goes with the row, and
+after three days without a word from the session. Neither is signed or sent, no core has it, and `crag unpack` leaves both out.
+
+**What it costs.** Measured on the owner's laptop while other work kept a fifth of it busy, the program before and this one by
+turns, each on its own copy of a ledger with 5,481 notes:
+
+| | before, median | with the rule | more, pair by pair |
+|---|---|---|---|
+| a prompt, pages on, 80 and 60 each | 74.5 and 72.9 ms | 77.2 and 71.7 ms | +1.3 and -0.3 ms |
+| a prompt, pages paused, 70, 50 and 120 each | 83.3, 75.8 and 58.4 ms | 83.9, 80.4 and 62.9 ms | +1.6, +4.5 and +5.2 ms |
+| the hook after a reply, as many | 19.4 to 28.5 ms | 28.2 to 42.2 ms | +8.2 to +13.7 ms |
+| a save through `crag mcp`, 10 each | 23 ms | 22 ms | |
+
+With pages paused that is over the 3 ms it was meant to stay under. It is the network: it reads the prompt for the pages
+anyway, and with those paused for the notes alone. Without it the new program took 0.6 ms more than the old one, and on one, two or three
+threads 3.6 to 4.6 (80 prompts each). The slowest prompt took 540 ms against 404, 589 against 600, 576 against 691, 465 against 410 and 574
+against 552, which is the laptop. On an idle one nothing was measured. What a reply costs more is the start of the process that
+reads it. That one is done 0.12 to 0.25 s later and takes 0.11 s of a processor. A saved note had its vector by the
+time the next call was answered.
+
+It costs more where processors are short, since the network then has nowhere to read beside the rest. On one processor of a Linux machine, with 2,500 made-up notes, a prompt took
+15.2 ms against 8.7 with pages paused and 15.0 against 12.9 with pages on. With twenty sessions at once on four
+processors it took 21 to 85 ms in the middle and 164 at worst.
+
+**LoCoMo**, the public guard, with the notes read: 630 questions as prompts have the right note among the first three at
+74.1%, before at 74.0%, and shown at all at 79.5% against 79.0%. Asked through `recall` they get what they got. Those ledgers are small and every
+question is about them, so this says that the rule loses nothing there, and nothing about silence.
+
+**Where it still speaks.** Asked again in the order they came, 23% to 36% of the owner's prompts bring a note. Of the first prompts
+of a session 78% to 90% do, and in a folder with many notes even a made-up "go on" got five there, as before. Much of the silence is that
+a session has the best notes already. A session that asks one thing again and again is told more than before, since what
+it has gives up its place: of ten made-up questions asked four times over, crag was silent at 9 of 40, and had been at 27.
 
 ## What step 8 settled before the others are in
 

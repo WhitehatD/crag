@@ -1,13 +1,16 @@
 //! `recall`: what is known about a question, one note whole, or one session's
 //! record.
 
+use super::reading::processors;
+use super::unasked::{self, Unasked};
 use super::{asks, past, refuse, Caller, Ledger};
 use anyhow::Result;
 use crag_core::observe::Depth;
+use crag_core::session::given::Seen;
 use crag_core::store::open;
 use crag_core::subject::{Slot, Slots};
 use crag_core::{clock, files, later, record, source, text, Deadline, Hit, Origin, Scope};
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -73,6 +76,10 @@ pub(crate) struct Recall {
     /// as shown.
     #[serde(default)]
     pub(crate) reports_shown: bool,
+    /// Nobody asked: the notes are for a prompt, which is given only what is likely
+    /// enough to help. Only the prompt hook says so, and no call can.
+    #[serde(skip)]
+    pub(crate) unasked: Option<Unasked>,
 }
 
 impl Recall {
@@ -169,6 +176,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         here,
         as_ranked: ask.as_ranked,
         during: &during,
+        ..Default::default()
     };
 
     // A caller asking for notes only gets what was said when it names how much.
@@ -192,7 +200,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
     // It takes longer than the notes do, so a second thread looks for it
     // meanwhile, where there is a processor for one.
     let wanted = of_the_past.seen + of_the_past.said > 0;
-    let two = wanted && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let two = wanted && processors() > 1;
     let other = two.then(|| open::beside(conn)).flatten();
     let ((hits, more), past) = std::thread::scope(|threads| -> Result<_> {
         let in_the_past = other.and_then(|other| {
@@ -202,7 +210,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
                 .spawn_scoped(threads, move || past::find(&other, ask))
                 .ok()
         });
-        let hits = notes(conn, &question, by, ask, until)?;
+        let hits = notes(on, &question, by, ask, until)?;
         let past = in_the_past.and_then(|t| t.join().ok());
         Ok((hits, past.unwrap_or_else(|| past::find(conn, &of_the_past))))
     })?;
@@ -240,28 +248,32 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
 /// The notes that answer `question`, each as [`hit_json`] has it, and the first of
 /// them as [`detail_hit`] does; and those that rank after them, as [`line_json`].
 fn notes(
-    conn: &Connection,
+    on: Ledger,
     question: &crag_core::Ask,
     by: &Caller,
     ask: &Recall,
     until: Deadline,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
+    let conn = on.conn;
     let asked = question.with_reply.unwrap_or(question.prompt);
-    let mut found = crag_core::recall(conn, question, ask.limit() + ask.more())?;
+    let folded = ask.unasked.as_ref().map_or(0, |how| how.folded);
+    let seen = by.session.as_deref();
+    let seen = seen.map(|session| Seen::since(conn, session, folded));
+    let seen = seen.transpose()?.unwrap_or_default();
+    let (mut found, named) = match &ask.unasked {
+        Some(how) => unasked::notes(on, question, ask, how, &seen)?,
+        None => {
+            let most = ask.limit() + ask.more();
+            (crag_core::recall(conn, question, most)?, Vec::new())
+        }
+    };
     let after = found.split_off(found.len().min(ask.limit()));
     let more = after.iter().map(|h| line_json(h, conn, asked)).collect();
-    let was_shown = |id: i64| -> Result<bool> {
-        let Some(session) = by.session.as_deref() else {
-            return Ok(false);
-        };
-        let shown = "SELECT 1 FROM notes_shown WHERE session_id = ?1 AND note_id = ?2";
-        Ok(conn.prepare_cached(shown)?.exists(params![session, id])?)
-    };
     let mut slots = Slots::new(conn)?;
     let mut hits: Vec<Value> = Vec::with_capacity(found.len());
     for h in &found {
         let mut hit = hit_json(h, conn, &mut slots);
-        if was_shown(h.id)? {
+        if seen.has(h.id) && !named.contains(&h.id) {
             hit["shown"] = json!(true);
         }
         // A prompt passes over what its session was shown, and with it the line
@@ -274,7 +286,7 @@ fn notes(
                 .flatten()
                 .filter_map(|n| n["id"].as_i64());
             for id in answers.collect::<Vec<_>>() {
-                if was_shown(id)? {
+                if seen.has(id) {
                     continue;
                 }
                 if let Some(other) = crag_core::recall::by_id(conn, id)? {
@@ -494,7 +506,7 @@ const NAMES_RETIRED_TOOLS: &str = "names tools that no longer exist";
 
 /// Why a note is historical: it names a tool that no longer exists, or a newer
 /// handoff of its project replaced it.
-fn historical_of(h: &Hit) -> Option<&'static str> {
+pub(super) fn historical_of(h: &Hit) -> Option<&'static str> {
     if h.superseded_by_newer.is_some() {
         return Some("a newer handoff is current");
     }

@@ -6,6 +6,7 @@
 //! still holds into the instruction file the agent reads while standing there.
 
 mod account;
+mod ahead;
 mod answer;
 mod arrival;
 mod calls;
@@ -13,6 +14,7 @@ mod check;
 mod core_cmd;
 mod edit;
 mod first;
+mod folded;
 mod forget_cmd;
 mod gates;
 mod harness;
@@ -295,6 +297,10 @@ fn run(args: &[String]) -> Result<i32> {
             let db = flag(&args[1..], "--db")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_db);
+            // The little a hook or a bridge starts of its own ([`ahead`]).
+            if args.iter().any(|a| a == "--ahead") {
+                return ahead::command(&db, &crag_home()).map(|()| 0);
+            }
             tidy::command(&db, &install(&db))
         }
         Some("unpack") => {

@@ -657,8 +657,11 @@ fn lay_out(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Drop whatever this crag has in its ledger and an older one has not.
+/// Drop whatever this crag has in its ledger and an older one has not. It is overwritten as
+/// it goes: the file is for a crag that does not know what was in it, what the pages of a project
+/// say and what the notes mean, and could not take it out.
 fn drop_what_is_new(conn: &Connection) -> Result<()> {
+    conn.query_row("PRAGMA secure_delete = 1", [], |_| Ok(()))?;
     let all = |conn: &Connection| -> Result<Vec<(String, String)>> {
         let mut stmt = conn.prepare(
             "SELECT type, name FROM sqlite_master

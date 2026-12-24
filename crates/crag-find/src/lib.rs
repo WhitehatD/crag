@@ -46,6 +46,7 @@ pub mod passages;
 mod rank;
 mod replaced;
 pub mod sentences;
+pub mod unasked;
 #[cfg(feature = "vectors")]
 pub mod vectors;
 pub mod when;
@@ -56,5 +57,6 @@ pub use encoder::{Encoder, HEAVIEST, LONGEST};
 pub use lists::Doc;
 pub use note::{pieces_of, Note};
 pub use rank::{
-    best, rank, signs, Ask, Found, Index, Ranked, Shown, DATED, FOLLOWED, SIGNS, WEIGHTS,
+    best, rank, rank_near, signs, Ask, Found, Index, Near, Ranked, Shown, Weights, AHEAD, DATED,
+    FOLLOWED, SIGNS, TOGETHER, WEIGHTS,
 };

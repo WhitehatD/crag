@@ -497,6 +497,10 @@ impl Bridge {
             if let Err(e) = index::read_some(conn, &index::encoder(), READ_AFTER_SAVE, 1) {
                 eprintln!("crag: reading the note: {e:#}");
             }
+            if ledger.keeps {
+                // What it means takes longer to read, and the next call would wait for that.
+                crate::ahead::begin(&self.db, None);
+            }
             if crate::sync::is_shared(conn, note) {
                 // Saves come in bursts: one sync after the burst carries them all.
                 self.cores.catch_up(Duration::from_secs(2));

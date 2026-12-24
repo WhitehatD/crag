@@ -9,6 +9,7 @@ fn ledger() -> Connection {
 
 /// A note written as another program would: plain SQL, and nothing else said.
 fn write(conn: &Connection, project: Option<&str>, subject: &str, story: &str) -> i64 {
+    let before = count(conn, "insights");
     conn.execute(
         "INSERT INTO insights (project, type, content, subject, created_at)
          VALUES (?1, 'decision', ?2, NULLIF(?3, ''), ?4)",
@@ -16,10 +17,7 @@ fn write(conn: &Connection, project: Option<&str>, subject: &str, story: &str) -
             project,
             story,
             subject,
-            format!(
-                "2026-01-01T00:00:{:02}.000000+00:00",
-                conn.last_insert_rowid() % 60
-            )
+            format!("2026-01-01T00:00:{:02}.000000+00:00", before % 60)
         ],
     )
     .unwrap();

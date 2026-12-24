@@ -8,7 +8,7 @@ use crag_core::read::tool_log::{Touch, Touched};
 use crag_core::record::{self, Install, Scope};
 use crag_core::store::{stamp, together, DeviceRoots};
 use crag_core::Deadline;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -281,13 +281,8 @@ pub(crate) fn shown(conn: &Connection, by: &Caller, notes: &[i64]) -> Result<()>
 pub(crate) fn delivered(conn: &Connection, by: &Caller, block: &Delivered) -> Result<()> {
     together(conn, |conn| {
         shown(conn, by, &block.notes)?;
-        let now = stamp::utcnow_iso();
-        for note in block.notes.iter().chain(&block.else_given) {
-            conn.prepare_cached(
-                "INSERT OR IGNORE INTO notes_shown (session_id, note_id, shown_at) VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![block.session_id, note, now])?;
-        }
+        let given = block.notes.iter().chain(&block.else_given).copied();
+        crag_core::session::given::mark(conn, &block.session_id, given)?;
         if block.moment.as_deref() == Some("prompt") && !block.notes.is_empty() {
             crag_core::usage::prompt_with_memory(conn)?;
         }

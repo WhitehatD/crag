@@ -98,6 +98,15 @@ impl Bed {
             ..Default::default()
         };
         crate::session::did(&self.conn, session, folder, 1, &did).unwrap();
+        // What its last reply meant: a vector that no other session has.
+        let reply = format!("the {word} of {session}");
+        let did = crate::session::Did {
+            replied: Some(reply.clone()),
+            ..Default::default()
+        };
+        crate::session::did(&self.conn, session, folder, 1, &did).unwrap();
+        let meant = crate::session::Meant::new(&reply, meant_of(session));
+        assert!(crate::session::keep_meant(&self.conn, session, meant).unwrap());
         crate::store::Store::set_watermark(&self.conn, session, Path::new(folder), "abc").unwrap();
         for sql in [
             "INSERT INTO session_meta (session_uuid, project, cwd, started_at, last_seen_at)
@@ -224,6 +233,11 @@ impl Bed {
     }
 }
 
+/// What stands for the vector of a reply of `session` in the bytes of the file.
+fn meant_of(session: &str) -> Vec<u8> {
+    format!("what {session} meant ").repeat(16).into_bytes()
+}
+
 fn seen(session: &str, folder: &str, kind: Kind, subject: Option<&str>, text: &str) -> Observation {
     Observation {
         folder: folder.into(),
@@ -327,7 +341,7 @@ fn a_forgotten_session_is_in_no_table_and_not_in_the_files() {
     let all: i64 = bridge.query_row(count, [], |r| r.get(0)).unwrap();
     assert_eq!(all, 36);
     // An index keeps only the end of a word that begins like the one before it.
-    for word in ["zanzibarquokka", "rquokka", "9f1c-gone"] {
+    for word in ["zanzibarquokka", "rquokka", "9f1c-gone", "9f1c-gone meant"] {
         assert!(bed.is_in_files(word), "{word}");
     }
     assert!(bed.tables_with("9f1c-gone").len() >= 13);
@@ -346,11 +360,12 @@ fn a_forgotten_session_is_in_no_table_and_not_in_the_files() {
     assert!(!is_owed(&bed.conn).unwrap());
     // The note stays, and says itself who saved it.
     assert_eq!(bed.tables_with("9f1c-gone"), ["insights"]);
-    for word in ["zanzibarquokka", "rquokka"] {
+    for word in ["zanzibarquokka", "rquokka", "9f1c-gone meant"] {
         assert_eq!(bed.tables_with(word), [] as [String; 0], "{word}");
         assert!(!bed.is_in_files(word), "{word}");
     }
     bed.assert_whole();
+    assert_eq!(bed.tables_with("77aa-kept meant"), ["session_now"]);
 
     // The other session lost nothing, though it was in the same folder.
     assert_eq!(bed.count("SELECT COUNT(*) FROM observations"), 18);

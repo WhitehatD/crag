@@ -74,6 +74,8 @@ pub const CLAUDE_CODE_RECORD: super::author::Record = {
                 },
             },
         ],
+        // Its own `/compact` and the one it makes when the context is full.
+        folded_by: &["\"subtype\":\"compact_boundary\""],
     }
 };
 
@@ -116,6 +118,7 @@ pub const QWEN_CODE_RECORD: super::author::Record = {
                 fixed: None,
             },
         }],
+        folded_by: &[],
     }
 };
 
@@ -155,6 +158,7 @@ pub const OPENCODE_RECORD: super::author::Record = {
                 fixed: None,
             },
         }],
+        folded_by: &[],
     }
 };
 
@@ -233,5 +237,6 @@ pub const CODEX_RECORD: super::author::Record = {
                 fixed: None,
             },
         }],
+        folded_by: &["\"type\":\"compacted\""],
     }
 };

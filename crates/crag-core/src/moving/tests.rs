@@ -300,14 +300,25 @@ fn an_older_ledger_is_packed_and_comes_back_with_every_row() {
     let small = std::fs::metadata(&db).unwrap().len();
     assert!(small * 4 < large, "{large} bytes became {small}");
 
+    let vector = b"what the first note means".repeat(15);
+    let put = "INSERT OR REPLACE INTO note_meant (note, vector) VALUES (1, ?1)";
+    conn.execute(put, [&vector]).unwrap();
     let back = db.with_file_name("back.db");
     unpack(&db, &back).unwrap();
+    let is_in = |bytes: Vec<u8>| bytes.windows(vector.len()).any(|w| w == vector);
+    assert!(
+        !is_in(std::fs::read(&back).unwrap()),
+        "nor in its free pages"
+    );
     let again = Connection::open(&back).unwrap();
     assert_eq!(schema::user_version(&again).unwrap(), schema::older());
     for vectors in ["note_sentences", "source_embeddings"] {
         assert_eq!(count(&again, &format!("SELECT COUNT(*) FROM {vectors}")), 0);
     }
     same(&before, &everything(&again));
+    let meant = "SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%meant%'";
+    assert!(count(&conn, meant) > 0);
+    assert_eq!(count(&again, meant), 0, "what the notes mean stays here");
     drop(again);
     // And it can be moved again.
     let conn = opened(&back);

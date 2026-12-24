@@ -41,6 +41,9 @@ pub struct Record {
     pub timestamp_at: At,
     /// The kinds of line that hold a user turn.
     pub shapes: &'static [Shape],
+    /// What a line has, as JSON writes it, that says the context was folded: replaced by a
+    /// summary. EMPTY where that was not seen.
+    pub folded_by: &'static [&'static str],
 }
 
 /// A SQLite database a harness keeps its conversations in.
@@ -454,6 +457,7 @@ mod tests {
         stores: &[],
         session: Session::EachLine("sid"),
         timestamp_at: "at",
+        folded_by: &[],
         shapes: &[
             Shape {
                 when: &[("kind", "turn")],

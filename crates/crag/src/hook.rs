@@ -42,7 +42,9 @@
 use crate::calls::asks;
 use crate::calls::moments::{self, Authors, Delivered, Sighting};
 use crate::calls::pages;
+use crate::calls::reading::Reading as Ahead;
 use crate::calls::recall::{recall, Recall};
+use crate::calls::unasked::Unasked;
 use crate::calls::{Caller, Ledger, Refused};
 use crate::harness::{self, Event, Harness, Incoming};
 use crate::say;
@@ -50,11 +52,12 @@ use crate::standing::*;
 use anyhow::Result;
 use crag_core::forget::{self, Saved};
 use crag_core::harness::Reading;
+use crag_core::index::meant;
 use crag_core::keep::{self, Moment, Said as Words, Why};
 use crag_core::observe::Depth;
 use crag_core::read::tool_log::{Touch, Touched};
 use crag_core::record::Install;
-use crag_core::session::{self, Did};
+use crag_core::session::{self, given, Did};
 use crag_core::store::open::{self, Who};
 use crag_core::store::{stamp, together, DeviceRoots};
 use crag_core::{usage, Deadline};
@@ -256,8 +259,9 @@ struct Run {
     failed: Option<&'static str>,
     /// Where the agent works; `None` where crag has no project.
     standing: Option<Standing>,
-    /// The session's row as it was read.
+    /// The session's row as it was read, and what its last reply means.
     now: session::State,
+    meant: Option<session::Meant>,
     /// Whether this is the session's first prompt.
     first: bool,
     /// What the moment adds to the session's row.
@@ -272,7 +276,7 @@ struct Run {
     place: Option<crag_core::pages::Place>,
     look_again: bool,
     /// The prompt, as a network reads it meanwhile.
-    ahead: Option<pages::Reading>,
+    ahead: Option<Ahead>,
     /// crag's own folder.
     crag_home: PathBuf,
     /// Whether it is [`late`]: nobody waits for it.
@@ -319,6 +323,7 @@ impl Run {
             failed: None,
             standing: None,
             now: session::State::default(),
+            meant: None,
             first: false,
             did: Did::default(),
             touched: Vec::new(),
@@ -357,7 +362,7 @@ impl Run {
             return;
         }
         if self.event == Event::Prompt && self.speaks().dialect().prompt_context && !self.is_late {
-            self.ahead = pages::read_ahead(crag_home, self.typed());
+            self.ahead = Ahead::begin(self.asks_about());
         }
         let mut ledger = None;
         let out = self.guarded(|run| {
@@ -396,6 +401,9 @@ impl Run {
                         // No process can be started here. At a turn's end nobody is
                         // waiting for the next thing.
                         crate::tidy::a_little(&l.conn, db);
+                    }
+                    if self.is_answered_unasked(&l.conn) {
+                        crate::ahead::begin(db, self.identity());
                     }
                 })
             }
@@ -610,11 +618,15 @@ impl Run {
         let view = conn.unchecked_transaction()?;
         self.standing = try_standing(&self.incoming, conn, roots)?;
         if let Some(id) = self.identity() {
-            self.now = session::read(conn, id)?.unwrap_or_default().state;
+            let row = session::read(conn, id)?.unwrap_or_default();
+            (self.now, self.meant) = (row.state, row.meant);
         }
         self.background();
         let said = match self.event {
-            Event::Prompt => self.prompt(conn, roots)?,
+            Event::Prompt => {
+                self.look_for_a_fold(FOLD_AT_PROMPT, false);
+                self.prompt(conn, roots)?
+            }
             Event::PostTool => self.after_tool(conn, roots)?,
             Event::Reply | Event::PreTool => String::new(),
         };
@@ -693,6 +705,40 @@ impl Run {
         }
     }
 
+    /// What the notes are looked for with: what was typed or, where the harness says nobody
+    /// typed anything in it, the whole prompt.
+    fn asks_about(&self) -> &str {
+        let query = self.incoming.prompt.as_deref().unwrap_or_default();
+        match self.typed().trim() {
+            "" if !keep::is_notice(query) => query,
+            _ => self.typed(),
+        }
+    }
+
+    /// Whether what the agent just answered is to be read for its next prompt: that one is
+    /// given notes, and they are held against what they mean.
+    fn is_answered_unasked(&self, conn: &Connection) -> bool {
+        self.event == Event::Reply
+            && self.speaks().dialect().prompt_context
+            && self.identity().is_some()
+            && self.incoming.reply.is_some()
+            && meant::is_ready(conn).unwrap_or(false)
+    }
+
+    /// Looks whether the context of the session was folded since anybody last did, in at
+    /// most `most` bytes of what its harness wrote down ([`crate::folded::look`]).
+    fn look_for_a_fold(&mut self, most: u64, and_back: bool) {
+        let Some((of, record)) = self.transcript() else {
+            return;
+        };
+        let path = Path::new(&of.transcript_path);
+        let look = crate::folded::look(path, record.folded_by, self.now.folds, most, and_back);
+        if let Some(folds) = look {
+            self.now.folds = folds;
+            self.did.folds = Some(folds);
+        }
+    }
+
     /// The prompt hook: the remembered statements about this checkout that bear
     /// on the prompt, or nothing. The first prompt of a session also says where
     /// the last one here stopped, when it goes on with that.
@@ -726,7 +772,7 @@ impl Run {
                 place,
                 prompt: typed.to_string(),
                 had: pages::Had::Session(here.session_id.clone()),
-                ahead,
+                ahead: ahead.clone(),
             };
             pages::begin(conn, ask)
         });
@@ -766,9 +812,15 @@ impl Run {
             "" => query.to_string(),
             reply => format!("{query}\n{reply}"),
         };
+        let unasked = Unasked {
+            prompt: ahead,
+            reply: self.meant.clone(),
+            folded: self.now.folds.last,
+        };
         let ask = Recall {
             query: Some(query.to_string()),
             with_reply: Some(asked.clone()),
+            unasked: Some(unasked),
             record: self.now.record(),
             projects: names.clone(),
             limit: Some(say::PROMPT_ASKS.notes),
@@ -1048,6 +1100,11 @@ impl Run {
             asks.is_ok_and(|asks| !asks.is_empty())
         });
         let turns = self.authors(turn.is_some());
+        if self.event == Event::Reply {
+            // Nobody waits now, and the next prompt has little left to look at.
+            self.look_for_a_fold(FOLD_AT_REPLY, true);
+        }
+        let holds = self.holds(conn);
         let turn = turn.map(|session| (session, install(db)));
         let here = self.standing.as_ref();
         let project = here.and_then(|h| h.projects().first().map(|p| p.to_string()));
@@ -1092,6 +1149,7 @@ impl Run {
                     moments::begun(conn, &by, &self.first_prompt(here))?;
                 }
                 session::did(conn, id, &folder, at, &did)?;
+                given::hold(conn, id, &holds)?;
                 if !self.touched.is_empty() {
                     let touch = Touch {
                         session_id: id.to_string(),
@@ -1132,6 +1190,23 @@ impl Run {
             }
         }
         Ok(due)
+    }
+
+    /// The notes this call of crag's own tools gave the agent: the one it saved, and those a
+    /// recall gave it the words of. What a subagent reads in the session of the agent it
+    /// works for, that one has not read.
+    fn holds(&self, conn: &Connection) -> Vec<i64> {
+        let tool = self.incoming.tool.as_deref().unwrap_or_default();
+        let reply = self.incoming.response.as_deref().unwrap_or_default();
+        let helper = harness::field(&self.payload, self.speaks().dialect().helper_at);
+        if self.event != Event::PostTool || self.identity().is_none() || helper.is_some() {
+            return Vec::new();
+        }
+        match harness::crag_call(tool) {
+            Some("save") => number_saved(reply).into_iter().collect(),
+            Some("recall") => given::words_in(conn, reply).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     /// Has `crag tidy` see to the pages of the project: a person works there, or an agent
@@ -1248,6 +1323,12 @@ impl Opening {
         }
     }
 }
+
+/// How much of a transcript is looked through for a fold: at a prompt what came since the
+/// turn's end, which is little, and at that what the turn wrote. What is more than that has
+/// its turn at the next ones, each part of a transcript once.
+const FOLD_AT_PROMPT: u64 = 1 << 20;
+const FOLD_AT_REPLY: u64 = 8 << 20;
 
 /// The most characters of what a run in the background is for.
 const RUN_CHARS: usize = 60;
@@ -1611,3 +1692,5 @@ mod left_alone;
 mod pages_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unasked_tests;

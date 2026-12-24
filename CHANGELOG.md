@@ -29,6 +29,18 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   to `recall`. `crag tidy` reads the pages of a project after the first prompt in it, at
   low priority. A project may have 2,000 pages and 4 MB of text. `crag status` says how many there are.
 - `crag pause pages` and `crag resume pages` turn that off and on.
+- Silence when no note fits. With every prompt an agent was given the five best notes,
+  whatever they were worth. Now a note comes unasked only when it is likely enough to help.
+  On 114 real prompts of one person, crag was silent at 36 of the 51 that wanted no note, where it
+  had been at 11, and brought a right note as often as before, at 32 of 63. Notes that mislead were 6, before 2.
+  Prompts in another language than the notes can bring less than before, most of all in one other than English, German and Dutch. In a memory with
+  fewer than about 1,000 notes there is little more silence than before, and a note that says what is no
+  longer so can still come: save a newer one over it. A search with `recall` gives what it always gave.
+  `crag tidy` first reads what your notes mean, some minutes for a few thousand, at low priority, and
+  `crag status` says how many are left. Until then, and in the program for very small devices, the five best come.
+- A note your agent saved in the session, or was given by `recall`, is not said to it
+  again until its context is compacted, and the next best one comes instead. crag sees that in Claude Code and
+  Codex. In other tools such a note is not said again in that session.
 - "Ask me first". Say it to your agent about a decision, and the agent marks the
   note it saves with it, or an older one. Every agent on the team is then told that
   you asked to be asked before this changes: with the prompt, before it edits a file

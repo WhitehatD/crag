@@ -400,6 +400,21 @@ impl DeviceRoots {
         Ok(named)
     }
 
+    /// The projects notes are filed under that nobody knows a folder for: this device
+    /// names none, and no session ever stood in one.
+    pub fn nowhere(&self, conn: &Connection) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT name FROM note_project p
+              WHERE NOT EXISTS (SELECT 1 FROM session_meta
+                                 WHERE project = p.name AND COALESCE(cwd, '') != '')
+                AND NOT EXISTS (SELECT 1 FROM project_folders WHERE project = p.name)",
+        )?;
+        let names = stmt.query_map([], |r| r.get(0))?;
+        let mut names = names.collect::<rusqlite::Result<Vec<String>>>()?;
+        names.retain(|p| !self.overrides.contains_key(p) && !self.pins.contains_key(p));
+        Ok(names)
+    }
+
     /// The projects the override file or a pin puts at a root that is `it`.
     fn overridden(&self, it: impl Fn(&str) -> bool) -> Vec<String> {
         let said = self.overrides.iter().map(|(p, r)| (p, PathBuf::from(r)));

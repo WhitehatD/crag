@@ -79,6 +79,14 @@ question, with the measures and verdicts of `bench/perf`. `fit.py` fits the weig
 the owner's real prompts, and what an older note's place is worth to the newest on its subject. The
 prompts are private: it runs on the owner's machine, and only the weights and the scores leave it.
 
+With `--near together` or `--near ahead`, `judge.py` asks for the ranking that also goes by what the notes mean
+(`rank_near`), and the example `judge` does with `--near <a file for the vectors> together`. The example `near` gives the
+vectors themselves, of notes or of any texts. The weights of those two rankings, `TOGETHER` and `AHEAD`, were
+fitted by a script that is not here yet: like `fit.py`, on 184 prompts and 109 searches of the owner, with two
+more signs. `--near unasked` asks for what a prompt is given (`unasked.rs`). Its weights and its floor were learned from
+295 other prompts of the owner by scripts that are not here either (`docs/design/footprint.md`, "Silence when no
+note fits").
+
 ## The one that is shipped
 
 10,000 steps on 523,915 texts, 22 December 2026: 1 hour 47 minutes on 4 vCPU of a Daytona sandbox,

@@ -382,6 +382,10 @@ pub struct Dialect {
     /// whose answer a call gives. EMPTY where they share one.
     pub parent_at: &'static [&'static str],
     pub child_at: &'static [&'static str],
+    /// Where a payload names the subagent that makes a call, for a harness that runs one in
+    /// the session of the agent it works for: what that one reads its agent has not read.
+    /// EMPTY where they do not share one, or where that is not known.
+    pub helper_at: &'static [&'static str],
     /// Variables it sets for the commands its shell runs: how a command of
     /// crag's knows which tool ran it. EMPTY where it sets none crag has seen;
     /// the command is then told with `--agent`.
@@ -625,6 +629,7 @@ impl Harness {
                 refuses: Refuses::Permission,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &["agent_id"],
                 shell_env: &["CLAUDECODE"],
                 also_sets: &[],
                 asks_with: Some("AskUserQuestion"),
@@ -755,6 +760,7 @@ impl Harness {
                 refuses: Refuses::Permission,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 shell_env: &["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_CI"],
                 also_sets: &[],
                 asks_with: None,
@@ -883,6 +889,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Cursor's hook docs name no author field, its
                 // transcript lines have no published schema, and `transcript_path`
                 // is reported null at beforeSubmitPrompt (checked 2026-12-20).
@@ -1002,6 +1009,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Grok Build records `synthetic_reason` on a user item
                 // (xai-grok-sampling-types conversation.rs), but the item is keyed by
                 // `prompt_index`, not the hook's `promptId`, and a plan-resume prompt
@@ -1092,6 +1100,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Copilot's session events carry `source` and
                 // `isAutopilotContinuation` on a user message, but its prompt hook
                 // names no transcript and no message id to find it by (2026-12-20).
@@ -1178,6 +1187,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Gemini CLI records no author. A message is `type`
                 // user, info, error, warning or gemini, and background-task results
                 // and "Please continue." are recorded as `user` (gemini-cli
@@ -1268,6 +1278,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Kiro's prompt hook names no transcript or turn, and its
                 // session files have no published schema (checked 2026-12-20).
                 shell_env: &[],
@@ -1360,6 +1371,7 @@ impl Harness {
                 refuses: Refuses::Decision,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Devin's prompt hook gives a `prompt_id` but no
                 // transcript, and no author field is documented in its local
                 // session stores (checked 2026-12-20).
@@ -1455,6 +1467,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 shell_env: &["QWEN_CODE"],
                 also_sets: &[],
                 asks_with: Some("ask_user_question"),
@@ -1532,6 +1545,7 @@ impl Harness {
                 refuses: Refuses::No,
                 parent_at: &[],
                 child_at: &[],
+                helper_at: &[],
                 // Unrecorded: Factory's docs say its prompt hook does not run in a
                 // Task subagent's session or for a background result, but not every
                 // automatic path is covered, and its transcript lines have no
@@ -1647,6 +1661,7 @@ impl Harness {
                 // its own.
                 parent_at: &["parent_session_id"],
                 child_at: &["child_session_id"],
+                helper_at: &[],
                 shell_env: &["OPENCODE"],
                 also_sets: &[],
                 asks_with: Some("question"),
