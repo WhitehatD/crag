@@ -1,6 +1,6 @@
 [package]
 name = "crag"
-description = "Agents write the code. You decide. crag keeps who decided what, and tells every coding agent."
+description = "Agents write the code. You decide. crag remembers what you decided and tells every AI coding agent you use."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

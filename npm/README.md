@@ -4,11 +4,15 @@
 
 <h3 align="center">Agents write the code. You decide.</h3>
 
-<p align="center">crag keeps who decided what, tells every agent,<br>and has a pull request wait for whoever decided.</p>
+<p align="center">crag remembers what you decided and tells every AI coding agent you use,<br>so the next one doesn't undo it.</p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily types into Claude Code, Prices include tax, ask me first. A pixel crab carries the note to Josh's Codex, which then builds the checkout without adding tax. Three weeks later a pull request adds tax at checkout. Its check is red, says Ask Emily Carter first, and quotes her note.">
+  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily tells Claude Code to keep the table customers_old, because 3,000 customers are only in there, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to clean up the database, and Codex keeps the table. Three weeks later another agent opens a pull request that deletes it. crag asks Emily first, she says no, and nothing is lost.">
 </p>
+
+Your coding agents don't know what you told another one last week. They ask again, or
+they change back something you had already settled. crag keeps your decisions as short
+notes and hands every agent the ones that matter, in whatever tool.
 
 ## Install
 
