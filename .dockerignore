@@ -1,7 +1,8 @@
-# The serve image needs only the workspace sources, and the workflows that are
-# built into the program.
+# The serve image needs only the workspace sources, and the workflows and the app
+# that are built into the program.
 *
 !Cargo.toml
 !Cargo.lock
 !crates/
 !check/workflows/
+!check/app.json

@@ -26,13 +26,10 @@ on:
         type: boolean
         default: false
 
+# A job that has to write says so itself. The ones that install crag run images and packages of
+# others, and what those can reach must not be able to change a release or sign for it.
 permissions:
-  contents: write
-  # Free provenance, no paid certificate: GitHub build attestations and
-  # Sigstore keyless signatures prove each asset was built by this workflow
-  # from this repository at this tag.
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   programs:
@@ -51,9 +48,17 @@ jobs:
     name: Publish GitHub Release (prerelease)
     needs: programs
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Free provenance, no paid certificate: GitHub build attestations and
+      # Sigstore keyless signatures prove each asset was built by this workflow
+      # from this repository at this tag.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve tag
@@ -61,11 +66,17 @@ jobs:
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Download every program
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: made-*
           merge-multiple: true
           path: made
+
+      # Every job of the run can put a file in the place of another.
+      - name: Check that they are the ones that were built
+        env:
+          BUILT: ${{ needs.programs.outputs.built }}
+        run: python3 tools/build/pack.py --built "$BUILT" made
 
       - name: Pack
         run: python3 tools/build/pack.py "${{ steps.tag.outputs.tag }}" made dist
@@ -92,7 +103,7 @@ jobs:
       # Build provenance: `gh attestation verify <asset> --repo WhitehatD/crag`
       # checks an asset came from this workflow.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*.zip
@@ -103,7 +114,7 @@ jobs:
       #   --certificate-identity-regexp 'https://github.com/WhitehatD/crag/'
       #   --certificate-oidc-issuer https://token.actions.githubusercontent.com <asset>`
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign assets
         working-directory: dist
@@ -114,7 +125,7 @@ jobs:
           done
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: crag ${{ steps.tag.outputs.tag }}
@@ -169,10 +180,11 @@ jobs:
           else
             dnf install -y -q curl python3 tar gzip git >/dev/null
           fi
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         if: matrix.via == 'npm'
         with:
           node-version: '22'
@@ -208,6 +220,8 @@ jobs:
     name: Make it the latest release
     needs: install
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -221,15 +235,20 @@ jobs:
     runs-on: ubuntu-latest
     # Trusted publishing: npm trusts this workflow (release.yml in
     # WhitehatD/crag) through GitHub's OIDC token, so there is no npm token to
-    # store or rotate. Provenance is attached automatically.
+    # store or rotate. Provenance is attached automatically. npm can be told to
+    # trust this environment alone, which no other job is in.
+    environment:
+      name: npm
+      deployment: false
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       # Trusted publishing needs npm 11.5.1 or later.

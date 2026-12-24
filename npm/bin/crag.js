@@ -122,7 +122,11 @@ async function download(plat, dest) {
     if (expected !== actual) die(`checksum mismatch for ${asset}\n  expected ${expected}\n  got      ${actual}`);
 
     if (plat.ext === 'zip') {
-      execFileSync('powershell', [
+      // By its whole path: Windows looks in the folder this is run in first, which can be
+      // a repository somebody just cloned.
+      const system = process.env.SystemRoot || 'C:\\Windows';
+      const powershell = path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      execFileSync(powershell, [
         '-NoProfile',
         '-NonInteractive',
         '-Command',

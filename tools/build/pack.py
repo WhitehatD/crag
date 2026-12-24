@@ -3,6 +3,8 @@
 
     python3 tools/build/pack.py v1.1.0 made dist     every archive, and checksums.txt
     python3 tools/build/pack.py --size made          only how large every program is
+    python3 tools/build/pack.py --sum <target> made  the SHA-256 of one program
+    python3 tools/build/pack.py --built <json> made  whether each has the SHA-256 it had when it was made
 
 `made` holds a folder a target with the program in it (`made/x86_64-unknown-linux-musl/crag`). All
 of TARGETS has to be there: a release never leaves one out by accident. The same programs and the
@@ -15,6 +17,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import json
 import os
 import sys
 import tarfile
@@ -90,6 +93,17 @@ def pack(tag, target, made, out):
     return done
 
 
+def sum_of(made, target):
+    with open(os.path.join(made, target, program(target)), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def not_as_built(built, made):
+    """The targets whose program is not the one that was made, by what each machine said of its own."""
+    said = json.loads(built)
+    return [t for t in TARGETS if not said.get(t) or said[t] != sum_of(made, t)]
+
+
 def sizes(made, targets):
     """One line a program."""
     for t in targets:
@@ -101,8 +115,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--size", action="store_true", help="only say how large each program in the folder is")
     p.add_argument("--some", action="store_true", help="pack the targets that are there, for a test of the installers; never for a release")
+    p.add_argument("--sum", action="store_true", help="only say the SHA-256 of one program")
+    p.add_argument("--built", action="store_true", help="only check the programs in the folder against what their machines said")
     p.add_argument("words", nargs="+", metavar="[tag] made [out]")
     a = p.parse_args()
+    if a.sum or a.built:
+        what, made = a.words if len(a.words) == 2 else p.error("two words, and the second is the folder of programs")
+        if a.sum:
+            print(sum_of(made, what))
+            return
+        others = not_as_built(what, made)
+        if others:
+            sys.exit("not the program that was built: " + ", ".join(others))
+        print(f"{len(TARGETS)} programs are the ones that were built")
+        return
     made = a.words[0] if a.size else a.words[1] if len(a.words) == 3 else p.error("a tag, the folder of programs and the folder to write to")
     there = [t for t in TARGETS if os.path.exists(os.path.join(made, t, program(t)))]
     if a.size:

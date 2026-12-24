@@ -20,6 +20,10 @@ on:
         description: "What to build; the commit that called this when empty"
         type: string
         default: ""
+    outputs:
+      built:
+        description: "The SHA-256 of every program, as the machine that made it saw it"
+        value: ${{ toJSON(jobs.build.outputs) }}
 
 permissions:
   contents: read
@@ -31,6 +35,17 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # Each machine says its own.
+    outputs:
+      x86_64-unknown-linux-musl: ${{ steps.build.outputs.x86_64-unknown-linux-musl }}
+      aarch64-unknown-linux-musl: ${{ steps.build.outputs.aarch64-unknown-linux-musl }}
+      armv7-unknown-linux-musleabihf: ${{ steps.build.outputs.armv7-unknown-linux-musleabihf }}
+      riscv64gc-unknown-linux-musl: ${{ steps.build.outputs.riscv64gc-unknown-linux-musl }}
+      x86_64-unknown-freebsd: ${{ steps.build.outputs.x86_64-unknown-freebsd }}
+      x86_64-pc-windows-msvc: ${{ steps.build.outputs.x86_64-pc-windows-msvc }}
+      aarch64-pc-windows-msvc: ${{ steps.build.outputs.aarch64-pc-windows-msvc }}
+      x86_64-apple-darwin: ${{ steps.build.outputs.x86_64-apple-darwin }}
+      aarch64-apple-darwin: ${{ steps.build.outputs.aarch64-apple-darwin }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,16 +69,16 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -76,6 +91,7 @@ jobs:
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       - name: Build
+        id: build
         shell: bash
         run: |
           set -euo pipefail
@@ -90,14 +106,16 @@ jobs:
             cp "$made" "$to/"
           done
           ls -l "$to"
+          if command -v python3 >/dev/null && python3 --version >/dev/null 2>&1; then py=python3; else py=python; fi
+          echo "${{ matrix.target }}=$("$py" tools/build/pack.py --sum "${{ matrix.target }}" made)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: made-${{ matrix.target }}
           path: made
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: small-${{ matrix.target }}
           path: small
@@ -108,15 +126,15 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: made-*
           merge-multiple: true
           path: made
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: small-*
           merge-multiple: true
@@ -134,10 +152,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: made-x86_64-unknown-linux-musl
           path: made
@@ -145,7 +163,7 @@ jobs:
       - run: |
           chmod +x made/*/*
           sudo python3 tests/devices/run.py made/x86_64-unknown-linux-musl --kernel /root/.cache/crag-devices/vmlinuz --answers answers.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: answers
           path: answers.json
@@ -163,16 +181,16 @@ jobs:
           - { name: 'armv7, emulated', os: ubuntu-24.04, target: armv7-unknown-linux-musleabihf }
           - { name: 'riscv64, emulated', os: ubuntu-24.04, target: riscv64gc-unknown-linux-musl }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
       # With the probe for x64: an emulated crag is used by one that is not.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: made-*-linux-musl*
           merge-multiple: true
           path: made
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: answers
       - run: sudo tests/devices/setup.sh
@@ -193,14 +211,14 @@ jobs:
           - { name: macOS Intel, os: macos-15-intel, target: x86_64-apple-darwin }
           - { name: macOS Apple Silicon, os: macos-15, target: aarch64-apple-darwin }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: made-${{ matrix.target }}
           path: made
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: answers
       - shell: bash
@@ -214,14 +232,14 @@ jobs:
     needs: linux
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: made-x86_64-unknown-freebsd
           path: made
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: answers
       - run: sudo tests/devices/setup.sh freebsd
@@ -236,10 +254,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: made-*
           merge-multiple: true
