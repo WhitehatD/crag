@@ -33,9 +33,10 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   whatever they were worth. Now a note comes unasked only when it is likely enough to help.
   On 114 real prompts of one person, crag was silent at 36 of the 51 that wanted no note, where it
   had been at 11, and brought a right note as often as before, at 32 of 63. Notes that mislead were 6, before 2.
-  Prompts in another language than the notes can bring less than before, most of all in one other than English, German and Dutch. In a memory with
-  fewer than about 1,000 notes there is little more silence than before, and a note that says what is no
-  longer so can still come: save a newer one over it. A search with `recall` gives what it always gave.
+  For eight other people with some 55 notes each it was silent at 43 of 97 such prompts, before at 30, and
+  brought a right note at 125 of 139, before at 120. So most prompts that want none still bring one there.
+  Prompts in another language than the notes can bring less than before, most of all in one other than English, German and Dutch.
+  A note that says what is no longer so can still come: save a newer one over it. A search with `recall` gives what it always gave.
   `crag tidy` first reads what your notes mean, some minutes for a few thousand, at low priority, and
   `crag status` says how many are left. Until then, and in the program for very small devices, the five best come.
 - A note your agent saved in the session, or was given by `recall`, is not said to it
@@ -228,9 +229,11 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   the very start, a hook can say nothing for some seconds.
 - crag puts at most 300 tokens in front of an agent per session, down from 1,441. Run
   `crag init` once more to get the short instruction block.
-- A prompt gets up to five notes, a line each, and one quote from another session.
-- What a session was given is not given to it again: a quote only when a prompt is
-  about it, a note only when a prompt names its number or its subject.
+- A prompt gets up to five notes, a line each. What was only said in another session no
+  longer comes with it: that helped at 11 of 443 real prompts. `recall` finds it.
+- What a session was given is not given to it again: a note only when a prompt names its
+  number or its subject.
+- With its notes crag says that the code as it is now wins over a note.
 - `save` asks for a story that opens with when it will be needed.
 - On Linux crag is one static file for every distribution, old ones and Alpine
   included. It no longer needs glibc 2.35. The download is called

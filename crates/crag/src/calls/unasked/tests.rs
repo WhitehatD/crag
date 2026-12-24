@@ -52,8 +52,6 @@ fn shown(bed: &Bed, prompt: &str, folded: u64, is_read: bool) -> Vec<i64> {
         hits: &hits,
         names: &names,
         query: prompt,
-        asked: prompt,
-        session_id: "s",
         checked: "2026-12-22 14:03",
         ..Default::default()
     });

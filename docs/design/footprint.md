@@ -104,7 +104,8 @@ more filter the hook applies, so it is if anything too kind to today. The passag
 on other LoCoMo conversations; the shipped one may not be (see above). Built, and ranked by the shipped
 weights, it finds as much: see "What step 3 settled".
 
-So the feature stays, needs no model, costs less, and loses the one similarity cutoff crag still had.
+So the feature stayed, needed no model, cost less, and lost the one similarity cutoff crag still had. **A prompt quotes nothing
+any more since** ("Nothing that was only said comes with a prompt"); a search still gives those passages.
 Tried again on 24 December 2026 and not built: a quote only where its words hold a tenth of what was asked. On 204 other prompts it was quiet at 57.6% of those the quote did not help, but it lost 2 of the 6 quotes that help, where 1 was allowed.
 
 ### Cost
@@ -1029,16 +1030,48 @@ What this does not show:
 
 - **More right notes.** It is the same number at other prompts, 9 won and 9 lost. The interval reaches far to both sides.
   One reader scored the notes that no reader of the test had seen; with all of those counted as wrong it is 30 against 32.
-- **Silence in a small ledger.** The prompts were asked again of ledgers cut down to 20 to 2,000 notes. For that the floor lies lower with fewer
+- **Silence in a small ledger.** Asked of other people since, see below. The prompts were asked again of ledgers cut down to 20 to 2,000 notes. For that the floor lies lower with fewer
   notes, or nothing would be said. Then a right note comes at 97.6 of 132 prompts against 92.1 before, and it is quiet at 110.7
   of 163 against 99.8, the mean of all sizes. With fewer than about 1,000 notes there is no gain in silence to speak of.
 - **Fewer notes that mislead.** 6 against 2. All of them were old states of work, hand-offs, reports and prices, that
   nobody had replaced. A floor does not tell what is out of date. Saving over an older note does.
-- **Other people.** It is one person's work, in English and by one agent for the most part.
+- **Other people.** It is one person's work, in English and by one agent for the most part. They were asked next.
 - **Other languages.** Notes in English are found less by prompts in another language once there are many. Of 2,500 made-up
   notes, 20 questions in each language brought the right one at 19 in English (20 before), 15 in German (14), 12 in Dutch (14) and 8 in
   Romanian (13). Nothing at all came at 7 Dutch and 4 Romanian prompts, before at 2 and 0. With 200 notes Romanian still lost (12 for 14), with 20 no
   language did. The network was trained for English, German and Dutch. A search with `recall` has no floor and loses nothing.
+
+**In a young ledger the floor lies higher.** Age tells the notes of a week from those of last year. Where all of them are of this week it
+takes nothing off any, and with the lower floor for few notes most of them were said. So while the first note of a ledger is under
+100 days old the floor is raised by what age takes off a note in that time: 0.4363 times ln(101 / (1 + its days)), which is 2.0 on the
+first day and 0.3 after 45. No note comes over the floor by growing older.
+
+Judged on the published coding sessions of seventeen people who are not the owner. A model wrote the notes their agents would have
+saved, and readers, which were models too, judged them as before. Nine people were looked at first, and there the rule without this was not
+surely quieter with few notes. The other eight were asked once, with the bar written down before: 236 prompts, 139 that want a note.
+
+| | a right note, of 139 | quiet, of 97 | notes shown that help |
+|---|---|---|---|
+| their own notes, some 55: crag before | 120 (86.3%) | 30 (30.9%) | 17.3% |
+| the rule without the higher floor | 130 (93.5%) | 26 (26.8%) | 13.9% |
+| **the rule** | 125 (89.9%) | 43 (44.3%) | 16.5% |
+| change | +3.6 (-3.1 to +11.2) | **+13.4** (+2.9 to +24.0) | |
+| among some 1,360 notes, most of others: crag before | 117 (84.2%) | 20 (20.6%) | 14.8% |
+| **the rule** | 123 (88.5%) | 40 (41.2%) | 16.5% |
+| change | +4.3 (-2.3 to +11.9) | **+20.6** (+3.1 to +36.7) | |
+
+So it is quieter for people it never saw and loses no right note that shows. That it finds more of them is not shown, and more than half of
+the prompts that want nothing still get something. The 71% above are those of a ledger with thousands of its owner's own notes.
+
+**Nothing that was only said comes with a prompt.** Beside the notes stood one quote of another session, with nearly every prompt. Readers
+judged it at 443 real prompts, and it helped at 11 (5 of 239, then 6 of 204). A floor of its own was quiet at 57.6% of the others, but lost
+2 of the 6 where 1 was allowed. So the quote is gone, with what kept a session from hearing the same one twice, and a prompt no longer
+searches what was said. `recall` finds those passages as before. What this gives up is a ledger nobody saves a note in: there a quote
+held the evidence for 39.7% of LoCoMo's questions, and now the agent has to ask.
+
+**The code wins.** Beside its notes crag says that the code as it is now wins over a note, and in a search where a file of a note is known to
+have changed. A published study (arXiv 2610.30571) found agents that followed the code and not an old note at 4% without such a sentence and at 91% with it, on small made-up
+projects and by its authors' own count. It was not measured here. It costs eleven tokens where notes are shown, and nothing elsewhere.
 
 **It says what was tested.** The built rule was asked the 2,552 prompts of the sessions it was learned and first tried on: the
 same notes in the same order at every one. Four things around it are the program's own:
@@ -1420,7 +1453,8 @@ Daytona sandbox (Linux, 4 vCPU), public sets only:
   `limit=30` on none of this counts.
 - **What every session pays stays at 300 tokens.** Nothing was added to the tools' texts.
 
-**What a session was given does not come again** (`crag-core/src/session/given.rs`). A note never did. A quote of another
+**What a session was given does not come again** (`crag-core/src/session/given.rs`). (What is said here of quotes was so until
+prompts quoted nothing any more.) A note never did. A quote of another
 session did, under any prompt that shared a common word with it: some twenty times in one real session. What was quoted
 is now kept with the notes shown, and comes again only to a prompt that is about it: it has more of the prompt's words, the
 rare ones counting for more, than any of all that was said would have by chance. How rare a word is, is asked of the index,

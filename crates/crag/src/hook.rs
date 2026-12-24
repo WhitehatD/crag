@@ -819,13 +819,12 @@ impl Run {
         };
         let ask = Recall {
             query: Some(query.to_string()),
-            with_reply: Some(asked.clone()),
+            with_reply: Some(asked),
             unasked: Some(unasked),
             record: self.now.record(),
             projects: names.clone(),
             limit: Some(say::PROMPT_ASKS.notes),
             full: Some(say::PROMPT_ASKS.full),
-            said: Some(say::PROMPT_ASKS.said),
             notes_only: true,
             // The block shows some of these, and says which below.
             reports_shown: true,
@@ -838,25 +837,18 @@ impl Run {
         self.recalled = true;
         let hits: Vec<say::Hit> = serde_json::from_value(found["hits"].clone())
             .map_err(|_| Failed("what was recalled was not understood".into()))?;
-        let mut said: Vec<say::Said> =
-            serde_json::from_value(found["said"].clone()).unwrap_or_default();
-        said.retain(|said| self.may_quote(conn, here, typed, said, &asked));
         let opening = opening.said();
         let block = say::prompt(&say::Prompt {
             opening: &opening,
             hits: &hits,
-            said: &said,
             names: &names,
             query,
-            asked: &asked,
-            session_id: &here.session_id,
             checked: &checked,
         });
         let first_with_memory = self.first && !(block.shown.is_empty() && opening.is_empty());
         // The notes are there whatever comes of this.
         let page = page.map(|page| page.end(conn)).unwrap_or_default();
-        let mut given = block.given;
-        given.extend(page.quoted);
+        let given: Vec<i64> = page.quoted.into_iter().collect();
         let gave = !(block.shown.is_empty() && given.is_empty());
         if here.identified() && (gave || first_with_memory) {
             self.delivered = Some(Delivered {
@@ -874,20 +866,6 @@ impl Run {
             .filter(|said| !said.is_empty())
             .collect::<Vec<_>>()
             .join("\n"))
-    }
-
-    /// Whether what was `said` elsewhere may be put in front of the session: it was
-    /// not yet, or what was `typed` is about it.
-    fn may_quote(
-        &self,
-        conn: &Connection,
-        here: &Standing,
-        typed: &str,
-        said: &say::Said,
-        asked: &str,
-    ) -> bool {
-        let given = session::given::before(conn, &here.session_id, &said.keys(asked));
-        !given.unwrap_or(false) || session::given::about(conn, typed, &said.text).unwrap_or(false)
     }
 
     /// What a session's first prompt opens with: where the last session in the

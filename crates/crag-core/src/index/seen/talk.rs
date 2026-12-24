@@ -12,7 +12,6 @@ use super::parts::{gather, stored, Of, Part};
 use super::rows::{self, get, put, Rows};
 use super::{again, asked_for, at_one_moment, Ask, Found, Row};
 use crate::observe::{folder_key, Seen, OPERATOR};
-use crate::session::given;
 use crate::store::together;
 use anyhow::Result;
 use crag_find::maths::ln_1p;
@@ -31,10 +30,10 @@ const PIECES: i64 = 64;
 /// How many passages the encoder has read wait before they are folded.
 const FOLDED: usize = 64;
 
-/// The most characters of what was said that are quoted beside a prompt, ...
+/// The most characters of a passage that are quoted by itself, ...
 pub(super) const QUOTED: usize = 200;
-/// ... and in the answer to a search: a number or a name often stands a sentence
-/// away from the words that were asked for.
+/// ... and among what was seen, in the answer to a search: a number or a name often
+/// stands a sentence away from the words that were asked for.
 pub(super) const TOLD: usize = 400;
 
 /// Where the words are wanted whole, a turn of up to this many characters is given
@@ -144,26 +143,6 @@ impl Passage {
     /// The row of its last turn.
     fn last(&self) -> i64 {
         self.rows().max().unwrap_or(0)
-    }
-
-    /// Whatever a prompt can have been given of it, by which it is known that it was
-    /// ([`given::key`]): all of it, or a quote that begins at any word. It can have been
-    /// given before its last turns were said.
-    fn quotes(&self, rows: &mut Rows, out: &mut Vec<String>) -> Result<()> {
-        for joined in 0..=self.turns.len() {
-            let p = Passage {
-                turns: self.turns[..joined].to_vec(),
-                ..*self
-            };
-            let Some(said) = p.said(rows, true, false)? else {
-                return Ok(());
-            };
-            let text = said.row.text;
-            out.push(quoted(&text, 0, QUOTED));
-            words::each(&text, |_, from, _| out.push(quoted(&text, from, QUOTED)));
-            out.push(text);
-        }
-        Ok(())
     }
 
     /// It, read from its rows; none when they are gone. When `named`, a turn that
@@ -710,13 +689,6 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
 pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>, read: &Read) -> Result<()> {
     let (touched, all) = torn(conn, gone)?;
     super::gone::overwriting(conn, |conn| {
-        given::take_back(conn, "said", || {
-            let (mut rows, mut words) = (Rows::new(conn), Vec::new());
-            for p in all.iter().filter(|p| p.rows().any(|t| gone.contains(&t))) {
-                p.quotes(&mut rows, &mut words)?;
-            }
-            Ok(words)
-        })?;
         for part in super::gone::parts(conn, Of::Said)? {
             let Some(facts) = super::gone::facts_of(conn, part)? else {
                 continue;

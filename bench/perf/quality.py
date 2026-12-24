@@ -567,12 +567,13 @@ MEASURES = [
     ("stranger", "no note about people it was never told of", no_note),
 ]
 # What a change must not make worse. The rest is reported: how many notes a block shows and how often
-# it speaks are choices, and are weighed against the tokens they cost.
+# it speaks are choices, and are weighed against the tokens they cost. So is `past`: what was only said
+# no longer comes with a prompt, which a crag before 1.1 did.
 GUARDED = {("own+locomo", "right note among the first 3"), ("own+locomo", "1/rank of the right note"),
            ("own", "right note among the first 3"), ("own", "1/rank of the right note"), ("own-tool", "right note in the recall reply"),
            ("locomo", "right note among the first 3"), ("locomo", "1/rank of the right note"),
            ("locomo-tool", "right note in the recall reply"), ("current", "newest value first, no older one beside it"),
-           ("seen", "an old prompt or tool result is found again"), ("past", "a prompt quotes the turn that answers it"),
+           ("seen", "an old prompt or tool result is found again"),
            ("past-tool", "the recall reply has the turn that answers"), ("offtopic", "silent when nothing is about the prompt"),
            ("stranger", "no note about people it was never told of")}
 MARGIN = 0.02

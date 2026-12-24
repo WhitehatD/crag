@@ -168,109 +168,25 @@ fn a_prompt_is_answered_with_what_is_known_and_then_kept() {
 }
 
 #[test]
-fn what_was_said_elsewhere_is_quoted_again_only_to_a_prompt_about_it() {
-    let (db, _conn, w) = workspace("quoted");
-    let at = w.join("crag");
-    let says = |session: &str, text: &str| {
-        hook(
-            Event::Prompt,
-            "claude-code",
-            &db,
-            &prompt_at(&at, session, text),
-        )
-    };
-    says("s0", "The warehouse export runs at 03:40 since the index build overran, so check it before the reports");
-    // Enough else was said to tell a common word from a rare one.
-    for (k, of) in "kettle invoice gateway login carousel payroll scanner voucher compass                     garden bakery harbour tractor lantern orchard puzzle violin museum"
-        .split_whitespace()
-        .enumerate()
-    {
-        let text = format!("Look at the {of} so that it is done before the page is built");
-        says(&format!("t{k}"), &text);
-    }
-    let quoted = |out: &str| out.contains("export runs at 03:40");
-    let first = says("s1", "when does the warehouse export run");
-    assert!(quoted(&first), "{first}");
-    // Prompts about something else, that share a word with it.
-    for other in [
-        "check the colours of the logo so they match before tomorrow",
-        "is it done, so I can build on it",
-        "the reports look nice",
-    ] {
-        let out = says("s1", other);
-        assert!(!quoted(&out), "{other}: {out}");
-    }
-    let about = says(
-        "s1",
-        "did the warehouse export overrun the index build again",
-    );
-    assert!(quoted(&about), "{about}");
-    // Another session was not given it. Nobody else said these words, so how many seconds
-    // ago each was said does not decide.
-    let new = says("s2", "what was it that runs at 03:40");
-    assert!(quoted(&new), "{new}");
-}
-
-/// What a session was quoted is remembered by a number made of the words, by which
-/// somebody who guesses them could tell that they are right.
-#[test]
-fn what_was_erased_is_in_no_number_a_session_was_given_it_by() {
-    let (db, conn, w) = workspace("quoted-erased");
+fn what_was_only_said_elsewhere_comes_with_a_search_and_with_no_prompt() {
+    let (db, conn, w) = workspace("said");
     let at = w.join("crag");
     let says = |session: &str, text: &str| {
         let prompt = prompt_at(&at, session, text);
         hook(Event::Prompt, "claude-code", &db, &prompt)
     };
-    let erased = "The warehouse export runs at 03:40 since the index build overran";
-    let after = "And the warehouse reports run after it";
-    let crane = "The harbour crane is painted green by the crew of the ferry";
-    says("s0", erased);
-    says("other", crane);
-    for (k, of) in "kettle invoice gateway login carousel payroll scanner voucher compass                     garden bakery tractor lantern orchard puzzle violin museum"
-        .split_whitespace()
-        .enumerate()
-    {
-        let text = format!("Look at the {of} so that it is done before the page is built");
-        says(&format!("t{k}"), &text);
-    }
-    assert!(says("s1", "when does the warehouse export run").contains("03:40"));
-    // It is given once more, longer by then.
-    says("s0", after);
-    assert!(says("s2", "what was it that runs at 03:40").contains("export runs"));
-    assert!(says("s1", "who painted the harbour crane").contains("green"));
-
-    // How many numbers there are of any stretch of a text.
-    let numbers = |text: &str| {
-        let words: Vec<&str> = text.split_whitespace().collect();
-        let mut all: Vec<String> = vec![text.into()];
-        for from in 0..words.len() {
-            all.extend((from + 1..=words.len()).map(|to| words[from..to].join(" ")));
-        }
-        let is_given = |words: &String| {
-            let key = session::given::key("said", words);
-            count(&conn, &format!("notes_shown WHERE note_id = {key}")) > 0
-        };
-        all.iter().filter(|words| is_given(words)).count()
+    says(
+        "s0",
+        "The warehouse export runs at 03:40 since the index build overran",
+    );
+    let asked = "when does the warehouse export run";
+    assert!(!says("s1", asked).contains("03:40"));
+    let ask = crag_core::index::seen::Ask {
+        query: asked,
+        ..Default::default()
     };
-    let longer = format!(
-        "{erased}
-{after}"
-    );
-    let before = (numbers(erased), numbers(&longer), numbers(crane));
-    assert!(
-        before.0 > 0 && before.1 > before.0 && before.2 > 0,
-        "{before:?}"
-    );
-    let home = db.parent().unwrap();
-    let what = crag_core::forget::What::Things(vec![1]);
-    let install = crate::calls::bed::own_key(&db);
-    crag_core::forget::forget(&conn, &install, home, &what, false).unwrap();
-    assert_eq!((numbers(erased), numbers(&longer)), (0, 0));
-    assert_eq!(
-        numbers(crane),
-        before.2,
-        "what stays is still known to be given"
-    );
+    let found = crag_core::index::seen::search(&conn, &ask, 5).unwrap();
+    assert!(found.iter().any(|f| f.row.text.contains("03:40")));
 }
 
 #[test]

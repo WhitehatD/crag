@@ -1703,8 +1703,10 @@ fn project_folders(conn: &Connection) -> Result<()> {
 }
 
 /// What each note means ([`crate::index::meant`]), and what the last reply of a session
-/// does ([`crate::session::Meant`]).
+/// does ([`crate::session::Meant`]). What is no note was marked as given by a number made
+/// of its words, and what was said was among that: a prompt quotes none of it any more.
 fn meant(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM notes_shown WHERE note_id < 0", [])?;
     crate::index::meant::ensure(conn)?;
     add_column_if_missing(conn, "session_now", "meant", "BLOB")
 }
