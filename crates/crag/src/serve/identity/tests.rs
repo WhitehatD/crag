@@ -396,7 +396,8 @@ fn a_member_who_joins_with_an_account_is_found_by_it() {
             core: bed.ana.id.0,
             token_hash,
             key: josh.key(),
-            proof: josh.prove(&token_hash),
+            address: bed.url.clone(),
+            proof: josh.prove(&bed.url, &token_hash),
             account: seat.map(|seat| signed(&service(), &seat)),
         };
         bed.post("/v2/join", invite, &body)
@@ -502,6 +503,75 @@ fn a_companys_login_says_whose_a_computer_is() {
     assert_eq!(bed.page(&token, 0).entries.len(), 0);
     let stranger = bed.key(8);
     assert_eq!(bed.push(&token, &stranger, &[]).0, 403);
+}
+
+/// The body of a request can take a minute to come, and its sender can have been removed
+/// in it.
+#[test]
+fn whoever_was_removed_meanwhile_changes_nothing_any_more() {
+    let mut bed = bed("meanwhile", "", "");
+    let josh = bed.member("josh-laptop", 2);
+    let who = |token: &str, is_owner| Member {
+        core: 1,
+        id: bed.ana.id.0,
+        name: "acme/backend".into(),
+        label: String::new(),
+        is_owner,
+        acting: None,
+        only_reads: false,
+        who: Who {
+            token: wire::token_hash(token),
+            account: String::new(),
+        },
+    };
+    let (owner, member) = (who(OWNER, true), who("josh-laptop", false));
+    let posing = who("josh-laptop", true);
+    assert!(begin_as(&mut bed.db, &owner).is_ok());
+    assert!(begin_as(&mut bed.db, &member).is_ok());
+    assert!(begin_as(&mut bed.db, &posing).is_err());
+    let removed = "UPDATE members SET revoked_at = '2026-01-01'";
+    bed.db.execute(removed, []).unwrap();
+    assert!(begin_as(&mut bed.db, &owner).is_err());
+    assert!(begin_as(&mut bed.db, &member).is_err());
+    drop(josh);
+}
+
+/// The rules let whoever signs in append, and what that takes is a key of a member. Taking
+/// words away takes a seat as well: the ids are there for all to read.
+#[test]
+fn who_signs_in_without_a_seat_takes_no_words_away() {
+    let bed = bed("no-seat", &trusts_login(), "");
+    let sealer = bed.ana.sealer();
+    bed.registers(OWNER, &sealer);
+    let sealed = bed.ana.sealed(0, 0);
+    assert_eq!(bed.push(OWNER, &sealer, &sealed).0, 200);
+    let core = bed.ana.id.to_string();
+    let request = TokenRequest::new(&core, &[Read, Append], &token_of(&bed, "sarah"), None);
+    let (status, said) = send(&bed, request, None);
+    assert_eq!(status, 200, "{said}");
+    let reply: SignedIn = serde_json::from_value(said).unwrap();
+    assert!(reply.scope.contains("append"), "{}", reply.scope);
+    let whole = "SELECT COUNT(*) FROM entries WHERE payload IS NOT NULL";
+    let before = bed.one(whole);
+    assert!(before > 0);
+    let forget = |token: &str| {
+        let ids = sealed.iter().map(|one| wire::EntryId(one.id.0)).collect();
+        let core = bed.ana.id.0;
+        bed.post("/v2/forget", token, &wire::Forget { core, ids })
+    };
+    let refused = forget(&reply.access_token);
+    assert_eq!(refused.0, 403, "{refused:?}");
+    assert!(why(&refused).contains("only a member"));
+    let josh = bed.key(2);
+    assert_eq!(
+        bed.register(&reply.access_token, &josh, &reply.access_token)
+            .0,
+        403
+    );
+    assert_eq!(bed.one(whole), before);
+    // A member may.
+    assert_eq!(forget(OWNER).0, 200);
+    assert_eq!(bed.one(whole), 0);
 }
 
 #[test]

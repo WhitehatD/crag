@@ -326,3 +326,25 @@ fn a_removed_member_is_vouched_for_no_more() {
     let sessions: i64 = bed.db().query_row(sessions, [], |r| r.get(0)).unwrap();
     assert_eq!(sessions, 0);
 }
+
+/// Whoever runs a server would sign in with it at the one it was made for.
+#[test]
+fn a_company_token_is_shown_only_to_the_server_it_names() {
+    let token = |aud: Value| {
+        let claims = json!({ "iss": "https://login.acme.example", "aud": aud });
+        format!("e30.{}.c2ln", base64url(claims.to_string().as_bytes()))
+    };
+    let (ours, other) = ("https://cores.acme.example", "https://cores.evil.example");
+    assert!(is_for(&token(json!(ours)), ours));
+    assert!(is_for(&token(json!([other, format!("{ours}/")])), ours));
+    for aud in [
+        json!(other),
+        json!([other]),
+        json!(null),
+        json!([]),
+        json!({}),
+    ] {
+        assert!(!is_for(&token(aud), ours));
+    }
+    assert!(!is_for("no token at all", ours) && !is_for("a.b.c", ours));
+}

@@ -11,8 +11,8 @@
 //! the keys, and when it is the only one it could not get one back from anybody.
 
 use super::{
-    bad, begin, drop_keys, end_member, epoch, failed, refuse, registered, within_quota, Answer,
-    Asked, By, Caller, CoreRef, Did, Member, Refusal, Server, Told, ROTATE_ROOM,
+    bad, begin, begin_as, drop_keys, end_member, epoch, failed, refuse, registered, within_quota,
+    Answer, Asked, By, Caller, CoreRef, Did, Member, Refusal, Server, Told, ROTATE_ROOM,
 };
 use crate::wire::team::{self as said, Again, Fetched, Out, Package, Stand, Without};
 use axum::extract::{Query, Request, State};
@@ -238,7 +238,7 @@ async fn start(
     let (b, _held) = s.said::<said::Start>(&owner.who, req).await?;
     owner.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         registers(&tx, &owner, &b.member)?;
         let (core, team) = (owner.core, said::name(&owner.id, b.first));
         let (had, current) = (first(&tx, core)?, epoch(&tx, core)?);
@@ -332,7 +332,7 @@ async fn publish(
     let b: said::Publish = serde_json::from_slice(&body).map_err(bad)?;
     member.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &member)?;
         let team = about(&tx, &member, b.first, &b.member)?;
         as_device(&tx, &member, &team, &b.member, |session| {
             session.publish(&tx, &b.packages)
@@ -352,7 +352,7 @@ async fn key_package(
     let (b, _held) = s.said::<said::KeyPackage>(&owner.who, req).await?;
     owner.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let team = about(&tx, &owner, b.first, &b.member)?;
         let package = as_device(&tx, &owner, &team, &b.member, |session| {
             session.key_package(&tx, &b.of)
@@ -372,7 +372,7 @@ async fn commit(
     let (b, _held) = s.said::<said::Post>(&owner.who, req).await?;
     owner.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let team = about(&tx, &owner, b.first, &b.member)?;
         let before = mls::epoch(&tx, &team)?;
         let posted = as_device(&tx, &owner, &team, &b.member, |session| {

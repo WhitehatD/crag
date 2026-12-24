@@ -500,10 +500,10 @@ fn share<T>(
     f(SHARE.over(&[&core.0, name.as_bytes(), address.as_bytes(), token_hash]))
 }
 
-/// Proves to a server that this machine holds the key, so that nobody can
-/// register someone else's.
-pub fn prove_key(key: &SigningKey, core: &Id, token_hash: &[u8; 32]) -> [u8; 64] {
-    register(core, token_hash, |message| key.sign(message))
+/// Proves to the server at `address` that this machine holds the key, so that nobody can
+/// register someone else's. Another server that is given the proof gets nowhere with it.
+pub fn prove_key(key: &SigningKey, core: &Id, address: &str, token_hash: &[u8; 32]) -> [u8; 64] {
+    register(core, address, token_hash, |message| key.sign(message))
 }
 
 /// Checks what [`prove_key`] made.
@@ -511,13 +511,21 @@ pub fn check_key(
     key: &[u8; 32],
     signature: &[u8],
     core: &Id,
+    address: &str,
     token_hash: &[u8; 32],
 ) -> Result<(), Error> {
-    register(core, token_hash, |message| verify(key, message, signature))
+    register(core, address, token_hash, |message| {
+        verify(key, message, signature)
+    })
 }
 
-fn register<T>(core: &Id, token_hash: &[u8; 32], f: impl FnOnce(Message<'_>) -> T) -> T {
-    f(REGISTER.over(&[&core.0, token_hash]))
+fn register<T>(
+    core: &Id,
+    address: &str,
+    token_hash: &[u8; 32],
+    f: impl FnOnce(Message<'_>) -> T,
+) -> T {
+    f(REGISTER.over(&[&core.0, address.as_bytes(), token_hash]))
 }
 
 #[cfg(test)]

@@ -367,8 +367,9 @@
  },
  "register": {
   "key": "ana",
+  "address": "https://crag.example",
   "token_hash": "3c469e9d6c5875d37a43f353d4f88e61fcf812c66eee3457465a40b0da4153e0",
-  "signature": "685193a6029bebd590256b550e1939f28c6e9ef0f3a8c412d3a7ee2c54ef6936c3a766c8f2e1c713909ad220a905dddbefd4d9acd7365c4579f93617ac174808"
+  "signature": "39939f249e542baaf0cf04e4d6b7328ed02c144cf03649540cb90fcf04caa964b2ae737a93e482603dabbc76c56aaaab9f37e6253a707f3d8f101b8e11e8c60e"
  },
  "epoch_key": {
   "member": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",

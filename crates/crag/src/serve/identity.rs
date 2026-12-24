@@ -13,7 +13,9 @@
 //!
 //! None of it works without `CRAG_SERVE_URL`: a login is signed for one address.
 
-use super::{account, audit, begin, company, id_of, is_fresh, log, new_token, refuse, wire};
+use super::{
+    account, audit, begin, begin_as, company, id_of, is_fresh, log, new_token, refuse, wire,
+};
 use super::{Answer, Caller, CoreRef, Did, Member, Refusal, Server, Setup, Told, Who};
 use crate::wire::identity::{self as say, SignIn, SignedIn};
 use crate::wire::{public_log, team};
@@ -655,7 +657,7 @@ async fn co_owner(
     let (b, _held) = s.said::<say::CoOwner>(&owner.who, req).await?;
     owner.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let open = "SELECT 1 FROM invites WHERE core = ?1 AND label = ?2 AND used_by IS NULL";
         if !tx.prepare(open)?.exists(params![owner.core, b.label])? {
             return refuse(

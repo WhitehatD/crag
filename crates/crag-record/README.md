@@ -86,7 +86,7 @@ without any part is
 | `epoch-key` | HKDF info, handing a key to a member | core id, label, epoch |
 | `wrapped-epoch-key` | AEAD associated data for the same | core id, label, epoch |
 | `share` | making a core on a server | core id, name, the server's address, token hash |
-| `register` | registering a key with a server | core id, token hash |
+| `register` | registering a key with a server | core id, the server's address, token hash |
 | `leaf` | what a transparency log keeps of an entry | id, signature |
 
 Ids and hashes are parts of 32 raw bytes, never hex. An epoch is 4 bytes, and

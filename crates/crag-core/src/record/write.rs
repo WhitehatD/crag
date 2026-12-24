@@ -803,10 +803,10 @@ impl Sealer {
         self.key.clone()
     }
 
-    /// Proves to a server that this ledger holds the key, for the member whose
-    /// token has this hash.
-    pub fn prove(&self, token_hash: &[u8; 32]) -> [u8; 64] {
-        seal::prove_key(&self.key, &self.core, token_hash)
+    /// Proves to the server at `address` that this ledger holds the key, for the member
+    /// whose token has this hash.
+    pub fn prove(&self, address: &str, token_hash: &[u8; 32]) -> [u8; 64] {
+        seal::prove_key(&self.key, &self.core, address, token_hash)
     }
 
     /// Proves to the server at `address` that this key made the core.

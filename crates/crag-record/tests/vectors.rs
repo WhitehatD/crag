@@ -592,13 +592,16 @@ fn the_proofs_for_a_server_hold_for_what_they_name() {
 
     let v = &record["register"];
     let token: [u8; 32] = bytes(v, "token_hash");
-    let proof = prove_key(&ana, &core, &token);
+    let address = text(v, "address");
+    let proof = prove_key(&ana, &core, address, &token);
     assert_eq!(hex(&proof), text(v, "signature"));
-    assert_eq!(check_key(&public, &proof, &core, &token), Ok(()));
+    let check = |key, core, address, token| check_key(key, &proof, core, address, token);
+    assert_eq!(check(&public, &core, address, &token), Ok(()));
     for changed in [
-        check_key(&[9; 32], &proof, &core, &token),
-        check_key(&public, &proof, &made[1].0, &token),
-        check_key(&public, &proof, &core, &[0; 32]),
+        check(&[9; 32], &core, address, &token),
+        check(&public, &made[1].0, address, &token),
+        check(&public, &core, "https://other.example", &token),
+        check(&public, &core, address, &[0; 32]),
     ] {
         assert_eq!(changed, Err(Error::Signature));
     }

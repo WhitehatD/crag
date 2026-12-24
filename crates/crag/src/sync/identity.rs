@@ -82,7 +82,7 @@ pub fn sign_in(conn: &Connection, install: &Install, r: &Remote) -> Result<()> {
 }
 
 fn ask(r: &Remote, signer: &SigningKey) -> Result<SignedIn> {
-    if let Some(token) = company_token()? {
+    if let Some(token) = company_token()?.filter(|token| is_for(token, &r.url)) {
         match ask_with(r, signer, Some(token)) {
             // A token that was used before, or is over, takes nothing from the machine.
             Err(e) if super::status(&e) == Some(403) => {}
@@ -127,6 +127,21 @@ fn company_token() -> Result<Option<String>> {
         (None, None) => None,
     };
     Ok(token.map(|token| token.trim().to_string()))
+}
+
+/// Whether a token says itself that it is for the server at this address. A server that is
+/// shown one of another could sign in there with it.
+fn is_for(token: &str, url: &str) -> bool {
+    let claims = token.split('.').nth(1);
+    let claims = claims.and_then(|part| crag_crypto::encoding::unbase64url(part).ok());
+    let claims: Option<serde_json::Value> =
+        claims.and_then(|text| serde_json::from_slice(&text).ok());
+    let names = |one: &serde_json::Value| one.as_str().map(super::address).as_deref() == Some(url);
+    match claims.as_ref().map(|claims| &claims["aud"]) {
+        Some(serde_json::Value::Array(all)) => all.iter().any(names),
+        Some(one) => names(one),
+        None => false,
+    }
 }
 
 /// What a server says of this machine, when it is about this machine.

@@ -156,6 +156,8 @@ pub struct Join {
     pub token_hash: [u8; 32],
     #[serde(with = "as_hex")]
     pub key: [u8; 32],
+    /// The server's address, as [`address`] writes it. The proof is for it.
+    pub address: String,
     #[serde(with = "as_hex")]
     pub proof: [u8; 64],
     /// What an account service signed about whose machine this is, where there is one.
@@ -170,6 +172,8 @@ pub struct Register {
     pub core: [u8; 32],
     #[serde(with = "as_hex")]
     pub key: [u8; 32],
+    /// The server's address, as [`address`] writes it. The proof is for it.
+    pub address: String,
     #[serde(with = "as_hex")]
     pub proof: [u8; 64],
 }
@@ -492,6 +496,7 @@ mod tests {
         let register = Register {
             core: [0xab; 32],
             key: [1; 32],
+            address: "https://crag.example".into(),
             proof: [2; 64],
         };
         let text = serde_json::to_string(&register).unwrap();

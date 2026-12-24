@@ -50,6 +50,8 @@ pub struct Checked {
     quorum: usize,
     /// Why it was not asked or not taken this time.
     late: Option<String>,
+    /// Whether that is because the server shows less than it did before, or nothing.
+    is_less: bool,
     /// What is false or was changed in it. A person has to look into that, and no sync
     /// stops for it: a server could keep somebody in by showing another list.
     pub wrong: Option<String>,
@@ -80,10 +82,18 @@ impl Checked {
                 are(self.waiting)
             ));
         }
-        if let Some(why) = &self.late {
+        if let Some(why) = self.late.as_ref().filter(|_| !self.is_less) {
             say(format!("The public list of {host}: {why}."));
         }
         out
+    }
+
+    /// What is wrong with it, for whoever asked for no sync as well: entries that were on
+    /// the list and are not shown any more are what it is there to tell.
+    pub fn trouble(&self) -> Option<String> {
+        let less = self.late.as_ref().filter(|_| self.is_less);
+        let less = less.map(|why| format!("the public list of {}: {why}", self.host));
+        self.wrong.clone().or(less)
     }
 }
 
@@ -309,6 +319,8 @@ pub fn take(conn: &Connection, core: i64) -> Result<(Option<String>, About)> {
 enum Wrong {
     /// Nothing is taken from it this time, and nothing is known to be false.
     Late(String),
+    /// It shows less than before.
+    Less,
     /// It signed a state that does not follow from the last one this machine saw.
     Changed(String),
     /// It says something that does not hold.
@@ -387,6 +399,7 @@ fn check(conn: &Connection, r: &Remote) -> Result<Checked> {
             Err(e) if status(&e) == Some(404) && !is_known => return Ok(Checked::default()),
             Err(e) if status(&e) == Some(404) => {
                 done.late = Some("the server says it keeps none any more".into());
+                done.is_less = true;
                 break;
             }
             Err(e) => {
@@ -416,6 +429,11 @@ fn check(conn: &Connection, r: &Remote) -> Result<Checked> {
             }
             Err(Wrong::Late(why)) => {
                 done.late = Some(why);
+                break;
+            }
+            Err(Wrong::Less) => {
+                done.late = Some("it shows less than this machine was shown before".into());
+                done.is_less = true;
                 break;
             }
             Err(Wrong::Changed(state)) => {
@@ -466,12 +484,11 @@ fn examine(
     asked: &[(i64, [u8; 32])],
 ) -> Result<Option<Said>, Wrong> {
     let trusted = Trusted::new(&list.key, rule)?;
-    let fewer = || Wrong::Late("it shows less than this machine was shown before".into());
     let Some(note) = said.checkpoint else {
         return if list.size == 0 {
             Ok(None)
         } else {
-            Err(fewer())
+            Err(Wrong::Less)
         };
     };
     let last = match trusted.state(&note) {
@@ -490,7 +507,7 @@ fn examine(
         )));
     }
     if last.tree.size < list.size {
-        return Err(fewer());
+        return Err(Wrong::Less);
     }
     let before = match &list.checkpoint {
         Some(note) => Checkpoint::open(note.as_bytes(), &trusted.key)?.tree,

@@ -408,23 +408,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether two addresses are of one service: they have one host, or hosts of one domain,
-/// as api.crag.sh and cores.crag.sh have.
-fn is_one_service(one: &str, other: &str) -> bool {
-    fn domain(url: &str) -> Option<String> {
-        let host = url.split_once("://")?.1;
-        let host = host.split(['/', '?', '#']).next()?;
-        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-        let name = host.split(':').next()?.to_ascii_lowercase();
-        // An address, or a name without a domain, is one machine.
-        let is_name = name.contains('.') && name.contains(|c: char| c.is_ascii_alphabetic());
-        if !is_name {
-            return Some(name);
-        }
-        let labels: Vec<&str> = name.rsplit('.').take(2).collect();
-        Some(format!("{}.{}", labels[1], labels[0]))
-    }
-    domain(one).is_some_and(|one| !one.is_empty() && domain(other) == Some(one))
+/// Whether two addresses are of one service: they have one host, or the names `api` and
+/// `cores` in one domain, as api.crag.sh and cores.crag.sh have. That two names share an
+/// ending says little: whoever wants one gets one below `co.uk`.
+fn is_one_service(api: &str, server: &str) -> bool {
+    let parts = |url: &str| {
+        let url = ureq::get(url).request_url().ok()?;
+        let url = url.as_url();
+        Some((url.scheme().to_string(), url.host_str()?.to_string()))
+    };
+    let (Some(api), Some(server)) = (parts(api), parts(server)) else {
+        return false;
+    };
+    let domain = |host: &str, name: &str| host.strip_prefix(name).map(String::from);
+    let of_api = domain(&api.1, "api.");
+    api.0 == server.0
+        && (api.1 == server.1 || of_api.is_some() && of_api == domain(&server.1, "cores."))
 }
 
 /// `crag whoami`.
@@ -583,6 +582,11 @@ mod tests {
             ("https://cores.crag.sh.example", false),
             ("https://crag.sh@evil.example", false),
             ("https://evilcrag.sh", false),
+            ("https://evil.example\\@cores.crag.sh", false),
+            ("https://cores.crag.sh@evil.example", false),
+            ("https://evil.crag.sh", false),
+            ("http://cores.crag.sh", false),
+            ("https://api.crag.sh:8443", true),
             ("https://cores.acme.example", false),
             ("http://127.0.0.1:8790", false),
             ("cores.crag.sh", false),
@@ -596,6 +600,10 @@ mod tests {
         let (one, other) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
         assert!(is_one_service(one, other));
         assert!(!is_one_service(one, "http://128.0.0.1:2"));
+        let (api, evil) = ("https://api.acme.co.uk", "https://cores.co.uk");
+        assert!(!is_one_service(api, evil));
+        assert!(!is_one_service(api, "https://evil.co.uk"));
+        assert!(is_one_service(api, "https://cores.acme.co.uk"));
     }
 
     #[test]

@@ -283,12 +283,21 @@ impl std::fmt::Display for NoAnswer {
 
 impl std::error::Error for NoAnswer {}
 
-/// The address of a server somebody typed, as [`address`] writes it, when it is one.
+/// The address of a server somebody typed or sent, as [`address`] writes it, when it is
+/// one. What asks the server has to read the same host in it as whoever checks it, so
+/// one that is written in another way than it is read is none
+/// (`https://evil.example\@cores.crag.sh`).
 fn typed(url: &str) -> Result<String> {
     let url = address(url);
-    let is_one = ["https://", "http://"].iter().any(|scheme| {
-        let host = url.strip_prefix(scheme).map(host);
-        host.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+    let read = ureq::get(&url).request_url().ok();
+    let is_one = read.is_some_and(|read| {
+        let read = read.as_url();
+        ["https", "http"].contains(&read.scheme())
+            && read.as_str().trim_end_matches('/') == url
+            && read.username().is_empty()
+            && read.password().is_none()
+            && read.query().is_none()
+            && read.fragment().is_none()
     });
     ensure!(
         is_one,
@@ -998,7 +1007,8 @@ fn register(conn: &Connection, r: &Remote, sealer: &Sealer) -> Result<()> {
     let body = wire::Register {
         core: r.id.0,
         key: sealer.key(),
-        proof: sealer.prove(&token_hash(&r.token)),
+        address: r.url.clone(),
+        proof: sealer.prove(&r.url, &token_hash(&r.token)),
     };
     r.post::<Value>("/v2/writers", &body)?;
     conn.execute(
@@ -1388,7 +1398,7 @@ impl Pass {
         Ok(Pass {
             core: cores::normalise(&self.core)?,
             label: cores::label(&self.label)?,
-            url: address(&self.url),
+            url: typed(&self.url)?,
             ..self
         })
     }
@@ -1685,7 +1695,8 @@ fn exchange(conn: &Connection, install: &Install, r: &Remote, invite: &Pass) -> 
         core: r.id.0,
         token_hash: hash,
         key: sealer.key(),
-        proof: sealer.prove(&hash),
+        address: r.url.clone(),
+        proof: sealer.prove(&r.url, &hash),
         account: identity::account(r, &sealer)?,
     };
     let bearer = format!("Bearer {}", invite.token);
@@ -1987,6 +1998,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// The program that asks a server and the one that looks at its name have to read the
+    /// same one.
+    #[test]
+    fn an_address_says_plainly_whose_it_is() {
+        for (given, is) in [
+            ("https://cores.example.com/", "https://cores.example.com"),
+            (" HTTPS://Cores.Example.com ", "https://cores.example.com"),
+            ("http://127.0.0.1:8790", "http://127.0.0.1:8790"),
+            ("https://a.example/Crag/x/", "https://a.example/Crag/x"),
+        ] {
+            assert_eq!(typed(given).unwrap(), is);
+        }
+        for given in [
+            r"https://evil.example\@cores.crag.sh",
+            "https://cores.crag.sh@evil.example",
+            "https://cores.crag.sh:x@evil.example",
+            "https://evil.example/?https://cores.crag.sh",
+            "https://evil.example#cores.crag.sh",
+            "https://cores.crag.sh/../x",
+            "https://cores crag.sh",
+            "https:/cores.crag.sh",
+            "ftp://cores.crag.sh",
+            "cores.crag.sh",
+            "",
+        ] {
+            assert!(typed(given).is_err(), "{given}");
+        }
+        // Nor in a line that somebody sent.
+        let pass = |url: &str| Pass {
+            url: url.into(),
+            core: "acme/backend".into(),
+            id: [1; 32],
+            token: "t".into(),
+            label: "laptop".into(),
+            member: [2; 32],
+            epoch: 0,
+        };
+        assert!(pass("https://cores.crag.sh").checked().is_ok());
+        assert!(pass(r"https://evil.example\@cores.crag.sh")
+            .checked()
+            .is_err());
     }
 
     /// Emily's note says that it replaces an older one, and one comes after it.

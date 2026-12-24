@@ -728,6 +728,18 @@ impl Server {
         }
     }
 
+    /// Whether a proof that names this address is for this server, as far as it knows its
+    /// own. One that was made for another is worth nothing here.
+    fn is_at(&self, address: &str) -> Answer<()> {
+        match &self.url {
+            Some(url) if *url != wire::address(address) => refuse(
+                StatusCode::FORBIDDEN,
+                format!("this server is {url}, and the proof is for {address}"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     /// The body of a request as JSON, with the memory it takes until it is
     /// answered. Whether the caller may ask is known by then.
     async fn said<T: DeserializeOwned>(&self, who: &Who, req: Request) -> Answer<(T, Held)> {
@@ -1199,6 +1211,34 @@ fn begin(db: &mut Connection) -> Answer<Transaction<'_>> {
     Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
+/// [`begin`] for what a member changes, who has to be one still: the rest of a request can
+/// take a minute to come, and its sender can have been removed meanwhile. Whoever signed
+/// in without a seat in the core changes nothing in it, but where the server's own rules
+/// say that they manage it.
+fn begin_as<'a>(db: &'a mut Connection, member: &Member) -> Answer<Transaction<'a>> {
+    let tx = begin(db)?;
+    let seat = "SELECT 1 FROM members WHERE token_hash = ?1 AND core = ?2 AND revoked_at IS NULL
+                   AND (owner OR NOT ?3)";
+    let seat = (
+        seat,
+        params![member.who.token, member.core, member.is_owner],
+    );
+    let session = "SELECT 1 FROM sessions WHERE token_hash = ?1 AND core = ?2 AND member IS NULL";
+    let session = (session, params![member.who.token, member.core]);
+    let has = |(sql, of): (&str, &[&dyn rusqlite::ToSql])| tx.prepare_cached(sql)?.exists(of);
+    let manages = member.acting.is_some() && member.is_owner;
+    if !has(seat)? && !(manages && has(session)?) {
+        return match member.acting.is_some() && !member.is_owner {
+            true => refuse(
+                StatusCode::FORBIDDEN,
+                "only a member of this core may change what it holds",
+            ),
+            false => not_a_member(),
+        };
+    }
+    Ok(tx)
+}
+
 /// A core, as its row has it.
 #[derive(Clone, Copy)]
 struct CoreRef<'a> {
@@ -1408,13 +1448,7 @@ async fn create(
     if grant.as_ref().is_some_and(|grant| grant.core != name) {
         return Err(needs("the grant is for another core"));
     }
-    let elsewhere = |url: &&String| **url != wire::address(&b.address);
-    if let Some(url) = s.url.as_ref().filter(elsewhere) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            format!("this server is {url}, and the proof is for {}", b.address),
-        );
-    }
+    s.is_at(&b.address)?;
     let proven = check_share(&b.header, &b.proof, &name, &b.address, &b.token_hash);
     let (id, _) = proven.map_err(|why| {
         let why = format!("nothing proves that you made this core: {why}");
@@ -1536,7 +1570,7 @@ async fn invite(
     owner.of(&b.core)?;
     let label = cores::label(&b.label).map_err(bad)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let (core, now) = (owner.core, stamp::utcnow_iso());
         let known: Option<Option<String>> = tx
             .query_row(
@@ -1704,7 +1738,8 @@ async fn join(
     if invited.id != b.core {
         return no_invite();
     }
-    prove(&b.core, &b.key, &b.proof, &b.token_hash)?;
+    s.is_at(&b.address)?;
+    prove(&b.core, &b.key, &b.proof, &b.address, &b.token_hash)?;
     let seat = identity::seat_of(&s, b.account.as_deref(), &b.core, &b.key)?;
     let yes = account::covers(&s, &invited).await?;
     s.on_db(move |db| {
@@ -1749,8 +1784,14 @@ async fn join(
 }
 
 /// Checks that whoever has this token holds the private half of the key as well.
-fn prove(core: &[u8; 32], key: &[u8; 32], proof: &[u8; 64], token: &[u8; 32]) -> Answer<()> {
-    check_key(key, proof, &Id(*core), token).map_err(|why| {
+fn prove(
+    core: &[u8; 32],
+    key: &[u8; 32],
+    proof: &[u8; 64],
+    address: &str,
+    token: &[u8; 32],
+) -> Answer<()> {
+    check_key(key, proof, &Id(*core), address, token).map_err(|why| {
         let why = format!("nothing proves that this key is yours: {why}");
         Refusal(StatusCode::FORBIDDEN, why)
     })
@@ -1818,9 +1859,10 @@ async fn add_writer(
     let member = caller.some_writer()?.clone();
     let (b, _held) = s.said::<wire::Register>(&member.who, req).await?;
     member.of(&b.core)?;
-    prove(&b.core, &b.key, &b.proof, &member.who.token)?;
+    s.is_at(&b.address)?;
+    prove(&b.core, &b.key, &b.proof, &b.address, &member.who.token)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &member)?;
         register(&tx, &member, &b.key)?;
         tx.commit()?;
         Ok(Json(json!({})))
@@ -1840,7 +1882,7 @@ async fn rotate(
     let (b, _held) = s.said::<wire::Rotate>(&owner.who, req).await?;
     owner.of(&b.core)?;
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let core = owner.core;
         let current = epoch(&tx, core)?;
         let holders: Vec<([u8; 32], String)> = tx
@@ -2271,7 +2313,7 @@ async fn forget(
     let ids: Vec<Id> = ids.collect();
     let (in_log, parts) = (s.in_log.clone(), s.parts.clone());
     let work = move |db: &mut Connection| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &member)?;
         let core = member.core;
         if let Err(held) = audit::may_destroy(&tx, member.core(), Some(&ids)) {
             drop(tx);
@@ -2394,7 +2436,7 @@ async fn delete_core(
     owner.of(&b.core)?;
     let in_log = s.in_log.clone();
     s.on_db(move |db| {
-        let tx = begin(db)?;
+        let tx = begin_as(db, &owner)?;
         let by = By::Member(&owner);
         if let Err(why) = erase_core(&tx, owner.core(), by) {
             drop(tx);
@@ -2769,7 +2811,8 @@ mod tests {
             let body = wire::Register {
                 core: self.ana.id.0,
                 key: sealer.key(),
-                proof: sealer.prove(&wire::token_hash(proves)),
+                address: self.url.clone(),
+                proof: sealer.prove(&self.url, &wire::token_hash(proves)),
             };
             self.post("/v2/writers", token, &body)
         }
@@ -2860,7 +2903,8 @@ mod tests {
                 core: self.ana.id.0,
                 token_hash,
                 key: sealer.key(),
-                proof: sealer.prove(&token_hash),
+                address: self.url.clone(),
+                proof: sealer.prove(&self.url, &token_hash),
                 account,
             };
             self.post("/v2/join", invite, &body)
@@ -3144,7 +3188,8 @@ mod tests {
         let register = wire::Register {
             core: ana.id.0,
             key: sealer.key(),
-            proof: sealer.prove(&wire::token_hash(OWNER)),
+            address: url.to_string(),
+            proof: sealer.prove(&url, &wire::token_hash(OWNER)),
         };
         let register = serde_json::to_value(register).unwrap();
         assert_eq!(post("/v2/writers", &owner, register).0, 200);
@@ -3749,7 +3794,8 @@ mod tests {
             core: bed.ana.id.0,
             token_hash: wire::token_hash("ben"),
             key: bed.ana.sealer().key(),
-            proof: ben.prove(&wire::token_hash("ben")),
+            address: bed.url.clone(),
+            proof: ben.prove(&bed.url, &wire::token_hash("ben")),
             account: None,
         };
         let refused = bed.post("/v2/join", "invite 1", &stolen);

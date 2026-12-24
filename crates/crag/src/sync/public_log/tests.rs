@@ -710,14 +710,16 @@ fn a_server_that_shows_less_or_the_future_is_late() {
     let mut short = Keeper::new(1);
     short.add(&codes[..2], THEN);
     let done = told(&laptop, |ask| short.says(ask)).unwrap();
-    let text = flat(&done.text());
+    // Whoever asked for no sync is told as well.
+    let text = done.trouble().unwrap();
     assert!(text.contains("less than this machine was shown"), "{text}");
+    assert!(!done.text().contains("less than"), "it is said once");
     let done = told(&laptop, |ask| Proven {
         checkpoint: None,
         listed: Vec::new(),
         ..short.says(ask)
     });
-    assert!(done.unwrap().late.is_some());
+    assert!(done.unwrap().trouble().is_some());
     keeper.add(&codes[3..], stamp::now().as_secs() + DAY);
     let done = told(&laptop, |ask| keeper.says(ask)).unwrap();
     let text = flat(&done.text());

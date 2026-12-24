@@ -535,9 +535,9 @@ fn only_the_ledger_that_made_a_core_can_prove_it() {
     let proof = sealer.prove_share("acme/backend", address, &token);
     let shown = seal::check_share(&header, &proof, "acme/backend", address, &token);
     assert_eq!(shown, Ok((ana.id(), public(1))));
-    let proof = sealer.prove(&token);
+    let proof = sealer.prove(address, &token);
     assert_eq!(
-        seal::check_key(&public(1), &proof, &ana.id(), &token),
+        seal::check_key(&public(1), &proof, &ana.id(), address, &token),
         Ok(())
     );
 

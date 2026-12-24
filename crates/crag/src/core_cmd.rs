@@ -1905,7 +1905,7 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
 pub(crate) fn trouble(done: &Synced) -> String {
     let mut out = String::new();
     let mut say = |line: String| out.push_str(&wrapped(2, &line));
-    if let Some(why) = &done.list.wrong {
+    if let Some(why) = done.list.trouble() {
         say(format!("{why}."));
     }
     if done.wordless > 0 {
