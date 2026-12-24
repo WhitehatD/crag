@@ -161,6 +161,25 @@ A pull request you opened does not wait for you, also when your agent opened it 
 name. That is so for everything in it, also for commits somebody else pushed to your branch.
 The check and the comment name whoever GitHub knows those to be by.
 
+## Let an agent repair it
+
+Nobody has to answer when the pull request no longer changes the files a marked note is
+about. The check is then green at the next push. So an agent that repairs pull requests
+can take the change back and find another way, before the person who asked has looked.
+The comment has what it needs, which is the decision, the file and who asked.
+
+It cannot answer for that person. It cannot approve in their name, and a newer note answers
+nothing. What it writes into `.crag/check.toml` counts only once that is merged, and the
+comment says that the file was edited. But the check goes by files. It does not see a
+change that comes to the same thing in a file no note is about, so read what the agent did.
+
+To start one from a workflow, use what the action gives. `state` is `waiting` while
+somebody has to be asked, and `waiting-for` names them. The same two are good for a
+message to that person.
+
+Start an agent only for branches of your own repository. Whoever opens a pull request
+from a fork can write into it what your agent then reads.
+
 ## Read everything that was decided
 
 ```

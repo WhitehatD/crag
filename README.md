@@ -14,7 +14,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="./assets/ask-first.png">
-    <img src="./assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Three weeks later another agent opens a pull request that does it anyway. crag asks Emily first, she says no, and the live data is safe.">
+    <img src="./assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Two weeks later another agent opens a pull request that does it anyway. crag stops it and asks Emily, and an agent fixes it before she looks. The live data is safe. crag works with Claude Code, Codex, Grok Build, GitHub Copilot, Gemini CLI, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.">
   </picture>
 </p>
 
@@ -64,7 +64,10 @@ GitHub, a pull request that touches it then waits for your yes.
 - **Agents are told to ask.** Say "ask me first" about a decision, and every agent reads
   that you want to be asked before it changes.
 - **Pull requests wait.** A check on GitHub names who decided, quotes the decision and
-  stays red until that person approves. No AI reads your code for it.
+  asks that person for a review. No AI reads your code for it.
+- **An agent can fix it before you look.** What crag writes is all an agent needs to
+  repair the pull request. It can't say yes for you. The check turns green when you
+  approve, or when the change leaves your decision alone.
 - **You see it all on one page.** crag writes every decision about a repository into one
   page, with who made it and who wants to be asked.
 
@@ -137,6 +140,33 @@ Sharing through crag.sh is not open yet.
 
 1. [Set up the server and invite your team](./deploy/serve/README.md)
 2. [Turn on the check for pull requests](./check/README.md)
+
+## How "ask me first" works
+
+**1. Say it.** Tell your agent, "Tests never run on the live database. Ask me first." It
+saves the note, with the files it is about, and marks it. For a note you already have,
+say "Ask me first about #12". Only you can do that. An agent can't mark anything unless
+you typed those words.
+
+**2. A pull request changes one of those files.** You are asked for a review, the check
+`crag / decisions` turns red, and one comment says why.
+
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `.env.test`.
+>
+> Tests never run on the live database. They delete everything.
+>
+> It waits until Emily Carter approves this pull request or no longer asks.
+
+**3. It ends in one of three ways.** You approve. You say "stop asking me first about
+#12". Or the pull request is changed so that it leaves the file as it was, and an agent
+can do that by itself. A newer note never counts as your yes, whoever saved it. The check
+goes by files, so it does not see the same mistake in a file no note is about.
+
+Your own workflows can react as well. The action says whether it waits and for whom, so
+it can start an agent or send you a message. [The guide](./check/README.md) has it all.
 
 ## Questions
 

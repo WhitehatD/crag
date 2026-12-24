@@ -7,7 +7,7 @@
 <p align="center">crag remembers what you decided and tells every AI coding agent you use,<br>so the next one doesn't undo it.</p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Three weeks later another agent opens a pull request that does it anyway. crag asks Emily first, she says no, and the live data is safe.">
+  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Two weeks later another agent opens a pull request that does it anyway. crag stops it and asks Emily, and an agent fixes it before she looks. The live data is safe. crag works with Claude Code, Codex, Grok Build, GitHub Copilot, Gemini CLI, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.">
 </p>
 
 Your coding agents don't know what you told another one last week. They ask again, or
