@@ -41,11 +41,14 @@ without --notes, and your agents still get them.
 The number of a thing is the one recall shows for what was seen in sessions, like
 -4711. Ask your agent to search for it. You can leave out the minus. The rest of the
 session stays, and what it does next is recorded. `crag import` does not bring the
-thing back, though the agent still has it in its own history.
+thing back, though the agent still has it in its own history and in every fork of the
+session. With it an import leaves out what another session did in the same folder in the
+same quarter of a minute, unless crag saw that itself.
 
 The ledger is written anew for this. That takes about three seconds for 100 MB, and
-for that time up to three times its size of free disk space. What they do
-meanwhile is written once it is over.
+for that time up to three times its size of free disk space. What your agents do
+meanwhile is written down once it is over. A note they save waits for it, for 45 seconds
+at most. After that it is not saved, and the agent is told so.
 ";
 
 /// How many sessions `crag forget` shows.
@@ -58,8 +61,6 @@ pub struct Here<'a> {
     pub home: PathBuf,
     /// crag's own folder.
     pub crag_home: PathBuf,
-    /// Where a hook keeps payloads it could not read.
-    pub captures: PathBuf,
     pub db: PathBuf,
     pub install: &'a Install,
 }
@@ -107,7 +108,7 @@ pub fn command(
     conn.busy_timeout(std::time::Duration::from_secs(120))?;
     crag_core::store::schema::ensure(&conn)?;
     if !how.dry_run && forget::is_owed(&conn)? {
-        if let Some(why) = forget::finish(&conn)? {
+        if let Some(why) = forget::finish(&conn, &here.crag_home)? {
             write!(out, "{}", not_finished(&why))?;
         } else {
             writeln!(out, "An earlier forget was not finished. It is now.\n")?;
@@ -156,7 +157,6 @@ pub fn command(
     for line in crate::core_cmd::started_again(&conn) {
         writeln!(out, "{line}")?;
     }
-    clean_beside(here);
     let rules = keep::load(&here.crag_home);
     let stay = if with_notes { &[][..] } else { &found.notes };
     write!(out, "{}", done_text(&what, &found, stay, &done, &rules))?;
@@ -239,7 +239,6 @@ fn things(
     for line in crate::core_cmd::started_again(conn) {
         writeln!(out, "{line}")?;
     }
-    clean_beside(here);
     let rules = keep::load(&here.crag_home);
     write!(out, "{}", done_text(&what, &found, &[], &done, &rules))?;
     write!(out, "{}", elsewhere_text(here, &what, &found))?;
@@ -268,7 +267,7 @@ fn notes(
     if let Some(code) = how.stops(person, out)? {
         return Ok(code);
     }
-    let done = forget::forget_notes(conn, here.install, &ids)?;
+    let done = forget::forget_notes(conn, here.install, &here.crag_home, &ids)?;
     for line in crate::core_cmd::started_again(conn) {
         writeln!(out, "{line}")?;
     }
@@ -314,29 +313,6 @@ fn says_yes(person: Option<&mut dyn BufRead>, out: &mut dyn Write) -> Result<boo
     }
     out.flush()?;
     Ok(is_yes)
-}
-
-/// What crag keeps beside the ledger that can hold something of a session: payloads
-/// it could not read, and the log of a daemon of an earlier version, which had the
-/// beginning of every prompt. Neither says whose it is, so all of it goes.
-fn clean_beside(here: &Here) {
-    for capture in std::fs::read_dir(&here.captures)
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if capture.path().extension().is_some_and(|x| x == "json") {
-            let _ = std::fs::remove_file(capture.path());
-        }
-    }
-    let log = here.crag_home.join("logs").join("daemon.log");
-    if log.exists() {
-        // A daemon that is still there goes on writing to the same file.
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(log);
-    }
 }
 
 // --- What a person reads
@@ -654,7 +630,7 @@ fn deleted_text(done: &Done) -> String {
 /// What `crag status` and `crag forget` say while a forget is not finished.
 pub fn not_finished(why: &str) -> String {
     format!(
-        "The words can still be in unused parts of its file: {why}.\n\
+        "The words can still be in crag's files: {why}.\n\
          Run `crag forget` again to finish it.\n"
     )
 }
@@ -665,7 +641,7 @@ fn elsewhere_text(here: &Here, what: &What, found: &Found) -> String {
         "\ncrag cannot reach what is not its own: the agent's own history, backups you made, and\n\
          what the agent sent to its AI company.\n",
     );
-    // Its output goes to a file of crag's now ([`clean_beside`]).
+    // Its output went to a file of crag's later, which is emptied.
     let unit = here.home.join(".config/systemd/user/crag.service");
     if cfg!(target_os = "linux") && unit.exists() {
         out +=
@@ -708,8 +684,8 @@ fn elsewhere_text(here: &Here, what: &What, found: &Found) -> String {
 /// there is none.
 pub fn status(conn: &Connection) -> String {
     match forget::is_owed(conn) {
-        Ok(true) => "forget    not finished: erased words can still be in unused parts of the \
-                     ledger's file. `crag forget` finishes it\n"
+        Ok(true) => "forget    not finished: erased words can still be in crag's files. \
+                     `crag forget` finishes it\n"
             .into(),
         _ => String::new(),
     }
@@ -752,7 +728,6 @@ mod tests {
                 folder: self.dir.clone(),
                 home: self.dir.clone(),
                 crag_home: self.dir.join(".crag"),
-                captures: self.dir.join(".crag/captures"),
                 db: self.dir.join(".crag/engine.db"),
                 install: &self.install,
             }
@@ -824,8 +799,9 @@ mod tests {
         bed.see(ONE, "/clients/acme", Kind::Tool, "a zanzibarquokka");
         bed.see(ONE, "/clients/acme", Kind::Reply, "It is a zanzibarquokka.");
         let here = bed.here();
-        std::fs::create_dir_all(&here.captures).unwrap();
-        std::fs::write(here.captures.join("x.json"), "zanzibarquokka").unwrap();
+        let captures = here.crag_home.join("captures");
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::write(captures.join("x.json"), "zanzibarquokka").unwrap();
         let log = here.crag_home.join("logs/daemon.log");
         std::fs::write(&log, "recall \"what is the zanzibarquokka\"").unwrap();
         let copy = bed.dir.join(format!(".claude/projects/x/{ONE}.jsonl"));
@@ -872,7 +848,7 @@ mod tests {
         let own = format!("  Claude Code: {}\n", slash(&copy));
         assert!(said.ends_with(&own), "{said}");
         assert_eq!(bed.count(), 1);
-        assert_eq!(std::fs::read_dir(&here.captures).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&captures).unwrap().count(), 0);
         assert_eq!(std::fs::read(&log).unwrap(), b"");
         let m = Moment {
             session: Some(ONE),
@@ -1135,8 +1111,9 @@ mod tests {
         bed.see(ONE, "/clients/acme", Kind::Reply, "It is a kettle.");
         bed.see(TWO, "/work", Kind::Tool, "a zanzibarquokka");
         let here = bed.here();
-        std::fs::create_dir_all(&here.captures).unwrap();
-        std::fs::write(here.captures.join("x.json"), "zanzibarquokka").unwrap();
+        let captures = here.crag_home.join("captures");
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::write(captures.join("x.json"), "zanzibarquokka").unwrap();
         let copy = bed.dir.join(format!(".claude/projects/x/{ONE}.jsonl"));
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         std::fs::write(&copy, "{}").unwrap();
@@ -1171,10 +1148,7 @@ mod tests {
             let same = "These say the very same. They stay, unless you name them too:";
             assert!(said.contains(same) && said.contains("  -4  "), "{said}");
             assert!(said.contains(says), "{said}");
-            assert_eq!(
-                (bed.count(), here.captures.join("x.json").exists()),
-                (4, true)
-            );
+            assert_eq!((bed.count(), captures.join("x.json").exists()), (4, true));
         }
 
         let (code, said) = bed.run(&["thing", "-2,", "4", "1"], Some("yes\n"));
@@ -1200,7 +1174,7 @@ mod tests {
             "{said}"
         );
         assert_eq!(bed.count(), 1);
-        assert!(!here.captures.join("x.json").exists());
+        assert!(!captures.join("x.json").exists());
         let m = Moment {
             session: Some(ONE),
             ..Moment::default()
@@ -1221,6 +1195,50 @@ mod tests {
             "{said}"
         );
         assert_eq!((bed.count(), status(&bed.conn())), (0, String::new()));
+    }
+
+    /// Killed after the change and before its end. What is beside the ledger is a part of
+    /// what the next one does.
+    #[test]
+    fn a_forget_that_was_cut_off_is_finished_beside_the_ledger_too() {
+        let bed = Bed::new("cut-off");
+        bed.see(ONE, "/work", Kind::Message, "the zanzibarquokka");
+        bed.see(ONE, "/work", Kind::Reply, "Yes.");
+        assert_eq!(bed.run(&["thing", "1", "--yes"], None).0, 0);
+        let home = bed.here().crag_home;
+        let (capture, log) = (home.join("captures/x.json"), home.join("logs/daemon.log"));
+        let cut_off = || {
+            std::fs::create_dir_all(home.join("captures")).unwrap();
+            std::fs::write(&capture, "zanzibarquokka").unwrap();
+            std::fs::write(&log, "zanzibarquokka").unwrap();
+            let owes = "INSERT INTO jobs_done (name, done_at)
+                        VALUES ('the ledger is written anew after a forget', 't')";
+            bed.conn().execute(owes, []).unwrap();
+            assert!(status(&bed.conn()).contains("not finished"));
+        };
+        cut_off();
+        let (_, said) = bed.run(&["thing", "1"], None);
+        let done = "An earlier forget was not finished. It is now.\n\n-1 is gone.";
+        assert!(said.starts_with(done), "{said}");
+        assert!(!capture.exists());
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
+        assert_eq!(status(&bed.conn()), "");
+
+        // One that cannot be erased is said, and is still owed.
+        cut_off();
+        std::fs::remove_file(&capture).unwrap();
+        std::fs::create_dir(&capture).unwrap();
+        let (_, said) = bed.run(&["thing", "1"], None);
+        assert!(
+            said.starts_with("The words can still be in crag's files: ")
+                && said.contains("captures/x.json cannot be erased: "),
+            "{said}"
+        );
+        assert!(status(&bed.conn()).contains("not finished"));
+        let log = std::fs::metadata(home.join("engine.db-wal")).map_or(0, |log| log.len());
+        assert_eq!(log, 0, "the ledger itself was seen to");
+        std::fs::remove_dir(&capture).unwrap();
+        assert!(bed.run(&["thing", "1"], None).1.starts_with(done));
     }
 
     #[test]

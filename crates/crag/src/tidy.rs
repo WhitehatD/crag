@@ -56,7 +56,7 @@ pub(crate) const JOBS: &[Job] = &[
 /// A forget that was cut off, by the power for one, ends here.
 fn finish_forget(w: &Work) -> Result<bool> {
     if crag_core::forget::is_owed(w.conn)? {
-        if let Some(why) = crag_core::forget::finish(w.conn)? {
+        if let Some(why) = crag_core::forget::finish(w.conn, &w.home.join(".crag"))? {
             anyhow::bail!("{why}");
         }
     }

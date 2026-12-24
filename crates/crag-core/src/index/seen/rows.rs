@@ -11,7 +11,7 @@ use crate::observe::Seen;
 use crate::store::pack::{pack, unpack};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The columns [`row`] reads, in its order.
 pub(super) const COLUMNS: &str =
@@ -187,6 +187,13 @@ const KINDS: [Seen; 3] = [Seen::Tool, Seen::Message, Seen::Reply];
 /// once it is signed: its block is then opened for nothing.
 const UNSIGNED: u8 = 3;
 
+fn kind_of(seen: Seen) -> u8 {
+    KINDS
+        .iter()
+        .position(|k| *k == seen)
+        .map_or(u8::MAX, |i| i as u8)
+}
+
 pub(super) fn kind(r: &Row) -> u8 {
     match KINDS.iter().position(|k| k.as_str() == r.seen) {
         Some(1) if r.said_by.is_none() => UNSIGNED,
@@ -319,6 +326,8 @@ pub(crate) fn by_ids(conn: &Connection, ids: &BTreeSet<i64>) -> Result<Vec<Row>>
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Which<'a> {
     pub(crate) session: Option<&'a str>,
+    /// Of any of these.
+    pub(crate) sessions: Option<&'a BTreeSet<&'a str>>,
     /// Of any session that has a name, except this one.
     pub(crate) not_session: Option<&'a str>,
     /// Seen from this folder or below it.
@@ -329,6 +338,8 @@ pub(crate) struct Which<'a> {
     pub(crate) unsigned: bool,
     /// Only what an import brought in, or only what it did not.
     pub(crate) imported: Option<bool>,
+    /// Seen in one of these stretches of time, in microseconds since the epoch.
+    pub(crate) during: Option<&'a [(u64, u64)]>,
 }
 
 impl Which<'_> {
@@ -365,6 +376,7 @@ impl Which<'_> {
     fn is(&self, r: &Row) -> bool {
         let same = |a: Option<&str>, b: &Option<String>| a.is_none_or(|a| b.as_deref() == Some(a));
         same(self.session, &r.session_id)
+            && self.is_among(r)
             && same(self.harness, &r.harness)
             && self
                 .not_session
@@ -372,6 +384,29 @@ impl Which<'_> {
             && self.under.is_none_or(|f| under(&r.folder, f))
             && self.seen.is_none_or(|k| k.as_str() == r.seen)
             && (!self.unsigned || kind(r) == UNSIGNED)
+            && self.is_during(r)
+    }
+
+    fn is_among(&self, r: &Row) -> bool {
+        let session = r.session_id.as_deref();
+        self.sessions
+            .is_none_or(|all| session.is_some_and(|session| all.contains(session)))
+    }
+
+    fn is_during(&self, r: &Row) -> bool {
+        self.during.is_none_or(|all| {
+            let at = crate::store::stamp::parse_iso_micros(&r.seen_at);
+            at.is_some_and(|at| all.iter().any(|(from, to)| (*from..=*to).contains(&at)))
+        })
+    }
+
+    /// Whether a packed row may be one, by the second it was seen in.
+    fn may_be_during(&self, at: u32) -> bool {
+        let second = |micros: u64| micros / 1_000_000;
+        self.during.is_none_or(|all| {
+            let mut all = all.iter();
+            all.any(|(from, to)| (second(*from)..=second(*to)).contains(&u64::from(at)))
+        })
     }
 
     /// Whether a packed row may be one, by what kind of thing it is.
@@ -406,7 +441,7 @@ pub(crate) fn newest(
         let mut waiting = stmt.query(rusqlite::params_from_iter(args))?;
         while let Some(r) = waiting.next()? {
             let r = row(r)?;
-            if is_from(r.id) && !f(r)? {
+            if is_from(r.id) && which.is_among(&r) && which.is_during(&r) && !f(r)? {
                 return Ok(());
             }
         }
@@ -419,6 +454,10 @@ pub(crate) fn newest(
             })
             .collect();
         let session = which.session.map(number);
+        let sessions = which.sessions.map(|all| {
+            let numbers = all.iter().map(|session| number(session));
+            numbers.collect::<HashSet<u32>>()
+        });
         let mut rows = Rows::new(conn);
         let mut parts = conn.prepare_cached(
             "SELECT facts FROM seen_part WHERE said = 0 AND rows > 0 ORDER BY first DESC",
@@ -427,7 +466,9 @@ pub(crate) fn newest(
         while let Some(p) = parts.next()? {
             let some = facts(p.get_ref(0)?.as_blob()?).rev().filter(|r| {
                 session.is_none_or(|s| s == r.session)
+                    && sessions.as_ref().is_none_or(|all| all.contains(&r.session))
                     && which.may_be(r.seen)
+                    && which.may_be_during(r.at)
                     && here.get(&r.place) == Some(&true)
                     && is_from(i64::from(r.id))
             });
@@ -442,6 +483,58 @@ pub(crate) fn newest(
         }
         Ok(())
     })
+}
+
+/// Whether anything was said in the session of `row` after row `after` and before it. What
+/// came without a session is asked about by its folder.
+pub(super) fn said_between(conn: &Connection, after: i64, row: &Row) -> Result<bool> {
+    let (is_theirs, whose) = match &row.session_id {
+        Some(session) => ("session_id = ?3", session),
+        None => ("session_id IS NULL AND folder = ?3", &row.folder),
+    };
+    let waits = conn
+        .prepare_cached(&format!(
+            "SELECT 1 FROM observations WHERE id > ?1 AND id < ?2 AND {is_theirs}
+                AND seen IN ('message', 'reply') LIMIT 1"
+        ))?
+        .exists(rusqlite::params![after, row.id, whose])?;
+    // The oldest are packed first: with one that old here, nothing after it is packed.
+    let mut one_as_old =
+        conn.prepare_cached("SELECT 1 FROM observations WHERE id <= ?1 LIMIT 1")?;
+    if waits || one_as_old.exists([after])? {
+        return Ok(waits);
+    }
+    let session = row.session_id.as_deref().map_or(0, number);
+    let here: Option<HashSet<u32>> = match &row.session_id {
+        Some(_) => None,
+        None => {
+            let places = places(conn)?.into_iter();
+            let here = places.filter(|p| p.folder == row.folder).map(|p| p.id);
+            Some(here.collect())
+        }
+    };
+    let mut parts = conn.prepare_cached(
+        "SELECT facts FROM seen_part WHERE said = 0 AND rows > 0 ORDER BY first DESC",
+    )?;
+    let mut parts = parts.query([])?;
+    while let Some(p) = parts.next()? {
+        let of = p.get_ref(0)?.as_blob()?;
+        let mut since = facts(of).rev().take_while(|f| i64::from(f.id) > after);
+        if since.any(|f| {
+            let is_said =
+                [kind_of(Seen::Message), kind_of(Seen::Reply), UNSIGNED].contains(&f.seen);
+            is_said
+                && f.session == session
+                && here.as_ref().is_none_or(|here| here.contains(&f.place))
+                && i64::from(f.id) < row.id
+        }) {
+            return Ok(true);
+        }
+        if facts(of).next().is_some_and(|f| i64::from(f.id) <= after) {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 /// When each folder `harness` worked in was last seen, in seconds since 1970, for

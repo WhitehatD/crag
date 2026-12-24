@@ -444,13 +444,21 @@ impl Reading {
     /// The key of something said: by its words and how many times they were
     /// said before, since Codex rewrites a file into its new form with new
     /// ids.
-    fn key(&mut self, kind: &str, words: &str) -> String {
-        let h = crate::identity::sha256_hex(format!("{kind}\0{words}").as_bytes());
-        let h = h[..24].to_string();
-        let n = self.said.entry(h.clone()).or_default();
+    fn key(&mut self, is_message: bool, words: &str) -> String {
+        let n = self
+            .said
+            .entry(said_key("", is_message, words, 0))
+            .or_default();
         *n += 1;
-        format!("{}:{kind}:{h}:{n}", self.thread)
+        said_key(&self.thread, is_message, words, *n)
     }
+}
+
+/// The key of what was said in `thread` for the `n`th time.
+pub(super) fn said_key(thread: &str, is_message: bool, words: &str, n: usize) -> String {
+    let kind = if is_message { "user" } else { "agent" };
+    let of = crate::identity::sha256_hex(format!("{kind}\0{words}").as_bytes());
+    format!("{thread}:{kind}:{}:{n}", &of[..24])
 }
 
 fn rollout(
@@ -540,7 +548,7 @@ fn rollout(
                     }
                     let folder = r.folder.clone();
                     let thread = r.thread.clone();
-                    let key = r.key(if user { "user" } else { "agent" }, &words);
+                    let key = r.key(user, &words);
                     let m = Moment {
                         key: key.clone(),
                         at,
@@ -773,7 +781,7 @@ fn bare(r: &mut Reading, talk: &mut Talk<'_, '_>, n: usize, v: &Value) -> Result
             if said.trim_start().starts_with('<') && user || v["role"] == "system" {
                 return Ok(());
             }
-            let key = r.key(if user { "user" } else { "agent" }, &said);
+            let key = r.key(user, &said);
             let (thread, folder) = (r.thread.clone(), r.folder.clone());
             let m = Moment {
                 key: key.clone(),

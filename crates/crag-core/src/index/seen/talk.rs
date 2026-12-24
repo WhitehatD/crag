@@ -12,6 +12,7 @@ use super::parts::{gather, stored, Of, Part};
 use super::rows::{self, get, put, Rows};
 use super::{again, asked_for, at_one_moment, Ask, Found, Row};
 use crate::observe::{folder_key, Seen, OPERATOR};
+use crate::session::given;
 use crate::store::together;
 use anyhow::Result;
 use crag_find::maths::ln_1p;
@@ -128,6 +129,36 @@ impl Passage {
 
     fn packed_turns(&self) -> Vec<u8> {
         pack_turns(self.number / PIECES, &self.turns)
+    }
+
+    /// The rows of its turns, the first one first.
+    fn rows(&self) -> impl Iterator<Item = i64> + '_ {
+        std::iter::once(self.number / PIECES).chain(self.turns.iter().copied())
+    }
+
+    /// The row of its last turn.
+    fn last(&self) -> i64 {
+        self.rows().max().unwrap_or(0)
+    }
+
+    /// Whatever a prompt can have been given of it, by which it is known that it was
+    /// ([`given::key`]): all of it, or a quote that begins at any word. It can have been
+    /// given before its last turns were said.
+    fn quotes(&self, rows: &mut Rows, out: &mut Vec<String>) -> Result<()> {
+        for joined in 0..=self.turns.len() {
+            let p = Passage {
+                turns: self.turns[..joined].to_vec(),
+                ..*self
+            };
+            let Some(said) = p.said(rows, true, false)? else {
+                return Ok(());
+            };
+            let text = said.row.text;
+            out.push(quoted(&text, 0, QUOTED));
+            words::each(&text, |_, from, _| out.push(quoted(&text, from, QUOTED)));
+            out.push(text);
+        }
+        Ok(())
     }
 
     /// It, read from its rows; none when they are gone. When `named`, a turn that
@@ -360,49 +391,71 @@ pub(super) fn cut(conn: &Connection, now: bool) -> Result<()> {
         conn.prepare_cached("DELETE FROM seen_new WHERE row = ?1")?
             .execute([number])?;
         if let Some(row) = rows.get(number / PIECES)? {
-            cut_one(conn, &row, now)?;
+            let before = right_before(conn, &row)?;
+            cut_one(conn, &row, before, now)?;
         }
     }
     Ok(())
 }
 
-fn cut_one(conn: &Connection, row: &Row, now: bool) -> Result<()> {
-    let all = pieces(&row.text);
-    let Some(first) = all.first() else {
-        return Ok(());
-    };
-    // One the harness gave no session goes with the others of its folder.
-    let session = rows::number(row.session_id.as_deref().unwrap_or(&row.folder));
+/// The number of the session `row` is of. One the harness gave no session goes with the
+/// others of its folder.
+fn session_of(row: &Row) -> u32 {
+    rows::number(row.session_id.as_deref().unwrap_or(&row.folder))
+}
+
+/// The passage that ends with what was said right before `row` in its session, while it
+/// waits. One that something was said after is another moment's: a turn that is joined to
+/// it would be found under the time and the number of that.
+fn right_before(conn: &Connection, row: &Row) -> Result<Option<Passage>> {
+    let session = session_of(row);
     let last = conn
         .prepare_cached(
-            "SELECT row, turns FROM seen_new WHERE session = ?1 ORDER BY row DESC LIMIT 1",
+            "SELECT row, turns FROM seen_new WHERE session = ?1 AND row < ?2
+              ORDER BY row DESC LIMIT 1",
         )?
-        .query_row([session], |r| {
+        .query_row(params![session, row.id * PIECES], |r| {
             Ok(Passage::of(r.get(0)?, session, &r.get::<_, Vec<u8>>(1)?))
         })
         .optional()?;
-    let mut joined = 0;
+    let Some(p) = last else { return Ok(None) };
     // What an import brought in is never joined to what was said live: it is taken
     // back whole.
     let import = |id: i64| super::imported::import_of(conn, id);
-    let last = match last {
-        Some(p) if import(p.number / PIECES)? == import(row.id)? => Some(p),
-        _ => None,
+    let is_right_before =
+        import(p.number / PIECES)? == import(row.id)? && !rows::said_between(conn, p.last(), row)?;
+    Ok(is_right_before.then_some(p))
+}
+
+/// Cuts the turn `row` into passages, the first of them joined to the one `before` it
+/// where both are short. Returns the one the next turn can be joined to.
+fn cut_one(
+    conn: &Connection,
+    row: &Row,
+    before: Option<Passage>,
+    now: bool,
+) -> Result<Option<Passage>> {
+    let all = pieces(&row.text);
+    let Some(first) = all.first() else {
+        return Ok(before);
     };
-    if let Some(mut p) = last {
+    let (mut joined, mut last) = (0, None);
+    if let Some(mut p) = before {
         let long = p.said(&mut Rows::new(conn), false, false)?;
         let long = long.map_or(PASSAGE, |s| s.row.text.chars().count());
         if long + 1 + first.chars().count() <= PASSAGE {
             p.turns.push(row.id);
             p.put(conn, now)?;
-            joined = 1;
+            (joined, last) = (1, Some(p));
         }
     }
     for piece in joined..all.len() {
         let number = row.id * PIECES + piece as i64;
-        Passage::of(number, session, &[]).put(conn, now)?;
+        let p = Passage::of(number, session_of(row), &[]);
+        p.put(conn, now)?;
+        last = Some(p);
     }
-    Ok(())
+    Ok(last)
 }
 
 pub(super) fn unread_count(conn: &Connection) -> Result<i64> {
@@ -582,26 +635,34 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
     out
 }
 
-/// Take every passage out that a turn of `gone` is part of, whoever holds it. The
-/// turns of it that stay are marked, and cut again.
+/// Take every passage out that a turn of `gone` is part of, whoever holds it. The turns
+/// of it that stay are cut again among themselves: they are neither the last that were
+/// said nor next to those of another passage.
 pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
     // A turn that is cut again is cut whole: every passage with a piece of it goes
     // too, and so on until no passage has only a part of one.
     let mut touched = gone.clone();
-    let all = passages(conn)?;
+    let mut all = passages(conn)?;
     loop {
         let before = touched.len();
-        for turns in &all {
-            if turns.iter().any(|t| touched.contains(t)) {
-                touched.extend(turns);
+        for p in &all {
+            if p.rows().any(|t| touched.contains(&t)) {
+                touched.extend(p.rows());
             }
         }
         if touched.len() == before {
             break;
         }
     }
-    drop(all);
+    all.retain(|p| touched.contains(&(p.number / PIECES)));
     super::gone::overwriting(conn, |conn| {
+        given::take_back(conn, "said", || {
+            let (mut rows, mut words) = (Rows::new(conn), Vec::new());
+            for p in all.iter().filter(|p| p.rows().any(|t| gone.contains(&t))) {
+                p.quotes(&mut rows, &mut words)?;
+            }
+            Ok(words)
+        })?;
         for part in super::gone::parts(conn, Of::Said)? {
             let Some(facts) = super::gone::facts_of(conn, part)? else {
                 continue;
@@ -638,46 +699,66 @@ pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
             conn.prepare_cached("DELETE FROM seen_new WHERE row >= ?1 AND row < ?2")?
                 .execute([turn * PIECES, (turn + 1) * PIECES])?;
         }
-        let mut again: Vec<i64> = touched.difference(gone).copied().collect();
-        again.sort_unstable();
-        for turn in again {
-            conn.prepare_cached("INSERT OR REPLACE INTO seen_new (row, read) VALUES (?1, ?2)")?
-                .execute([turn * PIECES, MARKED])?;
+        let mut rows = Rows::new(conn);
+        for group in &groups(&all) {
+            let mut before = None;
+            for turn in group.iter().filter(|turn| !gone.contains(turn)) {
+                if let Some(row) = rows.get(*turn)? {
+                    before = cut_one(conn, &row, before, true)?;
+                }
+            }
         }
         cut(conn, true)
     })
 }
 
-/// The rows of the turns of every passage, its first one first.
-fn passages(conn: &Connection) -> Result<Vec<Vec<i64>>> {
-    let turns = |number: i64, turns: &[u8]| {
-        let p = Passage::of(number, 0, turns);
-        let mut all = vec![number / PIECES];
-        all.extend(p.turns);
-        all
-    };
+/// The turns of `passages`, those that share one together.
+fn groups(passages: &[Passage]) -> Vec<BTreeSet<i64>> {
+    let mut groups: Vec<BTreeSet<i64>> = Vec::new();
+    let mut whose: HashMap<i64, usize> = HashMap::new();
+    for p in passages {
+        let mut group: BTreeSet<i64> = p.rows().collect();
+        let known: BTreeSet<usize> = group.iter().filter_map(|t| whose.get(t)).copied().collect();
+        for other in known {
+            group.append(&mut groups[other]);
+        }
+        whose.extend(group.iter().map(|turn| (*turn, groups.len())));
+        groups.push(group);
+    }
+    groups
+}
+
+/// Every passage, whoever holds it. It is not said of which session it is.
+fn passages(conn: &Connection) -> Result<Vec<Passage>> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare("SELECT facts, who FROM seen_part WHERE said = 1 AND rows > 0")?;
     let mut parts = stmt.query([])?;
     while let Some(p) = parts.next()? {
         let whose = p.get_ref(1)?.as_blob()?;
         for (number, (_, of)) in lists::numbers(p.get_ref(0)?.as_blob()?).zip(who(whose)) {
-            out.push(turns(i64::from(number), of));
+            out.push(Passage::of(i64::from(number), 0, of));
         }
     }
     let mut stmt = conn.prepare("SELECT row, turns FROM seen_new")?;
     let mut new = stmt.query([])?;
     while let Some(p) = new.next()? {
-        out.push(turns(p.get(0)?, p.get_ref(1)?.as_blob()?));
+        out.push(Passage::of(p.get(0)?, 0, p.get_ref(1)?.as_blob()?));
     }
     Ok(out)
+}
+
+/// The rows of the turns of every passage, in the order they are joined.
+#[cfg(test)]
+pub(super) fn joined_rows(conn: &Connection) -> Vec<Vec<i64>> {
+    let all = passages(conn).unwrap();
+    all.iter().map(|p| p.rows().collect()).collect()
 }
 
 /// The turns of every passage that one of `ids` is a turn of.
 pub(super) fn told_with(conn: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeSet<i64>> {
     let all = passages(conn)?.into_iter();
-    let theirs = all.filter(|turns| turns.iter().any(|turn| ids.contains(turn)));
-    Ok(theirs.flatten().collect())
+    let theirs = all.filter(|p| p.rows().any(|turn| ids.contains(&turn)));
+    Ok(theirs.flat_map(|p| p.rows().collect::<Vec<_>>()).collect())
 }
 
 /// A passage that was found, with the rows of the turns joined to its first.
@@ -959,17 +1040,22 @@ impl Quote {
         let all_of_it = text.chars().count();
         let to_the_end = |w: &&Word| all_of_it - w.from <= n && w.begins > 0.0;
         let from = all.iter().find(to_the_end).map_or(best.1, |w| w.byte);
-        let line = crate::words::one_line(&text[from.min(best.1)..]);
-        let Some((end, _)) = line.char_indices().nth(n) else {
-            return line;
-        };
-        // Whole words, unless one alone is longer.
-        let whole = match line[end..].starts_with(' ') {
-            true => Some(end),
-            false => line[..end].rfind(' '),
-        };
-        line[..whole.unwrap_or(end)].trim_end().to_string()
+        quoted(text, from.min(best.1), n)
     }
+}
+
+/// At most `n` characters of `text` from byte `from` on, on one line.
+fn quoted(text: &str, from: usize, n: usize) -> String {
+    let line = crate::words::one_line(&text[from..]);
+    let Some((end, _)) = line.char_indices().nth(n) else {
+        return line;
+    };
+    // Whole words, unless one alone is longer.
+    let whole = match line[end..].starts_with(' ') {
+        true => Some(end),
+        false => line[..end].rfind(' '),
+    };
+    line[..whole.unwrap_or(end)].trim_end().to_string()
 }
 
 #[cfg(test)]

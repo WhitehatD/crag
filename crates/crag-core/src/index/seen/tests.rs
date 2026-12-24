@@ -638,6 +638,183 @@ fn the_turns_of_an_older_ledger_are_cut_once_and_read_after() {
     assert!(bicycle[0].starts_with("the train to Lyon"), "{bicycle:?}");
 }
 
+/// Turns said at one time never come under the number and the time of another: those left
+/// of a passage stay where they are, and the next one typed is not joined to them.
+#[test]
+fn what_is_left_of_a_passage_stays_in_its_place() {
+    let conn = ledger();
+    let say = |day: u32, text: &str| {
+        let o = seen("/w", "a", Seen::Message, text);
+        let at = format!("2026-12-{day:02}T10:00:00.000000+00:00");
+        observe::record_at(&conn, &o, &at).unwrap().unwrap()
+    };
+    say(1, "the postgres container listens on port fivefourthree");
+    let secret = say(1, "the password is zanzibarquokka");
+    say(1, "the redis container belongs to the billing team");
+    let long = "one more word about nothing at all ".repeat(15);
+    for n in 0..80 {
+        say(2 + n / 5, &format!("{long} and number{n}"));
+    }
+    read_all(&conn);
+    assert!(count(&conn, "seen_part WHERE said = 1") > 0);
+    let lunch = say(21, "please order the lunch for friday");
+    read_all(&conn);
+    let first = |query: &str| {
+        let found = said(&conn, &ask(query), 1).unwrap().remove(0);
+        (found.row.id, found.until, found.row.text)
+    };
+    let kept = "the postgres container listens on port fivefourthree\n\
+                the redis container belongs to the billing team";
+    for is_packed in [false, true] {
+        if is_packed {
+            fold_all(&conn);
+        }
+        take_out(&conn, (secret, secret), |_| true).unwrap();
+        let (id, until, text) = first("who owns the redis container");
+        assert_eq!((id, &until[..10], &*text), (1, "2026-12-01", kept));
+        let (id, _, text) = first("what lunch did I order");
+        assert_eq!((id, &*text), (lunch, "please order the lunch for friday"));
+        read_all(&conn);
+    }
+    say(22, "and a salad with it");
+    let (id, _, text) = first("what lunch did I order");
+    assert_eq!(id, lunch);
+    assert!(text.ends_with("friday\nand a salad with it"), "{text}");
+    assert_eq!(first("who owns the redis container").2, kept);
+}
+
+/// Whatever is taken out of a long session, each passage has turns that were said one after
+/// another, and one that lost none is as it was.
+#[test]
+fn no_passage_has_turns_from_two_places() {
+    let conn = ledger();
+    let mut dice = 7u64;
+    let mut throw = |n: u64| {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (dice >> 33) % n
+    };
+    for n in 0..404 {
+        let what = [Seen::Message, Seen::Reply][n % 2];
+        let words = [3, 12, 40, 260][throw(4) as usize];
+        let text = format!("turn{n} {}", "some words ".repeat(words / 2));
+        keep(&conn, &seen("/w", "a", what, &text));
+        if throw(3) == 0 {
+            keep(
+                &conn,
+                &seen("/w", "b", Seen::Message, &format!("beside {n}")),
+            );
+        }
+        if throw(5) == 0 {
+            keep(
+                &conn,
+                &seen("/w", "a", Seen::Tool, "a tool, which is no turn"),
+            );
+        }
+    }
+    read_all(&conn);
+    fold_all(&conn);
+    let said_in = |session: &str| -> Vec<i64> {
+        let rows = all(&conn).into_iter();
+        let said = rows.filter(|r| r.seen != "tool" && r.session_id.as_deref() == Some(session));
+        said.map(|r| r.id).collect()
+    };
+    for round in 0..12 {
+        let turns = said_in("a");
+        let gone: Vec<i64> = (0..1 + round % 3)
+            .map(|_| turns[throw(turns.len() as u64) as usize])
+            .collect();
+        let before = talk::joined_rows(&conn);
+        let span = (*gone.iter().min().unwrap(), *gone.iter().max().unwrap());
+        take_out(&conn, span, |r| gone.contains(&r.id)).unwrap();
+        let after = talk::joined_rows(&conn);
+        for passage in before {
+            if !passage.iter().any(|turn| gone.contains(turn)) {
+                // One with a piece of the same long turn can be cut once more, the same.
+                assert!(after.contains(&passage), "{passage:?} {gone:?}");
+            }
+        }
+        for session in ["a", "b"] {
+            let turns = said_in(session);
+            for passage in after.iter().filter(|p| turns.contains(&p[0])) {
+                let at = turns.iter().position(|turn| *turn == passage[0]).unwrap();
+                let next = &turns[at..at + passage.len()];
+                assert_eq!(next, passage, "round {round}, without {gone:?}");
+            }
+            let mut found: Vec<i64> = after.concat();
+            found.retain(|turn| turns.contains(turn));
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found, turns, "every turn is in one");
+        }
+        if round % 4 == 3 {
+            read_all(&conn);
+        }
+    }
+}
+
+/// The encoder reads the newest first, so an older passage of a session can wait for it
+/// when a newer one is folded. The next turn belongs to neither.
+#[test]
+fn a_turn_is_joined_only_to_what_was_said_right_before_it() {
+    let conn = ledger();
+    let old = keep(&conn, &seen("/w", "a", Seen::Message, "the kettle is blue"));
+    let long = "one more word about nothing at all ".repeat(17);
+    for n in 0..70 {
+        keep(&conn, &seen("/w", "a", Seen::Reply, &format!("{long} {n}")));
+    }
+    let encoder = Encoder::open();
+    assert_eq!(read_some(&conn, &encoder, 70).unwrap(), 70);
+    assert_eq!(count(&conn, "seen_new"), 1, "the oldest is left");
+    let next = "and the teapot is green";
+    for is_packed in [false, true] {
+        if is_packed {
+            while fold(&conn, 1).unwrap() {}
+        }
+        let id = keep(&conn, &seen("/w", "a", Seen::Message, next));
+        assert!(talk::joined_rows(&conn).contains(&vec![id]));
+        assert!(talk::joined_rows(&conn).contains(&vec![old]));
+        take_out(&conn, (id, id), |_| true).unwrap();
+    }
+    // What came without a session goes by its folder.
+    let mut o = seen("/w/x", "", Seen::Message, "the first of the folder");
+    o.session_id = None;
+    let first = keep(&conn, &o);
+    while fold(&conn, 1).unwrap() {}
+    let elsewhere = Observation {
+        folder: "/w/y".into(),
+        ..o.clone()
+    };
+    keep(&conn, &elsewhere);
+    while fold(&conn, 1).unwrap() {}
+    let second = keep(&conn, &o);
+    assert!(talk::joined_rows(&conn).contains(&vec![first, second]));
+}
+
+/// A block that somebody changed after it was packed ahead is packed once more.
+#[test]
+fn what_was_packed_ahead_is_taken_only_where_nothing_changed() {
+    let conn = ledger();
+    fill(&conn, 300);
+    keep(&conn, &seen("/w", "a", Seen::Message, "who wrote this"));
+    fold_all(&conn);
+    let ids: std::collections::HashSet<i64> = [2, 5, 200, 280].into();
+    let ahead = Ahead::of(&conn, &ids).unwrap();
+    let last = all(&conn).last().unwrap().id;
+    let mut expected = all(&conn);
+    sign(&conn, &[(last, "peer".into())]).unwrap();
+    expected.last_mut().unwrap().said_by = Some("peer".into());
+    let gone: Vec<Row> = expected
+        .iter()
+        .filter(|r| ids.contains(&r.id))
+        .cloned()
+        .collect();
+    take_out_these(&conn, &gone, &ahead).unwrap();
+    expected.retain(|r| !ids.contains(&r.id));
+    assert_eq!(all(&conn), expected);
+}
+
 #[test]
 fn a_turn_whose_row_is_gone_is_passed_over() {
     let conn = ledger();

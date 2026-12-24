@@ -36,7 +36,9 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SECRET = "zanzibarquokka"
@@ -648,6 +650,47 @@ def things(crag):
     agent.close()
 
 
+def forks(crag):
+    """One thing of a session is erased, and the agent has it in the session's file and in a fork."""
+    c = Folders(crag, "forks", "work", f"clients/{SECRET}")
+    one, fork = "11111111-1111-4111-8111-111111111111", "00000000-1111-4111-8111-111111111111"
+    lines = []
+
+    def says(text, later=0):
+        at = (datetime.now(timezone.utc) + timedelta(seconds=later)).isoformat(timespec="milliseconds")
+        lines.append({"type": "user", "uuid": str(uuid.uuid4()), "timestamp": at.replace("+00:00", "Z"),
+                      "cwd": c.at("work"), "version": "2.0.0", "message": {"role": "user", "content": text}})
+        if not later:
+            c.typed(one, "work", text)
+
+    for text in ("hello", f"the password is {SECRET}", f"now the {KEPT}"):
+        says(text)
+    c.ran(one, f"clients/{SECRET}", "ls", "one file")
+    c.typed(one, "work", "go on")
+    files = c.home / ".claude" / "projects" / "-work"
+    files.mkdir(parents=True)
+    write = lambda name: (files / f"{name}.jsonl").write_text(
+        "".join(json.dumps({**line, "sessionId": name}) + "\n" for line in lines))
+    write(one)
+    says(f"the fork and its {KEPT}", 3600)
+    write(fork)
+    with closing(sqlite3.connect(c.db, timeout=30)) as db, db:
+        ids = [str(n) for n, in db.execute("SELECT id FROM observations WHERE text LIKE ? OR folder LIKE ?",
+                                           [f"%{SECRET}%"] * 2)]
+    check("a prompt has the word, and the folder of a command", len(ids) == 2, ids)
+    code, said = c.run("forget", "thing", *ids, "--yes")
+    check("they are erased", code == 0 and "in its files any more" in said, said)
+    c.leaves_nothing("the word is nowhere, nor is the folder")
+    for what in ("an import", "an import after one was taken back"):
+        code, said = c.run("import", "--agent", "claude-code")
+        check(f"{what} runs", code == 0, said)
+        c.leaves_nothing(f"{what} does not bring it back, out of neither file")
+        check(f"{what} brings what the fork went on with", c.seen(fork) == 1, c.seen(fork))
+        check("and the rest of the session is there", c.seen(one) == 3, c.seen(one))
+        code, said = c.run("import", "--undo")
+        check("it is taken back", code == 0 and c.seen(fork) == 0, said)
+
+
 def pages(crag):
     """What crag read of the pages of a project, to find the one a prompt is about."""
     c = Folders(crag, "pages", "app/docs/private", "app/src", "site/docs", "site/.crag")
@@ -695,7 +738,7 @@ def pages(crag):
     c.leaves_nothing("and no word of any page is left", KEPT)
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, things, pages)
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, things, forks, pages)
 
 
 def main(crag, *names):

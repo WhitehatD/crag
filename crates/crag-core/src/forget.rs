@@ -837,6 +837,11 @@ pub fn forget(
     // Large changes are kept apart until they are done, else in a file as well.
     conn.execute_batch("PRAGMA temp_store = MEMORY")?;
     let mut done = Done::default();
+    // What takes longest is done before anybody is kept from writing.
+    let ahead = match what {
+        What::Things(ids) => seen::Ahead::of(conn, &ids.iter().copied().collect())?,
+        _ => seen::Ahead::default(),
+    };
     let change = record::begin(conn)?;
     let found = look(&change, crag_home, what)?;
     match what {
@@ -854,7 +859,7 @@ pub fn forget(
     if !with_notes {
         keep_ties(&change, what, &found)?;
     }
-    erase(&change, crag_home, what, &found)?;
+    erase(&change, crag_home, what, &found, &ahead)?;
     if with_notes {
         for note in &found.notes {
             let deleted = record::delete(&change, install, note.id)?;
@@ -865,12 +870,17 @@ pub fn forget(
     owe(&change)?;
     change.commit()?;
     conn.execute_batch("PRAGMA temp_store = DEFAULT")?;
-    done.left = finish(conn)?;
+    done.left = finish(conn, crag_home)?;
     Ok(done)
 }
 
 /// Erases the words of notes by their numbers, and gets them out of the files.
-pub fn forget_notes(conn: &Connection, install: &Install, ids: &[i64]) -> Result<Done> {
+pub fn forget_notes(
+    conn: &Connection,
+    install: &Install,
+    crag_home: &Path,
+    ids: &[i64],
+) -> Result<Done> {
     let mut done = Done::default();
     let change = record::begin(conn)?;
     for id in ids {
@@ -880,7 +890,7 @@ pub fn forget_notes(conn: &Connection, install: &Install, ids: &[i64]) -> Result
     }
     owe(&change)?;
     change.commit()?;
-    done.left = finish(conn)?;
+    done.left = finish(conn, crag_home)?;
     Ok(done)
 }
 
@@ -1053,16 +1063,21 @@ pub fn take_back(conn: &Connection, install: &Install, saved: &Saved) -> Result<
     Ok(Some(id))
 }
 
-fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Result<()> {
-    let rows: HashSet<i64> = found.rows.iter().copied().collect();
-    let gone = match (rows.iter().min(), rows.iter().max()) {
-        (Some(first), Some(last)) => {
-            seen::take_out(conn, (*first, *last), |row| rows.contains(&row.id))?
-        }
-        _ => Vec::new(),
-    };
-    if let What::Things(_) = what {
+fn erase(
+    conn: &Connection,
+    crag_home: &Path,
+    what: &What,
+    found: &Found,
+    ahead: &seen::Ahead,
+) -> Result<()> {
+    if let What::Things(ids) = what {
+        let gone = seen::by_ids(conn, &ids.iter().copied().collect())?;
+        seen::take_out_these(conn, &gone, ahead)?;
         return things::copies(conn, &gone);
+    }
+    let rows: HashSet<i64> = found.rows.iter().copied().collect();
+    if let (Some(first), Some(last)) = (rows.iter().min(), rows.iter().max()) {
+        seen::take_out(conn, (*first, *last), |row| rows.contains(&row.id))?;
     }
     // What was said, as an older crag cut it to find it.
     purge(conn, "passages", &["session_key"], &mut |of| {
@@ -1250,14 +1265,62 @@ pub fn is_owed(conn: &Connection) -> Result<bool> {
     Ok(conn.prepare(sql)?.exists([OWED])? || record::has_erased_in_log(conn)?)
 }
 
-/// Writes the ledger anew without what was erased, and empties its log, if that is
-/// owed. Says why it could not, and then the next call tries again. Nothing that is
-/// kept depends on it.
-pub fn finish(conn: &Connection) -> Result<Option<String>> {
+/// Where a hook keeps a payload it could not read, so an unknown harness shape is seen
+/// whole rather than guessed at. `CRAG_CAPTURES` moves it, which is how a test keeps a
+/// hook out of the real home.
+pub fn captures(crag_home: &Path) -> PathBuf {
+    std::env::var_os("CRAG_CAPTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crag_home.join("captures"))
+}
+
+/// Erases what crag keeps beside the ledger that can hold something of a session: payloads
+/// it could not read, and the log of a daemon of an earlier version, which had the
+/// beginning of every prompt. Neither says whose it is, so all of it goes.
+fn clean_beside(crag_home: &Path) -> std::result::Result<(), String> {
+    let mut left = Ok(());
+    let mut done = |path: &Path, done: std::io::Result<()>| match done {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            left = Err(format!(
+                "{} cannot be erased: {e}",
+                crate::paths::slash(path)
+            ));
+        }
+        _ => {}
+    };
+    let captures = captures(crag_home);
+    match std::fs::read_dir(&captures) {
+        Err(e) => done(&captures, Err(e)),
+        Ok(all) => {
+            for path in all.flatten().map(|capture| capture.path()) {
+                if path.extension().is_some_and(|x| x == "json") {
+                    done(&path, std::fs::remove_file(&path));
+                }
+            }
+        }
+    }
+    let log = crag_home.join("logs").join("daemon.log");
+    // A daemon that is still there goes on writing to the same file.
+    let emptied = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&log);
+    done(&log, emptied.map(drop));
+    left
+}
+
+/// Writes the ledger anew without what was erased, empties its log, and erases what is
+/// beside it ([`clean_beside`]), if that is owed. Says why it could not, and then the
+/// next call tries again. Nothing that is kept depends on it.
+pub fn finish(conn: &Connection, crag_home: &Path) -> Result<Option<String>> {
     let owed = conn
         .prepare("SELECT 1 FROM jobs_done WHERE name = ?1")?
         .exists([OWED])?;
+    // It is owed until this is done as well: whoever comes after a forget that was cut off
+    // finds nowhere else that it is to be done.
+    let mut beside = None;
     if owed {
+        beside = clean_beside(crag_home).err();
         let mut anew = Vec::new();
         for index in INDEXES {
             if has_table(conn, index)? {
@@ -1274,12 +1337,14 @@ pub fn finish(conn: &Connection) -> Result<Option<String>> {
         }
         // The new pages are in the log now, and the old ones still in the file.
         store::together(conn, |conn| {
-            conn.execute("DELETE FROM jobs_done WHERE name = ?1", [OWED])?;
+            if beside.is_none() {
+                conn.execute("DELETE FROM jobs_done WHERE name = ?1", [OWED])?;
+            }
             record::may_be_in_log(conn)
         })?;
     }
     if !record::has_erased_in_log(conn)? {
-        return Ok(None);
+        return Ok(beside);
     }
     // Each try writes what it can of the log into the file, so the next has less to
     // do and needs the others to stand still for a shorter time.
@@ -1291,7 +1356,7 @@ pub fn finish(conn: &Connection) -> Result<Option<String>> {
     }
     // This finds it empty, and takes the note of it away.
     record::empty_log(conn)?;
-    Ok(None)
+    Ok(beside)
 }
 
 fn why_not(e: &rusqlite::Error) -> String {

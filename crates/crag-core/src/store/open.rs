@@ -177,9 +177,32 @@ pub(super) fn wait_as_before(conn: &Connection) -> Result<()> {
     take_turns(conn, if sync >= 2 { Who::Bridge } else { Who::Hook })
 }
 
+/// Do `f` on a connection that [`open`] gave, and wait for others as long as `most` in all.
+/// Almost everybody is done in no time. `crag forget` is not: it writes the whole ledger
+/// anew, and what an agent has to say meanwhile cannot be put down later by somebody else.
+pub fn patiently<T>(conn: &Connection, most: Duration, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    UNTIL.set(Instant::now() + most);
+    conn.busy_handler(Some(|n| {
+        wait(n, Duration::MAX) && Instant::now() < UNTIL.get()
+    }))?;
+    let done = f();
+    wait_as_before(conn)?;
+    done
+}
+
+/// Whether `e` says that others were writing for longer than was waited.
+pub fn is_busy(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let code = |e: &rusqlite::Error| e.sqlite_error_code();
+    let mut codes = e.chain().filter_map(|c| c.downcast_ref().and_then(code));
+    codes.any(|code| matches!(code, DatabaseBusy | DatabaseLocked))
+}
+
 thread_local! {
     /// Since when this thread waits for its turn.
     static SINCE: Cell<Instant> = Cell::new(Instant::now());
+    /// Until when it does, in [`patiently`].
+    static UNTIL: Cell<Instant> = Cell::new(Instant::now());
 }
 
 /// Wait for another's write, which takes well under a millisecond: short

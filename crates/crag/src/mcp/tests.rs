@@ -591,3 +591,37 @@ fn a_search_brings_the_page_to_whoever_gets_none_with_a_prompt() {
     crag_core::pages::turn(&shop.crag_home(), false).unwrap();
     assert!(!search(&mut b, ASKS_PORT).contains("crag-pages"));
 }
+
+/// Somebody who writes for longer than a bridge waits by itself: a large ledger is written
+/// anew after a forget. The agent has nobody who saves the note for it later.
+#[test]
+fn a_save_waits_for_a_ledger_that_is_written_anew() {
+    let mut b = bridge("patient");
+    asked(&mut b, "recall", json!({ "query": "anything" }));
+    let (db, taken) = (b.db.clone(), std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            taken.wait();
+            std::thread::sleep(Duration::from_secs(12));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        taken.wait();
+        let note =
+            json!({ "story": "The key is in the drawer.", "headline": "key", "subject": "key" });
+        let (said, wrong) = asked(&mut b, "save", note);
+        assert!(!wrong, "{said}");
+    });
+    let conn = &b.ledger.as_ref().unwrap().conn;
+    // Everything else waits no longer than before.
+    let blocks = rusqlite::Connection::open(&db).unwrap();
+    blocks.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let began = Instant::now();
+    let e = conn.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    assert!(open::is_busy(&e.into()) && began.elapsed() < Duration::from_secs(20));
+    let e = open::patiently(conn, Duration::from_millis(50), || {
+        Ok(conn.execute_batch("BEGIN IMMEDIATE")?)
+    });
+    assert!(open::is_busy(&e.unwrap_err()));
+}

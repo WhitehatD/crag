@@ -40,6 +40,13 @@ use std::time::{Duration, Instant};
 /// The longest a call may take before it answers with what it has.
 const CALL: Duration = Duration::from_secs(10);
 
+/// The longest a save waits for others to be done writing. Agents give a call a minute, or
+/// more.
+const SAVE_WAITS: Duration = Duration::from_secs(45);
+
+/// What an agent is told when that was not enough.
+const TOO_BUSY: &str = "this was not saved: another program has been writing to the memory all the     while. `crag forget` can take minutes on a large one. Save it again when it is done";
+
 /// Serve the ledger at `db` to the one client on stdin and stdout, until it
 /// closes them. `in_json` it is a script that asks ([`Bridge::in_json`]). `named` is
 /// the harness whose configuration starts this bridge, where that says so.
@@ -402,7 +409,13 @@ impl Bridge {
         }
         if name == "save" {
             let note: Save = serde_json::from_value(args.clone())?;
-            let saved = save(on, &self.install, &by, &note, until)?;
+            let saved = open::patiently(on.conn, SAVE_WAITS, || {
+                save(on, &self.install, &by, &note, until)
+            });
+            let saved = saved.map_err(|e| match open::is_busy(&e) {
+                true => e.context(TOO_BUSY),
+                false => e,
+            })?;
             self.after.wrote = saved["source_id"].as_i64();
             return Ok(saved);
         }

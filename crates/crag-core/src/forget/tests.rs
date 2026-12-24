@@ -935,7 +935,7 @@ fn forgetting_while_others_write_loses_nothing_else_and_leaves_nothing() {
     let of = |session| format!("SELECT COUNT(*) FROM observations WHERE session_id = '{session}'");
     assert_eq!(bed.count(&of("gone")), 0);
     assert_eq!(bed.count(&of("kept")), kept.0);
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
     assert!(!bed.is_in_files("zanzibarquokka"));
     bed.assert_whole();
 }
@@ -958,11 +958,11 @@ fn what_a_reader_holds_in_the_files_is_owed_and_goes_later() {
     assert!(bed.is_in_files("zanzibarquokka"));
     assert_eq!(bed.tables_with("zanzibarquokka"), [] as [String; 0]);
     drop(reading);
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
     assert!(!is_owed(&bed.conn).unwrap());
     assert!(!bed.is_in_files("zanzibarquokka"));
     // Nothing is owed any more, and asking again does nothing.
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
 }
 
 /// A process that dies before the file is written anew leaves word of it.
@@ -973,11 +973,11 @@ fn a_forget_that_was_cut_off_is_finished_by_the_next_call() {
     let what = What::Session("gone".into());
     let change = record::begin(&bed.conn).unwrap();
     let found = look(&change, &bed.crag, &what).unwrap();
-    erase(&change, &bed.crag, &what, &found).unwrap();
+    erase(&change, &bed.crag, &what, &found, &seen::Ahead::default()).unwrap();
     owe(&change).unwrap();
     change.commit().unwrap();
     assert!(is_owed(&bed.conn).unwrap());
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
     assert!(!is_owed(&bed.conn).unwrap() && !bed.is_in_files("zanzibarquokka"));
 }
 

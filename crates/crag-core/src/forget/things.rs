@@ -14,7 +14,7 @@
 use crate::index::seen::{self, Row, Which};
 use crate::moving::purge;
 use crate::observe::{Seen as Kind, OPERATOR};
-use crate::session::{self, Started, State};
+use crate::session::{self, Now, Started, State};
 use crate::store::stamp::parse_iso_micros;
 use crate::words::{clip, one_line};
 use anyhow::{bail, Result};
@@ -154,16 +154,28 @@ fn names(subject: &str, path: &str) -> bool {
 /// The first, or the last, characters of a text that are looked for in another one.
 const PIECE: usize = 60;
 
+/// A call that stays: the tool, what it was about, and when it was.
+struct Call {
+    tool: String,
+    subject: String,
+    at: Option<u64>,
+}
+
 /// What a session lost, and what it still says.
+#[derive(Default)]
 struct Lost<'r> {
     gone: Vec<&'r Row>,
-    /// The words that nothing else in the session has.
+    /// What the session is doing, as it was before.
+    now: Option<Now>,
+    /// Of the words it searched for and those its runs are called by, the ones that it
+    /// has nowhere but in what is erased.
     words: HashSet<u32>,
-    /// Its other calls: the tool, and what each was about.
-    calls: Vec<(String, String)>,
+    calls: Vec<Call>,
     /// When it was last asked and last answered, of what is left.
     asked: Option<(String, i64)>,
     answered: Option<(String, i64)>,
+    /// When and where it was last, of what is left.
+    last: Option<(String, i64, String)>,
 }
 
 /// Whether a message can be what the session was last asked: not a notice of the agent
@@ -183,42 +195,64 @@ fn words_of(row: &Row, mut f: impl FnMut(u32)) {
 }
 
 impl<'r> Lost<'r> {
-    /// Of a session from which `gone` was taken out already.
-    fn of(conn: &Connection, session: &str, gone: Vec<&'r Row>) -> Result<Lost<'r>> {
-        let mut lost = Lost {
-            gone,
-            words: HashSet::new(),
-            calls: Vec::new(),
-            asked: None,
-            answered: None,
-        };
-        for row in &lost.gone {
-            words_of(row, |word| {
-                lost.words.insert(word);
-            });
+    /// Of each session with something of `gone`, which was taken out already. They are
+    /// gone through together: a block has rows of several.
+    fn of_all(conn: &Connection, gone: &'r [Row]) -> Result<BTreeMap<&'r str, Lost<'r>>> {
+        let mut all: BTreeMap<&str, Lost> = BTreeMap::new();
+        for row in gone {
+            if let Some(session) = &row.session_id {
+                all.entry(session).or_default().gone.push(row);
+            }
         }
+        for (session, lost) in &mut all {
+            lost.now = session::read(conn, session)?;
+            let state = lost.now.as_ref().map(|now| &now.state);
+            let started = state.iter().flat_map(|s| &s.started).map(|run| &run.what);
+            let asked = state.iter().flat_map(|s| &s.asked);
+            let named: HashSet<u32> = asked.chain(started).flat_map(|t| words::query(t)).collect();
+            for row in &lost.gone {
+                words_of(row, |word| {
+                    if named.contains(&word) {
+                        lost.words.insert(word);
+                    }
+                });
+            }
+        }
+        let sessions: BTreeSet<&str> = all.keys().copied().collect();
         let which = Which {
-            session: Some(session),
+            sessions: Some(&sessions),
             ..Default::default()
         };
         seen::newest(conn, &which, |row| {
-            words_of(&row, |word| {
-                lost.words.remove(&word);
-            });
-            for (last, is) in [
-                (&mut lost.asked, asks(&row)),
-                (&mut lost.answered, answers(&row)),
-            ] {
-                if is {
-                    *last = last.take().max(Some((row.seen_at.clone(), row.id)));
-                }
-            }
-            if let (Some(tool), Some(subject)) = (row.tool, row.subject) {
-                lost.calls.push((tool, subject));
+            let session = row.session_id.as_deref().unwrap_or_default();
+            if let Some(lost) = all.get_mut(session) {
+                lost.stays(row);
             }
             Ok(true)
         })?;
-        Ok(lost)
+        Ok(all)
+    }
+
+    fn stays(&mut self, row: Row) {
+        if !self.words.is_empty() {
+            words_of(&row, |word| {
+                self.words.remove(&word);
+            });
+        }
+        for (last, is) in [
+            (&mut self.asked, asks(&row)),
+            (&mut self.answered, answers(&row)),
+        ] {
+            if is {
+                *last = last.take().max(Some((row.seen_at.clone(), row.id)));
+            }
+        }
+        let at = parse_iso_micros(&row.seen_at);
+        let last = Some((row.seen_at, row.id, row.folder));
+        self.last = self.last.take().max(last);
+        if let (Some(tool), Some(subject)) = (row.tool, row.subject) {
+            self.calls.push(Call { tool, subject, at });
+        }
     }
 
     fn calls(&self) -> impl Iterator<Item = (&str, &str, &str)> {
@@ -237,7 +271,7 @@ impl<'r> Lost<'r> {
             .any(|call| call.0 == tool && is_same_call(call.1, subject));
         goes(says, mine.any(|call| at_once(call.2, at)), || {
             let mut others = self.calls.iter();
-            others.any(|(other, about)| other == tool && is_same_call(about, subject))
+            others.any(|other| other.tool == tool && is_same_call(&other.subject, subject))
         })
     }
 
@@ -246,19 +280,37 @@ impl<'r> Lost<'r> {
     }
 
     fn is_named_elsewhere(&self, path: &str) -> bool {
-        self.calls.iter().any(|(_, subject)| names(subject, path))
+        self.calls.iter().any(|call| names(&call.subject, path))
     }
 
-    /// Whether the note that `tool` touched the file at `path` goes.
+    /// Whether the note that `tool` touched the file at `path` goes: whether it is of a
+    /// call that is erased. It was written down right after that. Where two calls can be
+    /// meant, it is the one that names the file. But not every call names all of its
+    /// files: of a patch only the first are kept.
     fn touched(&self, path: &str, tool: &str, at: &str) -> bool {
         // One without a path is of a call to crag itself, which is no entry.
-        let mut mine = self.calls().filter(|call| call.0 == tool);
-        !path.is_empty()
-            && goes(
-                self.is_named(path),
-                mine.any(|call| at_once(call.2, at)),
-                || self.is_named_elsewhere(path),
-            )
+        if path.is_empty() {
+            return false;
+        }
+        let erased = self.calls().filter(|call| call.0 == tool);
+        let erased = erased.map(|(_, subject, then)| (true, subject, parse_iso_micros(then)));
+        let stay = self.calls.iter().filter(|call| call.tool == tool);
+        let stay = stay.map(|call| (false, &*call.subject, call.at));
+        let noted = parse_iso_micros(at);
+        let of_then = erased.chain(stay).filter_map(|(is_erased, subject, then)| {
+            let (noted, then) = noted.zip(then)?;
+            let apart = noted.abs_diff(then);
+            (apart <= AT_ONCE).then(|| (!names(subject, path), then > noted, apart, is_erased))
+        });
+        match of_then.min() {
+            Some((.., is_erased)) => is_erased,
+            // It was written down later, or under another name of the tool.
+            None => {
+                let mut erased = self.calls().filter(|call| names(call.1, path));
+                erased.any(|call| call.0 == tool || at_once(call.2, at))
+                    && !self.is_named_elsewhere(path)
+            }
+        }
     }
 
     /// Whether a few words an agent wrote are out of what is erased: they are in it as
@@ -321,23 +373,13 @@ pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
     }
     passages(conn, gone)?;
 
-    let mut of: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
-    for row in gone {
-        if let Some(session) = &row.session_id {
-            of.entry(session).or_default().push(row);
-        }
-    }
-    let mut lost: BTreeMap<&str, Lost> = BTreeMap::new();
-    for (session, gone) in of {
-        lost.insert(session, Lost::of(conn, session, gone)?);
-    }
+    let lost = Lost::of_all(conn, gone)?;
+    let known = seen::folders(conn)?;
     let columns = ["session_id", "tool", "subject", "at"];
     purge(conn, "tool_calls", &columns, &mut |of| {
         let lost = lost.get(of[0].as_str());
         lost.is_some_and(|lost| lost.ran(&of[1], &of[2], &of[3]))
     })?;
-    // A patch is kept with the names of its files, and those can be cut off. So a file
-    // can be one of an erased call that does not name it.
     let mut files: HashSet<(String, String)> = HashSet::new();
     let columns = ["session_id", "path", "tool", "touched_at"];
     purge(conn, "working_set", &columns, &mut |of| {
@@ -348,11 +390,11 @@ pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
         }
         goes
     })?;
+    // What another call did to a file stays, also where that call does not name it.
     let mut left: HashSet<(String, String)> = HashSet::new();
     purge(conn, "working_set", &columns[..2], &mut |of| {
-        let file = (of[0].clone(), of[1].clone());
-        if files.contains(&file) {
-            left.insert(file);
+        if lost.contains_key(of[0].as_str()) {
+            left.insert((of[0].clone(), of[1].clone()));
         }
         false
     })?;
@@ -371,9 +413,34 @@ pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
         // What a reading for the first notes knows of the files it touched.
         conn.prepare_cached("DELETE FROM first_files WHERE session_id = ?1")?
             .execute([session])?;
-        now(conn, session, lost, &|path| is_gone(session, path))?;
+        now(conn, session, lost, &known, &|path| is_gone(session, path))?;
     }
+    folders(conn, gone, &known)?;
     old_answers(conn, gone)
+}
+
+/// The name of a folder in which nothing else was seen. What a hook says of itself keeps
+/// where it ran last.
+fn folders(conn: &Connection, gone: &[Row], known: &HashSet<String>) -> Result<()> {
+    let mut only_there: BTreeSet<&str> = gone.iter().map(|row| row.folder.as_str()).collect();
+    only_there.retain(|folder| !known.contains(*folder));
+    if only_there.is_empty() {
+        return Ok(());
+    }
+    let sql = "SELECT DISTINCT last_cwd FROM harness_sightings WHERE last_cwd IS NOT NULL";
+    for place in super::strings(conn, sql)? {
+        if only_there.contains(crate::observe::folder_key(&place).as_str()) {
+            conn.execute(
+                "UPDATE harness_sightings SET last_cwd = NULL WHERE last_cwd = ?1",
+                [place],
+            )?;
+        }
+    }
+    for folder in only_there {
+        // Which notes a prompt there was given.
+        conn.execute("DELETE FROM notes_shown_in WHERE folder = ?1", [folder])?;
+    }
+    Ok(())
 }
 
 /// What was said, as an older crag cut it to find it.
@@ -399,12 +466,25 @@ fn now(
     conn: &Connection,
     session: &str,
     lost: &Lost,
+    known: &HashSet<String>,
     is_gone: &dyn Fn(&str) -> bool,
 ) -> Result<()> {
-    let Some(mut now) = session::read(conn, session)? else {
+    let Some(was) = &lost.now else {
         return Ok(());
     };
-    let was = now.clone();
+    let mut now = was.clone();
+    // Where it stands is the top of a repository, and an entry is of a folder in it.
+    let is_there = |folder: &str| {
+        let below = folder.strip_prefix(now.folder.as_str());
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    if let Some((.., last)) = &lost.last {
+        if lost.gone.iter().any(|row| is_there(&row.folder))
+            && !known.iter().any(|folder| is_there(folder))
+        {
+            now.folder.clone_from(last);
+        }
+    }
     let state = &mut now.state;
     state.files.retain(|(_, path)| !is_gone(path));
     state.asked.retain(|query| !lost.says(query));
@@ -421,7 +501,7 @@ fn now(
             state.reply = left.reply;
         }
     }
-    if now != was {
+    if now != *was {
         session::write(conn, &now)?;
     }
     Ok(())

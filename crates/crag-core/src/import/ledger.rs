@@ -24,7 +24,7 @@ use crate::store::stamp::{iso_of_micros, parse_iso_micros, utcnow_iso};
 use crate::store::together;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Two records of one session put the same event at times this close. An
 /// agent stamps a turn a moment before or after its hook runs, and a copy
@@ -76,9 +76,9 @@ fn given(conn: &Connection, agent: &str, session: &str, source: &str) -> Result<
     let rows = conn
         .prepare_cached(
             "SELECT record, since, until FROM import_records
-              WHERE harness = ?1 AND session_id = ?2 AND source != ?3",
+              WHERE harness = ?1 AND session_id = ?2 AND source != ?3 AND import_id != ?4",
         )?
-        .query_map(params![agent, session, source], |r| {
+        .query_map(params![agent, session, source, ERASED], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<i64>>(1)?,
@@ -234,7 +234,7 @@ fn added(
     }
     let mut out = Added::default();
     let any_erased = tx
-        .prepare_cached("SELECT 1 FROM import_keys WHERE import_id = ?1")?
+        .prepare_cached("SELECT 1 FROM import_records WHERE import_id = ?1 LIMIT 1")?
         .exists([ERASED])?;
     let mut live: HashMap<(String, String), Option<Stretch>> = HashMap::new();
     let mut others: HashMap<(String, String), Vec<Given>> = HashMap::new();
@@ -269,6 +269,11 @@ fn added(
             continue;
         };
         if any_erased && was_erased(tx, e, at)? {
+            // It can be in there once more at another time.
+            if !has_key_of_words(&who.0, e.seen.seen.as_str()) {
+                tx.prepare_cached("INSERT INTO import_keys (key, import_id) VALUES (?1, ?2)")?
+                    .execute(params![&key[..], ERASED])?;
+            }
             had(&who, at);
             out.known += 1;
             continue;
@@ -404,140 +409,342 @@ fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<S
 }
 
 // --- What was erased one by one
+//
+// Each is a few rows of `import_records` under the import [`ERASED`]: from when to when
+// something is taken for it, and in the place of a source by what ([`By`]).
 
-/// What an import finds an erased entry by: whose it was, what kind of thing, and when.
-/// Never what it said: a digest of a few words tells whoever guesses them that they are
-/// right.
-struct Mark<'a> {
-    agent: &'a str,
-    /// Its session. A tool that names none has at least a folder.
-    whose: (&'static str, &'a str),
-    seen: &'a str,
-    tool: &'a str,
+/// By what an import knows something again that was erased, beside its agent, what kind of
+/// thing it was and when. Only a digest of this is kept, and never one of what it said: a
+/// digest of a few words tells whoever guesses them that they are right.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    /// The record it was in is read again. So is a fork of its session, which repeats what
+    /// came before it under an id of its own and leaves the times as they were. That is
+    /// why it does not say which session it was.
+    Again { clock: &'a str, tool: &'a str },
+    /// crag saw it live, and any record has it at about that time and in this folder.
+    /// What another session did there meanwhile crag saw live as well.
+    Live { folder: &'a str },
+    /// Another record has the message at about its time.
+    Message { clock: &'a str },
+    /// Another record has it at some time in its turn: a copy keeps only when that began.
+    Turn {
+        clock: &'a str,
+        session: &'a str,
+        tool: &'a str,
+    },
+}
+
+impl By<'_> {
+    fn source(&self, agent: &str, seen: &str) -> String {
+        let of = match *self {
+            By::Again { clock, tool } => ["again", clock, tool, ""],
+            By::Live { folder } => ["live", folder, "", ""],
+            By::Message { clock } => ["message", clock, "", ""],
+            By::Turn {
+                clock,
+                session,
+                tool,
+            } => ["turn", clock, session, tool],
+        };
+        let of = digest(agent, &format!("erased\0{seen}\0{}", of.join("\0")));
+        format!("(erased) {}", crag_crypto::encoding::hex(&of))
+    }
+}
+
+/// The records that have other times than one another of what is in several of them.
+const CLOCKS: [&str; 3] = ["own", "copy", "log"];
+
+fn clock(record: Record) -> &'static str {
+    match record {
+        // What a compaction left is the agent's own, times and all.
+        Record::Own | Record::Stretch => CLOCKS[0],
+        Record::Copy => CLOCKS[1],
+        Record::Log => CLOCKS[2],
+    }
+}
+
+/// How far apart two records that an agent wrote itself can have the beginning of one turn:
+/// a copy keeps it to the second.
+const APART: u64 = 2_000_000;
+
+/// How long after something that was erased from the last turn there is another record is
+/// taken to have it, where it has only the end of the turn or only its beginning.
+const LAST_TURN: u64 = 3_600_000_000;
+
+fn write_down(
+    conn: &Connection,
+    row: &Row,
+    by: By<'_>,
     at: u64,
+    (since, until): Stretch,
+) -> Result<()> {
+    let agent = row.harness.as_deref().unwrap_or_default();
+    conn.prepare_cached(
+        "INSERT INTO import_records (harness, session_id, source, import_id, record, since, until)
+         VALUES (?1, '', ?2, ?3, 'own', ?4, ?5)
+         ON CONFLICT (harness, session_id, source, import_id) DO UPDATE
+            SET since = MIN(since, excluded.since), until = MAX(until, excluded.until)",
+    )?
+    .execute(params![
+        agent,
+        format!("{} {at}", by.source(agent, &row.seen)),
+        ERASED,
+        since as i64,
+        until as i64
+    ])?;
+    Ok(())
 }
 
-impl Mark<'_> {
-    /// At the very time, as the same record of a session has it at every read.
-    fn exact(&self) -> [u8; 16] {
-        let (of, id) = self.whose;
-        let (seen, tool, at) = (self.seen, self.tool, self.at);
-        digest(
-            self.agent,
-            &format!("erased\0{of}\0{id}\0{seen}\0{tool}\0{at}"),
-        )
-    }
-
-    /// At about that time, as another record of it has it: the stretch of [`AROUND`] it
-    /// is in, moved on by `by` of them. `how` says for whom that is enough.
-    fn about(&self, how: &str, by: i64) -> [u8; 16] {
-        let (of, id) = self.whose;
-        let (seen, stretch) = (self.seen, (self.at / AROUND) as i64 + by);
-        digest(
-            self.agent,
-            &format!("erased {how}\0{of}\0{id}\0{seen}\0{stretch}"),
-        )
-    }
-}
-
-/// For whom the time of an erased entry is enough when it is about right: for a second
-/// record of the session, or for any.
-const SECOND: &str = "second";
-const ANY: &str = "any";
-
-/// Writes down of `gone`, which a person had crag erase, what keeps every later import
-/// from bringing it back.
+/// Writes down of `gone`, which a person had crag erase and which is out of the ledger by
+/// now, what keeps every later import from bringing it back.
 ///
 /// Of what crag saw live an import takes nothing anyway, from the first to the last of
-/// it, and that stretch stays as long as it was. What an import brought in is known by
-/// its key, but only until that import is taken back.
+/// its session, and that stretch stays as long as it was. What an import brought in is
+/// known by its key, but only until that import is taken back.
 pub(crate) fn never_again(conn: &Connection, gone: &[Row]) -> Result<()> {
+    let mut brought: Vec<(&Row, u64, i64)> = Vec::new();
     for row in gone {
         let Some(at) = parse_iso_micros(&row.seen_at) else {
             continue;
         };
+        if let Some(import) = seen::import_of(conn, row.id)? {
+            brought.push((row, at, import));
+            continue;
+        }
+        let around = (at.saturating_sub(AROUND), at.saturating_add(AROUND));
+        let folder = &row.folder;
+        write_down(conn, row, By::Live { folder }, at, around)?;
+        if let Some(session) = row.session_id.as_deref().filter(|id| !id.is_empty()) {
+            conn.prepare_cached(
+                "INSERT INTO import_records
+                     (harness, session_id, source, import_id, record, since, until)
+                 VALUES (?1, ?2, ?3, ?4, 'own', ?5, ?5)
+                 ON CONFLICT (harness, session_id, source, import_id) DO UPDATE
+                    SET since = MIN(since, excluded.since),
+                        until = MAX(until, excluded.until)",
+            )?
+            .execute(params![
+                row.harness.as_deref().unwrap_or_default(),
+                session,
+                SEEN_LIVE,
+                ERASED,
+                at as i64
+            ])?;
+        }
+    }
+    let times = Times::of(conn, gone, &brought)?;
+    for (row, at, import) in brought {
         let agent = row.harness.as_deref().unwrap_or_default();
-        let session = row.session_id.as_deref().filter(|id| !id.is_empty());
-        let import = seen::import_of(conn, row.id)?;
-        let mark = Mark {
-            agent,
-            whose: match session {
-                Some(id) => ("session", id),
-                None => ("folder", &row.folder),
-            },
-            seen: &row.seen,
-            tool: row.tool.as_deref().unwrap_or_default(),
-            at,
-        };
-        let is_exact = match (import, session) {
-            (None, Some(session)) => {
-                conn.prepare_cached(
-                    "INSERT INTO import_records
-                         (harness, session_id, source, import_id, record, since, until)
-                     VALUES (?1, ?2, ?3, ?4, 'own', ?5, ?5)
-                     ON CONFLICT (harness, session_id, source, import_id) DO UPDATE
-                        SET since = MIN(since, excluded.since),
-                            until = MAX(until, excluded.until)",
-                )?
-                .execute(params![agent, session, SEEN_LIVE, ERASED, at as i64])?;
+        let session = row.session_id.as_deref().unwrap_or_default();
+        let tool = row.tool.as_deref().unwrap_or_default();
+        let read = clocks_of(conn, agent, session, import)?;
+        for clock in &read {
+            write_down(conn, row, By::Again { clock, tool }, at, (at, at))?;
+        }
+        // Where only one record can have given it, that one has it at its time.
+        let is_of_words = has_key_of_words(agent, &row.seen);
+        let is_sure = read.len() == 1 && !is_of_words;
+        for clock in CLOCKS {
+            if is_sure && read.contains(clock) {
                 continue;
             }
-            (Some(import), Some(session)) => !only_a_copy(conn, agent, session, import)?,
-            (_, None) => false,
-        };
-        let how = if is_exact { SECOND } else { ANY };
-        let about = [-1, 0, 1].map(|by| mark.about(how, by));
-        for key in about.into_iter().chain([mark.exact()]) {
-            conn.prepare_cached(
-                "INSERT OR IGNORE INTO import_keys (key, import_id) VALUES (?1, ?2)",
-            )?
-            .execute(params![&key[..], ERASED])?;
+            if row.seen == Seen::Message.as_str() {
+                write_down(conn, row, By::Message { clock }, at, times.near(row, at))?;
+            } else if clock != self::clock(Record::Log) {
+                let by = By::Turn {
+                    clock,
+                    session,
+                    tool,
+                };
+                write_down(conn, row, by, at, times.turn(row, at))?;
+            }
+        }
+        if is_of_words {
+            forget_key(conn, row)?;
         }
     }
     Ok(())
 }
 
-/// Whether all `import` had of a session was a second record of it, which has other
-/// times than the agent's own.
-fn only_a_copy(conn: &Connection, agent: &str, session: &str, import: i64) -> Result<bool> {
+/// The records `import` can have read of a session.
+fn clocks_of(
+    conn: &Connection,
+    agent: &str,
+    session: &str,
+    import: i64,
+) -> Result<BTreeSet<&'static str>> {
     let mut stmt = conn.prepare_cached(
         "SELECT record FROM import_records
           WHERE harness = ?1 AND session_id = ?2 AND import_id = ?3",
     )?;
-    let mut is = false;
+    let mut all = BTreeSet::new();
     for record in stmt.query_map(params![agent, session, import], |r| r.get::<_, String>(0))? {
-        let record: Record = serde_json::from_value(record?.into())?;
-        if !record.is_second() {
-            return Ok(false);
-        }
-        is = true;
+        all.insert(clock(serde_json::from_value(record?.into())?));
     }
-    Ok(is)
+    // One that was not read to its end says nothing of itself, nor does a subagent's.
+    if all.is_empty() {
+        all.insert(clock(Record::Own));
+    }
+    Ok(all)
+}
+
+/// When what stays was said, around what was erased of an import.
+struct Times {
+    /// Of each agent, the messages close to one that was erased.
+    messages: HashMap<String, Vec<(u64, String)>>,
+    /// Of each agent and session, when a person typed something, what was erased among it.
+    typed: HashMap<(String, String), BTreeSet<u64>>,
+}
+
+impl Times {
+    fn of(conn: &Connection, gone: &[Row], brought: &[(&Row, u64, i64)]) -> Result<Times> {
+        let agent = |row: &Row| row.harness.clone().unwrap_or_default();
+        let is_message = |row: &Row| row.seen == Seen::Message.as_str();
+        let is_typed = |row: &Row| {
+            let by = row.said_by.as_deref();
+            is_message(row) && matches!(by, None | Some(OPERATOR | COMMAND))
+        };
+        let mut close: HashMap<String, Vec<Stretch>> = HashMap::new();
+        let mut typed: HashMap<(String, String), BTreeSet<u64>> = HashMap::new();
+        for (row, at, _) in brought {
+            if is_message(row) {
+                let to = (at.saturating_sub(2 * AROUND), at.saturating_add(2 * AROUND));
+                close.entry(agent(row)).or_default().push(to);
+            } else {
+                let session = row.session_id.clone().unwrap_or_default();
+                typed.entry((agent(row), session)).or_default();
+            }
+        }
+        let mut messages: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+        for (agent, close) in &close {
+            let near = messages.entry(agent.clone()).or_default();
+            let which = Which {
+                harness: Some(agent),
+                seen: Some(Seen::Message),
+                during: Some(close),
+                ..Default::default()
+            };
+            seen::newest(conn, &which, |row| {
+                near.extend(parse_iso_micros(&row.seen_at).map(|at| (at, row.text)));
+                Ok(true)
+            })?;
+        }
+        for ((agent, session), typed) in &mut typed {
+            let is_theirs = |row: &&Row| {
+                row.harness.as_deref().unwrap_or_default() == agent
+                    && row.session_id.as_deref().unwrap_or_default() == session
+            };
+            let erased = gone.iter().filter(is_theirs).filter(|row| is_typed(row));
+            typed.extend(erased.filter_map(|row| parse_iso_micros(&row.seen_at)));
+            let which = Which {
+                harness: Some(agent),
+                session: Some(session),
+                seen: Some(Seen::Message),
+                ..Default::default()
+            };
+            seen::newest(conn, &which, |row| {
+                typed.extend(parse_iso_micros(&row.seen_at).filter(|_| is_typed(&row)));
+                Ok(true)
+            })?;
+        }
+        Ok(Times { messages, typed })
+    }
+
+    /// From when to when another record's message is taken for `row`, which was erased:
+    /// around its time, but no closer to another one that stays. The very same words are
+    /// no other one, but another record of it.
+    fn near(&self, row: &Row, at: u64) -> Stretch {
+        let (mut from, mut to) = (at.saturating_sub(AROUND), at.saturating_add(AROUND));
+        let messages = self
+            .messages
+            .get(row.harness.as_deref().unwrap_or_default());
+        let others = messages.into_iter().flatten();
+        for (other, _) in others.filter(|(_, text)| *text != row.text) {
+            let half = other.abs_diff(at) / 2;
+            match other <= &at {
+                true => from = from.max(at - half),
+                false => to = to.min(at + half),
+            }
+        }
+        (from, to)
+    }
+
+    /// From when to when the turn was that `row` is of, which was erased.
+    fn turn(&self, row: &Row, at: u64) -> Stretch {
+        let of = |name: &Option<String>| name.clone().unwrap_or_default();
+        let typed = self.typed.get(&(of(&row.harness), of(&row.session_id)));
+        let before = typed.and_then(|typed| typed.range(..=at).next_back());
+        let after = typed.and_then(|typed| typed.range(at + 1..).next());
+        let from = before.unwrap_or(&at).saturating_sub(APART);
+        let to = after.map_or(at.saturating_add(LAST_TURN), |after| {
+            after.saturating_sub(APART).max(at)
+        });
+        (from, to)
+    }
+}
+
+/// Codex gives what was said no name of its own, so its key is made of the words. It also
+/// writes a session anew in another form, which can have other times.
+fn has_key_of_words(agent: &str, seen: &str) -> bool {
+    agent == "codex" && seen != Seen::Tool.as_str()
+}
+
+/// Takes the key of `row` out, unless its session says the very same once more: a digest
+/// made of a few words tells whoever guesses them that they are right.
+fn forget_key(conn: &Connection, row: &Row) -> Result<()> {
+    let is_message = row.seen == Seen::Message.as_str();
+    let which = Which {
+        harness: row.harness.as_deref(),
+        session: row.session_id.as_deref(),
+        seen: Some(if is_message {
+            Seen::Message
+        } else {
+            Seen::Reply
+        }),
+        ..Default::default()
+    };
+    let mut is_said_again = false;
+    seen::newest(conn, &which, |other| {
+        is_said_again |= other.text == row.text;
+        Ok(!is_said_again)
+    })?;
+    let session = row.session_id.as_deref().unwrap_or_default();
+    let mut take = conn.prepare_cached("DELETE FROM import_keys WHERE key = ?1")?;
+    for n in 1.. {
+        let key = super::codex::said_key(session, is_message, &row.text, n);
+        if is_said_again || take.execute([&digest("codex", &key)[..]])? == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `e`, which happened at `at`, is something a person had crag erase.
 fn was_erased(conn: &Connection, e: &Entry, at: u64) -> Result<bool> {
     let o = &e.seen;
-    let folder = crate::observe::folder_key(&o.folder);
-    let of = |whose| Mark {
-        agent: o.harness.as_deref().unwrap_or_default(),
-        whose,
-        seen: o.seen.as_str(),
-        tool: o.tool.as_deref().unwrap_or_default(),
-        at,
-    };
-    let session = of(("session", o.session_id.as_deref().unwrap_or_default()));
-    let mut keys = vec![
-        session.exact(),
-        session.about(ANY, 0),
-        of(("folder", &folder)).about(ANY, 0),
-    ];
-    if e.record.is_second() {
-        keys.push(session.about(SECOND, 0));
-    }
-    let mut known = conn.prepare_cached("SELECT 1 FROM import_keys WHERE key = ?1")?;
-    for key in keys {
-        if known.exists([&key[..]])? {
+    let agent = o.harness.as_deref().unwrap_or_default();
+    let session = o.session_id.as_deref().unwrap_or_default();
+    let tool = o.tool.as_deref().unwrap_or_default();
+    let folder = &crate::observe::folder_key(&o.folder);
+    let clock = clock(e.record);
+    let mut known = conn.prepare_cached(
+        "SELECT 1 FROM import_records
+          WHERE harness = ?1 AND session_id = '' AND source BETWEEN ?2 || ' ' AND ?2 || '!'
+            AND import_id = ?3 AND ?4 BETWEEN since AND until LIMIT 1",
+    )?;
+    for by in [
+        By::Again { clock, tool },
+        By::Live { folder },
+        By::Message { clock },
+        By::Turn {
+            clock,
+            session,
+            tool,
+        },
+    ] {
+        let source = by.source(agent, o.seen.as_str());
+        if known.exists(params![agent, source, ERASED, at as i64])? {
             return Ok(true);
         }
     }
@@ -1064,7 +1271,7 @@ mod tests {
         erase(&conn, "the first");
         let (id, _) = begin(&conn).unwrap();
         let got = put(&conn, id, &transcript);
-        assert_eq!((got.added, got.live), (2, 3));
+        assert_eq!((got.added, got.live + got.known), (2, 3));
         assert_eq!(texts(&conn), ["before crag", "the second", "after crag"]);
         erase(&conn, "the second");
         // Also once nothing crag saw itself is left, and after the import is taken back.
@@ -1074,9 +1281,14 @@ mod tests {
         let (id, _) = begin(&conn).unwrap();
         assert_eq!(put(&conn, id, &transcript).added, 2);
         assert_eq!(texts(&conn), ["before crag", "after crag"]);
-        // Another session of that time is not meant.
-        let other = [entry("6", "t", "2026-03-01T11:20:00Z", "the second")];
-        assert_eq!(put(&conn, id, &other).added, 1);
+        // What another session did at that time somewhere else is not meant, nor what one
+        // did there at another time.
+        let mut others = [
+            entry("6", "t", "2026-03-01T11:20:00Z", "in another folder"),
+            entry("7", "t", "2026-03-01T11:20:16Z", "a moment later"),
+        ];
+        others[0].seen.folder = "D:/w/other".into();
+        assert_eq!(put(&conn, id, &others).added, 2);
         assert_eq!(list(&conn).unwrap().len(), 1, "it is no import of its own");
     }
 
@@ -1111,6 +1323,195 @@ mod tests {
         let got = put_from(&conn, id, "log", &log);
         assert_eq!((got.added, got.known), (1, 1));
         assert_eq!(texts(&conn), ["four"]);
+    }
+
+    /// What was erased of one session does not hold back what another one said, at whatever
+    /// time that was, or what it said itself a moment before and after.
+    #[test]
+    fn only_what_was_erased_stays_out() {
+        let at = |second: &str| format!("2026-03-01T10:00:{second}Z");
+        let of = |record: Record, name: &str, ms: &str| -> Vec<Entry> {
+            let said = [
+                ("s", "02", "before"),
+                ("s", "07", "two"),
+                ("t", "09", "beside"),
+            ];
+            let said = said.into_iter().chain([("s", "12", "after")]);
+            let one = |(session, second, text): (&str, &str, &str)| {
+                let key = format!("{name}:{second}");
+                from(
+                    record,
+                    entry(&key, session, &at(&format!("{second}.{ms}")), text),
+                )
+            };
+            said.map(one).collect()
+        };
+        let own = of(Record::Own, "own", "100");
+        let log = of(Record::Log, "log", "700");
+        for (first, second) in [(&own, &log), (&log, &own), (&own, &own), (&log, &log)] {
+            let conn = ledger();
+            let (id, _) = begin(&conn).unwrap();
+            assert_eq!(put_from(&conn, id, "first", first).added, 4);
+            erase(&conn, "two");
+            finish(&conn, id).unwrap();
+            while !undo(&conn, id, 10).unwrap().done {}
+            let (id, _) = begin(&conn).unwrap();
+            let got = put_from(&conn, id, "second", second);
+            assert_eq!((got.added, got.known), (3, 1));
+            assert_eq!(texts(&conn), ["before", "beside", "after"]);
+        }
+    }
+
+    /// The record it was in has it at its very time. What was not there yet when it was
+    /// erased can be close to it.
+    #[test]
+    fn what_a_record_has_right_after_what_was_erased_is_brought_in() {
+        for record in [Record::Own, Record::Log] {
+            let conn = ledger();
+            let mut said = Vec::new();
+            for (key, at, text) in [
+                ("1", "10:00:00Z", "one"),
+                ("2", "10:00:12Z", "two"),
+                ("3", "10:00:20Z", "three"),
+            ] {
+                let mut e = entry(key, "s", &format!("2026-03-01T{at}"), text);
+                e.seen.harness = Some("claude-code".into());
+                said.push(from(record, e));
+            }
+            let (id, _) = begin(&conn).unwrap();
+            assert_eq!(put_from(&conn, id, "it", &said[..2]).added, 2);
+            erase(&conn, "two");
+            assert_eq!(put_from(&conn, id, "it", &said).added, 1);
+            assert_eq!(texts(&conn), ["one", "three"]);
+        }
+    }
+
+    /// A copy has for all of a turn the time it began at, and the agent's own record when
+    /// each thing was.
+    #[test]
+    fn what_was_erased_of_a_turn_stays_out_of_a_record_with_other_times() {
+        let turns = |record: Record, times: [&str; 4]| {
+            let one = |(key, at, text): (&str, &str, &str)| {
+                let mut e = entry(key, "s", &format!("2026-03-01T{at}Z"), text);
+                if text.ends_with("answer") {
+                    e.seen.seen = Seen::Reply;
+                    e.seen.said_by = None;
+                }
+                from(record, e)
+            };
+            let all = [
+                ("1", times[0], "the first"),
+                ("2", times[1], "its answer"),
+                ("3", times[2], "the second"),
+                ("4", times[3], "another answer"),
+            ];
+            all.map(one)
+        };
+        let own = ["10:00:00.3", "10:09:00", "10:20:00.3", "10:25:00"];
+        let own = turns(Record::Own, own);
+        let copy = [
+            "10:00:00.001",
+            "10:00:00.002",
+            "10:20:00.001",
+            "10:20:00.002",
+        ];
+        let copy = turns(Record::Copy, copy);
+        for (first, second) in [(&own, &copy), (&copy, &own)] {
+            for (gone, left) in [
+                ("its answer", "another answer"),
+                ("another answer", "its answer"),
+            ] {
+                let conn = ledger();
+                let (id, _) = begin(&conn).unwrap();
+                put_from(&conn, id, "first", first);
+                erase(&conn, gone);
+                finish(&conn, id).unwrap();
+                while !undo(&conn, id, 10).unwrap().done {}
+                let (id, _) = begin(&conn).unwrap();
+                assert_eq!(put_from(&conn, id, "second", second).added, 3);
+                assert!(texts(&conn).contains(&left.to_string()));
+            }
+        }
+    }
+
+    /// One reader names an event the same wherever it stands, and it can stand in a second
+    /// file at another time.
+    #[test]
+    fn an_erased_entry_that_is_there_twice_stays_out_twice() {
+        let conn = ledger();
+        let mut first = [entry("k", "s", "2026-03-01T10:00:00Z", "two")];
+        let mut again = [entry("k", "s", "2026-03-01T12:00:00Z", "two")];
+        for e in first.iter_mut().chain(&mut again) {
+            e.seen.harness = Some("claude-code".into());
+        }
+        let (id, _) = begin(&conn).unwrap();
+        put_from(&conn, id, "first", &first);
+        erase(&conn, "two");
+        finish(&conn, id).unwrap();
+        while !undo(&conn, id, 10).unwrap().done {}
+        let (id, _) = begin(&conn).unwrap();
+        put_from(&conn, id, "first", &first);
+        assert_eq!(put_from(&conn, id, "second", &again).known, 1);
+        assert_eq!(texts(&conn), [] as [String; 0]);
+    }
+
+    /// The key of what Codex said is made of the words.
+    #[test]
+    fn no_digest_of_erased_words_is_kept() {
+        let conn = ledger();
+        let key = |n: usize| super::super::codex::said_key("s", true, "two", n);
+        let said = [
+            entry(&key(1), "s", "2026-03-01T10:00:00Z", "two"),
+            entry(&key(2), "s", "2026-03-01T10:01:00Z", "two"),
+            entry("3", "s", "2026-03-01T10:02:00Z", "three"),
+        ];
+        let (id, _) = begin(&conn).unwrap();
+        put(&conn, id, &said);
+        let keys = || -> i64 {
+            let sql = "SELECT COUNT(*) FROM import_keys";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let take = |first: i64| {
+            let gone = seen::take_out(&conn, (first, first), |_| true).unwrap();
+            never_again(&conn, &gone).unwrap();
+        };
+        take(1);
+        assert_eq!(keys(), 3, "its session still says it");
+        take(2);
+        assert_eq!(keys(), 1);
+        // Codex can write the session anew, a moment off.
+        let mut anew = said.clone();
+        anew[1].at = "2026-03-01T10:01:02.5Z".into();
+        assert_eq!(put(&conn, id, &anew).known, 3);
+        assert_eq!((texts(&conn), keys()), (vec!["three".to_string()], 1));
+    }
+
+    #[test]
+    fn an_import_is_listed_with_what_there_is_of_it() {
+        let conn = ledger();
+        let (id, _) = begin(&conn).unwrap();
+        let entries: Vec<Entry> = (0..200)
+            .map(|n| {
+                let at = format!("2026-03-01T{:02}:{:02}:00Z", n / 60, n % 60);
+                entry(&n.to_string(), "s", &at, &format!("number{n}"))
+            })
+            .collect();
+        put(&conn, id, &entries[..150]);
+        record_at(
+            &conn,
+            &said("live", "live"),
+            "2026-03-02T10:00:00.000000+00:00",
+        )
+        .unwrap();
+        put(&conn, id, &entries[150..]);
+        let count = || list(&conn).unwrap()[0].entries;
+        assert_eq!(count(), 200);
+        erase(&conn, "number3");
+        while seen::fold(&conn, seen::WAITING).unwrap() {}
+        assert_eq!(count(), 199);
+        erase(&conn, "number4");
+        erase(&conn, "number199");
+        assert_eq!(count(), 197);
     }
 
     /// A copy has its times to the second. The agent's own file is read later.

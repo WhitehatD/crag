@@ -264,7 +264,7 @@ fn run(args: &[String]) -> Result<i32> {
             if args.iter().any(|a| a == "--late") {
                 hook::late(event, harness, &db, &install, roots, &home)
             } else {
-                let captures = captures_dir();
+                let captures = crag_core::forget::captures(&crag_home());
                 hook::run(event, harness, &db, &install, roots, Some(&captures), &home)
             }
         }
@@ -400,7 +400,6 @@ fn run(args: &[String]) -> Result<i32> {
                 folder: std::env::current_dir()?,
                 home: home_dir(),
                 crag_home: crag_home(),
-                captures: captures_dir(),
                 db,
                 install: &install,
             };
@@ -582,15 +581,6 @@ fn temporary_home() -> PathBuf {
 /// The file that records which ledger this machine uses.
 fn config_file() -> PathBuf {
     crag_home().join("config.toml")
-}
-
-/// Where a hook keeps a payload it could not read, so an unknown harness
-/// shape is seen whole rather than guessed at. `CRAG_CAPTURES` moves it,
-/// which is how a test keeps a hook out of the real home.
-fn captures_dir() -> PathBuf {
-    std::env::var_os("CRAG_CAPTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crag_home().join("captures"))
 }
 
 /// Where the ledger lives when nobody says otherwise.

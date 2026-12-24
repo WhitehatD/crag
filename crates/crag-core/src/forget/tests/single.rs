@@ -495,6 +495,129 @@ fn what_another_entry_says_as_well_stays() {
     assert_eq!(paths(minutes), ["2", "5", "6"]);
 }
 
+/// Of a patch only the names of the first files are kept. What it did to the others is
+/// known by when it was done, and stays when something that only looked at one is erased.
+#[test]
+fn what_a_patch_did_to_a_file_it_no_longer_names_stays() {
+    let bed = Bed::new("cut-list");
+    let now = stamp::now_micros();
+    let at = |ago: u64| stamp::iso_of_micros(now - ago * 1_000_000);
+    let files: Vec<String> = (0..24)
+        .map(|n| format!("src/a/folder/with/a/long/name/file{n:02}.rs"))
+        .collect();
+    let does = |tool: &str, subject: &str, ago: u64, touched: &[String]| {
+        let mut o = seen("s", "/work", Kind::Tool, Some(subject), "done");
+        o.tool = Some(tool.into());
+        let id = observe::record_at(&bed.conn, &o, &at(ago))
+            .unwrap()
+            .unwrap();
+        for path in touched {
+            // A hook writes this down a moment later.
+            let noted = stamp::iso_of_micros(now - ago * 1_000_000 + 900);
+            bed.conn
+                .execute(
+                    "INSERT INTO working_set (session_id, project, path, tool, touched_at)
+                     VALUES ('s', 'work', ?1, ?2, ?3)",
+                    [path, tool, &noted],
+                )
+                .unwrap();
+        }
+        id
+    };
+    let patch = does("apply_patch", &files.join(" "), 60, &files);
+    let subject = &bed.rows()[0].subject.clone().unwrap();
+    assert!(!subject.contains(&files[23]) && subject.contains(&files[2]));
+    let note = bed.save("work", "names are short here");
+    crate::files::record_edits(&bed.conn, note, "s").unwrap();
+    let did = Did {
+        touched: vec![("work".into(), files[23].clone())],
+        ..Default::default()
+    };
+    crate::session::did(&bed.conn, "s", "/work", 1, &did).unwrap();
+    let looks = [
+        does("Bash", &format!("cat {}", files[23]), 30, &files[23..]),
+        does("Bash", &format!("cat {}", files[2]), 20, &[]),
+        // One of which nobody wrote down that it touched the file.
+        does("Bash", &format!("cat {}", files[22]), 10, &[]),
+        // Another patch in the very same moment.
+        does("apply_patch", "src/b.rs", 60, &["src/b.rs".into()]),
+    ];
+    let about =
+        |path: &str| crate::files::note_about(&bed.conn, "work", None, path, "another").unwrap();
+    bed.erase(&looks);
+    for path in &files {
+        assert_eq!(about(path), Some(note), "{path}");
+    }
+    assert_eq!(bed.count("SELECT COUNT(*) FROM working_set"), 24);
+    assert_eq!(bed.count("SELECT COUNT(*) FROM note_edits"), 24);
+    assert_eq!(bed.state("s").files.len(), 1);
+    // It is known as well what the patch did when that is erased.
+    bed.erase(&[patch]);
+    assert_eq!(bed.count("SELECT COUNT(*) FROM working_set"), 0);
+    assert_eq!((about(&files[23]), about(&files[2])), (None, None));
+    assert_eq!(bed.state("s").files.len(), 0);
+}
+
+/// One command ran in a folder nothing else was seen in. A hook keeps where it ran last,
+/// and a session where it stands.
+#[test]
+fn the_folder_of_an_erased_entry_is_named_nowhere() {
+    let bed = Bed::new("its-folder");
+    let place = "/clients/zanzibarquokka";
+    let sees = |folder: &str, event: &str, text: &str| {
+        let o = seen("s", folder, Kind::Tool, Some("ls"), text);
+        let id = observe::record(&bed.conn, &o).unwrap().unwrap();
+        let understood = crate::harness::Reading::Understood;
+        let at = stamp::utcnow_iso();
+        let folder = folder.replace("/clients", "/clients/");
+        let folder = folder.replace("//", "\\");
+        crate::harness::record(
+            &bed.conn,
+            "codex",
+            event,
+            understood,
+            Some(&folder),
+            Some("s"),
+            &at,
+        )
+        .unwrap();
+        mark_shown(&bed.conn, &o.folder, &[1]).unwrap();
+        crate::session::did(&bed.conn, "s", &o.folder, 1, &Did::default()).unwrap();
+        id
+    };
+    sees("/work", "prompt", "one");
+    let first = sees(place, "post-tool", "two");
+    let second = sees(place, "post-tool", "three");
+    bed.erase(&[first]);
+    let stands = || {
+        crate::session::read(&bed.conn, "s")
+            .unwrap()
+            .unwrap()
+            .folder
+    };
+    assert_eq!(stands(), place, "something else was seen there");
+    let mut with = bed.tables_with(WORD);
+    with.sort_unstable();
+    assert_eq!(
+        with,
+        [
+            "harness_sightings",
+            "notes_shown_in",
+            "observations",
+            "session_now"
+        ]
+    );
+    bed.erase(&[second]);
+    assert_eq!(bed.tables_with(WORD), [] as [String; 0]);
+    assert!(!bed.is_in_files(WORD));
+    assert_eq!(stands(), "/work");
+    let there = bed.count("SELECT COUNT(*) FROM harness_sightings WHERE last_cwd = '/work'");
+    assert_eq!(
+        (there, bed.count("SELECT COUNT(*) FROM notes_shown_in")),
+        (1, 1)
+    );
+}
+
 /// A few short turns are one passage, and recall gives it under the number of the first.
 /// A person who names that number may mean the words of another.
 #[test]
@@ -596,9 +719,27 @@ fn erasing_one_while_its_session_goes_on_loses_nothing_else() {
         bed.state("s").reply,
         format!("answer {} of it", kept[0] - 1)
     );
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
     assert!(!bed.is_in_files(WORD));
     bed.assert_whole();
+}
+
+/// Packing is most of the work when many scattered things go, and nobody waits for it.
+#[test]
+fn what_is_packed_again_is_packed_before_others_have_to_wait() {
+    let bed = Bed::new("things-ahead");
+    let long = "a long line of what it printed ".repeat(200);
+    let ids: Vec<i64> = (0..200)
+        .map(|n| bed.one("s", Kind::Tool, Some("ls"), &format!("{n} {long}")))
+        .collect();
+    while seen::fold(&bed.conn, 1).unwrap() {}
+    let blocks = bed.count("SELECT COUNT(*) FROM seen_block");
+    assert!(blocks > 5, "{blocks}");
+    let some: Vec<i64> = ids.iter().step_by(9).copied().collect();
+    let late = seen::PACKED_LATE.get();
+    bed.erase(&some);
+    assert_eq!(seen::PACKED_LATE.get(), late);
+    assert_eq!(bed.rows().len(), ids.len() - some.len());
 }
 
 /// As for a session: it is erased, and what a reader keeps in the files goes later.
@@ -620,7 +761,7 @@ fn a_reader_puts_off_only_the_files() {
     assert!(is_owed(&bed.conn).unwrap() && bed.is_in_files(WORD));
     assert_eq!(bed.tables_with(WORD), [] as [String; 0]);
     drop(reading);
-    assert_eq!(finish(&bed.conn).unwrap(), None);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
     assert!(!is_owed(&bed.conn).unwrap() && !bed.is_in_files(WORD));
     assert_eq!(bed.count(count), 1);
 }
