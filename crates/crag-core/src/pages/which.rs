@@ -278,7 +278,7 @@ fn ending_so() -> impl Iterator<Item = String> {
 /// cannot say.
 fn asked(top: &Path, args: &[&str]) -> Option<String> {
     let of: Vec<String> = ending_so().collect();
-    let mut all = vec!["--no-optional-locks", "-c", "core.quotepath=off"];
+    let mut all = vec!["-c", "core.quotepath=off"];
     all.extend(args);
     all.push("--");
     all.extend(of.iter().map(String::as_str));
@@ -305,9 +305,9 @@ fn walked(top: &Path, rules: &[&str], whole: bool) -> Vec<String> {
     let mut folders = vec![(String::new(), Ignored::default(), 0)];
     while let Some((base, ignored, deep)) = folders.pop() {
         let here = top.join(&base);
-        let ignored = match std::fs::read_to_string(here.join(".gitignore")) {
-            Ok(text) => ignored.with(&base, &text),
-            Err(_) => ignored,
+        let ignored = match crate::files::small_text(&here.join(".gitignore")) {
+            Some(text) => ignored.with(&base, &text),
+            None => ignored,
         };
         for entry in std::fs::read_dir(&here).into_iter().flatten().flatten() {
             let Some(rest) = left.checked_sub(1) else {
@@ -362,7 +362,15 @@ pub(super) fn committed(top: &Path, paths: &HashSet<&str>) -> HashMap<String, u6
     if paths.is_empty() || crate::read::gitdir::discover(top).is_none() {
         return out;
     }
-    let Some(differ) = asked(top, &["diff", "--name-only", "--relative", "-z", "HEAD"]) else {
+    let differ = [
+        "diff",
+        "--name-only",
+        "--relative",
+        "--ignore-submodules=dirty",
+        "-z",
+        "HEAD",
+    ];
+    let Some(differ) = asked(top, &differ) else {
         return out;
     };
     let differ: HashSet<&str> = differ.split('\0').collect();

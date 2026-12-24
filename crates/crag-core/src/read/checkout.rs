@@ -8,7 +8,7 @@
 use super::gitdir::{self, Repo};
 use crate::Deadline;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -70,13 +70,16 @@ pub fn ask(repos: Vec<Repo>) -> Asked {
 /// `git status` begun in `dir`, with a thread that reads it: a pipe nobody reads
 /// is a git that never ends.
 fn status(dir: &Path) -> Option<(Child, JoinHandle<Vec<u8>>)> {
-    let mut child = Command::new("git")
-        // It takes no lock another git would wait for, and starts no helper that
-        // a repository names in its own settings.
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(["-c", "core.quotepath=off"])
-        .args(["status", "--porcelain=v2", "--branch"])
-        .current_dir(dir)
+    // A submodule has settings of its own, which git would follow in it.
+    let ask = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ignore-submodules=dirty",
+    ];
+    let args = [&["-c", "core.quotepath=off"], &ask[..]].concat();
+    let mut child = super::git::command(&args, dir)
+        .ok()?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -205,6 +208,7 @@ pub fn folder_of(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")

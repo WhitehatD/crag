@@ -922,7 +922,8 @@ impl<'r> Look<'r> {
             return Ok(());
         }
         let marker = folder.join(MARKER);
-        if self.reach == Reach::Whole && marker.symlink_metadata().is_ok() {
+        let is_theirs = || folder.parent().is_none() && !crate::private_file::is_ours(&marker);
+        if self.reach == Reach::Whole && marker.symlink_metadata().is_ok() && !is_theirs() {
             return Err(Why::Marked(text_of(&marker)));
         }
         if !self.rules.moved.is_empty() {

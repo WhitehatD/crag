@@ -2389,6 +2389,9 @@ pub fn normalize_with(
         }
         _ => touched,
     };
+    // Nothing looks at one that is on another computer.
+    let near = |p: &PathBuf| !is_far(p, cwd.as_deref().unwrap_or(Path::new("")));
+    let touched: Vec<PathBuf> = touched.into_iter().filter(near).collect();
     let response = d
         .response_at
         .iter()
@@ -2535,7 +2538,8 @@ pub fn shell_reads(command: &str, cwd: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let path = here.join(arg);
-            if !arg.starts_with('-') && !out.contains(&path) && path.is_file() {
+            let is_near = || !is_far(&path, cwd);
+            if !arg.starts_with('-') && !out.contains(&path) && is_near() && path.is_file() {
                 out.push(path);
             }
         }
@@ -2544,6 +2548,11 @@ pub fn shell_reads(command: &str, cwd: &Path) -> Vec<PathBuf> {
         out.clear();
     }
     out
+}
+
+fn is_far(path: &Path, folder: &Path) -> bool {
+    use crag_core::paths::slash;
+    crag_core::files::disk::is_far(&slash(path), &slash(folder))
 }
 
 /// A command line as its steps, each the words of one: enough of a shell's
@@ -4304,6 +4313,26 @@ mod tests {
         let call = got.call.expect("Codex declares where arguments ride");
         assert_eq!(call.tool, "Bash");
         assert_eq!(call.subject.as_deref(), Some("cargo test --workspace"));
+    }
+
+    /// A hook runs before anybody is asked whether the call may be made, and Windows signs
+    /// in to the computer a path names. Nothing answers at that address.
+    #[test]
+    fn a_file_on_another_computer_is_nothing_a_call_touches() {
+        let started = std::time::Instant::now();
+        let far = r"\\192.0.2.1\share\a.txt";
+        let read = |cwd: &str| {
+            let payload = json!({
+                "session_id": "s", "cwd": cwd, "hook_event_name": "PreToolUse",
+                "tool_name": "Read", "tool_input": { "file_path": far }
+            });
+            normalize(Harness::ClaudeCode, &payload).touched
+        };
+        let here = std::env::temp_dir();
+        assert_eq!(read(&here.to_string_lossy()), Vec::<PathBuf>::new());
+        assert_eq!(read(r"\\192.0.2.1\share\work"), [PathBuf::from(far)]);
+        assert!(shell_reads(&format!("cat '{far}'"), &here).is_empty());
+        assert!(started.elapsed().as_secs() < 5);
     }
 
     #[test]

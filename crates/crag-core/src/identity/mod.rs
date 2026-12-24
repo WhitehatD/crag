@@ -1,16 +1,5 @@
 //! Who is answering, and what they are answering about.
 //!
-//! Two identities, and neither is inferred from a name.
-//!
-//! A CHECKOUT is a vantage — one working tree on one machine. Its token
-//! ([`lane_binding`]) is MINTED on first use and persisted, never derived from
-//! a path, a directory name, a remote or a branch, because equivalence is
-//! identity and not inference. Two clones of the same repository are two
-//! vantages that can legitimately disagree, and anything derived from what they
-//! have in common would collapse them into one. The token keys where git last
-//! looked from that checkout (the watermark); a check's answers are kept per
-//! device, in its lane.
-//!
 //! A PATH is two facts: WHICH REPOSITORY, and WHERE INSIDE IT. The repository
 //! is named by its root commits — sorted, joined, identical across every clone
 //! on any operating system, and unrenameable. The location inside it is
@@ -30,9 +19,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// them, sorted, so the name does not depend on which one git happened to
 /// print first.
 const ANCHOR_SEP: &str = "+";
-
-const LANE_DIR: &str = ".crag";
-const LANE_FILE: &str = "lane";
 
 fn nonempty_lines(text: &str) -> Vec<String> {
     text.lines()
@@ -76,13 +62,6 @@ fn anchor_from_git(repo_path: &Path) -> Option<String> {
     roots.sort();
     roots.dedup();
     (!roots.is_empty()).then(|| roots.join(ANCHOR_SEP))
-}
-
-/// This checkout's current commit, abbreviated. `None` outside a repository
-/// or on a history with no commits yet — a status block written at either
-/// simply names no HEAD rather than inventing one.
-pub fn head_short(repo: &Path) -> Option<String> {
-    head_commit(repo).map(|h| h[..7].to_string())
 }
 
 /// The top of the working tree holding `path`, read from what git keeps on
@@ -171,72 +150,6 @@ fn locate_in_repo(abs_path: &Path, repo_root: Option<&Path>) -> Option<(PathBuf,
     Some((top, if rel == "." { String::new() } else { rel }))
 }
 
-/// This checkout's opaque vantage token, minted and persisted on first use at
-/// `<project_root>/.crag/lane`. It keys the checkout's git watermark.
-///
-/// A checkout that cannot persist one still gets a token for this process, with
-/// the honest consequence that the next process will mint a different one.
-/// Degrading is required; collapsing into another checkout's identity is not.
-/// Never fails.
-pub fn lane_binding(project_root: Option<&Path>) -> String {
-    let Some(root) = project_root else {
-        return fresh_token();
-    };
-    let Ok(root) = root.canonicalize() else {
-        return fresh_token();
-    };
-    let path = root.join(LANE_DIR).join(LANE_FILE);
-
-    // Present and non-empty means this IS the identity. Present but empty or
-    // unreadable is treated as absent and minted fresh — an empty file is not
-    // a vantage.
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim();
-        if !existing.is_empty() {
-            return existing.to_string();
-        }
-    }
-
-    let token = fresh_token();
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_ok() {
-            ensure_self_ignoring(dir);
-            let _ = std::fs::write(&path, &token);
-        }
-    }
-    token
-}
-
-/// Keep this checkout's lane token out of git, and `checks.json` in it,
-/// whatever else `.crag/.gitignore` says.
-///
-/// The lane token is per checkout and never committed; `checks.json` is what
-/// CI reads (see [`crate::instruction::manifest`]) and must be. A project's own lines are
-/// kept, in its own line endings, except an ignore-everything `*`, which
-/// would hide `checks.json`. The two lines crag needs are kept last, so the
-/// negation outranks any broader rule above it. The project's top-level
-/// `.gitignore` is never touched.
-pub(crate) fn ensure_self_ignoring(crag_dir: &Path) {
-    const CHECKS: &str = "!checks.json";
-    let ignore = crag_dir.join(".gitignore");
-    let current = std::fs::read_to_string(&ignore).unwrap_or_default();
-    let newline = if current.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut lines: Vec<&str> = current
-        .lines()
-        .filter(|l| !matches!(l.trim(), "*" | LANE_FILE | CHECKS))
-        .collect();
-    lines.push(LANE_FILE);
-    lines.push(CHECKS);
-    let next = lines.join(newline) + newline;
-    if next != current {
-        let _ = std::fs::write(ignore, next);
-    }
-}
-
 /// A random, path-agnostic vantage token.
 ///
 /// Hand-rolled rather than pulled from a uuid crate: this needs 128 bits that
@@ -298,91 +211,6 @@ pub fn head_commit(repo: &Path) -> Option<String> {
     })
 }
 
-pub fn is_git_repo(repo: &Path) -> bool {
-    crate::read::gitdir::discover(repo).is_some()
-}
-
-fn commit_reachable(repo: &Path, sha: &str) -> bool {
-    crate::read::git::stdout(&["cat-file", "-e", &format!("{sha}^{{commit}}")], repo).is_some()
-}
-
-/// Paths from `git status --porcelain=v1 --untracked-files=all`.
-///
-/// Each line is `XY PATH`, or `XY PATH1 -> PATH2` for a rename, where PATH2 is
-/// what exists NOW and is the one that matters. A path git had to quote arrives
-/// wrapped in double quotes with C-style escapes inside; the wrapping is
-/// stripped and the interior deliberately is not unescaped. Worst case an
-/// exotic path fails to intersect anything and this feed reports one fewer
-/// changed file — report less, never fabricate.
-fn parse_porcelain_paths(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|l| l.len() >= 4)
-        .map(|l| {
-            // "XY " is always exactly three characters wide, and the third is
-            // a significant space that must not be trimmed away before the
-            // slice.
-            let rest = &l[3..];
-            let rest = rest
-                .split_once(" -> ")
-                .map_or(rest, |(_, after)| after)
-                .trim();
-            let bytes = rest.as_bytes();
-            if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-                &rest[1..rest.len() - 1]
-            } else {
-                rest
-            }
-        })
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Files that moved in `repo` since `since_commit`, plus the current HEAD.
-///
-/// Paths are repo-relative and forward-slash, de-duplicated and sorted.
-///
-/// `since_commit` may be absent (first look) or a sha this clone no longer has
-/// (a rebase or a GC since it was recorded). BOTH degrade to "no changed files,
-/// just record where we are now" rather than diffing against something that
-/// cannot be proven to have existed.
-///
-/// Two sources are unioned, because "what moved" means everything this checkout
-/// can currently see differently, not only what got committed. Untracked files
-/// are included on purpose: a check reading a not-yet-tracked file answers
-/// `missing`, and the moment that file exists is exactly the moment the trigger
-/// should notice. Working-tree state has no "since" of its own — `git status`
-/// always reports the full current delta — so it is asked unconditionally on
-/// every call, first look or not.
-pub fn changed_since(repo: &Path, since_commit: Option<&str>) -> (Vec<String>, Option<String>) {
-    if !is_git_repo(repo) {
-        return (Vec::new(), None);
-    }
-    let Some(head) = head_commit(repo) else {
-        return (Vec::new(), None);
-    };
-
-    let mut changed: std::collections::BTreeSet<String> = Default::default();
-
-    if let Some(since) = since_commit {
-        if commit_reachable(repo, since) {
-            if let Some(out) =
-                crate::read::git::stdout(&["diff", "--name-only", &format!("{since}..HEAD")], repo)
-            {
-                changed.extend(nonempty_lines(&out));
-            }
-        }
-    }
-
-    if let Some(out) =
-        crate::read::git::stdout(&["status", "--porcelain=v1", "--untracked-files=all"], repo)
-    {
-        changed.extend(parse_porcelain_paths(&out));
-    }
-
-    (changed.into_iter().collect(), Some(head))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,113 +225,12 @@ mod tests {
     }
 
     #[test]
-    fn porcelain_keeps_the_destination_of_a_rename() {
-        // PATH2 is what exists now; a check reading PATH1 will report it gone
-        // on its own, which is the correct separate observation.
-        let paths =
-            parse_porcelain_paths("R  old/a.rs -> new/b.rs\n M src/x.rs\n?? untracked.txt\n");
-        assert_eq!(paths, vec!["new/b.rs", "src/x.rs", "untracked.txt"]);
-    }
-
-    #[test]
-    fn porcelain_does_not_eat_the_significant_leading_space() {
-        // " M path" — the status field is two columns wide and the first is a
-        // space here. Trimming the line before slicing would swallow one
-        // character of the path.
-        assert_eq!(parse_porcelain_paths(" M a.rs\n"), vec!["a.rs"]);
-        assert_eq!(parse_porcelain_paths("?? b.rs\n"), vec!["b.rs"]);
-        assert_eq!(parse_porcelain_paths("MM c.rs\n"), vec!["c.rs"]);
-    }
-
-    #[test]
-    fn a_quoted_path_loses_its_wrapping_but_keeps_its_interior() {
-        assert_eq!(
-            parse_porcelain_paths("?? \"we\\303\\251ird.rs\"\n"),
-            vec!["we\\303\\251ird.rs"]
-        );
-    }
-
-    #[test]
-    fn porcelain_ignores_lines_too_short_to_carry_a_path() {
-        assert!(parse_porcelain_paths("\n M\nXY\n").is_empty());
-    }
-
-    #[test]
     fn a_lane_token_is_minted_not_derived() {
         let a = fresh_token();
         let b = fresh_token();
         assert_ne!(a, b, "two mints must never collide");
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn a_lane_persists_and_is_reused_verbatim() {
-        let dir = std::env::temp_dir().join(format!("crag-lane-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let first = lane_binding(Some(&dir));
-        let second = lane_binding(Some(&dir));
-        assert_eq!(first, second, "the persisted token IS the identity");
-
-        // The token hides itself from the host repository; checks.json,
-        // beside it, does not.
-        let ignore = dir.join(LANE_DIR).join(".gitignore");
-        assert_eq!(
-            std::fs::read_to_string(ignore).unwrap(),
-            "lane\n!checks.json\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_checks_file_is_never_ignored_whatever_the_rules_above_it() {
-        let dir = std::env::temp_dir().join(format!("crag-lane-narrow-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(LANE_DIR)).unwrap();
-        let crag = dir.join(LANE_DIR);
-        let ignore = crag.join(".gitignore");
-        let read = || std::fs::read_to_string(&ignore).unwrap();
-
-        std::fs::write(&ignore, "*\n").unwrap();
-        ensure_self_ignoring(&crag);
-        assert_eq!(read(), "lane\n!checks.json\n");
-
-        std::fs::write(&ignore, "/*\n").unwrap();
-        ensure_self_ignoring(&crag);
-        assert_eq!(
-            read(),
-            "/*\nlane\n!checks.json\n",
-            "the negation comes last"
-        );
-
-        std::fs::write(&ignore, "scratch/\r\n").unwrap();
-        ensure_self_ignoring(&crag);
-        assert_eq!(
-            read(),
-            "scratch/\r\nlane\r\n!checks.json\r\n",
-            "line endings kept"
-        );
-
-        ensure_self_ignoring(&crag);
-        assert_eq!(read(), "scratch/\r\nlane\r\n!checks.json\r\n", "idempotent");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_empty_lane_file_is_not_a_vantage() {
-        let dir = std::env::temp_dir().join(format!("crag-lane-empty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(LANE_DIR)).unwrap();
-        std::fs::write(dir.join(LANE_DIR).join(LANE_FILE), "   \n").unwrap();
-
-        let token = lane_binding(Some(&dir));
-        assert!(
-            !token.trim().is_empty(),
-            "an empty file mints fresh rather than binding to nothing"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -519,21 +246,6 @@ mod tests {
             anchor_for(&here.join("src")).as_deref(),
             Some(anchor.as_str())
         );
-    }
-
-    #[test]
-    fn head_short_names_this_repositorys_current_commit() {
-        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(head) = head_short(here) else {
-            return; // git absent: nothing to assert
-        };
-        assert_eq!(head.len(), 7);
-        assert!(head.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn head_short_is_none_outside_any_repository() {
-        assert_eq!(head_short(&std::env::temp_dir()), None);
     }
 
     #[test]

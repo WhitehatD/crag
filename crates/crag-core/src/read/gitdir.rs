@@ -43,9 +43,15 @@ pub fn discover(dir: &Path) -> Option<Repo> {
 }
 
 /// The repository rooted at exactly `work`, when `work/.git` is one.
-fn at_root(work: &Path) -> Option<Repo> {
+pub(super) fn at_root(work: &Path) -> Option<Repo> {
     let dot = work.join(".git");
     let meta = std::fs::metadata(&dot).ok()?;
+    if work.parent().is_none() && !crate::private_file::is_ours(&dot) {
+        return None;
+    }
+    // Where a `.git` leads is what its writer says. Windows signs in to a computer that is
+    // named there, so another one is only asked for what is on it already.
+    let may_ask = |at: &Path| !is_share(at) || is_share(work);
     let git_dir = if meta.is_dir() {
         dot
     } else {
@@ -59,7 +65,7 @@ fn at_root(work: &Path) -> Option<Repo> {
             work.join(p)
         }
     };
-    if !git_dir.join("HEAD").is_file() {
+    if !may_ask(&git_dir) || !git_dir.join("HEAD").is_file() {
         return None;
     }
     let common = match std::fs::read_to_string(git_dir.join("commondir")) {
@@ -74,11 +80,18 @@ fn at_root(work: &Path) -> Option<Repo> {
         }
         Err(_) => git_dir.clone(),
     };
+    if !may_ask(&common) {
+        return None;
+    }
     Some(Repo {
         work: work.to_path_buf(),
         git_dir,
         common,
     })
+}
+
+fn is_share(path: &Path) -> bool {
+    crate::paths::slash(path).starts_with("//")
 }
 
 /// `C:/...` or `C:\...`, which a POSIX path parser does not call absolute.
@@ -363,6 +376,23 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "second"]);
         assert_ne!(repo.refs_fingerprint().unwrap(), a, "a commit is");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing answers at that address: asking it would take half a minute.
+    #[cfg(windows)]
+    #[test]
+    fn a_repository_that_is_said_to_be_on_another_computer_is_not_looked_for() {
+        let started = std::time::Instant::now();
+        let dir = scratch("far");
+        let far = r"\\192.0.2.1\share\.git";
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join(".git"), format!("gitdir: {far}\n")).unwrap();
+        assert_eq!(discover(&inner).unwrap().work, dir);
+        std::fs::write(dir.join(".git/commondir"), far.replace('\\', "/")).unwrap();
+        assert!(discover(&dir).is_none_or(|found| found.work != dir));
+        assert!(started.elapsed().as_secs() < 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

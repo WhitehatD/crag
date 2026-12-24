@@ -121,7 +121,7 @@ pub fn for_folder(dir: &Path) -> Option<Named> {
     let mut at = Some(dir);
     while let Some(d) = at {
         let file = d.join(CORE_FILE);
-        if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Some(text) = crate::files::small_text(&file) {
             return Named::read(&text, file);
         }
         match &top {

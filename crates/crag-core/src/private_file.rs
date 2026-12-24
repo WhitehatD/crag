@@ -227,6 +227,72 @@ fn found_guard(_: &File, path: &Path) -> Guard {
 #[cfg(not(windows))]
 use guard as found_guard;
 
+/// Whether what is at `path` belongs to this account or to the administrators of the
+/// computer. Every account may make a folder at the root of a Windows drive, above what
+/// all the others have there.
+#[cfg(windows)]
+pub fn is_ours(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            kind: i32,
+            what: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            list: *mut *mut c_void,
+            audit: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn CheckTokenMembership(token: *mut c_void, account: *mut c_void, is: *mut i32) -> i32;
+        fn IsWellKnownSid(account: *mut c_void, kind: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(what: *mut c_void) -> *mut c_void;
+    }
+    const FILE: i32 = 1;
+    const OWNER: u32 = 1;
+    const SYSTEM: i32 = 22;
+    const ADMINISTRATORS: i32 = 26;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut owner, mut descriptor, mut is) = (null_mut(), null_mut(), 0);
+    // SAFETY: the name ends in a zero and outlives the call. The owner points into the
+    // descriptor, which is ours until it is freed, once, at the end.
+    unsafe {
+        let none = null_mut();
+        let failed = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            FILE,
+            OWNER,
+            &mut owner,
+            none,
+            none.cast(),
+            none.cast(),
+            &mut descriptor,
+        );
+        if failed != 0 || owner.is_null() {
+            return false;
+        }
+        let asked = CheckTokenMembership(null_mut(), owner, &mut is) != 0;
+        let kinds = [SYSTEM, ADMINISTRATORS];
+        let theirs = kinds
+            .into_iter()
+            .any(|kind| IsWellKnownSid(owner, kind) != 0);
+        LocalFree(descriptor);
+        asked && is != 0 || theirs
+    }
+}
+
+/// Only an administrator writes to the root folder elsewhere.
+#[cfg(not(windows))]
+pub fn is_ours(_: &Path) -> bool {
+    true
+}
+
 /// Windows' own tool for access lists. What it printed when it did what `args`
 /// say; without any it prints the list.
 #[cfg(windows)]
@@ -265,6 +331,15 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn what_this_account_made_is_its_own() {
+        let dir = folder("own");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(is_ours(&dir));
+        assert_eq!(is_ours(&dir.join("absent")), !cfg!(windows));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

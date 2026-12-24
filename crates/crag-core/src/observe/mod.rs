@@ -513,7 +513,9 @@ pub fn anchored(path: &str) -> Option<Anchored> {
     use crate::read::git::stdout;
     let file = std::path::Path::new(path);
     let dir = file.parent().filter(|d| d.is_dir())?;
-    let top = std::path::PathBuf::from(stdout(&["rev-parse", "--show-toplevel"], dir)?.trim());
+    // git is not asked in the file's own folder: that can be made to look like another
+    // repository, which then says what git does ([`crate::read::git::bare_above`]).
+    let top = crate::identity::git_toplevel(dir)?;
     let rel = crate::identity::relative_in_repo(file, Some(&top))?;
     let committed = stdout(&["log", "-1", "--format=%H", "--", &rel], &top)
         .is_some_and(|h| !h.trim().is_empty());
@@ -521,18 +523,7 @@ pub fn anchored(path: &str) -> Option<Anchored> {
     if !committed && (ignored || !file.is_file()) {
         return None;
     }
-    // A worktree's common git dir is the main checkout's `.git`.
-    let common = stdout(
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        &top,
-    )
-    .map(|c| std::path::PathBuf::from(c.trim()));
-    let root = match common {
-        Some(c) if c.file_name().is_some_and(|n| n == ".git") => {
-            c.parent().map(std::path::Path::to_path_buf).unwrap_or(top)
-        }
-        _ => top,
-    };
+    let root = crate::identity::main_worktree(&top).unwrap_or(top);
     Some(Anchored { root, rel })
 }
 

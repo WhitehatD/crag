@@ -23,6 +23,22 @@ pub enum There {
     Away,
 }
 
+/// Whether looking at `path`, which a call names that is made in `folder`, would ask another
+/// computer. An agent reads such a path anywhere, a hook runs before anybody is asked
+/// whether the call may be made, and Windows signs in to the computer that is named. One
+/// the session works on is asked all the time.
+pub fn is_far(path: &str, folder: &str) -> bool {
+    let path = full(path, folder);
+    // `//server/share`, `d:`, and nothing for `/`.
+    let root = |path: &str| -> String {
+        let names = if path.starts_with("//") { 4 } else { 1 };
+        let root: Vec<&str> = path.split('/').take(names).collect();
+        root.join("/").to_lowercase()
+    };
+    let is_there = path.starts_with("//") && root(&path) == root(&full(folder, ""));
+    !is_there && Disk::default().there(&path) == There::Away
+}
+
 /// This machine's disks as one answer needs them: what was looked up is kept, so
 /// ten files of one folder cost that folder once.
 #[derive(Default)]
@@ -230,6 +246,22 @@ mod tests {
         slash(dir.canonicalize().unwrap())
             .trim_start_matches("//?/")
             .to_string()
+    }
+
+    #[test]
+    fn another_computer_is_only_asked_for_where_the_session_works() {
+        let here = std::env::temp_dir();
+        let here = slash(&here);
+        let started = std::time::Instant::now();
+        // Nothing answers there: asking would take half a minute.
+        for far in [r"\\192.0.2.1\share\a.txt", "//192.0.2.1/share/a.txt"] {
+            assert!(is_far(far, &here), "{far}");
+            assert!(is_far(far, "//192.0.2.1/other"));
+            assert!(!is_far(far, "//192.0.2.1/Share/work"));
+        }
+        assert!(!is_far("a.txt", "//192.0.2.1/share/work"));
+        assert!(!is_far("a.txt", &here) && !is_far("gone/a.txt", &here));
+        assert!(started.elapsed().as_secs() < 5);
     }
 
     #[test]

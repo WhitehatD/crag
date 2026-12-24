@@ -7,9 +7,14 @@
 //! not keep whoever asked for good. Output is bytes;
 //! [`stdout`] decodes it as UTF-8, lossily, so a path git prints in another
 //! encoding still comes back as text.
+//!
+//! A repository is what somebody else wrote. Its settings can name programs for git to
+//! start, and crag asks git by itself, before anybody looked at the folder. So git
+//! is told to start none ([`command`]).
 
-use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use super::gitdir;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,19 +26,124 @@ const GIT_WAIT: Duration = Duration::from_secs(10);
 /// started at all — `ErrorKind::NotFound` when it is not installed here —
 /// and `ErrorKind::TimedOut` when it was ended for running past [`GIT_WAIT`].
 pub fn run(args: &[&str], cwd: &Path) -> std::io::Result<Output> {
-    run_with(args, cwd, &[])
+    output_within(command(args, cwd)?, GIT_WAIT)
 }
 
-/// [`run`] with these variables in git's environment, or without one that has no
-/// value. What git must know and nobody else should see goes here: an argument is
-/// for everybody on the machine to read.
-pub fn run_with(
-    args: &[&str],
-    cwd: &Path,
-    env: &[(String, Option<String>)],
-) -> std::io::Result<Output> {
+/// `git <args>` in `cwd`, which starts no program that the repository there names and
+/// asks no other computer. `ErrorKind::PermissionDenied` where that cannot be promised:
+/// in a folder that only looks like a repository ([`bare_above`]), and for what reads the
+/// files when the repository has its own commands to read them with ([`has_filters`]).
+pub fn command(args: &[&str], cwd: &Path) -> std::io::Result<Command> {
+    let refused = |why| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        ))
+    };
+    if bare_above(cwd).is_some() {
+        return refused("the folder is made to look like a git repository of its own");
+    }
+    let reads_files = args.iter().any(|arg| ["status", "diff"].contains(arg));
+    if reads_files && has_filters(cwd) {
+        return refused("the repository has its own commands to read files with");
+    }
+    let mut git = quiet(args, cwd);
+    // What a copy has no contents of would be fetched, with a program it names.
+    git.env("GIT_NO_LAZY_FETCH", "1");
+    git.env("GIT_ALLOW_PROTOCOL", "none");
+    Ok(git)
+}
+
+/// git without what every repository can have it start.
+fn quiet(args: &[&str], cwd: &Path) -> Command {
     let mut git = Command::new("git");
-    git.args(args).current_dir(cwd);
+    git.args(["-c", "safe.bareRepository=explicit"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "log.showSignature=false"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    git
+}
+
+/// The folder at `cwd` or above it that git takes for a repository without a working
+/// tree, where none with one is nearer. Such a folder can be committed: a repository that
+/// has one in `docs` decides, by the settings in it, what git does for whoever asks in
+/// `docs`. git itself can be told so only since 2.38.
+pub fn bare_above(cwd: &Path) -> Option<PathBuf> {
+    let looks_bare = |at: &Path| {
+        at.join("HEAD").symlink_metadata().is_ok()
+            && at.join("objects").is_dir()
+            && at.join("refs").is_dir()
+    };
+    let mut folders = cwd
+        .ancestors()
+        .take_while(|at| gitdir::at_root(at).is_none());
+    folders.find(|at| looks_bare(at)).map(Path::to_path_buf)
+}
+
+/// Whether the repository's own settings name a program that git runs over a file before
+/// it compares it. Those in the settings of whoever is at the computer are theirs.
+fn has_filters(cwd: &Path) -> bool {
+    let Some(repo) = gitdir::discover(cwd) else {
+        return false;
+    };
+    let files = [
+        repo.common.join("config"),
+        repo.git_dir.join("config.worktree"),
+    ];
+    let texts = files.map(|file| std::fs::read(file).unwrap_or_default().to_ascii_lowercase());
+    let has = |section: &[u8]| {
+        let mut texts = texts.iter();
+        texts.any(|text| text.windows(section.len()).any(|part| part == section))
+    };
+    if has(b"[filter") || !has(b"[include") {
+        return has(b"[filter");
+    }
+    // Only git knows what else is read.
+    let names = "^filter\\..*\\.(clean|smudge|process)$";
+    let ask = [
+        "config",
+        "--show-scope",
+        "--name-only",
+        "--get-regexp",
+        names,
+    ];
+    match output_within(quiet(&ask, cwd), GIT_WAIT) {
+        Ok(out) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            let ours = |line: &str| line.starts_with("global\t") || line.starts_with("system\t");
+            !said.lines().all(ours)
+        }
+        // It ends with 1 when there is none.
+        Ok(out) => out.status.code() != Some(1),
+        Err(_) => true,
+    }
+}
+
+/// A repository somebody asked about by a command of theirs.
+#[derive(Debug, Clone, Copy)]
+pub enum At<'a> {
+    /// The top of a working tree.
+    Files(&'a Path),
+    /// One without.
+    Bare(&'a Path),
+}
+
+/// `git <args>` for a command somebody gave, in the repository they named: it may fetch,
+/// and reads files as their git does. These variables are in its environment, and one
+/// without a value is not. What git must know and nobody else should see goes there: an
+/// argument is for everybody on the machine to read.
+pub fn run_at(args: &[&str], at: At, env: &[(String, Option<String>)]) -> std::io::Result<Output> {
+    let mut git = match at {
+        At::Files(top) => quiet(args, top),
+        At::Bare(folder) => {
+            let mut git = quiet(args, folder);
+            git.env("GIT_DIR", folder);
+            git
+        }
+    };
     for (name, value) in env {
         match value {
             Some(value) => git.env(name, value),
@@ -148,21 +258,142 @@ pub fn stdout(args: &[&str], cwd: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Start `git <args>` in `cwd` for a conversation over its pipes — stdin and
-/// stdout piped, stderr discarded — as `git cat-file --batch` needs.
-pub fn spawn_piped(args: &[&str], cwd: &Path) -> std::io::Result<Child> {
-    Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crag-git-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().map(plain).unwrap()
+    }
+
+    fn plain(path: PathBuf) -> PathBuf {
+        crate::identity::strip_verbatim(&path.to_string_lossy()).into()
+    }
+
+    /// As whoever is at the computer runs it, with everything a repository can say.
+    fn as_is(dir: &Path, args: &[&str]) {
+        let mut git = Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        let out = git.args(args).current_dir(dir).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {said}");
+    }
+
+    /// `m.sh` in `dir`, which leaves `ran` beside itself.
+    fn leaves_a_trace(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("m.sh"), "echo ran > ran\ncat\n").unwrap();
+        dir.join("ran")
+    }
+
+    /// A repository with a folder `docs` that is made to look like another one, with
+    /// settings that have git start `m.sh`. All of it can be committed and cloned.
+    fn poses() -> (PathBuf, PathBuf) {
+        let dir = empty("poses");
+        as_is(&dir, &["init", "-q"]);
+        let docs = dir.join("docs");
+        for folder in ["objects", "refs/heads"] {
+            std::fs::create_dir_all(docs.join(folder)).unwrap();
+            std::fs::write(docs.join(folder).join(".k"), "").unwrap();
+        }
+        std::fs::write(docs.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let settings = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\t\
+                        worktree = .\n\tfsmonitor = \"sh ./m.sh\"\n";
+        std::fs::write(docs.join("config"), settings).unwrap();
+        std::fs::write(docs.join("guide.md"), "text\n").unwrap();
+        let ran = leaves_a_trace(&docs);
+        as_is(&dir, &["add", "-A"]);
+        as_is(&dir, &["commit", "-q", "-m", "first"]);
+        (dir, ran)
+    }
+
+    #[test]
+    fn a_folder_that_passes_for_a_repository_has_git_start_nothing() {
+        let (dir, ran) = poses();
+        let docs = dir.join("docs");
+        let guide = docs.join("guide.md");
+        let found = crate::observe::anchored(&crate::paths::slash(&guide)).unwrap();
+        assert_eq!(
+            (found.root, found.rel.as_str()),
+            (dir.clone(), "docs/guide.md")
+        );
+        let said = crate::files::declare("docs/guide.md", dir.to_str()).unwrap();
+        assert_eq!(said.path, "docs/guide.md");
+        assert_eq!(bare_above(&docs), Some(docs.clone()));
+        assert_eq!(bare_above(&docs.join("refs/heads")), Some(docs.clone()));
+        assert_eq!(bare_above(&dir), None);
+        let refused = run(&["check-ignore", "-q", "guide.md"], &docs).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!ran.exists());
+        // git by itself does start it, as long as it is not told otherwise.
+        let mut git = Command::new("git");
+        git.args([
+            "-c",
+            "safe.bareRepository=all",
+            "check-ignore",
+            "-q",
+            "guide.md",
+        ]);
+        let _ = git.current_dir(&docs).output().unwrap();
+        assert!(ran.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_repository_names_in_its_settings_is_not_started() {
+        let dir = empty("named");
+        as_is(&dir, &["init", "-q"]);
+        let ran = leaves_a_trace(&dir);
+        std::fs::write(dir.join("a.md"), "one\n").unwrap();
+        as_is(&dir, &["add", "a.md"]);
+        as_is(&dir, &["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.join("a.md"), "two\n").unwrap();
+        let did_run = |name: &str| {
+            let did = ran.exists();
+            let _ = std::fs::remove_file(&ran);
+            (name.to_string(), did)
+        };
+        let ways: [&[&str]; 4] = [
+            &["status", "--porcelain=v2"],
+            &["diff", "--name-only", "HEAD"],
+            &["ls-files", "-co", "--exclude-standard"],
+            &["check-ignore", "-q", "a.md"],
+        ];
+        as_is(&dir, &["config", "core.fsmonitor", "sh ./m.sh"]);
+        as_is(&dir, &["status"]);
+        assert_eq!(did_run("git"), ("git".to_string(), true));
+        for args in ways {
+            assert!(run(args, &dir).is_ok(), "{args:?}");
+            assert_eq!(did_run(args[0]), (args[0].to_string(), false));
+        }
+        as_is(&dir, &["config", "--unset", "core.fsmonitor"]);
+
+        // What changes a file before it is compared, named here or in a file that is
+        // named here.
+        std::fs::write(dir.join(".gitattributes"), "*.md filter=x\n").unwrap();
+        std::fs::write(dir.join("more"), "[Filter \"x\"]\n\tclean = sh ./m.sh\n").unwrap();
+        let settings = [["filter.x.clean", "sh ./m.sh"], ["include.path", "../more"]];
+        for [name, value] in settings {
+            as_is(&dir, &["config", name, value]);
+            as_is(&dir, &["diff", "--name-only", "HEAD"]);
+            assert_eq!(did_run(name), (name.to_string(), true));
+            for args in ways {
+                let reads_files = ["status", "diff"].contains(&args[0]);
+                assert_eq!(run(args, &dir).is_err(), reads_files, "{name}: {args:?}");
+                assert_eq!(did_run(name), (name.to_string(), false));
+            }
+            as_is(&dir, &["config", "--unset", name]);
+        }
+        // Another file that names none is no reason to say nothing.
+        std::fs::write(dir.join("more"), "[alias]\n\tx = status\n").unwrap();
+        as_is(&dir, &["config", "include.path", "../more"]);
+        for args in ways {
+            assert!(run(args, &dir).is_ok(), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A command that runs for about `seconds`.
     fn sleeps(seconds: u32) -> Command {
