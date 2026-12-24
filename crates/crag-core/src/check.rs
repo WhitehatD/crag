@@ -609,6 +609,7 @@ pub fn judge(found: &Decisions, change: &Change, settings: &Settings) -> Report 
         change,
         settings,
         files: by_name(&change.files),
+        any_case: by_any_case(&change.files),
     };
     let asked = found.asks.iter().filter_map(|mark| rules.judged(mark));
     let mut asked: Vec<Judged> = asked.collect();
@@ -656,6 +657,46 @@ fn by_name(files: &[Changed]) -> HashMap<&str, Vec<&Changed>> {
     names
 }
 
+/// The same by their names in lower case.
+fn by_any_case(files: &[Changed]) -> HashMap<String, Vec<&Changed>> {
+    let mut names: HashMap<String, Vec<&Changed>> = HashMap::new();
+    for file in files {
+        for name in file.names() {
+            names.entry(name.to_lowercase()).or_default().push(file);
+        }
+    }
+    names
+}
+
+/// The files of a change that somebody asked to be asked about. None is to be missed, so
+/// one counts under every name it can have had since, and a new one that is called the same
+/// but for upper and lower case counts too: on Windows and macOS the two are one file.
+fn asked_about(asked: &Asked, files: &HashMap<String, Vec<&Changed>>) -> Vec<Touched> {
+    let mut found: Vec<Touched> = Vec::new();
+    for file in &asked.files {
+        let since = file.now.iter().chain(&file.since);
+        for name in std::iter::once(&file.path).chain(since) {
+            for changed in files.get(&name.to_lowercase()).into_iter().flatten() {
+                let is_new = matches!(changed.how, How::Added | How::Renamed);
+                if is_new || changed.names().any(|known| known == name) {
+                    touch(&mut found, file, changed);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn touch(found: &mut Vec<Touched>, file: &NamedFile, changed: &Changed) {
+    if found.iter().all(|touched| touched.path != changed.path) {
+        found.push(Touched {
+            path: changed.path.clone(),
+            named: (file.path != changed.path).then(|| file.path.clone()),
+            how: changed.how,
+        });
+    }
+}
+
 /// The files both a note and a change are about. One that is renamed counts under every
 /// name it had, whoever renamed it.
 fn touched(named: &[NamedFile], files: &HashMap<&str, Vec<&Changed>>) -> Vec<Touched> {
@@ -663,14 +704,7 @@ fn touched(named: &[NamedFile], files: &HashMap<&str, Vec<&Changed>>) -> Vec<Tou
     for file in named {
         for name in [Some(&file.path), file.now.as_ref()].into_iter().flatten() {
             for changed in files.get(name.as_str()).into_iter().flatten() {
-                if found.iter().any(|touched| touched.path == changed.path) {
-                    continue;
-                }
-                found.push(Touched {
-                    path: changed.path.clone(),
-                    named: (file.path != changed.path).then(|| file.path.clone()),
-                    how: changed.how,
-                });
+                touch(&mut found, file, changed);
             }
         }
     }
@@ -682,6 +716,7 @@ struct Rules<'a> {
     change: &'a Change,
     settings: &'a Settings,
     files: HashMap<&'a str, Vec<&'a Changed>>,
+    any_case: HashMap<String, Vec<&'a Changed>>,
 }
 
 impl Rules<'_> {
@@ -730,7 +765,7 @@ impl Rules<'_> {
     /// person ends it that way, from whichever of their seats.
     fn judged(&self, asked: &Asked) -> Option<Judged> {
         let deleted_by = asked.deleted_by.as_ref();
-        let files = touched(&asked.files, &self.files);
+        let files = asked_about(asked, &self.any_case);
         let is_ended =
             deleted_by.is_some_and(|(by, _)| self.settings.is_same_person(by, &asked.by));
         let was_open = |at: u64| self.change.opened.is_some_and(|opened| opened < at);
@@ -833,7 +868,8 @@ impl Rules<'_> {
     }
 
     /// Why an approval does not count. Nobody agrees to a change they were not shown, so
-    /// every file the mark is about has to be what it was then.
+    /// every file the mark is about has to be what it was then, and none may be left out
+    /// that was part of what they agreed to.
     fn not_seen(&self, review: &Review, judged: &Judged, stands_in: bool) -> Option<Unseen> {
         if let Some(void) = review.void {
             return Some(Unseen::Void(void));
@@ -844,10 +880,13 @@ impl Rules<'_> {
         if stands_in && is_older {
             return Some(Unseen::Older);
         }
-        let seen = match &review.saw {
+        let (seen, were) = match &review.saw {
             Saw::This => return None,
             Saw::Unknown => return Some(Unseen::Gone),
-            Saw::Files(files) => by_name(files),
+            Saw::Files(files) => {
+                let were = asked_about(&judged.asked, &by_any_case(files));
+                (by_name(files), were)
+            }
         };
         let is_about = |file: &&Changed| judged.files.iter().any(|t| t.path == file.path);
         let about: Vec<&Changed> = self.change.files.iter().filter(is_about).collect();
@@ -857,7 +896,14 @@ impl Rules<'_> {
             let is_same = |then: &&Changed| then.path == file.path && then.id == file.id;
             file.id.is_some() && then.into_iter().any(is_same)
         };
-        let other = about.iter().find(|file| !is_same(file))?;
+        let is_left_out = |was: &&Touched| {
+            let mut names = about.iter().flat_map(|file| file.names());
+            names.all(|name| name != was.path)
+        };
+        let Some(other) = about.iter().find(|file| !is_same(file)) else {
+            let left_out = were.iter().find(is_left_out);
+            return left_out.map(|was| Unseen::Changed(was.path.clone()));
+        };
         Some(match about.iter().any(|file| had(file)) {
             true => Unseen::Changed(other.path.clone()),
             false => Unseen::Before(other.path.clone()),
@@ -1566,6 +1612,49 @@ mod tests {
         assert_eq!(seen(&["other.ts"]), (true, vec![half.into()]));
         // A file the note is not about may be another one by now.
         assert!(!seen(&["other.ts", "total.ts", "d.ts"]).0);
+    }
+
+    /// Whoever puts one of them back as it was leaves the other half of what was agreed to.
+    #[test]
+    fn an_approval_ends_when_part_of_it_is_taken_out_again() {
+        let files = vec![file("total.ts", None), file("tax.ts", None)];
+        let marked = found(vec![Asked {
+            files,
+            ..asked(1, "emily")
+        }]);
+        let both = vec![modified("total.ts"), modified("tax.ts")];
+        let more = [modified("total.ts"), modified("other.ts")];
+        let change = |files: &[Changed], saw: &[Changed]| Change {
+            files: files.to_vec(),
+            ..one("emilycarter", |review| {
+                review.saw = Saw::Files(saw.to_vec())
+            })
+        };
+        let is_waiting = |change: &Change| judge(&marked, change, &settings("")).is_waiting();
+        assert!(!is_waiting(&change(&both, &both)));
+        assert!(is_waiting(&change(&both[..1], &both)));
+        // What the note is not about may come and go.
+        assert!(!is_waiting(&change(&both[..1], &more[..])));
+    }
+
+    /// On Windows and macOS the two are one file.
+    #[test]
+    fn a_second_file_that_differs_only_in_case_is_asked_about() {
+        let marked = found(vec![Asked {
+            files: vec![file("src/Auth.rs", None)],
+            ..asked(1, "emily")
+        }]);
+        let added = Changed {
+            how: How::Added,
+            ..modified("src/auth.rs")
+        };
+        let change = Change {
+            files: vec![added],
+            ..change()
+        };
+        let report = judge(&marked, &change, &settings(""));
+        assert!(report.is_waiting());
+        assert_eq!(report.asked[0].files[0].path, "src/auth.rs");
     }
 
     #[test]

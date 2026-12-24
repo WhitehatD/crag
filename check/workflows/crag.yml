@@ -34,15 +34,16 @@ permissions:
   id-token: write
 
 # One run at a time for each pull request, and the newest is the one that counts. A comment
-# nobody ticked starts a run as well, and that one has a group of its own.
+# nobody ticked starts a run as well, and so does everybody's own that has the same words.
+# Those have a group of their own, or anybody could end a run that waits.
 concurrency:
-  group: crag-${{ github.event_name == 'issue_comment' && !contains(github.event.comment.body, '- [x] Look again now') && github.run_id || github.event.pull_request.number || github.event.issue.number }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  group: crag-${{ github.event_name == 'issue_comment' && !(github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '- [x] Look again now')) && github.run_id || github.event.pull_request.number || github.event.issue.number }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
 
 jobs:
   look:
     if: >-
       (github.event_name != 'issue_comment' ||
-      (github.event.issue.pull_request && contains(github.event.comment.body, '- [x] Look again now'))) &&
+      (github.event.issue.pull_request && github.event.comment.user.type == 'Bot' && contains(github.event.comment.body, '- [x] Look again now'))) &&
       (github.event_name != 'pull_request_target' || github.event.action != 'edited' || github.event.changes.base)
     runs-on: ubuntu-latest
     timeout-minutes: 15

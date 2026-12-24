@@ -133,7 +133,7 @@ fn marks(conn: &Connection, core: Option<i64>) -> Result<Vec<Mark>> {
             path: file.path,
             commit: file.commit,
             existed: file.sha256.is_some(),
-            now: None,
+            ..NamedFile::default()
         };
         let mark = Mark {
             core: row.get(2)?,

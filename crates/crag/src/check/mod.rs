@@ -847,6 +847,7 @@ impl Names {
                 .filter_map(before)
                 .map(|path| NamedFile {
                     path,
+                    commit: forks.first().cloned(),
                     ..NamedFile::default()
                 }),
         );
@@ -895,13 +896,13 @@ impl Names {
                 let is_it = |known: &&NamedFile| known.path == file.path;
                 let known = notes().flat_map(|note| &note.files).find(is_it);
                 // One of a note in between has the date of the first.
-                file.now = match known {
+                let named = When::Named(file, asked.marked.saved_at);
+                let now = match known {
                     Some(known) => known.now.clone(),
-                    None => {
-                        let named = When::Named(file, asked.marked.saved_at);
-                        history.now(repo, &file.path, named)
-                    }
+                    None => history.now(repo, &file.path, named),
                 };
+                let since = history.since(repo, &file.path, named);
+                (file.now, file.since) = (now, since);
             }
         }
     }

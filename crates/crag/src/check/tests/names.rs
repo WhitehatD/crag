@@ -84,6 +84,69 @@ fn a_commit_that_moves_more_than_git_compares_is_not_passed_over_in_silence() {
     assert_eq!(bed.remarks(&[]), [says]);
 }
 
+/// Whoever moves a file away and back leaves it as it was, and the change says nothing of
+/// it. What anybody does to the file later is still asked about.
+#[test]
+fn a_file_that_was_moved_away_and_back_is_still_asked_about() {
+    for (tag, was_renamed) in [("away", false), ("away-renamed", true)] {
+        let bed = Bed::new(tag);
+        bed.decide(EMILY, 15, bed.note_here(TOTAL));
+        let mut name = TOTAL;
+        if was_renamed {
+            name = "src/total.ts";
+            bed.git(16, &["mv", TOTAL, name]);
+            bed.commit(16);
+        }
+        // With a copy that stays there for a while, or one that is never taken away.
+        for (away, stays) in [("src/x.ts", false), ("src/y.ts", true)] {
+            bed.git(17, &["mv", name, away]);
+            bed.commit(17);
+            if stays {
+                std::fs::copy(bed.repo().join(away), bed.repo().join(name)).unwrap();
+            } else {
+                bed.git(18, &["mv", away, name]);
+            }
+            bed.commit(18);
+            bed.branch(&format!("rework-{stays}"));
+            bed.add_to(name, "changed");
+            bed.commit(21);
+            assert_eq!(bed.says(&[]), WAITS_FOR_EMILY, "{tag} {stays}");
+            bed.git(21, &["checkout", "-q", "main"]);
+        }
+    }
+}
+
+/// One commit adds a copy and the next takes the first away. Neither renames a file.
+#[test]
+fn a_file_that_was_moved_in_two_steps_is_followed() {
+    let bed = Bed::new("two-steps");
+    bed.decide(EMILY, 15, bed.note_here(TOTAL));
+    bed.git(16, &["branch", "-q", "old"]);
+    let new = "src/new.ts";
+    std::fs::copy(bed.repo().join(TOTAL), bed.repo().join(new)).unwrap();
+    bed.commit(16);
+    bed.git(17, &["rm", "-q", TOTAL]);
+    bed.commit(17);
+    bed.branch("rework");
+    bed.add_to(new, "changed");
+    bed.commit(21);
+    assert_eq!(bed.files(), [file(new, TOTAL, "modified")]);
+    assert_eq!(bed.says(&[]), WAITS_FOR_EMILY);
+
+    // A mark on the new name, and a branch from before that changes the old one. Merging
+    // it changes the new file.
+    let bed = Bed::new("two-steps-old");
+    let before = bed.head();
+    std::fs::copy(bed.repo().join(TOTAL), bed.repo().join(new)).unwrap();
+    bed.commit(16);
+    bed.git(17, &["rm", "-q", TOTAL]);
+    bed.commit(17);
+    bed.decide(EMILY, 18, bed.note_here(new));
+    bed.git(20, &["checkout", "-q", "-b", "rework", &before]);
+    bed.change(21);
+    assert_eq!(bed.says(&[]), WAITS_FOR_EMILY);
+}
+
 /// Something is left under the old name, so that old imports still work.
 #[test]
 fn a_file_that_left_a_stub_behind_is_still_the_same_file() {

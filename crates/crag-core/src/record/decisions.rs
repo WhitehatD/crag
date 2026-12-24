@@ -63,6 +63,9 @@ pub struct NamedFile {
     /// What it was renamed to since. The record does not know: whoever has the
     /// repository says it.
     pub now: Option<String>,
+    /// Every name it can have had since, for one somebody asked to be asked about. Which
+    /// of them it has can be hidden by moving it away and back.
+    pub since: Vec<String>,
 }
 
 /// Something that was decided, as it stands now.
@@ -219,7 +222,7 @@ pub fn named_files(conn: &Connection, core: i64, project: Option<&str>) -> Resul
             path: r.get(0)?,
             commit: r.get(1)?,
             existed: r.get(2)?,
-            now: None,
+            ..NamedFile::default()
         })
     })?;
     let mut files: Vec<NamedFile> = files.collect::<rusqlite::Result<_>>()?;
@@ -665,7 +668,7 @@ impl Decision {
                 path,
                 commit,
                 existed,
-                now: None,
+                ..NamedFile::default()
             });
         }
     }

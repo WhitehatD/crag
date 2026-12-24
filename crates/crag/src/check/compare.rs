@@ -22,7 +22,7 @@ pub struct Repo {
     /// The top of its files, or its git folder when it has none.
     pub folder: PathBuf,
     pub has_files: bool,
-    /// What git is told in its environment ([`git::run_with`]).
+    /// What git is told in its environment ([`git::run_at`]).
     env: Vec<(String, Option<String>)>,
     /// What was asked about the history of a commit last. One run answers many pull
     /// requests that go into the same branch.
@@ -57,6 +57,10 @@ const BATCH_BYTES: usize = 16_000;
 /// for so many, and git's own limit is a fifth of this.
 const RENAMES: usize = 5000;
 
+/// The most files that are gone of which it is asked whether they were moved in two steps.
+/// Two states of a repository are compared for each, which takes a moment in a large one.
+const ACROSS: usize = 40;
+
 /// What to do about a copy that has only the newest commits.
 const SHALLOW: &str = "This copy of the repository has only its newest commits. Fetch the whole \
                        history, for example with git fetch --unshallow";
@@ -68,34 +72,32 @@ impl Repo {
             "there is no folder {}",
             crag_core::paths::slash(folder)
         );
-        let ask = |what: &[&str]| -> Result<Output> {
-            git::run(&[&["rev-parse"], what].concat(), folder)
-                .context("crag needs git to compare the files, and could not start it")
+        let repo = |folder: PathBuf, has_files| Repo {
+            folder,
+            has_files,
+            env: Vec::new(),
+            asked: RefCell::default(),
         };
-        let top = ask(&["--show-toplevel"])?;
-        if top.status.success() {
-            return Ok(Repo {
-                folder: PathBuf::from(line_of(&top.stdout)),
-                has_files: true,
-                env: Vec::new(),
-                asked: RefCell::default(),
-            });
-        }
-        let bare = ask(&["--is-bare-repository", "--absolute-git-dir"])?;
-        let said = String::from_utf8_lossy(&bare.stdout).into_owned();
-        match said.lines().collect::<Vec<_>>()[..] {
-            ["true", folder] => Ok(Repo {
-                folder: PathBuf::from(folder),
-                has_files: false,
-                env: Vec::new(),
-                asked: RefCell::default(),
-            }),
-            _ => bail!(
-                "{} is in no git repository that git can read. {}",
-                crag_core::paths::slash(folder),
-                refusal(&top)
+        let whole = folder.canonicalize()?.to_string_lossy().into_owned();
+        let folder = Path::new(crag_core::identity::strip_verbatim(&whole));
+        // git is asked at the top of the files, and in one without any where that is: in a
+        // folder between, one that somebody committed could pass for the repository.
+        let found = match crag_core::identity::git_toplevel(folder) {
+            Some(top) => repo(top, true),
+            None => repo(
+                git::bare_above(folder).unwrap_or_else(|| folder.to_path_buf()),
+                false,
             ),
-        }
+        };
+        let what = match found.has_files {
+            true => "--show-toplevel",
+            false => "--absolute-git-dir",
+        };
+        let folder = found.line(&["rev-parse", what]).with_context(|| {
+            let folder = crag_core::paths::slash(folder);
+            format!("{folder} is in no git repository that git can read")
+        })?;
+        Ok(repo(folder.into(), found.has_files))
     }
 
     /// A new one in an empty folder. It has nothing until [`Repo::fetch`] takes
@@ -184,8 +186,12 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = git::run_with(args, &self.folder, &self.env);
-        let out = out.context("crag could not start git")?;
+        let at = match self.has_files {
+            true => git::At::Files(&self.folder),
+            false => git::At::Bare(&self.folder),
+        };
+        let out = git::run_at(args, at, &self.env);
+        let out = out.context("crag needs git to compare the files, and could not start it")?;
         ensure!(out.status.success(), "{}", refusal(&out));
         Ok(out.stdout)
     }
@@ -458,6 +464,8 @@ pub struct History {
     looked: HashSet<String>,
     /// The names nobody can tell anything about.
     lost: HashSet<String>,
+    /// Those that are gone and were compared with what is there now.
+    crossed: HashSet<String>,
 }
 
 impl History {
@@ -478,6 +486,7 @@ impl History {
             moves: HashMap::new(),
             looked: HashSet::new(),
             lost: HashSet::new(),
+            crossed: HashSet::new(),
         })
     }
 
@@ -538,17 +547,35 @@ impl History {
                 self.lost.insert(name);
             }
         }
+        // One commit can copy a file and a later one take the first away. Neither renames
+        // it, and what was there before both compared with what is there now does.
+        let mut looked = 0;
+        for name in names.iter().rev().map(|file| &file.path) {
+            let is_there = |name: &str| self.there.contains(name);
+            if self.lost.contains(name)
+                || self.can_be(name, &is_there)
+                || !self.crossed.insert(name.clone())
+            {
+                continue;
+            }
+            looked += 1;
+            if looked > ACROSS {
+                self.lost.insert(name.clone());
+            } else {
+                self.look_across(repo, name, names)?;
+            }
+        }
         Ok(())
     }
 
-    /// Finds what a file is called now that was never here under its name: it was
-    /// renamed on the branch it was made on, and the branch was merged as one commit.
-    /// Where a commit is here that a note about it was saved at, git can compare the
-    /// two.
+    /// Finds what a file is called now that no commit here renamed: it was renamed on the
+    /// branch it was made on, and the branch was merged as one commit, or it was moved in
+    /// two steps. Where a commit is here that a note about it was saved at, git can compare
+    /// the two.
     fn look_across(&mut self, repo: &Repo, name: &str, names: &[NamedFile]) -> Result<bool> {
         let commits = names.iter().filter(|file| file.path == name);
-        let commits = commits.filter_map(|file| file.commit.as_deref());
-        for commit in commits.filter_map(|commit| repo.find(commit)) {
+        let commits: HashSet<&str> = commits.filter_map(|file| file.commit.as_deref()).collect();
+        for commit in commits.into_iter().filter_map(|commit| repo.find(commit)) {
             let limit = format!("-l{RENAMES}");
             let how = [
                 "-M",
@@ -567,7 +594,7 @@ impl History {
                         commit: self.base.clone(),
                         at: i64::MAX,
                     };
-                    self.moves.insert(name.into(), vec![moved]);
+                    self.moves.entry(name.into()).or_default().insert(0, moved);
                     return Ok(true);
                 }
             }
@@ -611,6 +638,35 @@ impl History {
             None if self.there.contains(name) => None,
             None => self.of_case(name).cloned(),
         }
+    }
+
+    /// Every name a file can have had since it had this one. A file that was moved away and
+    /// back has two, and one that was copied has both: which of them is the one that was
+    /// meant only a person can say.
+    pub fn since(&self, repo: &Repo, name: &str, when: When) -> Vec<String> {
+        let moves = |name: &str| self.moves.get(name).map_or(&[][..], Vec::as_slice);
+        let first = moves(name)
+            .iter()
+            .filter(|moved| repo.is_after(moved, when));
+        let mut next: Vec<&Moved> = first.collect();
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        while let Some(last) = next.pop() {
+            if !seen.insert((&last.commit, &last.to)) {
+                continue;
+            }
+            if !names.contains(&last.to) {
+                names.push(last.to.clone());
+            }
+            let later = moves(&last.to).iter();
+            // One that was not there yet when the file got its name has nothing to do
+            // with it.
+            next.extend(later.filter(|moved| {
+                last.at == i64::MAX || !repo.is_ancestor(&moved.commit, &last.commit)
+            }));
+        }
+        names.extend(self.of_case(name).cloned());
+        names
     }
 
     /// Whether a file of this name can be one of those `is_one` says yes to, whenever
