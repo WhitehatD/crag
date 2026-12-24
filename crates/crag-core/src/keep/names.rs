@@ -728,6 +728,12 @@ pub(super) struct Look<'r> {
     reals: RefCell<HashMap<String, Option<String>>>,
     /// The top of the repository a folder is in.
     tops: RefCell<HashMap<String, Option<String>>>,
+    /// Whether what is asked about is first looked for among the names in its folder.
+    lists: bool,
+    /// Those names. None of a folder that cannot be listed.
+    names: RefCell<HashMap<String, Option<HashSet<String>>>>,
+    /// Where the last folder of a path that is there leads ([`Look::real`]).
+    ends: RefCell<HashMap<PathBuf, PathBuf>>,
     left: Cell<usize>,
     /// Until when the disk is asked. `None` for as long as it takes.
     until: Cell<Option<Instant>>,
@@ -744,9 +750,74 @@ impl<'r> Look<'r> {
             folders: RefCell::default(),
             reals: RefCell::default(),
             tops: RefCell::default(),
+            lists: false,
+            names: RefCell::default(),
+            ends: RefCell::default(),
             left: Cell::new(ASKED),
             until: Cell::new(None),
         }
+    }
+
+    /// The same for the moments of whole sessions. Windows takes long over each question,
+    /// and nearly all of them are about names that are not there: every word of a command
+    /// can be that of a folder. So each folder is listed once. Elsewhere asking costs less.
+    pub(super) fn of_many(rules: &'r Rules, reach: Reach) -> Look<'r> {
+        Look {
+            lists: cfg!(any(windows, test)),
+            ..Look::new(rules, reach)
+        }
+    }
+
+    /// Whether `path` is known not to be there, by the names in the folder it would be in
+    /// or in one above. Where this says nothing the disk has to be asked.
+    fn is_gone(&self, path: &str) -> bool {
+        if !self.lists || is_share(path) || root_of(path).is_empty() {
+            return false;
+        }
+        let Some((folder, name)) = path[root_of(path).len()..].rsplit_once('/') else {
+            let (root, name) = path.split_at(root_of(path).len());
+            return !name.is_empty() && self.is_missing(root, name);
+        };
+        let folder = &path[..root_of(path).len() + folder.len()];
+        self.is_gone(folder) || self.is_missing(folder, name)
+    }
+
+    /// Whether no name in `folder` can be `name`.
+    fn is_missing(&self, folder: &str, name: &str) -> bool {
+        // A system can take each of these for a name that is written in another way.
+        let is_plain = name.is_ascii()
+            && !name.contains(['~', ':'])
+            && !name.ends_with(['.', ' '])
+            && !name.is_empty();
+        if !is_plain {
+            return false;
+        }
+        let mut names = self.names.borrow_mut();
+        let there = match names.get(folder) {
+            Some(there) => there,
+            None => names
+                .entry(folder.into())
+                .or_insert_with(|| names_in(Path::new(folder))),
+        };
+        let name = name.to_ascii_lowercase();
+        there.as_ref().is_some_and(|there| !there.contains(&name))
+    }
+
+    /// Where `path` really is ([`real`]).
+    fn real(&self, path: &Path) -> PathBuf {
+        let is_there = |folder: &&Path| !self.is_gone(&text_of(folder));
+        let there = path.ancestors().find(is_there).unwrap_or(path);
+        let missing = path.strip_prefix(there).unwrap_or(Path::new(""));
+        if missing.as_os_str().is_empty() {
+            return real(path);
+        }
+        // Many paths end in the same folder.
+        let mut ends = self.ends.borrow_mut();
+        let end = match ends.get(there) {
+            Some(end) => end,
+            None => ends.entry(there.into()).or_insert_with(|| real(there)),
+        };
+        end.join(missing)
     }
 
     /// Goes on to a moment at `at`.
@@ -811,7 +882,7 @@ impl<'r> Look<'r> {
     }
 
     fn leads(&self, path: &Path) -> Result<(), Why> {
-        let real = text_of(&real(path));
+        let real = text_of(&self.real(path));
         if key(&real) != key(&text_of(path)) {
             self.on_list(&key(&real))?;
             self.above(Path::new(&real))?;
@@ -847,6 +918,9 @@ impl<'r> Look<'r> {
 
     /// What the disk says at one folder, without what is above it.
     fn at_folder(&self, folder: &Path) -> Result<(), Why> {
+        if self.is_gone(&text_of(folder)) {
+            return Ok(());
+        }
         let marker = folder.join(MARKER);
         if self.reach == Reach::Whole && marker.symlink_metadata().is_ok() {
             return Err(Why::Marked(text_of(&marker)));
@@ -888,6 +962,9 @@ impl<'r> Look<'r> {
         }
         if let Some(known) = self.folders.borrow().get(path) {
             return Ok(*known);
+        }
+        if self.is_gone(path) {
+            return Ok(false);
         }
         self.asks()?;
         let is = Path::new(path).is_dir();
@@ -1155,7 +1232,7 @@ impl<'r> Look<'r> {
                 false => Ok(()),
             };
         }
-        if !has_slash && !is_pattern && !Path::new(&path).exists() {
+        if !has_slash && !is_pattern && (self.is_gone(&path) || !Path::new(&path).exists()) {
             return Ok(());
         }
         // For a pattern this asks about the folder before it.
@@ -1177,6 +1254,9 @@ impl<'r> Look<'r> {
     }
 
     fn is_link(&self, path: &str) -> Result<bool, Why> {
+        if self.is_gone(path) {
+            return Ok(false);
+        }
         self.asks()?;
         let link = Path::new(path).symlink_metadata();
         Ok(link.is_ok_and(|m| m.is_symlink()))
@@ -1364,6 +1444,29 @@ impl<'r> Look<'r> {
         }
         word.into()
     }
+}
+
+/// The most names of a folder that are kept. One with more is asked about each time.
+const NAMES: usize = 20_000;
+
+/// The names in `folder`, each in the one form in which letters are compared. None where
+/// they cannot be known. A file has none in it.
+fn names_in(folder: &Path) -> Option<HashSet<String>> {
+    let all = match std::fs::read_dir(folder) {
+        Ok(all) => all,
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let mut names = HashSet::new();
+    for entry in all {
+        let name = entry.ok()?.file_name();
+        // Some letters have one capital in common: it is that one that is compared.
+        names.insert(name.to_string_lossy().to_uppercase().to_lowercase());
+        if names.len() > NAMES {
+            return None;
+        }
+    }
+    Some(names)
 }
 
 /// Where `path` really is: every link followed, as far as it exists.

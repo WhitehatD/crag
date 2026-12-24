@@ -938,7 +938,7 @@ impl<'r> Past<'r> {
     fn reaching(rules: &'r Rules, reach: Reach) -> Past<'r> {
         Past {
             rules,
-            look: Look::new(rules, reach),
+            look: Look::of_many(rules, reach),
             held: HashMap::new(),
         }
     }

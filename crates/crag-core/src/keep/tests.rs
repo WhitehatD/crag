@@ -1400,3 +1400,69 @@ fn nothing_is_written_for_a_session_that_is_refused_once_the_ledger_is_held() {
     assert!(writing(&conn, &crag, &Moment::default(), fails).is_err());
     assert_eq!(count(), 1);
 }
+
+/// Over many moments each folder is listed once, and only what can be there is asked about.
+/// That comes to the same as asking about everything.
+#[test]
+fn what_is_decided_from_the_names_in_a_folder_is_what_the_disk_says() {
+    let dir = scratch("listed");
+    for folder in ["work/src", "work/Big Site/docs", "far/acme/keys", "plain/x"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    for marked in ["work/Big Site", "far/acme"] {
+        let marker = dir.join(marked).join(MARKER);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, "").unwrap();
+    }
+    std::fs::write(dir.join("work/notes"), "").unwrap();
+    std::fs::create_dir_all(dir.join("work/Übung")).unwrap();
+    link(&dir.join("far/acme"), &dir.join("work/shortcut"));
+    let rules = listing(&dir.join("home").to_string_lossy(), &[]);
+    let top = names::text_of(&dir);
+    let named = [
+        "src/a.rs notes nothing",
+        "shortcut/keys/one.txt",
+        "shortcut",
+        "SHORTCUT",
+        "SRC/../ShortCut/keys/one.txt",
+        "'Big Site/docs/a.md'",
+        r"Big\ Site/docs/a.md",
+        "big*/docs/a.md",
+        "BIGSIT~1/docs/a.md",
+        "notes/below/it",
+        "shortcut. 'shortcut '",
+        "../far/acme/keys/k ../far/none/keys/k",
+        "no/such/folder/at/all.txt ../../..",
+        "übung/a ÜBUNG/b",
+        &format!("{top}/far/acme/keys/k"),
+        &format!("{top}/plain/x/y/z {top}/nowhere/far/acme"),
+    ];
+    let place = [dir.join("work")];
+    let mut refused = 0;
+    for named in named {
+        let shown = format!("it printed:\n{named}\nand {top}/work/{named}");
+        for (command, text) in [
+            (format!("cat {named}"), String::new()),
+            (String::new(), shown),
+        ] {
+            let m = Moment {
+                places: &place,
+                said: Said {
+                    command: &command,
+                    text: &text,
+                    ..Said::default()
+                },
+                at: Some(1),
+                ..Moment::default()
+            };
+            let asked = rules.may(&m);
+            let past = Past::new(&rules);
+            assert_eq!(past.may_alone(&m), asked, "{command}{text}");
+            // And once it knows the folders.
+            assert_eq!(past.may_alone(&m), asked, "{command}{text}");
+            refused += usize::from(asked.is_err());
+        }
+    }
+    assert!((10..32).contains(&refused), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
