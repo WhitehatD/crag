@@ -6,7 +6,7 @@ import ast, collections, hashlib, json, os, random, re
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
 STANDARD = os.path.dirname(HERE)
-STUDY = os.getenv("CRAG_STUDY") or "D:/playground/crag/study/evals"   # the data and the published runs, read only
+STUDY = os.getenv("CRAG_STUDY") or os.path.expanduser("~/crag-study")   # the data and the published runs, read only
 RUNS, DATA = STUDY + "/runs", STUDY + "/data"
 OUT = HERE + "/out"
 TESTS = ("lme", "beam", "locomo")

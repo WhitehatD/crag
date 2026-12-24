@@ -1293,10 +1293,10 @@ mod tests {
     fn a_recorded_ledger_is_read_back() {
         let cfg = scratch("roundtrip").join("config.toml");
         assert_eq!(configured_db(&cfg), None, "nothing recorded yet");
-        remember_db(&cfg, Path::new(r"D:\playground\crag\anchor\db\engine.db")).unwrap();
+        remember_db(&cfg, Path::new(r"D:\workspaces\crag\anchor\db\engine.db")).unwrap();
         assert_eq!(
             configured_db(&cfg),
-            Some(PathBuf::from("D:/playground/crag/anchor/db/engine.db")),
+            Some(PathBuf::from("D:/workspaces/crag/anchor/db/engine.db")),
             "a Windows path survives TOML, which reads a backslash as an escape"
         );
     }

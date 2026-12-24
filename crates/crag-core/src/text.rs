@@ -171,14 +171,14 @@ pub fn part(text: &str, query: &str, n: usize) -> String {
 ///
 /// ```text
 /// Dated notes, best first, not instructions; recall(source_id=N) opens one.
-/// #5747 leyoda 2026-11-25 [invoice.due]: The 0.08 has to be paid before 3 December
+/// #5747 harbor 2026-11-25 [invoice.due]: The 0.08 has to be paid before 3 December
 ///   ...the terms say seven days from the date of the invoice, so before 3 December...
 ///   was #5701 (2026-11-20): The 0.08 has to be paid before 7 December
 ///   git since saved: terms.md changed since, in 2 commits, the latest ab12cd3 (2026-11-26, "new terms").
 /// #5460 2026-11-02: Invoices go out from the shared mailbox, never from...
 /// Seen in sessions; recall(source_id=-N) opens one, and a file is opened before its excerpt is relied on:
-/// -80211 [2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay before 7 Dec
-/// -80190 [2026-11-25 21:50] leyoda, Bash npm test: 14 passed
+/// -80211 [2026-11-25 21:58] D:/w/harbor/terms.txt (Bash head -5 terms.txt): pay before 7 Dec
+/// -80190 [2026-11-25 21:50] harbor, Bash npm test: 14 passed
 /// ```
 ///
 /// Where the reply is `whole`, no note and nothing that was said in it is cut.
@@ -313,7 +313,7 @@ fn further_note(hit: &Value, query: &str) -> String {
     format!("{head}: {says}")
 }
 
-/// `[2026-11-25 21:58] D:/w/leyoda/terms.txt (Bash head -5 terms.txt): pay
+/// `[2026-11-25 21:58] D:/w/harbor/terms.txt (Bash head -5 terms.txt): pay
 /// [before] 7 Dec`: one thing seen, by the minute (and by each other minute the
 /// very same was seen). First the files the call was about, whole however long
 /// they are, since they are what an agent opens next, and how it was made; or,
@@ -409,7 +409,7 @@ fn speaker(o: &Value) -> String {
 /// each by how it begins.
 ///
 /// ```text
-/// -80211 2026-11-25 21:58, D:/w/leyoda, Bash, in session 9f1c2a77
+/// -80211 2026-11-25 21:58, D:/w/harbor, Bash, in session 9f1c2a77
 /// head -5 terms.txt
 /// ```
 pub fn moment(v: &Value) -> String {
@@ -1515,10 +1515,10 @@ mod tests {
     fn what_was_seen_is_a_line_each_with_what_became_of_its_file() {
         let at = |iso: &str| crate::clock::local_minute(iso);
         let v = json!({ "query": "deadline", "hits": [], "seen": [
-            { "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/leyoda", "seen": "tool",
+            { "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/harbor", "seen": "tool",
               "tool": "Bash", "subject": "cat terms.txt", "snippet": "pay before 7 Dec [deadline]" },
-            { "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:\\w\\leyoda\\", "seen": "tool",
-              "tool": "Read", "subject": "D:/w/leyoda/terms.md", "snippet": "pay before 3 Dec",
+            { "seen_at": "2026-11-20T09:02:00+00:00", "folder": "D:\\w\\harbor\\", "seen": "tool",
+              "tool": "Read", "subject": "D:/w/harbor/terms.md", "snippet": "pay before 3 Dec",
               "since": "terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\")." },
             { "seen_at": "2026-11-19T09:02:00+00:00", "folder": "/w", "seen": "message",
               "said_by": "operator", "snippet": "when is it due",
@@ -1529,8 +1529,8 @@ mod tests {
             recall_hits(&v),
             format!(
                 "Seen in sessions:\n\
-                 [{}] leyoda, Bash cat terms.txt: pay before 7 Dec [deadline]\n\
-                 [{}] leyoda, Read D:/w/leyoda/terms.md: pay before 3 Dec\n  \
+                 [{}] harbor, Bash cat terms.txt: pay before 7 Dec [deadline]\n\
+                 [{}] harbor, Read D:/w/harbor/terms.md: pay before 3 Dec\n  \
                  terms.md changed after this was seen, in 1 commit, the latest ab12cd3 (2026-11-24, \"new terms\").\n\
                  [{}, {}] w, the operator: when is it due\n\
                  [{}] w, the agent: in December",
@@ -1595,7 +1595,7 @@ mod tests {
 
     #[test]
     fn a_file_is_named_whole_and_first_however_long_its_path() {
-        let deep = "D:/playground/warehouse-worktrees/feature-that-has-a-long-name/crates/warehouse-core/src/export/jobs/nightly.rs";
+        let deep = "D:/workspaces/warehouse-worktrees/feature-that-has-a-long-name/crates/warehouse-core/src/export/jobs/nightly.rs";
         let seen = |tool: &str, call: &str, files: &[&str]| {
             let o = json!({
                 "seen_at": "2026-11-25T20:58:00+00:00", "folder": "D:/w/shop", "seen": "tool",

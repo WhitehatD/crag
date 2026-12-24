@@ -4407,16 +4407,16 @@ mod tests {
             Harness::Codex,
             &codex_post_tool(
                 "mcp__crag__recall",
-                json!({ "query": "port", "project": "leyoda" }),
+                json!({ "query": "port", "project": "harbor" }),
             ),
         );
         assert!(got.touched.is_empty());
-        assert_eq!(got.project.as_deref(), Some("leyoda"));
+        assert_eq!(got.project.as_deref(), Some("harbor"));
         let call = got.call.unwrap();
         assert_eq!(call.tool, "mcp__crag__recall");
         assert_eq!(
             call.subject.as_deref(),
-            Some(r#"{"project":"leyoda","query":"port"}"#)
+            Some(r#"{"project":"harbor","query":"port"}"#)
         );
     }
 
@@ -5007,7 +5007,7 @@ command = "C:/node_repl.exe"
 NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS = "1000"
 
 [mcp_servers.crag]
-command = "D:/playground/crag/.venv/Scripts/crag-anchor-mcp.exe"
+command = "D:/workspaces/crag/.venv/Scripts/crag-anchor-mcp.exe"
 
 [mcp_servers.crag.env]
 CRAG_ANCHOR_URL = "http://127.0.0.1:8786"

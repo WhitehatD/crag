@@ -25,12 +25,11 @@ const notes = new Database(join(ab, "notes.db"), { readonly: true }).query(
 const cases = JSON.parse(readFileSync(join(ab, "cases.json"), "utf-8"));
 // claude-mem's project key for a folder is what its generator reads for it; a note goes under every
 // key whose folders crag files under the note's project (the same nearest-project rule the cases use).
+// Which project a folder is: [[a part of its path, the project], ...] in a file of whoever runs this.
+const projects = process.env.CRAG_BENCH_PROJECTS ? JSON.parse(readFileSync(process.env.CRAG_BENCH_PROJECTS, "utf-8")) : [];
 const projOf = (cwd) => {
   const c = cwd.toLowerCase().replaceAll("\\", "/");
-  for (const [k, v] of [["outreach-system", "outreach"], ["claude-code-fork", "claudex"], ["infra-playbook", "infra"], ["leyoda-crm", "leyoda-crm"],
-    ["leyoda-dev", "leyoda-dev"], ["- leyoda", "leyoda"], ["thesis", "thesis"], ["hosting platform", "metrichost"], ["mizele", "mizele"],
-    ["playground/frontend", "frontend"], ["playground/crag", "crag"], ["phone-agent", "phone-agent"]]) if (c.includes(k)) return v;
-  return "global";
+  return projects.find(([part]) => c.includes(part))?.[1] ?? "global";
 };
 const keys = new Map(); // crag project -> set of claude-mem keys
 for (const c of cases) {

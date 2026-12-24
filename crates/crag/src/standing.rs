@@ -334,7 +334,7 @@ pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
 /// `same_dir` is: a raw component compare fails silently across `\` vs `/`
 /// and Windows' case-insensitive filesystem. The boundary check
 /// (`starts_with(ancestor + "/")`) exists so `D:/play` does not match
-/// `D:/playground` — a prefix of the STRING is not a prefix of the PATH.
+/// `D:/workspaces` — a prefix of the STRING is not a prefix of the PATH.
 pub(crate) fn is_ancestor_of(ancestor: &Path, descendant: &Path) -> bool {
     let under = |a: String, d: String| d == a || d.starts_with(&format!("{a}/"));
     under(normalize_path_str(ancestor), normalize_path_str(descendant))

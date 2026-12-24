@@ -827,7 +827,7 @@ mod tests {
         let conn = ledger();
         record(&conn, &said("D:/w/crag", "s", "add observations")).unwrap();
         record(&conn, &did("D:/w/crag/crates", "s", "Bash", "cargo test")).unwrap();
-        record(&conn, &said("D:/w/leyoda", "s", "and the brief")).unwrap();
+        record(&conn, &said("D:/w/harbor", "s", "and the brief")).unwrap();
         let got = session(&conn, "s", None, Depth::WHOLE).unwrap().unwrap();
         assert_eq!(got.said, vec!["add observations", "and the brief"]);
         assert_eq!(got.did, vec!["ran cargo test"]);
@@ -911,7 +911,7 @@ EOF"
     #[test]
     fn work_in_another_folder_is_not_where_this_one_left_off() {
         let conn = ledger();
-        record(&conn, &said("D:/w/leyoda", "old", "the brief")).unwrap();
+        record(&conn, &said("D:/w/harbor", "old", "the brief")).unwrap();
         record(&conn, &said("D:/w/crag", "new", "hi")).unwrap();
         assert_eq!(left_off(&conn, "D:/w/crag", Some("new")).unwrap(), None);
     }

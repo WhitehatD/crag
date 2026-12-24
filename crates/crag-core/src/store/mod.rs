@@ -273,7 +273,7 @@ pub fn normalize_root(raw: &str) -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-/// git-bash writes `/d/playground/crag` for `D:/playground/crag`. A cwd
+/// git-bash writes `/d/workspaces/crag` for `D:/workspaces/crag`. A cwd
 /// recorded from a bash session has to resolve on the same machine's native
 /// filesystem, so the rewrite happens here rather than at every call site.
 #[cfg(windows)]

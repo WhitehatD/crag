@@ -50,12 +50,12 @@ fn register(conn: &Connection, project: &str, root: &Path) {
 }
 
 /// A workspace folder that is no repository, holding two registered projects,
-/// `crag` and `leyoda`, each a real one.
+/// `crag` and `harbor`, each a real one.
 fn workspace(tag: &str) -> (PathBuf, Connection, PathBuf) {
     let dir = place(tag);
     let (db, conn) = ledger(&dir);
-    let workspace = dir.join("playground");
-    for project in ["crag", "leyoda"] {
+    let workspace = dir.join("workspaces");
+    for project in ["crag", "harbor"] {
         register(&conn, project, &repository(&workspace.join(project)));
     }
     (db, conn, workspace)
@@ -344,7 +344,7 @@ fn the_first_prompt_says_where_the_last_session_here_stopped() {
     assert!(told.contains("recall(session=\"first\")"), "{told}");
     let again = ask(&at, "second");
     assert!(!again.contains("session=\"first\""), "once: {again}");
-    let elsewhere = ask(&w.join("leyoda"), "third");
+    let elsewhere = ask(&w.join("harbor"), "third");
     assert!(!elsewhere.contains("\"second\""), "{elsewhere}");
     assert_eq!(count(&conn, "session_now WHERE session LIKE '%d'"), 2);
 }
@@ -1087,11 +1087,11 @@ fn a_session_launched_in_a_workspace_narrows_to_the_projects_it_touched() {
         assert_eq!(here.folder(Some(&w)), crag_core::paths::slash(&w));
         p
     };
-    assert_eq!(names(&conn), ["crag", "leyoda"], "no evidence yet");
+    assert_eq!(names(&conn), ["crag", "harbor"], "no evidence yet");
     // Stale evidence is no evidence; another session's is not this one's.
     touched_row(&conn, "codex-2", "crag", 6 * 60 * 60);
-    touched_row(&conn, "someone-else", "leyoda", 60);
-    assert_eq!(names(&conn), ["crag", "leyoda"]);
+    touched_row(&conn, "someone-else", "harbor", 60);
+    assert_eq!(names(&conn), ["crag", "harbor"]);
     touched_row(&conn, "codex-2", "crag", 60);
     assert_eq!(names(&conn), ["crag"], "it works in crag");
 }
@@ -1123,11 +1123,11 @@ fn a_folder_with_no_repository_is_its_own_project_or_the_known_one_that_holds_it
 #[test]
 fn a_path_prefix_is_not_a_path_ancestor() {
     let under = |a: &str, b: &str| is_ancestor_of(Path::new(a), Path::new(b));
-    assert!(under("D:/playground", "D:/playground/crag"));
-    assert!(under("D:/playground", "D:/playground"));
-    assert!(!under("D:/play", "D:/playground"));
+    assert!(under("D:/workspaces", "D:/workspaces/crag"));
+    assert!(under("D:/workspaces", "D:/workspaces"));
+    assert!(!under("D:/work", "D:/workspaces"));
     // The two spellings of one directory agree, and so does a slash at its end.
-    assert!(under(r"D:\Playground", "d:/playground/crag"));
+    assert!(under(r"D:\Workspaces", "d:/workspaces/crag"));
     assert!(same_dir(Path::new("D:/repo/"), Path::new(r"D:\repo")));
     assert!(!same_dir(Path::new("D:/repo"), Path::new("D:/other")));
 }

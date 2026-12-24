@@ -1427,7 +1427,7 @@ mod tests {
     #[test]
     fn the_codex_hash_matches_what_codex_wrote_for_a_trusted_hook() {
         // Taken from a real ~/.codex/config.toml after "Trust all" in Codex 0.167.
-        let hook = json!({"type": "command", "command": "C:/Users/alexc/.crag/bin/crag.exe hook prompt", "timeout": 8});
+        let hook = json!({"type": "command", "command": "C:/Users/ana/.crag/bin/crag.exe hook prompt", "timeout": 8});
         assert_eq!(
             codex_hook_hash("user_prompt_submit", None, &hook),
             "sha256:d7124eb2021dc6f1986957c697e035b33ece595e45ad0467a74b5a4fb1fe56fe"
@@ -1607,7 +1607,7 @@ mod tests {
     fn a_stop_hook_hashes_without_its_matcher_as_codex_does() {
         // From the same config.toml, after Trust all: the Stop entry has
         // "matcher": "*" in hooks.json, which Codex ignores for Stop.
-        let hook = json!({"type": "command", "command": "C:/Users/alexc/.crag/bin/crag.exe hook reply", "timeout": 3});
+        let hook = json!({"type": "command", "command": "C:/Users/ana/.crag/bin/crag.exe hook reply", "timeout": 3});
         assert_eq!(
             codex_hook_hash("stop", Some("*"), &hook),
             "sha256:1a7e975e09fdc6ddcdb9e575038802b346f1c1d09c6aeb76678c0a9663131e97"

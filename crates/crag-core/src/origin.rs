@@ -289,7 +289,7 @@ mod tests {
                 at: "2026-12-21T10:00:01Z".into()
             }]
         );
-        let codex = r#"{"timestamp":"2026-12-17T23:21:56.348Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"T1","item":{"type":"McpToolCall","server":"crag","tool":"save","result":{"content":[{"type":"text","text":"Saved #6466 in hesperus."}]}}}}"#;
+        let codex = r#"{"timestamp":"2026-12-17T23:21:56.348Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"T1","item":{"type":"McpToolCall","server":"crag","tool":"save","result":{"content":[{"type":"text","text":"Saved #6466 in harbor."}]}}}}"#;
         assert_eq!(saves_in_codex(codex.as_bytes())[0].note, 6466);
         assert_eq!(saves_in_codex(codex.as_bytes())[0].session, "T1");
         assert_eq!(saved_number("Saved #12 in x"), Some(12));

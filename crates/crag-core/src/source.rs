@@ -205,7 +205,7 @@ mod tests {
         let conn = ledger();
         let a = find_or_create_repo(&conn, "crag", "AGENTS.md").unwrap();
         let b = find_or_create_repo(&conn, "crag", "CLAUDE.md").unwrap();
-        let c = find_or_create_repo(&conn, "leyoda", "AGENTS.md").unwrap();
+        let c = find_or_create_repo(&conn, "harbor", "AGENTS.md").unwrap();
         assert_ne!(a, b);
         assert_ne!(a, c);
     }

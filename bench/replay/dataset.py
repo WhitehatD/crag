@@ -11,14 +11,12 @@ LEDGER = os.environ.get("CRAG_DB", os.path.expanduser("~/.crag/engine.db"))
 db = sqlite3.connect(f"file:{LEDGER}?mode=ro", uri=True)
 created = {i: c for i, c in db.execute("SELECT id, created_at FROM insights WHERE origin='ledger'")}
 
+# Which project a folder is: [[a part of its path, the project], ...] in a file of whoever runs this.
+PROJECTS = json.load(open(os.environ["CRAG_BENCH_PROJECTS"], encoding="utf-8")) if os.environ.get("CRAG_BENCH_PROJECTS") else []
+
 def project(cwd):
     c = cwd.lower().replace("\\", "/")
-    for k, v in [("outreach-system", "outreach"), ("claude-code-fork", "claudex"), ("infra-playbook", "infra"),
-                 ("leyoda-crm", "leyoda-crm"), ("leyoda-dev", "leyoda-dev"), ("- leyoda", "leyoda"),
-                 ("thesis", "thesis"), ("hosting platform", "metrichost"), ("mizele", "mizele"),
-                 ("playground/frontend", "frontend"), ("playground/crag", "crag")]:
-        if k in c: return v
-    return "global"
+    return next((name for part, name in PROJECTS if part in c), "global")
 
 def blocks(c, kind):
     return [] if isinstance(c, str) else [x for x in c or [] if isinstance(x, dict) and x.get("type") == kind]

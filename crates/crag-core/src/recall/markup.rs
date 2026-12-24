@@ -210,9 +210,9 @@ mod tests {
     #[test]
     fn a_bare_parameter_line_at_the_end_is_a_tail() {
         let (story, leaked) =
-            split("prose ends here\n<parameter name=\"project\">metrichost").unwrap();
+            split("prose ends here\n<parameter name=\"project\">hostingapp").unwrap();
         assert_eq!(story, "prose ends here");
-        assert_eq!(leaked.project.as_deref(), Some("metrichost"));
+        assert_eq!(leaked.project.as_deref(), Some("hostingapp"));
     }
 
     #[test]

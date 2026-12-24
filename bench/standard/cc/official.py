@@ -23,7 +23,7 @@ lock = threading.Lock()
 
 
 def key():
-    path = os.getenv("CRAG_JUDGE_ENV") or "D:/playground/halo-private/.env"   # where the published grading read it
+    path = os.getenv("CRAG_JUDGE_ENV") or sys.exit("CRAG_JUDGE_ENV names no file with OPENAI_API_KEY in it")
     for l in open(path, encoding="utf-8"):
         name, _, value = l.partition("=")
         if name.strip().removeprefix("export ").strip() == "OPENAI_API_KEY":

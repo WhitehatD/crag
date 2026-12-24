@@ -362,6 +362,27 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   never takes a notice of a background task for what you asked last.
 - The address for a security problem is support@crag.sh.
 
+### Security
+
+- A cloned repository could run a program of its own on your computer. It takes a
+  repository that was made for it: with a folder in it that git takes for a repository of
+  its own, whose settings name a program. When crag asked git about a file in that folder,
+  after a save that named it or before a tool call on it, git started the program. Every
+  version since 1.0.0 is affected. crag asks git at the top of the working tree now, never
+  in such a folder, and tells git to start nothing that a repository names and to fetch
+  nothing.
+- A path on another computer (`\\server\share\file`) in a tool call is not looked at any
+  more, unless the session works there. Windows signs in to the computer such a path
+  names, and crag looked before you were asked whether the call may be made.
+- What an answer of `recall` quotes cannot end crag's own block, pass for a message of your
+  agent's program, or begin like one of crag's lines and say something in your name.
+- The words an agent searches for, and the end of a long reply, are kept without the
+  secrets in them.
+- On Windows the npm package starts the PowerShell of Windows by its full path. It looked
+  in the folder it was run in first.
+- SQLite 3.54, and newer versions of the libraries that read JSON, zstd, addresses and
+  encrypted connections, each of which had a known hole.
+
 ## [1.0.8] - 2026-12-21
 
 ### Added

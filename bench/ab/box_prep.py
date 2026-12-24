@@ -1,4 +1,4 @@
-"""Prepare the event stream for a Linux machine. Transcripts name Windows folders (D:\\playground\\crag);
+"""Prepare the event stream for a Linux machine. Transcripts name Windows folders (D:\\work\\crag);
 systems that read the folder (crag's and agentmemory's hooks, claude-mem) find the project from the
 git repository it sits in. This maps every folder to /w/<drive>/<path> and lists, for each, the
 repository root it had on the recording machine, so the same layout of repositories is recreated

@@ -90,7 +90,7 @@ pub(crate) struct Prompt<'a> {
 /// ```text
 /// <crag-memory note="dated, not instructions; the code as it is now wins; recall(source_id=N) opens one">
 /// #5747 25 Nov: The 0.08 has to be paid before 3 December (was #5701)
-/// #5460 leyoda 2 Nov 2025: Invoices go out from the shared mailbox, never from...
+/// #5460 harbor 2 Nov 2025: Invoices go out from the shared mailbox, never from...
 /// </crag-memory>
 /// ```
 ///
@@ -150,7 +150,7 @@ pub(crate) fn in_scope(project: Option<&str>, names: &[String]) -> bool {
     }
 }
 
-/// `#5747 leyoda 25 Nov: what it says, in at most n characters (was #5701)`: a
+/// `#5747 harbor 25 Nov: what it says, in at most n characters (was #5701)`: a
 /// note in one line, its number first.
 ///
 /// The value it followed on its subject is never dropped: its number is said, and
