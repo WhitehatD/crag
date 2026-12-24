@@ -49,7 +49,7 @@ pub const SIGNS: usize = 11;
 const LABELS: [usize; 2] = [0, 2];
 pub(crate) const WORDS: [usize; 2] = [1, 3];
 const RECORD: usize = 4;
-const AGE: usize = 5;
+pub(crate) const AGE: usize = 5;
 const HERE: usize = 6;
 const NOWHERE: usize = 7;
 /// Of the prompt, of the prompt with the reply, and of the record.

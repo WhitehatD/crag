@@ -12,7 +12,7 @@
 //! helped (`docs/design/footprint.md`, "Silence when no note fits").
 
 use crate::maths::ln_1p;
-use crate::rank::{best_less, ranked, signs, Ask, Index, Near, Ranked, Shown, Weights, WORDS};
+use crate::rank::{best_less, ranked, signs, Ask, Index, Near, Ranked, Shown, Weights, AGE, WORDS};
 
 /// What the signs of a note and its likenesses are worth.
 const WORTH: Weights = Weights {
@@ -45,6 +45,12 @@ const FLOOR: f32 = -3.3168;
 /// lines to be said for nothing.
 const MANY: f32 = 3_000.0;
 const FALLS: f32 = 0.4;
+
+/// In a ledger whose first note is younger than this, in days, the floor lies higher, by
+/// what a note has lost in worth once it is that old. Age tells the notes of a week from
+/// those of last year; where all of them are of this week it takes nothing off any, and
+/// they came over the floor for that alone.
+const GROWN: f32 = 100.0;
 
 /// What a word weighs that one note of five thousand has. In a smaller ledger every word
 /// weighs less, and in a larger one more, so the two signs that add words up are brought
@@ -84,7 +90,9 @@ pub fn likely<E>(
     for sign in &mut found.signs {
         WORDS.iter().for_each(|k| sign[*k] *= scale);
     }
-    let over = AGAINST - floor(many);
+    let ages = found.numbers.iter().zip(&found.signs);
+    let ages = ages.filter(|(n, _)| **n != 0).map(|(_, sign)| sign[AGE]);
+    let over = AGAINST - floor(many, ages.fold(0.0, f32::max));
     let more = |i: usize| {
         let [prompt, before] = near[i].unwrap_or(unread);
         prompt * WORTH.near[0] + before * WORTH.near[1] + over
@@ -92,9 +100,12 @@ pub fn likely<E>(
     Ok(ranked(ask, index, &found, &WORTH.signs, more))
 }
 
-/// The floor in a ledger of so many notes.
-fn floor(many: f32) -> f32 {
-    FLOOR - FALLS * ln_1p((MANY / many - 1.0).max(0.0))
+/// The floor in a ledger of so many notes, the first of them of that age, as its
+/// sign has it.
+fn floor(many: f32, first: f32) -> f32 {
+    let few = FALLS * ln_1p((MANY / many - 1.0).max(0.0));
+    let young = -WORTH.signs[AGE] * (ln_1p(GROWN) - first).max(0.0);
+    FLOOR - few + young
 }
 
 /// The one of `all` that stands at [`UNREAD`].
@@ -154,6 +165,16 @@ mod tests {
     /// How far over the floor each of some notes is, by its number: `near` says how near
     /// each is.
     fn over(asked: &str, many: u32, near: impl Fn(u32) -> Option<Near>) -> Vec<(u32, f32)> {
+        over_after(1, asked, many, near)
+    }
+
+    /// The same, where the first note is `days` old and the others are of yesterday.
+    fn over_after(
+        days: u32,
+        asked: &str,
+        many: u32,
+        near: impl Fn(u32) -> Option<Near>,
+    ) -> Vec<(u32, f32)> {
         let docs: Vec<Doc> = (1..=many)
             .map(|number| {
                 let headline = match number {
@@ -163,7 +184,7 @@ mod tests {
                 };
                 let note = Note {
                     number,
-                    saved_at: NOW - 86_400,
+                    saved_at: NOW - 86_400 * if number == many { days } else { 1 },
                     project: 1,
                     headline: &headline,
                     ..Default::default()
@@ -215,12 +236,31 @@ mod tests {
 
     #[test]
     fn the_floor_falls_with_few_notes_and_stays_from_many_on() {
-        assert_eq!(floor(MANY), FLOOR);
-        assert_eq!(floor(50_000.0), FLOOR);
-        let at = |many: f32| FLOOR - floor(many);
+        let grown = ln_1p(GROWN);
+        assert_eq!(floor(MANY, grown), FLOOR);
+        assert_eq!(floor(50_000.0, grown), FLOOR);
+        let at = |many: f32| FLOOR - floor(many, grown);
         assert!((at(300.0) - 0.921_034).abs() < 1e-5);
         assert!((at(1.0) - 3.202_547).abs() < 1e-5);
         assert!(at(20.0) > at(200.0) && at(200.0) > at(2_999.0));
+    }
+
+    #[test]
+    fn the_floor_is_higher_in_a_young_ledger_and_no_note_comes_over_it_by_growing_old() {
+        let at = |days: f32| floor(MANY, ln_1p(days)) - FLOOR;
+        assert_eq!((at(GROWN), at(3_000.0)), (0.0, 0.0));
+        // 0.4363 * ln(101 / (1 + days))
+        assert!((at(0.0) - 2.013_577).abs() < 1e-5);
+        assert!((at(1.0) - 1.711_157).abs() < 1e-5);
+        assert!((at(45.0) - 0.343_141).abs() < 1e-5);
+        // The first note tells the age, and every other one is held against that.
+        let near = |_: u32| Some([0.6; 2]);
+        let (young, old) = (over(ASKED, 40, near), over_after(400, ASKED, 40, near));
+        for number in 1..40 {
+            let more = of(&old, number) - of(&young, number);
+            assert!((more - at(1.0)).abs() < 1e-3, "{number}: {more}");
+        }
+        assert!(of(&old, 40) < of(&young, 40) + at(1.0));
     }
 
     #[test]
