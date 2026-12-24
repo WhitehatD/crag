@@ -8,6 +8,7 @@ use anyhow::Result;
 use crag_core::moving::{self, stage, Stage};
 use crag_core::Deadline;
 use rusqlite::Connection;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -32,15 +33,15 @@ const FOR_GRANTED: Duration = Duration::from_secs(10);
 /// Whether a daemon of an older crag still has the ledger at `db` open. Until it
 /// is gone the ledger is not packed, and `crag status` says so.
 pub(crate) fn daemon_left(db: &Path) -> Result<bool> {
-    static SAID: Mutex<Option<(PathBuf, Instant, bool)>> = Mutex::new(None);
+    static SAID: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((of, at, is)) = said.as_ref() {
-        if of == db && at.elapsed() < FOR_GRANTED {
+    if let Some((at, is)) = said.get(db) {
+        if at.elapsed() < FOR_GRANTED {
             return Ok(*is);
         }
     }
     let left = has_open(&service::daemons(), db, &crate::default_db()) || answers(DAEMON_URL, db);
-    *said = Some((db.to_path_buf(), Instant::now(), left));
+    said.insert(db.to_path_buf(), (Instant::now(), left));
     Ok(left)
 }
 

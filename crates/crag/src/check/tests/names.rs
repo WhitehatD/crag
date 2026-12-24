@@ -2,6 +2,7 @@
 //! to be. When one is missed the check passes without a word, so every way there is to
 //! lose a file has a test here.
 
+#[cfg(unix)]
 use super::hub::{green, red, Hub, REPO};
 use super::*;
 
