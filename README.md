@@ -127,10 +127,26 @@ crag runs on Windows, macOS, Linux and FreeBSD, on Intel, AMD and ARM processors
 Claude Code, Codex, GitHub Copilot, Gemini CLI, Kiro, Devin (Windsurf), Qwen
 Code, Factory Droid, OpenCode and Grok Build (formerly Cursor).
 
-In Grok Build notes come when the agent opens a file or looks something up, and not with
-your prompt. In all the others they come both ways. We have not watched a whole session
-in Kiro, Devin and the Grok Build desktop app, because they need an account. What we say
-of them follows their own documentation.
+Every one saves notes, searches them and shares them with your team. The rest depends on
+what the tool lets crag do.
+
+| | Notes with your message | A note with the file | Told before a change | "Ask me first" in one step |
+|---|:---:|:---:|:---:|:---:|
+| Claude Code | yes | yes | yes | yes |
+| Codex | yes | yes | yes | yes |
+| Qwen Code | yes | yes | at the first touch | yes |
+| OpenCode | yes | yes | at the first touch | yes |
+| GitHub Copilot | yes | yes | at the first touch | confirm it once |
+| Gemini CLI | yes | yes | at the first touch | confirm it once |
+| Kiro | yes | yes | at the first touch | confirm it once |
+| Devin (Windsurf) | yes | yes | at the first touch | confirm it once |
+| Factory Droid | yes | yes | at the first touch | confirm it once |
+| Grok Build | no | yes | at the first touch | confirm it once |
+
+To confirm, you type `crag ask-first` in a terminal and say yes. Those tools don't show
+crag who typed a message, and only you may mark a decision. We have not watched a whole
+session in Kiro, Devin and the Grok Build desktop app, because they need an account. What
+we say of them follows their own documentation.
 
 ## For a team and for pull requests
 
@@ -145,8 +161,8 @@ Sharing through crag.sh is not open yet.
 
 **1. Say it.** Tell your agent, "Tests never run on the live database. Ask me first." It
 saves the note, with the files it is about, and marks it. For a note you already have,
-say "Ask me first about #12". Only you can do that. An agent can't mark anything unless
-you typed those words.
+say "Ask me first about #12". Only you can do that, never an agent by itself. In
+[some tools](#works-with) you also confirm it once.
 
 **2. A pull request changes one of those files.** You are asked for a review, the check
 `crag / decisions` turns red, and one comment says why.
