@@ -77,10 +77,17 @@ pub fn local_clock(iso: &str) -> String {
 /// counts back to ([`crag_find::when::days`]), by the clock on this device's wall.
 pub fn during(question: &str) -> Vec<(u32, u32)> {
     let now = crate::store::stamp::now().as_secs() as i64;
-    let offset = OffsetDateTime::from_unix_timestamp(now)
-        .map_or(0, |at| i64::from(local(at).0.offset().whole_seconds()));
-    let second = |day: i64| (day * 86_400 - offset).clamp(0, i64::from(u32::MAX)) as u32;
-    let days = crag_find::when::days(question, (now + offset).div_euclid(86_400));
+    let offset = |at: i64| {
+        OffsetDateTime::from_unix_timestamp(at)
+            .map_or(0, |at| i64::from(local(at).0.offset().whole_seconds()))
+    };
+    // In summer a clock can be an hour further than it is today.
+    let second = |day: i64| {
+        let midnight = day * 86_400;
+        let there = midnight - offset(midnight - offset(now));
+        there.clamp(0, i64::from(u32::MAX)) as u32
+    };
+    let days = crag_find::when::days(question, (now + offset(now)).div_euclid(86_400));
     let of = days.into_iter();
     of.map(|(from, to)| (second(from), second(to + 1).saturating_sub(1)))
         .collect()
@@ -170,6 +177,13 @@ mod tests {
         assert_eq!(days[0].1 - days[0].0, 86_399);
         assert_eq!(date_of_unix(days[0].0.into()), "2026-10-02");
         assert_eq!(date_of_unix(days[0].1.into()), "2026-10-02");
+        // In winter and in summer.
+        for day in ["2026-01-15", "2026-04-15", "2026-07-15", "2026-11-15"] {
+            let days = during(&format!("what was said on {day}?"));
+            assert_eq!(date_of_unix(days[0].0.into()), day);
+            assert!(date_of_unix(i64::from(days[0].0) - 1).as_str() < day);
+            assert_eq!(date_of_unix(days[0].1.into()), day);
+        }
         assert!(during("what was said?").is_empty());
         assert_eq!(local_weekday("2026-10-02T12:00:00+00:00"), "Fri");
         assert_eq!(local_weekday("garbage"), "");
