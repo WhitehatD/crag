@@ -50,3 +50,30 @@ and 99.0% at 60. Under 30 crag quotes only the best part of each passage.
 - A question without an answer at the end counts as wrong.
 - Each answer is graded once. No second run because the first was low.
 - All questions are the figure. Those nobody ever looked at are given beside it.
+
+## What came out
+
+Added after the runs of December 25, 2026, 01:03 to 01:26. Nothing above was changed. Every
+question has an answer, and each was graded once.
+
+| | Answered by | December 23 | crag 1.1.0 | Never looked at |
+|---|---|---:|---:|---:|
+| LongMemEval_S | Claude Opus 5.6 | 493 of 500 = 98.6% | **494 of 500 = 98.8%** | 376 of 379 = 99.2% |
+| LoCoMo | Claude Opus 5.6 | 1,482 of 1,540 = 96.2% | **1,476 of 1,540 = 95.8%** | 1,190 of 1,238 = 96.1% |
+| BEAM 100K | Claude Opus 5.5 | 77.4 | **78.4** | 78.7 |
+| BEAM 100K | Claude Opus 5.6 | 72.8 | **75.3** | 76.5 |
+
+Question by question against December, and how often a difference at least as large comes from chance alone
+(20,000 random swaps):
+
+| | Better | Worse | By chance |
+|---|---:|---:|---:|
+| LongMemEval_S | 3 | 2 | 100% |
+| LoCoMo | 22 | 28 | 48% |
+| BEAM 100K, Opus 5.5 | 84 | 62 | 47% |
+| BEAM 100K, Opus 5.6 | 97 | 62 | 6% |
+
+So 1.1.0 is as good as what was measured in December, and none of these shows that it is better. More proof in the
+text of LoCoMo (1,359 against 1,283) brought no more right answers.
+
+At list price the answers cost $92, $149, $81 and $77. The grading cost less than a dollar.

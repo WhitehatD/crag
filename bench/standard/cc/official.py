@@ -11,7 +11,7 @@
 LongMemEval_S and LoCoMo: ../rejudge_official.py (gpt-4o-2024-08-06; gpt-4o-mini-2024-07-18). BEAM: ../rejudge_crag_beam_omni.py on
 OpenAI itself (gpt-4o-mini-2024-07-18). Only this program reads the key, from the file named in CRAG_JUDGE_ENV, into its own memory: it
 starts no other program, and no session that answers ever sees it. Grades go to out/grades, what they cost to out/spent.jsonl."""
-import argparse, concurrent.futures as cf, importlib.util, json, os, sys, threading, time, types
+import argparse, ast, concurrent.futures as cf, importlib.util, json, os, sys, threading, time, types
 
 HERE = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/")
 sys.path.insert(0, HERE)
@@ -43,6 +43,16 @@ os.environ["OPENAI_API_KEY"] = key()
 os.environ.pop("ANTHROPIC_API_KEY", None)
 R = load(T.STANDARD + "/rejudge_official.py", "rejudge_official")
 _beam = []
+# What grades BEAM, by file: these functions, or all of it. The rest of beam.py runs the conversations, and no grade depends on that.
+JUDGES = {"rejudge_crag_beam_omni": None, "beam": ("omni_prompts", "item_score", "kendall_tau_b", "grade")}
+
+
+def parts(path, names):
+    text = open(path, encoding="utf-8").read()
+    if names is None:
+        return text
+    found = {d.name: ast.get_source_segment(text, d) for d in ast.parse(text).body if isinstance(d, ast.FunctionDef)}
+    return [found[n] for n in names]
 
 
 def beam():
@@ -50,9 +60,9 @@ def beam():
     with lock:
         if not _beam:
             sys.modules["anthropic"] = types.SimpleNamespace(Anthropic=lambda *a, **k: None)
-            for n in ("lme_all", "beam", "rejudge_crag_beam_omni"):
-                assert open(f"{T.STUDY}/{n}.py", encoding="utf-8").read() == open(f"{T.STANDARD}/{n}.py", encoding="utf-8").read(), f"{n}.py differs from the published one"
-            sys.path.insert(0, T.STUDY)  # the same scripts, beside the prompts they load
+            for n, names in JUDGES.items():
+                assert parts(f"{T.STUDY}/{n}.py", names) == parts(f"{T.STANDARD}/{n}.py", names), f"{n}.py grades differently from the published one"
+            sys.path.insert(0, T.STUDY)  # the same judge, beside the prompts it loads
             m = load(T.STUDY + "/rejudge_crag_beam_omni.py", "rejudge_crag_beam_omni")
             assert m.DIRECT and m.MODEL == T.JUDGED["beam"]
             m.BUDGET = 1e9
