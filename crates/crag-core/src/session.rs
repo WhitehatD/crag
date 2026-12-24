@@ -394,7 +394,10 @@ pub fn before(conn: &Connection, folder: &str, id: &str) -> Result<Option<Now>> 
         if now.state.prompt.is_empty() && now.state.reply.is_empty() {
             now.state.heard(conn, &session)?;
         }
-        if !now.state.is_only_opened() {
+        // Nor does the row of such a session say which files it touched.
+        let mut touched =
+            conn.prepare_cached("SELECT 1 FROM working_set WHERE session_id = ?1 LIMIT 1")?;
+        if !now.state.is_only_opened() || touched.exists([&session])? {
             return Ok(Some(now));
         }
     }

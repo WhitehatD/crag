@@ -492,8 +492,11 @@ def not_answered(crag):
     check("a hook without an answer ends by itself", "did not answer within" in said and time.time() - began < 60, said)
     check("and nothing is written yet", c.count("SELECT COUNT(*) FROM observations") == 0)
     rules.unlink()
-    # The one that writes it down can wait there already. Opened for both, this waits for nobody.
-    os.close(os.open(pipe, os.O_RDWR))
+    # The one that writes it down can wait there already: it reads rules without any in them.
+    # Opened for both, this waits for nobody.
+    there = os.open(pipe, os.O_RDWR)
+    os.write(there, b"# The file ends here.\n")
+    os.close(there)
     until = time.time() + 30
     while c.count("SELECT COUNT(*) FROM observations") == 0 and time.time() < until:
         time.sleep(0.2)
