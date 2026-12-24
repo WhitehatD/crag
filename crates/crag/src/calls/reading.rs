@@ -28,8 +28,43 @@ impl std::fmt::Debug for Reading {
     }
 }
 
+/// How many processors this process may run on.
 pub(crate) fn processors() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    bound_to().map_or(all, |some| some.min(all))
+}
+
+/// How many the process was bound to, by whoever started it for one. Rust asks Linux for that,
+/// and Windows only for how many there are. None where nothing is known of it.
+#[cfg(windows)]
+fn bound_to() -> Option<usize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessAffinityMask(
+            process: *mut std::ffi::c_void,
+            process_may: *mut usize,
+            system_has: *mut usize,
+        ) -> i32;
+    }
+    let (mut may, mut has) = (0, 0);
+    // SAFETY: the pseudo-handle of this process, which is always valid, and two numbers to
+    // write to.
+    let is_known = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut may, &mut has) } != 0;
+    is_known.then(|| in_mask(may, has)).flatten()
+}
+
+/// How many processors `may` names, a bit for each, where that is not all the system `has`: a
+/// process that is bound to nothing may use those in another group of 64 as well. Both are 0
+/// for one that runs in more than one group.
+#[cfg(any(windows, test))]
+fn in_mask(may: usize, has: usize) -> Option<usize> {
+    (may != has).then_some(may.count_ones() as usize)
+}
+
+#[cfg(not(windows))]
+fn bound_to() -> Option<usize> {
+    None
 }
 
 /// How long one thread waits for the others that read a text with it, and somebody who
@@ -153,10 +188,20 @@ pub(crate) fn beside(f: impl FnOnce() + Send + 'static) -> Option<()> {
     thread.spawn(f).ok().map(drop)
 }
 
-#[cfg(all(test, feature = "vectors"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_process_that_is_bound_to_some_processors_has_no_more_than_those() {
+        assert_eq!(in_mask(0b0100, 0b1111), Some(1));
+        assert_eq!(in_mask(0b1010, 0b1111), Some(2));
+        assert_eq!(in_mask(0b1111, 0b1111), None);
+        assert_eq!(in_mask(0, 0), None);
+        assert!(processors() > 0);
+    }
+
+    #[cfg(feature = "vectors")]
     #[test]
     fn whoever_asks_gets_what_reading_it_alone_gives_and_it_is_read_once() {
         let text = "on which port does the kettle listen?";
@@ -170,6 +215,7 @@ mod tests {
         assert!(Reading::begin(" \n").is_none());
     }
 
+    #[cfg(feature = "vectors")]
     #[test]
     fn a_reading_that_came_to_nothing_is_made_up_for() {
         let reading = Reading {

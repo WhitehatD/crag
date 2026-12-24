@@ -150,9 +150,9 @@ fn what_the_session_saved_is_not_said_to_it_until_its_context_is_folded() {
         .unwrap()
         .unwrap()
         .state;
-    assert!(now.folded > 0);
+    assert!(now.folds.last > 0);
     assert_eq!(
-        now.looked,
+        now.folds.looked,
         std::fs::metadata(&desk.transcript).unwrap().len()
     );
 }

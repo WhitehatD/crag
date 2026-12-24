@@ -87,7 +87,7 @@ const NOTES_AT_ONCE: usize = 64;
 
 /// How many threads the encoder reads on: half the processors, four at most.
 fn hands() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(4))
+    crate::calls::reading::processors().div_ceil(2).min(4)
 }
 
 fn read_notes(w: &Work) -> Result<bool> {

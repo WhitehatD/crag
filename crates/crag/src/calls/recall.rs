@@ -1,6 +1,7 @@
 //! `recall`: what is known about a question, one note whole, or one session's
 //! record.
 
+use super::reading::processors;
 use super::unasked::{self, Unasked};
 use super::{asks, past, refuse, Caller, Ledger};
 use anyhow::Result;
@@ -199,7 +200,7 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
     // It takes longer than the notes do, so a second thread looks for it
     // meanwhile, where there is a processor for one.
     let wanted = of_the_past.seen + of_the_past.said > 0;
-    let two = wanted && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let two = wanted && processors() > 1;
     let other = two.then(|| open::beside(conn)).flatten();
     let ((hits, more), past) = std::thread::scope(|threads| -> Result<_> {
         let in_the_past = other.and_then(|other| {

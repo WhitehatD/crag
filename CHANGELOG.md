@@ -32,7 +32,8 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 - Silence when no note fits. With every prompt an agent was given the five best notes,
   whatever they were worth. Now a note comes unasked only when it is likely enough to help.
   On 114 real prompts of one person, crag was silent at 36 of the 51 that wanted no note, where it
-  had been at 11, and brought a right note as often as before, at 32 of 63. In a memory with
+  had been at 11, and brought a right note as often as before, at 32 of 63. Notes that mislead were 6, before 2.
+  Prompts in another language than the notes can bring less than before, most of all in one other than English, German and Dutch. In a memory with
   fewer than about 1,000 notes there is little more silence than before, and a note that says what is no
   longer so can still come: save a newer one over it. A search with `recall` gives what it always gave.
   `crag tidy` first reads what your notes mean, some minutes for a few thousand, at low priority, and

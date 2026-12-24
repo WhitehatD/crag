@@ -624,7 +624,7 @@ impl Run {
         self.background();
         let said = match self.event {
             Event::Prompt => {
-                self.look_for_a_fold(FOLD_AT_PROMPT);
+                self.look_for_a_fold(FOLD_AT_PROMPT, false);
                 self.prompt(conn, roots)?
             }
             Event::PostTool => self.after_tool(conn, roots)?,
@@ -726,16 +726,16 @@ impl Run {
     }
 
     /// Looks whether the context of the session was folded since anybody last did, in at
-    /// most the last `most` bytes of what its harness wrote down.
-    fn look_for_a_fold(&mut self, most: u64) {
+    /// most `most` bytes of what its harness wrote down ([`crate::folded::look`]).
+    fn look_for_a_fold(&mut self, most: u64, and_back: bool) {
         let Some((of, record)) = self.transcript() else {
             return;
         };
         let path = Path::new(&of.transcript_path);
-        let look = crate::folded::look(path, record.folded_by, self.now.looked, most);
-        if let Some(look) = look {
-            self.now.folded = self.now.folded.max(look.folded);
-            self.did.folded = Some((look.folded, look.looked));
+        let look = crate::folded::look(path, record.folded_by, self.now.folds, most, and_back);
+        if let Some(folds) = look {
+            self.now.folds = folds;
+            self.did.folds = Some(folds);
         }
     }
 
@@ -815,7 +815,7 @@ impl Run {
         let unasked = Unasked {
             prompt: ahead,
             reply: self.meant.clone(),
-            folded: self.now.folded,
+            folded: self.now.folds.last,
         };
         let ask = Recall {
             query: Some(query.to_string()),
@@ -1102,7 +1102,7 @@ impl Run {
         let turns = self.authors(turn.is_some());
         if self.event == Event::Reply {
             // Nobody waits now, and the next prompt has little left to look at.
-            self.look_for_a_fold(FOLD_AT_REPLY);
+            self.look_for_a_fold(FOLD_AT_REPLY, true);
         }
         let holds = self.holds(conn);
         let turn = turn.map(|session| (session, install(db)));
@@ -1325,7 +1325,8 @@ impl Opening {
 }
 
 /// How much of a transcript is looked through for a fold: at a prompt what came since the
-/// turn's end, which is little, and at that what the turn wrote.
+/// turn's end, which is little, and at that what the turn wrote. What is more than that has
+/// its turn at the next ones, each part of a transcript once.
 const FOLD_AT_PROMPT: u64 = 1 << 20;
 const FOLD_AT_REPLY: u64 = 8 << 20;
 

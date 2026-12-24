@@ -42,10 +42,10 @@ fn so_many_have_to_be_read_that_the_others_can_be_judged_by_them() {
 }
 
 #[test]
-fn a_note_waits_from_when_it_is_indexed_and_its_vector_goes_with_what_it_said() {
+fn a_note_waits_from_when_it_is_written_and_its_vector_goes_with_what_it_said() {
     let conn = ledger();
     let kettle = write(&conn, "The kettle listens on port 5433 since the move.");
-    assert_eq!(kept(&conn, kettle), None);
+    assert_eq!(kept(&conn, kettle), Some(None));
     settle(&conn).unwrap();
     assert_eq!(kept(&conn, kettle), Some(None));
     let put = |note: i64| {
@@ -79,6 +79,58 @@ fn a_note_waits_from_when_it_is_indexed_and_its_vector_goes_with_what_it_said() 
     assert_eq!((kept(&conn, kettle), kept(&conn, teapot)), (None, None));
 }
 
+/// It goes on running after an update, and leaves the ledger without a mark: what it
+/// indexed it takes for done, and it knows no table but its own.
+#[test]
+fn what_an_older_crag_writes_is_read_too_and_what_it_deletes_leaves_no_vector() {
+    let conn = ledger();
+    let (kept_one, changed, gone) = (
+        write(&conn, "The kettle listens on port 5433 since the move."),
+        write(&conn, "The teapot is green, as agreed with the whole team."),
+        write(&conn, "Backups are copied to the second disk each night."),
+    );
+    settle(&conn).unwrap();
+    let all_read = "UPDATE note_meant SET vector = zeroblob(384)";
+    assert_eq!(conn.execute(all_read, []).unwrap(), 3);
+    assert!(!waits(&conn).unwrap());
+    let new = write(&conn, "Invoices to Belgium carry no VAT.");
+    let sql = "UPDATE insights SET headline = 'The teapot is blue' WHERE id = ?1";
+    conn.execute(sql, [changed]).unwrap();
+    conn.execute("DELETE FROM insights WHERE id = ?1", [gone])
+        .unwrap();
+    conn.execute("DELETE FROM note_changed", []).unwrap();
+    let now = [kept_one, changed, gone, new].map(|note| kept(&conn, note));
+    assert_eq!(now, [Some(Some(384)), Some(None), None, Some(None)]);
+    assert_eq!(waits(&conn).unwrap(), cfg!(feature = "vectors"));
+    read_all(&conn);
+    if cfg!(feature = "vectors") {
+        assert_eq!(counts(&conn).unwrap(), (3, 0));
+    }
+}
+
+/// Until it is indexed a note is marked once, however often it changes.
+#[cfg(feature = "vectors")]
+#[test]
+fn a_note_that_is_marked_is_given_no_vector_and_none_is_left_of_one_that_goes_then() {
+    let conn = ledger();
+    let kettle = write(&conn, "The kettle listens on port 5433 since the move.");
+    settle(&conn).unwrap();
+    let read: Vec<Read> = waiting(&conn, 5).unwrap().iter().map(Read::of).collect();
+    for headline in [
+        "Tea at four",
+        "The kettle listens on port 5433 since the move.",
+    ] {
+        let sql = "UPDATE insights SET headline = ?2 WHERE id = ?1";
+        conn.execute(sql, params![kettle, headline]).unwrap();
+    }
+    keep(&conn, read).unwrap();
+    assert_eq!(kept(&conn, kettle), Some(None));
+    conn.execute("DELETE FROM insights WHERE id = ?1", [kettle])
+        .unwrap();
+    read_all(&conn);
+    assert_eq!(kept(&conn, kettle), None);
+}
+
 #[test]
 fn a_ledger_from_before_gets_the_table_at_once_and_its_notes_in_it_later() {
     let conn = ledger();
@@ -87,7 +139,8 @@ fn a_ledger_from_before_gets_the_table_at_once_and_its_notes_in_it_later() {
         .collect();
     settle(&conn).unwrap();
     conn.execute_batch(
-        "DROP TABLE note_meant; ALTER TABLE session_now DROP COLUMN meant;
+        "DROP TABLE note_meant; DROP TRIGGER note_meant_before;
+         ALTER TABLE session_now DROP COLUMN meant;
          DELETE FROM migrations_run WHERE name = 'meant'; DELETE FROM jobs_done;",
     )
     .unwrap();
@@ -122,15 +175,16 @@ fn asked(prompt: &str, reply: Option<&str>) -> Asked {
     Asked::of(&crag_find::pages::Read::of(prompt), reply.as_deref()).unwrap()
 }
 
+/// The notes that are over the floor.
 #[cfg(feature = "vectors")]
-fn over(conn: &Connection, prompt: &str) -> Vec<(i64, bool)> {
+fn over(conn: &Connection, prompt: &str) -> Vec<i64> {
     let near = nearness(conn, &asked(prompt, None)).unwrap().unwrap();
     let ask = Ask {
         prompt,
         ..Default::default()
     };
-    let found = likely(conn, &ask, &near, 12).unwrap();
-    found.iter().map(|f| (f.id, f.score >= 0.0)).collect()
+    let found = likely(conn, &ask, &near).unwrap();
+    found.iter().map(|f| f.id).collect()
 }
 
 #[cfg(feature = "vectors")]
@@ -149,9 +203,8 @@ fn a_prompt_brings_the_note_that_fits_and_none_where_none_does() {
     }
     read_all(&conn);
     let fits = over(&conn, "which port does the kettle in the lab listen on?");
-    assert_eq!(fits[0], (kettle, true), "{fits:?}");
-    let none = over(&conn, "yes, go on with the port");
-    assert!(!none.is_empty() && none.iter().all(|n| !n.1), "{none:?}");
+    assert_eq!(fits[0], kettle, "{fits:?}");
+    assert_eq!(over(&conn, "yes, go on with the port"), [] as [i64; 0]);
     // A search is given the best there is, as ever.
     let ask = Ask {
         prompt: "yes, go on with the port",
@@ -177,12 +230,12 @@ fn a_note_saved_a_moment_ago_is_not_lost_and_one_that_changed_is_not_judged_by_w
         &conn,
         "The kettle in the lab listens on port 5433, not 5432.",
     );
-    assert_eq!(over(&conn, prompt)[0], (kettle, true));
+    assert_eq!(over(&conn, prompt)[0], kettle);
     settle(&conn).unwrap();
     assert_eq!(kept(&conn, kettle), Some(None));
-    assert_eq!(over(&conn, prompt)[0], (kettle, true));
+    assert_eq!(over(&conn, prompt)[0], kettle);
     read_all(&conn);
-    assert_eq!(over(&conn, prompt)[0], (kettle, true));
+    assert_eq!(over(&conn, prompt)[0], kettle);
     // It says something else now, and nobody has read that.
     let near = |note: u32| {
         nearness(&conn, &asked(prompt, None))
@@ -204,7 +257,7 @@ fn a_note_saved_a_moment_ago_is_not_lost_and_one_that_changed_is_not_judged_by_w
         [kettle],
     )
     .unwrap();
-    assert!(over(&conn, prompt).iter().all(|n| n.0 != kettle));
+    assert!(!over(&conn, prompt).contains(&kettle));
     // One that changed while it was read is read again.
     settle(&conn).unwrap();
     let read: Vec<Read> = waiting(&conn, 5).unwrap().iter().map(Read::of).collect();
@@ -272,9 +325,10 @@ fn what_a_deleted_note_meant_is_in_no_byte_of_the_file() {
         bytes.windows(vector.len()).any(|w| w == vector)
     };
     assert!(is_there());
+    let change = crate::record::begin(&conn).unwrap();
     conn.execute("DELETE FROM insights WHERE id = ?1", [note])
         .unwrap();
-    settle(&conn).unwrap();
+    change.commit().unwrap();
     assert!(!is_there());
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);

@@ -114,15 +114,15 @@ pub(crate) struct Prompt<'a> {
 ///
 /// Who asked to be asked before one of them changes has a line under it.
 ///
-/// A note this session was shown keeps its place and is not said again, unless the
-/// prompt names it ([`Hit::named`]), and no lower one takes the place: what ranks
-/// sixth is right for 3 prompts in 100. Where there is a floor under what is said, whoever looked for
+/// A note this session was shown keeps its place and is not said again, and no lower one takes
+/// the place: what ranks sixth is right for 3 prompts in 100. One the prompt names is not
+/// marked as shown ([`crate::calls::unasked`]). Where there is a floor under what is said, whoever looked for
 /// the notes has filled the places with others that are over it. What was said and was quoted to it before is
 /// taken out by the hook, by the same rule.
 pub(crate) fn prompt(p: &Prompt) -> Block {
     let mut lines = p.opening.to_vec();
     let mut shown = Vec::new();
-    for hit in best(p).into_iter().filter(|h| !h.shown || h.named(p.query)) {
+    for hit in best(p).into_iter().filter(|h| !h.shown) {
         // The project is said where it is not the one the agent stands in.
         let home = p.names.first();
         let project = hit.project.as_ref().filter(|p| Some(*p) != home);
@@ -512,7 +512,7 @@ pub(crate) struct Hit {
     /// has no headline.
     #[serde(default)]
     pub(crate) story: String,
-    /// This session was already shown the note.
+    /// This session was already shown the note, and the prompt does not name it.
     #[serde(default)]
     pub(crate) shown: bool,
 }
@@ -520,17 +520,6 @@ pub(crate) struct Hit {
 impl Hit {
     fn headline(&self) -> Option<&str> {
         self.headline.as_deref().filter(|l| !l.trim().is_empty())
-    }
-
-    /// Whether `prompt` names it, by its number or its subject.
-    fn named(&self, prompt: &str) -> bool {
-        let id = self.id.to_string();
-        // `#12`, or a number long enough to be no amount or count.
-        let number = prompt
-            .split(|c: char| !c.is_ascii_digit() && c != '#')
-            .any(|n| n.strip_prefix('#') == Some(&id) || n == id && n.len() > 3);
-        let subject = self.subject.as_deref().filter(|s| s.contains('.'));
-        number || subject.is_some_and(|s| prompt.to_lowercase().contains(&s.to_lowercase()))
     }
 
     /// Whether nothing of the note is there to be shown.

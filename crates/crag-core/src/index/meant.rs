@@ -2,11 +2,11 @@
 //! note, of 384 bytes, which a prompt is held against
 //! ([`crag_find::unasked`]).
 //!
-//! It is worked out from the note like the rest of the index, and goes with it: whoever
-//! indexes a note that was added, changed or deleted takes its vector out in
-//! the same transaction ([`super::settle`]) and has it wait to be read again. Nobody signs it,
-//! no core has it and no server is sent it: only the notes themselves leave this
-//! computer.
+//! It is worked out from the note like the rest of the index, and goes with it. Whoever
+//! adds, changes or deletes a note takes its vector out in the same transaction, also an
+//! older crag that knows nothing of this and goes on running after an update: a trigger
+//! does it ([`ensure`]), and has the note wait to be read again. Nobody signs a vector, no core
+//! has it and no server is sent it: only the notes themselves leave this computer.
 //!
 //! Reading one takes a tenth of a second, so nobody is made to wait for it. The
 //! program without the network keeps the list of what waits, and reads nothing.
@@ -20,15 +20,25 @@ use crag_find::vectors::{Question, Vector, Vectors, NOTE};
 use rusqlite::{params, Connection};
 
 /// `vector` is NULL while the note waits. An index says at once whether any does.
+///
+/// Every note that was added, changed or deleted is marked in `note_changed`
+/// ([`notes::ensure`]). That is where it is heard of here, once for all the changes
+/// until somebody indexes it. So a note that is marked has no vector, and [`keep`] gives it
+/// none.
 pub(crate) fn ensure(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS note_meant (
              note   INTEGER PRIMARY KEY,
              vector BLOB
          );
          CREATE INDEX IF NOT EXISTS idx_note_meant_waits ON note_meant (note)
-          WHERE vector IS NULL;",
-    )?;
+          WHERE vector IS NULL;
+         CREATE TRIGGER IF NOT EXISTS note_meant_before AFTER INSERT ON note_changed BEGIN
+             DELETE FROM note_meant WHERE note = new.note;
+             INSERT INTO note_meant (note)
+             SELECT id FROM insights WHERE id = new.note AND {HAS_WORDS};
+         END;",
+    ))?;
     // In a new ledger there is nothing to list.
     conn.execute(
         "INSERT OR IGNORE INTO jobs_done (name, done_at)
@@ -66,33 +76,6 @@ fn list(conn: &Connection) -> Result<()> {
         )?;
         Ok(())
     })
-}
-
-/// Whether the ledger has the table: the migration that brought the index itself runs
-/// before the one that brings this.
-fn is_there(conn: &Connection) -> Result<bool> {
-    crate::store::schema::has_table(conn, "note_meant")
-}
-
-/// Takes the vectors of `notes` out, in the transaction the caller has open.
-pub(super) fn forget(conn: &Connection, notes: &[i64]) -> Result<()> {
-    if !is_there(conn)? {
-        return Ok(());
-    }
-    let mut gone = conn.prepare_cached("DELETE FROM note_meant WHERE note = ?1")?;
-    for note in notes {
-        gone.execute([note])?;
-    }
-    Ok(())
-}
-
-/// Has `note` wait to be read. The caller took out what there was of it.
-pub(super) fn wait_for(conn: &Connection, note: u32) -> Result<()> {
-    if is_there(conn)? {
-        conn.prepare_cached("INSERT OR IGNORE INTO note_meant (note) VALUES (?1)")?
-            .execute([note])?;
-    }
-    Ok(())
 }
 
 /// Whether [`read_some`] has anything to do.
@@ -226,14 +209,17 @@ fn keep(conn: &Connection, read: Vec<Read>) -> Result<()> {
                 continue;
             }
             match text {
-                None => forget(conn, &[note])?,
-                Some(_) => {
-                    conn.prepare_cached(
-                        "UPDATE note_meant SET vector = ?2 WHERE note = ?1 AND vector IS NULL",
+                // It was deleted while it was marked already.
+                None => conn
+                    .prepare_cached("DELETE FROM note_meant WHERE note = ?1")?
+                    .execute([note])?,
+                Some(_) => conn
+                    .prepare_cached(
+                        "UPDATE note_meant SET vector = ?2 WHERE note = ?1 AND vector IS NULL
+                            AND note NOT IN (SELECT note FROM note_changed)",
                     )?
-                    .execute(params![note, vector])?;
-                }
-            }
+                    .execute(params![note, vector])?,
+            };
         }
         Ok(())
     };

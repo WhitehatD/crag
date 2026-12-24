@@ -11,7 +11,7 @@
 //!
 //! A note counts as seen however it came: a hook showed it, the agent saved it, or a
 //! reply of crag gave its words ([`hold`]). That lasts until the context of the session is
-//! folded ([`super::State::folded`]).
+//! folded ([`super::Folds`]).
 
 use crate::index::seen;
 use crate::store::stamp;

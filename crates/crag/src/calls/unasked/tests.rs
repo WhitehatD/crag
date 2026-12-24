@@ -68,6 +68,16 @@ fn ways() -> Vec<bool> {
     }
 }
 
+/// The notes saved from now on have numbers above `number`.
+fn count_from(bed: &Bed, number: i64) {
+    let sql = "INSERT INTO insights (id, type, content, headline, status, created_at)
+               VALUES (?1, 'decision', ?2, ?2, 'active', '2026-01-01T00:00:00.000000+00:00')";
+    let says = "The harbour master writes invoices by hand";
+    let values = rusqlite::params![number, says];
+    assert_eq!(bed.conn.execute(sql, values).unwrap(), 1);
+    crag_core::index::settle(&bed.conn).unwrap();
+}
+
 fn told(bed: &Bed, notes: &[i64]) {
     given::mark(&bed.conn, "s", notes.iter().copied()).unwrap();
 }
@@ -129,6 +139,7 @@ fn what_was_shown_makes_room_only_where_there_is_a_floor() {
 fn a_note_the_prompt_names_is_always_said_and_a_year_names_none() {
     for is_read in ways() {
         let bed = Bed::new(&format!("unasked-named-{is_read}"));
+        count_from(&bed, 4710);
         let first = kettle(&bed, Some("shop"), "first");
         let tea = saved(&bed, Some("shop"), "tea", "tea.time");
         given::hold(&bed.conn, "s", &[first, tea]).unwrap();
@@ -138,7 +149,7 @@ fn a_note_the_prompt_names_is_always_said_and_a_year_names_none() {
             [first]
         );
         assert_eq!(shown(&bed, "Do as Tea.Time says.", 0, is_read), [tea]);
-        let both = format!("(tea.time), then #{first}, #{first} and #99999");
+        let both = format!("(tea.time), then [#{first}](x), #{first} and #99999");
         assert_eq!(shown(&bed, &both, 0, is_read), [tea, first]);
         // Without a mark a number is a number.
         assert_eq!(
@@ -148,19 +159,50 @@ fn a_note_the_prompt_names_is_always_said_and_a_year_names_none() {
     }
 }
 
+/// The first notes of a new ledger have the numbers of its user's pictures and issues.
+#[test]
+fn a_pasted_picture_and_an_issue_name_no_note() {
+    for is_read in ways() {
+        let bed = Bed::new(&format!("unasked-picture-{is_read}"));
+        let floors = ["kitchen", "office", "museum", "bakery", "garden", "harbour"];
+        let notes = floors.map(|floor| kettle(&bed, Some("shop"), floor));
+        assert_eq!(notes, [1, 2, 3, 4, 5, 6]);
+        for who in "Emily Tom Sarah Omar Ines Paul Nora Hugo Vera Karl".split(' ') {
+            for what in ["an invoice", "a letter", "the minutes"] {
+                bed.note_in(Some("shop"), &format!("{who} wrote {what} by hand"));
+            }
+        }
+        let of_these = |prompt: &str| -> Vec<i64> {
+            let said = shown(&bed, prompt, 0, is_read);
+            said.into_iter().filter(|n| notes.contains(n)).collect()
+        };
+        let none: [i64; 0] = [];
+        // Without a floor the best there are come with any prompt.
+        for prompt in [
+            "[Image #1] [Image #2] [Image #3] make the gap a little smaller",
+            "close issue #2, then merge #3",
+        ] {
+            let said = shown(&bed, prompt, 0, is_read);
+            assert!(!is_read || said == none, "{prompt}: {said:?}");
+        }
+        // Nor does a picture bring back what the session has.
+        given::hold(&bed.conn, "s", &notes).unwrap();
+        let asked = format!("[Image #1][Pasted text #2 +30 lines] {ASKED}");
+        assert_eq!(of_these(&asked), none, "{is_read}");
+        // A number does, of a note that would have been said.
+        assert_eq!(of_these(&format!("{ASKED} As in #2?")), [2], "{is_read}");
+    }
+    assert_eq!(
+        without_stand_ins("see [#7](x), [Image #1], [...Cut text #2 +9 lines...] [a\n#3] [ #4"),
+        "see [#7](x), [], [] [a\n#3] [ #4"
+    );
+}
+
 #[test]
 fn a_number_without_a_mark_names_a_note_only_where_that_was_found() {
     let bed = Bed::new("unasked-bare");
-    let insert = "INSERT INTO insights (id, type, content, headline, status, created_at)
-                  VALUES (?1, 'decision', ?2, ?2, 'active', '2026-01-01T00:00:00.000000+00:00')";
-    let says = "The harbour master writes invoices by hand";
-    bed.conn
-        .execute(insert, rusqlite::params![2026, says])
-        .unwrap();
-    bed.conn
-        .execute(insert, rusqlite::params![2027, "Tea is at four"])
-        .unwrap();
-    crag_core::index::settle(&bed.conn).unwrap();
+    count_from(&bed, 2026);
+    assert_eq!(bed.note_in(None, "Tea is at four"), 2027);
     let named = Named::of(&bed.conn, "in 2026, or #2027, or 12").unwrap();
     assert_eq!(
         (named.outright.clone(), named.perhaps.clone()),

@@ -11,7 +11,7 @@
 //! Whether a note still stands is not kept here. That is asked of
 //! [`crate::subject`], once a question has ranked them.
 
-use super::meant::{self, Nearness};
+use super::meant::Nearness;
 use super::{asked_for, at_one_moment, together};
 use crate::recall::sentences::flat_body;
 use anyhow::Result;
@@ -199,7 +199,6 @@ pub(super) fn settle(conn: &Connection) -> Result<usize> {
             };
             let project = project(conn, &text.project)?;
             put(conn, &text.doc(number, project, None), false)?;
-            meant::wait_for(conn, number)?;
         }
         conn.execute("DELETE FROM note_changed", [])?;
         if any_gone {
@@ -230,10 +229,9 @@ pub(crate) fn overwriting<T>(
     done
 }
 
-/// Take `notes`, in order, out of the index: from those that wait, from
-/// the facts and every list of the parts they are in, and what each means.
+/// Take `notes`, in order, out of the index: from those that wait, and from
+/// the facts and every list of the parts they are in.
 fn forget(conn: &Connection, notes: &[i64]) -> Result<()> {
-    meant::forget(conn, notes)?;
     for id in notes {
         conn.prepare_cached("DELETE FROM note_new WHERE note = ?1")?
             .execute([id])?;
@@ -602,21 +600,13 @@ pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
 }
 
 /// The notes worth saying at a prompt that asked for none, best first
-/// ([`crag_find::unasked`]): the score of each is how far it is over the floor. The
-/// first `at_least` come whatever that is, below nought too, for a caller that has
-/// another reason to say one.
-pub fn likely(
-    conn: &Connection,
-    ask: &Ask,
-    near: &Nearness,
-    at_least: usize,
-) -> Result<Vec<Found>> {
+/// ([`crag_find::unasked`]): the score of each is how far it is over the floor.
+pub fn likely(conn: &Connection, ask: &Ask, near: &Nearness) -> Result<Vec<Found>> {
     at_one_moment(conn, |conn| {
         let mut stands = Stands::new(conn)?;
-        let ranked = ranked(conn, ask, Some(near))?.enumerate();
-        let counts = ranked.take_while(|(i, (_, over))| *over >= 0.0 || *i < at_least);
-        let counts = counts.map(|(_, note)| note);
-        let shown = unasked::best(counts, usize::MAX, |number| stands.for_note(number, ask))?;
+        let ranked = ranked(conn, ask, Some(near))?;
+        let worth = ranked.take_while(|(_, over)| *over >= 0.0);
+        let shown = unasked::best(worth, usize::MAX, |number| stands.for_note(number, ask))?;
         Ok(shown.into_iter().map(Found::from).collect())
     })
 }
@@ -683,7 +673,7 @@ fn ranked(conn: &Connection, ask: &Ask, near: Option<&Nearness>) -> Result<Ranke
     };
     match near {
         None => rank(&ask, &index, lists),
-        // What is kept of a marked note is what it meant before.
+        // One that was marked since `near` was worked out does not mean that any more.
         Some(near) => unasked::likely(&ask, &index, lists, |note| {
             near.of(note).filter(|_| !marked(i64::from(note)))
         }),

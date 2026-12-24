@@ -103,19 +103,33 @@ impl Meant {
 /// in seconds. One that is taken up later has it again with its next reply.
 const MEANT_STAYS: i64 = 3 * 86_400;
 
-/// Takes out what the last reply meant of every session that is over that long. Writes.
+/// Takes out what the last reply meant of every session that is over that long, and what
+/// is of another reply than the row has: an older crag that goes on running after an update
+/// changes the one and leaves the other. Writes.
 pub fn let_go(conn: &Connection, now: i64) -> Result<()> {
-    let old = "SELECT 1 FROM session_now WHERE meant IS NOT NULL AND at < ?1";
-    let before = now - MEANT_STAYS;
-    if !conn.prepare_cached(old)?.exists([before])? {
+    let have = "SELECT session, at < ?1 FROM session_now WHERE meant IS NOT NULL";
+    let goes = |conn: &Connection| -> Result<Vec<String>> {
+        let mut have = conn.prepare_cached(have)?;
+        let rows = have.query_map([now - MEANT_STAYS], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut goes = Vec::new();
+        for row in rows {
+            let (id, is_over): (String, bool) = row?;
+            if is_over || read(conn, &id)?.is_none_or(|now| now.meant.is_none()) {
+                goes.push(id);
+            }
+        }
+        Ok(goes)
+    };
+    if goes(conn)?.is_empty() {
         return Ok(());
     }
     crate::store::together(conn, |conn| {
         crate::index::notes::overwriting(conn, |conn| {
-            conn.execute(
-                "UPDATE session_now SET meant = NULL WHERE meant IS NOT NULL AND at < ?1",
-                [before],
-            )?;
+            let mut gone =
+                conn.prepare_cached("UPDATE session_now SET meant = NULL WHERE session = ?1")?;
+            for id in goes(conn)? {
+                gone.execute([id])?;
+            }
             Ok(())
         })
     })
@@ -152,18 +166,37 @@ pub struct State {
     /// end that no hook is told of is found there.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub transcript: String,
-    /// When its context was last folded: replaced by a summary, so that nothing it was
-    /// given before is in front of the agent any more. In microseconds since 1970; 0 when
-    /// nobody saw that.
-    #[serde(skip_serializing_if = "is_nought")]
-    pub folded: u64,
-    /// How far its transcript was looked through for that, in bytes.
-    #[serde(skip_serializing_if = "is_nought")]
-    pub looked: u64,
+    #[serde(skip_serializing_if = "Folds::is_none")]
+    pub folds: Folds,
 }
 
-fn is_nought(n: &u64) -> bool {
-    *n == 0
+/// When the context of a session was last folded: replaced by a summary, so that nothing it
+/// was given before is in front of the agent any more. And how far its transcript, where that
+/// is written down, was looked through for it, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Folds {
+    /// In microseconds since 1970; 0 when nobody saw that.
+    pub last: u64,
+    pub looked: u64,
+    /// The part before that which was too long for one look, and is yet to be looked at:
+    /// where it begins and ends. Nothing where that is the same.
+    pub passed: (u64, u64),
+}
+
+impl Folds {
+    /// A fold was seen. None before it says anything more, so nothing passed over is
+    /// looked at.
+    pub fn found(&mut self, fold: Option<u64>) {
+        if let Some(when) = fold {
+            self.last = self.last.max(when);
+            self.passed = (0, 0);
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        *self == Folds::default()
+    }
 }
 
 /// A run that goes on by itself: another agent, a command nobody waits for.
@@ -221,9 +254,8 @@ pub struct Did {
     pub started: Option<(Started, String)>,
     /// The runs that were heard to end.
     pub ended: Vec<String>,
-    /// When its context was last folded ([`State::folded`]), if that was seen, and how far
-    /// its transcript was looked through.
-    pub folded: Option<(u64, u64)>,
+    /// Its transcript was looked through for a fold of its context.
+    pub folds: Option<Folds>,
 }
 
 impl State {
@@ -259,9 +291,9 @@ impl State {
             self.transcript.clone_from(transcript);
         }
         self.started.retain(|s| !did.ended.contains(&s.id));
-        if let Some((folded, looked)) = did.folded {
-            self.folded = self.folded.max(folded);
-            self.looked = looked;
+        if let Some(folds) = did.folds {
+            let last = folds.last.max(self.folds.last);
+            self.folds = Folds { last, ..folds };
         }
     }
 
@@ -468,6 +500,21 @@ mod tests {
         now.state.reply = String::new();
         write(&conn, &now).unwrap();
         assert_eq!((kept("s"), raw()), (None, 0));
+        // An older crag, which knows nothing of the column.
+        assert!(!keep_meant(&conn, "s", meant("Done.", 2)).unwrap());
+        replied("Done.", 3);
+        assert!(keep_meant(&conn, "s", meant("Done.", 2)).unwrap());
+        let_go(&conn, 4).unwrap();
+        assert_eq!(raw(), 1);
+        let other = serde_json::to_string(&State {
+            reply: "Done again.".into(),
+            ..Default::default()
+        });
+        conn.execute("UPDATE session_now SET state = ?1", [other.unwrap()])
+            .unwrap();
+        assert_eq!((kept("s"), raw()), (None, 1));
+        let_go(&conn, 4).unwrap();
+        assert_eq!(raw(), 0);
         // One that is over.
         replied("Done.", 4);
         assert!(keep_meant(&conn, "s", meant("Done.", 2)).unwrap());

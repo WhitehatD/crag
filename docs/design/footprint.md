@@ -105,6 +105,7 @@ on other LoCoMo conversations; the shipped one may not be (see above). Built, an
 weights, it finds as much: see "What step 3 settled".
 
 So the feature stays, needs no model, costs less, and loses the one similarity cutoff crag still had.
+Tried again on 24 December 2026 and not built: a quote only where its words hold a tenth of what was asked. On 204 other prompts it was quiet at 57.6% of those the quote did not help, but it lost 2 of the 6 quotes that help, where 1 was allowed.
 
 ### Cost
 
@@ -1033,13 +1034,19 @@ What this does not show:
 - **Fewer notes that mislead.** 6 against 2. All of them were old states of work, hand-offs, reports and prices, that
   nobody had replaced. A floor does not tell what is out of date. Saving over an older note does.
 - **Other people.** It is one person's work, in English and by one agent for the most part.
+- **Other languages.** Notes in English are found less by prompts in another language once there are many. Of 2,500 made-up
+  notes, 20 questions in each language brought the right one at 19 in English (20 before), 15 in German (14), 12 in Dutch (14) and 8 in
+  Romanian (13). Nothing at all came at 7 Dutch and 4 Romanian prompts, before at 2 and 0. With 200 notes Romanian still lost (12 for 14), with 20 no
+  language did. The network was trained for English, German and Dutch. A search with `recall` has no floor and loses nothing.
 
 **It says what was tested.** The built rule was asked the 2,552 prompts of the sessions it was learned and first tried on: the
 same notes in the same order at every one. Four things around it are the program's own:
 
 - Once the context of a session was folded, a note it was shown before may be said again, and so may one it saved or was
   given. The test let only the latter be said again. That changes 105 of the first 1,973 prompts and 3 of the other 579.
-- A note the prompt names by `#number` or by its whole subject is said in any case.
+- A note the prompt names by its whole subject, or by `#number` with four digits or more, is said whatever it is worth, also where
+  the session has it. That does not hold for one that gives up its place as below, nor for a fourth from elsewhere. A shorter number is more often an issue, and
+  names nothing that would not have been said to a new session. `[Image #1]`, which a tool writes for a picture, names no note.
 - A hand-off that a newer one follows, and a note that names a tool that is no more, give up their place, as before.
 - A note nobody has read yet is taken to be as near as the nearest quarter of them begins. As near as they are on average, which is what
   a ranking without a floor can take, would keep half of the fresh notes that belong over the floor under it (992 of 2,051
@@ -1051,13 +1058,16 @@ a folder for counts as no project. On 44 prompts these two met 27 where crag met
 
 **What a session has** is what a hook showed it, what it saved, and what a reply of `recall` gave it the words of: thirty
 letters of the headline or forty of the story, not only a number. What a subagent reads in the session of its agent does not count. All of
-it counts until the context is folded, which is read from the transcript (Claude Code, Codex). Where an agent
-writes no such line, it counts for the whole session.
+it counts until the context is folded, which is read from the transcript (Claude Code, Codex). A prompt looks through at most the last
+1 MB of what was added to that, and the hook after a reply through 8 MB, and through 8 MB more of what was passed over before, until
+nothing is. Where an agent writes no such line, it counts for the whole session.
 
 **What is kept.** `note_meant` has 384 bytes a note, made by `crag tidy` for the notes there were (5,481 in five minutes, four
-threads at the lowest priority of a busy laptop) and by a process of its own after a save. They go when a
-note changes or goes. The vector of a session's last reply lies in the session's row, with a mark that says which reply it is of: the row is
-only ever written with a vector of the reply it has. It is made from private talk, so only the newest is kept, it goes with the row, and
+threads at the lowest priority of a busy laptop, thirteen on another day) and by a process of its own after a save. They go when a
+note changes or goes, whichever crag does that: a trigger in the ledger sees to it, since a session that was open during an update keeps
+the older program, and what that one saves has to be read too. The vector of a session's last reply lies in the session's row, with a mark that says which reply it is of: the row is
+only ever written with a vector of the reply it has. (An older crag that still runs leaves the one before in it. Nobody uses that, and `crag tidy` takes it out
+within an hour.) It is made from private talk, so only the newest is kept, it goes with the row, and
 after three days without a word from the session. Neither is signed or sent, no core has it, and `crag unpack` leaves both out.
 
 **What it costs.** Measured on the owner's laptop while other work kept a fifth of it busy, the program before and this one by
@@ -1076,6 +1086,10 @@ threads 3.6 to 4.6 (80 prompts each). The slowest prompt took 540 ms against 404
 against 552, which is the laptop. On an idle one nothing was measured. What a reply costs more is the start of the process that
 reads it. That one is done 0.12 to 0.25 s later and takes 0.11 s of a processor. A saved note had its vector by the
 time the next call was answered.
+
+It costs more where processors are short, since the network then has nowhere to read beside the rest. On one processor of a Linux machine, with 2,500 made-up notes, a prompt took
+15.2 ms against 8.7 with pages paused and 15.0 against 12.9 with pages on. With twenty sessions at once on four
+processors it took 21 to 85 ms in the middle and 164 at worst.
 
 **LoCoMo**, the public guard, with the notes read: 630 questions as prompts have the right note among the first three at
 74.1%, before at 74.0%, and shown at all at 79.5% against 79.0%. Asked through `recall` they get what they got. Those ledgers are small and every
