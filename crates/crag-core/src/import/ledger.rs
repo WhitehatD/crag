@@ -46,6 +46,11 @@ const ERASED: i64 = 0;
 /// session live which was erased since.
 const SEEN_LIVE: &str = "(erased)";
 
+/// What the source in `import_records` begins with that says by which key an import brought
+/// in one entry without a time ([`Entry::undated`]). The number of its row is where the times
+/// are. An entry is known again by when it was, and this one only by its key.
+const BY_KEY: &str = "(undated) ";
+
 fn within((from, until): Stretch, at: u64) -> bool {
     (from.saturating_sub(AROUND)..=until.saturating_add(AROUND)).contains(&at)
 }
@@ -76,9 +81,10 @@ fn given(conn: &Connection, agent: &str, session: &str, source: &str) -> Result<
     let rows = conn
         .prepare_cached(
             "SELECT record, since, until FROM import_records
-              WHERE harness = ?1 AND session_id = ?2 AND source != ?3 AND import_id != ?4",
+              WHERE harness = ?1 AND session_id = ?2 AND source != ?3 AND import_id != ?4
+                AND substr(source, 1, length(?5)) != ?5",
         )?
-        .query_map(params![agent, session, source, ERASED], |r| {
+        .query_map(params![agent, session, source, ERASED, BY_KEY], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<i64>>(1)?,
@@ -297,13 +303,17 @@ fn added(
             }
         };
         let is_coming = at > crate::store::stamp::now_micros().saturating_sub(COMING);
-        if seen_live.is_some_and(|w| within(w, at) || is_coming) {
+        // What has no time can be anything of its session, and of that crag saw some itself.
+        if seen_live.is_some_and(|w| within(w, at) || is_coming || e.undated) {
             out.live += 1;
             continue;
         }
         let mut o = e.seen.clone();
         o.project = project(&o.folder);
-        if insert(tx, &o, &iso_of_micros(at), Some(id))?.is_some() {
+        if let Some(row) = insert(tx, &o, &iso_of_micros(at), Some(id))? {
+            if e.undated {
+                keep_key(tx, e, &key, id, row)?;
+            }
             if seen_live.is_none() && !who.1.is_empty() {
                 last.entry(who.1.clone()).or_default().take(&o, at);
             }
@@ -413,6 +423,58 @@ fn live_window(conn: &Connection, agent: &str, session: &str) -> Result<Option<S
 // Each is a few rows of `import_records` under the import [`ERASED`]: from when to when
 // something is taken for it, and in the place of a source by what ([`By`]).
 
+/// Keeps with row `row` the key that import `id` brought `e` in by.
+fn keep_key(conn: &Connection, e: &Entry, key: &[u8], id: i64, row: i64) -> Result<()> {
+    let record = serde_json::to_value(e.record)?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO import_records
+             (harness, session_id, source, import_id, record, since, until)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+    )?
+    .execute(params![
+        e.seen.harness.as_deref().unwrap_or_default(),
+        e.seen.session_id.as_deref().unwrap_or_default(),
+        format!("{BY_KEY}{}", crag_crypto::encoding::hex(key)),
+        id,
+        record.as_str(),
+        row
+    ])?;
+    Ok(())
+}
+
+/// Where an import brought `row` in without a time, its key stays for good: also once that
+/// import is taken back. It says which entry of the agent's file it was, and nothing of what
+/// that said. Whether there is such a key.
+fn known_by_key(conn: &Connection, row: &Row, import: i64) -> Result<bool> {
+    let found: Option<String> = conn
+        .prepare_cached(
+            "SELECT source FROM import_records
+              WHERE harness = ?1 AND session_id = ?2 AND import_id = ?3 AND since = ?4
+                AND substr(source, 1, length(?5)) = ?5",
+        )?
+        .query_row(
+            params![
+                row.harness.as_deref().unwrap_or_default(),
+                row.session_id.as_deref().unwrap_or_default(),
+                import,
+                row.id,
+                BY_KEY
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(source) = found else {
+        return Ok(false);
+    };
+    let key = crag_crypto::encoding::unhex(&source[BY_KEY.len()..]).unwrap_or_default();
+    let kept = conn
+        .prepare_cached("UPDATE import_keys SET import_id = ?2 WHERE key = ?1")?
+        .execute(params![key, ERASED])?;
+    conn.prepare_cached("DELETE FROM import_records WHERE source = ?1 AND import_id = ?2")?
+        .execute(params![source, import])?;
+    Ok(kept > 0)
+}
+
 /// By what an import knows something again that was erased, beside its agent, what kind of
 /// thing it was and when. Only a digest of this is kept, and never one of what it said: a
 /// digest of a few words tells whoever guesses them that they are right.
@@ -509,7 +571,9 @@ pub(crate) fn never_again(conn: &Connection, gone: &[Row]) -> Result<()> {
             continue;
         };
         if let Some(import) = seen::import_of(conn, row.id)? {
-            brought.push((row, at, import));
+            if !known_by_key(conn, row, import)? {
+                brought.push((row, at, import));
+            }
             continue;
         }
         let around = (at.saturating_sub(AROUND), at.saturating_add(AROUND));
@@ -733,7 +797,10 @@ fn was_erased(conn: &Connection, e: &Entry, at: u64) -> Result<bool> {
           WHERE harness = ?1 AND session_id = '' AND source BETWEEN ?2 || ' ' AND ?2 || '!'
             AND import_id = ?3 AND ?4 BETWEEN since AND until LIMIT 1",
     )?;
-    for by in [
+    // A time that is made up can be anybody's, unless it is the very same: then the file
+    // is as it was.
+    let ways = if e.undated { 1 } else { 4 };
+    let all = [
         By::Again { clock, tool },
         By::Live { folder },
         By::Message { clock },
@@ -742,7 +809,8 @@ fn was_erased(conn: &Connection, e: &Entry, at: u64) -> Result<bool> {
             session,
             tool,
         },
-    ] {
+    ];
+    for by in &all[..ways] {
         let source = by.source(agent, o.seen.as_str());
         if known.exists(params![agent, source, ERASED, at as i64])? {
             return Ok(true);
@@ -947,6 +1015,7 @@ mod tests {
             record: Record::Own,
             seen: said(session, text),
             arguments: Vec::new(),
+            undated: false,
         }
     }
 
@@ -1530,6 +1599,95 @@ mod tests {
         own[1].seen.seen = Seen::Reply;
         assert_eq!(put_from(&conn, id, "own", &own).added, 2);
         assert_eq!(texts(&conn), ["its answer", "three"]);
+    }
+
+    /// The transcript of a session as an agent writes it that puts down no times: all of it
+    /// is as old as the file.
+    fn undated(written: &str, session: &str, said: &[&str]) -> Vec<Entry> {
+        let from = parse_iso_micros(&format!("2026-03-01T{written}Z")).unwrap();
+        let one = |(n, text): (usize, &&str)| {
+            let at = iso_of_micros(from + n as u64 * 1000);
+            let mut e = entry(&format!("{session}:{n}"), session, &at, text);
+            e.undated = true;
+            from_copy(e)
+        };
+        said.iter().enumerate().map(one).collect()
+    }
+
+    fn from_copy(e: Entry) -> Entry {
+        from(Record::Copy, e)
+    }
+
+    /// The last answer can take a while, and the file is as old as that. Nothing in it says
+    /// what crag saw itself, so all of it counts as that.
+    #[test]
+    fn a_transcript_without_times_adds_nothing_to_a_session_crag_saw() {
+        for written in ["11:02:05", "11:59:00"] {
+            let conn = ledger();
+            for (at, text) in [("11:00", "hello"), ("11:01", "the zanzibarquokka")] {
+                let at = format!("2026-03-01T{at}:00.000000+00:00");
+                record_at(&conn, &said("s", text), &at).unwrap();
+            }
+            erase(&conn, "the zanzibarquokka");
+            let (id, _) = begin(&conn).unwrap();
+            let all = ["hello", "the zanzibarquokka", "it is done"];
+            let got = put(&conn, id, &undated(written, "s", &all));
+            assert_eq!((got.added, got.live), (0, 3), "{written}");
+            assert_eq!(texts(&conn), ["hello"]);
+            // Also when nothing is left of it, and not in place of another session.
+            erase(&conn, "hello");
+            assert_eq!(put(&conn, id, &undated(written, "s", &all)).added, 0);
+            assert_eq!(put(&conn, id, &undated(written, "t", &all)).added, 3);
+        }
+    }
+
+    /// Every time the chat goes on, all of it is later. An entry is known by its place then.
+    #[test]
+    fn what_was_erased_of_a_transcript_without_times_stays_out_when_that_grows() {
+        let conn = ledger();
+        let said = ["hello", "the zanzibarquokka", "ok", "one more", "sure"];
+        let (one, _) = begin(&conn).unwrap();
+        assert_eq!(
+            put(&conn, one, &undated("10:00:00", "s", &said[..3])).added,
+            3
+        );
+        finish(&conn, one).unwrap();
+        erase(&conn, "the zanzibarquokka");
+        let (two, _) = begin(&conn).unwrap();
+        let grown = undated("11:00:00", "s", &said);
+        let got = put(&conn, two, &grown);
+        assert_eq!((got.added, got.known), (2, 3));
+        finish(&conn, two).unwrap();
+        for id in [two, one] {
+            while !undo(&conn, id, 10).unwrap().done {}
+        }
+        assert_eq!(texts(&conn), [] as [String; 0]);
+        for written in ["11:00:00", "12:00:00"] {
+            let (id, _) = begin(&conn).unwrap();
+            let got = put(&conn, id, &undated(written, "s", &said));
+            assert_eq!((got.added, got.known), (4, 1), "{written}");
+            assert_eq!(texts(&conn), ["hello", "ok", "one more", "sure"]);
+            finish(&conn, id).unwrap();
+            assert_eq!(list(&conn).unwrap()[0].sessions, 1);
+            while !undo(&conn, id, 10).unwrap().done {}
+        }
+        // Nothing is kept of what went, but for that one key.
+        let left = "SELECT COUNT(*) FROM import_records";
+        let left: i64 = conn.query_row(left, [], |r| r.get(0)).unwrap();
+        let keys = "SELECT COUNT(*) FROM import_keys";
+        let keys: i64 = conn.query_row(keys, [], |r| r.get(0)).unwrap();
+        assert_eq!((left, keys), (0, 1));
+    }
+
+    /// The time of such a file says nothing of what is in it.
+    #[test]
+    fn a_transcript_without_times_is_not_taken_for_what_was_erased_when_it_was_written() {
+        let conn = ledger();
+        record_at(&conn, &said("s", "two"), "2026-03-01T10:00:00.000000+00:00").unwrap();
+        erase(&conn, "two");
+        let (id, _) = begin(&conn).unwrap();
+        let other = undated("10:00:01", "t", &["one", "three"]);
+        assert_eq!(put(&conn, id, &other).added, 2);
     }
 
     /// A tool that names no session to its hook can still write one down.

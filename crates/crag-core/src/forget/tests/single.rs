@@ -558,6 +558,129 @@ fn what_a_patch_did_to_a_file_it_no_longer_names_stays() {
     assert_eq!(bed.state("s").files.len(), 0);
 }
 
+/// Agents send several helpers off in one second. Each run goes with the call that began
+/// it, which its answer names, and with no other of that time.
+#[test]
+fn a_run_in_the_background_goes_with_the_call_that_began_it() {
+    let bed = Bed::new("runs");
+    let now = stamp::now_micros() / 1_000_000;
+    let does = |tool: &str, subject: &str, text: &str, after: u64| {
+        let mut o = seen("s", "/work", Kind::Tool, Some(subject), text);
+        o.tool = Some(tool.into());
+        let at = stamp::iso_of_micros((now + after) * 1_000_000 + 400);
+        let id = observe::record_at(&bed.conn, &o, &at).unwrap();
+        id.unwrap()
+    };
+    let begins = |id: &str, what: &str| {
+        let run = Started {
+            id: id.into(),
+            what: what.into(),
+            at: now as i64,
+        };
+        let did = Did {
+            started: Some((run, "/home/x/s.jsonl".into())),
+            ..Default::default()
+        };
+        crate::session::did(&bed.conn, "s", "/work", 1, &did).unwrap();
+    };
+    let run = || -> Vec<String> {
+        let runs = bed.state("s").started.into_iter();
+        runs.map(|run| run.what).collect()
+    };
+    let looks = does("Bash", "ls", "a.txt", 0);
+    let mut calls = Vec::new();
+    for (id, what) in [
+        ("ag0", "measure the harbour"),
+        ("ag1", "paint the lantern"),
+        ("ag2", "count the pears"),
+    ] {
+        let asks = format!("{{\"description\":\"{what}\",\"run_in_background\":true}}");
+        calls.push(does("Task", &asks, &format!("async_launched\n{id}"), 0));
+        begins(id, what);
+    }
+    // What a command is for is not in what is kept of its call.
+    let serves = does("Bash", "npm run dev", "b7", 0);
+    begins("b7", "Start the zanzibarquokka server");
+    // Somebody asks after two of them, and one says a word of the harbour alone.
+    let asks_after = does("TaskOutput", "ag1", "ag1\nstill at it", 3);
+    does("TaskOutput", "b7", "b7\nstill at it", 0);
+    let says = bed.one("s", Kind::Reply, None, "The harbour is measured now.");
+    let all = [
+        "Start the zanzibarquokka server",
+        "count the pears",
+        "paint the lantern",
+        "measure the harbour",
+    ];
+    assert_eq!(run(), all);
+    bed.erase(&[looks, asks_after, says]);
+    assert_eq!(run(), all, "none of these began one");
+    // It stays without a word that only something else had, which is erased.
+    let names = bed.one("s", Kind::Message, None, "is the zanzibarquokka up");
+    bed.erase(&[names]);
+    let all = ["Start the server", all[1], all[2], all[3]];
+    assert_eq!(run(), all);
+    assert!(!bed.is_in_files(WORD));
+    bed.erase(&[calls[1]]);
+    assert_eq!(run(), [all[0], all[1], all[3]]);
+    bed.erase(&[serves]);
+    assert_eq!(run(), [all[1], all[3]]);
+    assert!(!bed.is_in_files(WORD));
+
+    // A long answer is cut before the name of the run. What the run is for tells it then.
+    begins("ag3", "sweep the pier");
+    begins("ag4", "wash the sails");
+    let long = "a line of it ".repeat(2_000);
+    let sweeps = does("Task", "{\"description\":\"sweep the pier\"}", &long, 0);
+    does("Task", "{\"description\":\"wash the sails\"}", &long, 0);
+    bed.erase(&[sweeps]);
+    assert_eq!(run(), ["wash the sails", all[1], all[3]]);
+}
+
+/// A search is a thing of its own. It loses what only the erased had, and no more.
+#[test]
+fn a_search_loses_the_words_only_the_erased_had() {
+    let bed = Bed::new("searches");
+    let says = "the port of the gateway is on the zanzibarquokka, below the red bell";
+    let gone = bed.one("s", Kind::Tool, Some("cat notes.txt"), says);
+    bed.one("s", Kind::Reply, None, "The gateway is up.");
+    let after = |search: &str| -> Vec<String> {
+        let did = Did {
+            asked: Some(search.into()),
+            ..Default::default()
+        };
+        crate::session::did(&bed.conn, "t", "/work", 1, &did).unwrap();
+        let mut now = crate::session::read(&bed.conn, "t").unwrap().unwrap();
+        now.session = "s".into();
+        now.state.asked.truncate(1);
+        crate::session::write(&bed.conn, &now).unwrap();
+        let change = bed.conn.unchecked_transaction().unwrap();
+        let what = What::Things(vec![gone]);
+        let found = look(&change, &bed.crag, &what).unwrap();
+        let ahead = seen::Ahead::default();
+        erase(&change, &bed.crag, &what, &found, &ahead, &[]).unwrap();
+        let left = crate::session::read(&change, "s").unwrap().unwrap();
+        left.state.asked
+    };
+    assert_eq!(
+        after("which port does the test database use?"),
+        ["which does the test database use?"]
+    );
+    let whole = "is the gateway of the test database up";
+    assert_eq!(after(whole), [whole], "another entry says it too");
+    assert_eq!(
+        after("Zanzibarquokka: gateway test"),
+        [": gateway test"],
+        "in whatever case"
+    );
+    for nothing_left in [
+        "zanzibarquokka",
+        "where is the zanzibarquokka port",
+        "of the gateway is",
+    ] {
+        assert_eq!(after(nothing_left), [] as [String; 0], "{nothing_left}");
+    }
+}
+
 /// One command ran in a folder nothing else was seen in. A hook keeps where it ran last,
 /// and a session where it stands.
 #[test]
@@ -794,4 +917,231 @@ fn a_change_that_cannot_be_written_whole_erases_nothing() {
     assert_eq!(bed.erase(&ids), Done::default());
     assert_eq!((bed.rows().len(), bed.is_in_files(WORD)), (18, false));
     bed.assert_whole();
+}
+
+/// A prompt is typed in a repository, and leaves more of the folder behind than a command:
+/// where the session began, and that somebody works at the pages there.
+#[test]
+fn the_folder_of_an_erased_prompt_is_named_nowhere() {
+    let top = "/clients/zanzibarquokka";
+    for (name, before, after) in [
+        ("first", None, Some("/work")),
+        ("middle", Some("/work"), Some("/work")),
+        ("whole", None, None),
+        ("last", Some("/work"), None),
+    ] {
+        let bed = Bed::new(&format!("prompt-{name}"));
+        // As a hook does it: an entry is of the folder, and the rest of its repository.
+        let types = |folder: &str, top: &str, project: &str| {
+            let id = bed.one("s", Kind::Message, None, "hello");
+            bed.conn
+                .execute(
+                    "UPDATE observations SET folder = ?2, project = ?3 WHERE id = ?1",
+                    params![id, folder, project],
+                )
+                .unwrap();
+            let at = stamp::utcnow_iso();
+            bed.conn
+                .execute(
+                    "INSERT OR IGNORE INTO session_meta
+                         (session_uuid, project, cwd, started_at, last_seen_at)
+                     VALUES ('s', ?1, ?2, ?3, ?3)",
+                    [project, top, &at],
+                )
+                .unwrap();
+            let place = crate::pages::Place::at(Path::new(top));
+            crate::pages::stood(&bed.conn, &place, false).unwrap();
+            crate::store::Store::set_watermark(&bed.conn, top, Path::new(top), "abc").unwrap();
+            // The agent names the folder of its own file after the one it began in.
+            let run = Started {
+                id: "x1".into(),
+                what: "count the pears".into(),
+                at: 5,
+            };
+            let file = format!("/home/x/.claude/projects/{}/s.jsonl", top.replace('/', "-"));
+            let did = Did {
+                started: Some((run, file)),
+                ..Default::default()
+            };
+            crate::session::did(&bed.conn, "s", top, 1, &did).unwrap();
+            id
+        };
+        if let Some(folder) = before {
+            types(folder, folder, "work");
+        }
+        let sub = format!("{top}/src");
+        let gone = [
+            types(&sub, top, "zanzibarquokka"),
+            types(top, top, "zanzibarquokka"),
+        ];
+        bed.conn
+            .execute_batch(
+                "INSERT INTO page_file (place, path, text, size, written, changed)
+                 SELECT id, 'docs/a.md', 1, 1, 1, 1 FROM page_place WHERE folder LIKE '/clients%';
+                 INSERT INTO page_text (id, key, name, title, description, status)
+                 VALUES (1, x'01', 'a.md', 'the zanzibarquokka page', '', '')",
+            )
+            .unwrap();
+        if let Some(folder) = after {
+            types(folder, folder, "work");
+        }
+        // A worktree of the same repository, which somebody else works in.
+        let other = seen("t", "/trees/one", Kind::Message, None, "elsewhere");
+        observe::record(&bed.conn, &other).unwrap();
+        bed.conn
+            .execute(
+                "INSERT INTO page_place (folder, project, used_at) VALUES ('/trees/one', '/main', 1)",
+                [],
+            )
+            .unwrap();
+        let places = || strings(&bed.conn, "SELECT folder FROM page_place ORDER BY id").unwrap();
+        bed.erase(&gone[..1]);
+        assert!(places().contains(&top.to_string()), "{name}: one is left");
+        assert!(bed.tables_with(top).len() > 1, "{name}");
+        bed.erase(&gone[1..]);
+        assert_eq!(bed.tables_with(WORD), [] as [String; 0], "{name}");
+        assert!(!bed.is_in_files(WORD), "{name}");
+        let work: &[&str] = match before.or(after) {
+            Some(_) => &["/work", "/trees/one"],
+            None => &["/trees/one"],
+        };
+        assert_eq!(places(), work, "{name}");
+        let now = crate::session::read(&bed.conn, "s").unwrap().unwrap();
+        assert_eq!(now.folder, before.or(after).unwrap_or_default(), "{name}");
+        assert_eq!(now.state.started.len(), 1, "{name}");
+        assert_eq!(now.state.transcript.is_empty(), after.is_none(), "{name}");
+        let began = "SELECT COUNT(*) FROM session_meta WHERE cwd = '/work' AND project = 'work'";
+        assert_eq!(bed.count(began), i64::from(before.is_some()), "{name}");
+        assert_eq!(bed.count("SELECT COUNT(*) FROM session_meta"), 1, "{name}");
+
+        // It goes on, and is where its next hook says. Nothing takes it for one of a folder.
+        let found = look(&bed.conn, &bed.crag, &bed.folder("/")).unwrap();
+        assert!(!found.whole.contains("s") || before.or(after).is_some());
+        types("/work", "/work", "work");
+        let now = crate::session::read(&bed.conn, "s").unwrap().unwrap();
+        assert_eq!(now.folder, "/work", "{name}");
+    }
+}
+
+/// A note that was saved there stays, and says itself where that was.
+#[test]
+fn a_note_keeps_the_folder_it_was_saved_in() {
+    let bed = Bed::new("noted");
+    let place = "/clients/zanzibarquokka";
+    let o = seen("s", place, Kind::Tool, Some("ls"), "one file");
+    let gone = observe::record(&bed.conn, &o).unwrap().unwrap();
+    mark_shown(&bed.conn, place, &[1]).unwrap();
+    crate::store::remember_folder(&bed.conn, "clients", Path::new(place)).unwrap();
+    let note = bed.save("clients", "bridges are red");
+    for note_id in [Some(note), None] {
+        let logged = Logged {
+            folder: Some(place),
+            note_id,
+            ..Logged::default()
+        };
+        log_attempt(&bed.conn, Attempt::Refs, &logged).unwrap();
+    }
+    bed.erase(&[gone]);
+    let mut with = bed.tables_with(WORD);
+    with.sort_unstable();
+    assert_eq!(with, ["project_folders", "save_attempts"]);
+    // So it is still one of the folder.
+    let found = look(&bed.conn, &bed.crag, &bed.folder(place)).unwrap();
+    assert_eq!(found.notes.len(), 1);
+    // Where no note is left there is nothing to keep.
+    let again = observe::record(&bed.conn, &o).unwrap().unwrap();
+    record::delete(&bed.conn, &bed.install, note).unwrap();
+    bed.erase(&[again]);
+    assert_eq!(bed.tables_with(WORD), [] as [String; 0]);
+}
+
+/// A folder is reached by a link, and its repository is written down by where it is.
+#[cfg(unix)]
+#[test]
+fn a_folder_behind_a_link_is_the_same_folder() {
+    let bed = Bed::new("linked");
+    let real = bed.dir.join("real/zanzibarquokka");
+    let link = bed.dir.join("link");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(bed.dir.join("real"), &link).unwrap();
+    let real = std::fs::canonicalize(&real).unwrap();
+    let there = link.join("zanzibarquokka");
+    let there = there.to_str().unwrap();
+    let mut ids = Vec::new();
+    for text in ["one", "two"] {
+        let o = seen("s", there, Kind::Message, None, text);
+        ids.push(observe::record(&bed.conn, &o).unwrap().unwrap());
+    }
+    crate::session::did(&bed.conn, "s", real.to_str().unwrap(), 1, &Did::default()).unwrap();
+    bed.erase(&ids[..1]);
+    assert!(bed.tables_with(WORD).contains(&"session_now".to_string()));
+    bed.erase(&ids[1..]);
+    assert_eq!(bed.tables_with(WORD), [] as [String; 0]);
+}
+
+/// An import that is killed leaves its copy of the agent's own database, with the words.
+#[test]
+fn the_copy_a_killed_import_left_goes_with_what_is_erased() {
+    let bed = Bed::new("copies");
+    let copies = crate::import::store::copies(&bed.crag);
+    let leave = |run: &str| {
+        let folder = copies.join(run);
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in ["0.db", "0.db-wal", "in-use"] {
+            std::fs::write(folder.join(file), WORD).unwrap();
+        }
+        folder
+    };
+    let killed = leave("1");
+    let gone = bed.one("s", Kind::Message, None, "the zanzibarquokka");
+    let next = bed.one("s", Kind::Message, None, "the zanzibarquokka again");
+    assert_eq!(bed.erase(&[gone]), Done::default());
+    assert!(!killed.exists());
+
+    // One that is running needs its copy, and removes it at its end. Until then it is said,
+    // and the next forget looks again.
+    let running = leave("2");
+    let lock = std::fs::File::open(running.join("in-use")).unwrap();
+    lock.lock().unwrap();
+    let left = bed.erase(&[next]).left.unwrap();
+    assert!(left.contains("`crag import` is running"), "{left}");
+    assert!(running.exists() && is_owed(&bed.conn).unwrap());
+    // It can go on for a while, and nobody writes the whole ledger anew for it each time.
+    assert!(!owes(&bed.conn, OWED).unwrap());
+    assert!(finish(&bed.conn, &bed.crag).unwrap().is_some());
+    assert!(is_owed(&bed.conn).unwrap() && !bed.is_in_files(WORD));
+    // It is killed.
+    drop(lock);
+    assert_eq!(finish(&bed.conn, &bed.crag).unwrap(), None);
+    assert!(!running.exists() && !is_owed(&bed.conn).unwrap());
+}
+
+/// A session was erased in part, and what stood beside that is found as well as before: it
+/// is read again before anybody can look for it.
+#[test]
+fn nothing_waits_to_be_read_after_a_forget() {
+    for of_folder in [false, true] {
+        let bed = Bed::new(&format!("read-{of_folder}"));
+        let mut gone = Vec::new();
+        for n in 0..60 {
+            let folder = if n % 6 == 3 { "/acme" } else { "/work" };
+            let text = format!("the kettle number {n} boils near the harbour");
+            let session = format!("s{}", n / 6);
+            bed.see(&session, folder, Kind::Reply, None, &text);
+            if n % 6 == 2 {
+                gone.push(bed.one(&session, Kind::Message, None, "in between"));
+            }
+        }
+        let encoder = crate::index::encoder();
+        while seen::read_some(&bed.conn, &encoder, 100).unwrap() > 0 {}
+        while seen::fold(&bed.conn, 1).unwrap() {}
+        let what = match of_folder {
+            true => bed.folder("/acme"),
+            false => What::Things(gone.clone()),
+        };
+        let late = seen::PACKED_LATE.get();
+        assert_eq!(bed.forget(&what, false), Done::default());
+        assert_eq!(seen::unread_count(&bed.conn).unwrap(), 0, "{of_folder}");
+        assert_eq!(seen::PACKED_LATE.get(), late, "{of_folder}");
+    }
 }

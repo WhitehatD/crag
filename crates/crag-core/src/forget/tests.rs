@@ -973,7 +973,15 @@ fn a_forget_that_was_cut_off_is_finished_by_the_next_call() {
     let what = What::Session("gone".into());
     let change = record::begin(&bed.conn).unwrap();
     let found = look(&change, &bed.crag, &what).unwrap();
-    erase(&change, &bed.crag, &what, &found, &seen::Ahead::default()).unwrap();
+    erase(
+        &change,
+        &bed.crag,
+        &what,
+        &found,
+        &seen::Ahead::default(),
+        &[],
+    )
+    .unwrap();
     owe(&change).unwrap();
     change.commit().unwrap();
     assert!(is_owed(&bed.conn).unwrap());

@@ -66,7 +66,9 @@ fn finish_forget(w: &Work) -> Result<bool> {
 /// They can hold an agent's sign-in, and a `crag import` that was killed removed
 /// none.
 fn left_copies(w: &Work) -> Result<bool> {
-    crag_core::import::store::clear_left(&w.home.join(".crag").join("import"));
+    use crag_core::import::store::{clear_left, copies};
+    // One that is running removes its own.
+    let _ = clear_left(&copies(&w.home.join(".crag")));
     Ok(false)
 }
 
@@ -84,13 +86,8 @@ fn end_service(w: &Work) -> Result<bool> {
 /// Notes the encoder reads in one piece: a few seconds of one processor.
 const NOTES_AT_ONCE: usize = 64;
 
-/// How many threads the encoder reads on: half the processors, four at most.
-fn hands() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(4))
-}
-
 fn read_notes(w: &Work) -> Result<bool> {
-    Ok(index::read_some(w.conn, w.encoder, NOTES_AT_ONCE, hands())? > 0)
+    Ok(index::read_some(w.conn, w.encoder, NOTES_AT_ONCE, index::hands())? > 0)
 }
 
 fn read_said(w: &Work) -> Result<bool> {
@@ -191,7 +188,7 @@ fn pages(w: &Work) -> Result<bool> {
         rules: &|| crag_core::keep::load(&crag_home),
         outside: &outside,
         in_project: &in_project.concat(),
-        hands: hands(),
+        hands: index::hands(),
         reader: &index::page_reader,
     };
     // It holds the writer's place for a thousandth of its time, so nobody has to be let in.
@@ -576,7 +573,7 @@ pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
     let encoder = index::encoder();
     let mut done = 0;
     loop {
-        let read = index::read_some(&o.conn, &encoder, NOTES_AT_ONCE, hands())?;
+        let read = index::read_some(&o.conn, &encoder, NOTES_AT_ONCE, index::hands())?;
         if read == 0 {
             break;
         }

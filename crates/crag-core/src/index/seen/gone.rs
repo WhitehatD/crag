@@ -11,6 +11,7 @@ use crate::store::together;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 /// Take out every row from number `first` to `last` that `is_gone` says it of, one
 /// block or part at a time, so that others get their turn to write between them.
@@ -34,7 +35,7 @@ pub(crate) fn take_out_these(conn: &Connection, gone: &[Row], ahead: &Ahead) -> 
     let ids: HashSet<i64> = gone.iter().map(|r| r.id).collect();
     // What a row is found by goes first: while the row is there, the next call
     // finds it again.
-    talk::take_out(conn, &ids)?;
+    talk::take_out(conn, &ids, &ahead.said)?;
     from_parts(conn, &ids)?;
     from_blocks(conn, &ids, ahead)?;
     overwriting(conn, |conn| {
@@ -141,20 +142,31 @@ fn without(data: &[u8], gone: &HashSet<i64>) -> Result<Option<Left>> {
 /// The most bytes that are packed ahead. What is over is packed when it is its turn.
 const AHEAD: usize = 64 << 20;
 
-/// Blocks packed again before anybody is kept from writing: it is most of the work when
-/// many scattered rows go.
+/// How long the encoder reads ahead at most. What is over is found by its own words until
+/// `crag tidy` has it read.
+const READS: Duration = Duration::from_secs(120);
+
+/// What takes long, done before anybody is kept from writing. The blocks are packed again:
+/// that is most of the work when many scattered rows go. And the turns that stood beside
+/// one that goes are read again: a passage that is not read yet ranks by its own words
+/// alone, which puts it before others whatever is asked.
 #[derive(Default)]
-pub(crate) struct Ahead(HashMap<i64, ([u8; 32], Left)>);
+pub(crate) struct Ahead {
+    /// The rows it was made without.
+    gone: HashSet<i64>,
+    blocks: HashMap<i64, ([u8; 32], Left)>,
+    said: talk::Read,
+}
 
 impl Ahead {
-    pub(crate) fn of(conn: &Connection, gone: &HashSet<i64>) -> Result<Ahead> {
+    pub(crate) fn of(conn: &Connection, gone: HashSet<i64>) -> Result<Ahead> {
         let (mut all, mut size) = (HashMap::new(), 0);
-        for block in blocks_with(conn, gone)? {
+        for block in blocks_with(conn, &gone)? {
             let data = data_of(conn, block)?;
             // Another one can have taken it apart since they were counted.
             let Some(left) = data
                 .as_deref()
-                .map(|data| without(data, gone))
+                .map(|data| without(data, &gone))
                 .transpose()?
             else {
                 continue;
@@ -171,13 +183,19 @@ impl Ahead {
                 break;
             }
         }
-        Ok(Ahead(all))
+        let said = talk::read_ahead(conn, &gone, crate::Deadline::within(READS))?;
+        Ok(Ahead {
+            gone,
+            blocks: all,
+            said,
+        })
     }
 
-    /// The same as [`without`], if the block is still what it was.
-    fn take(&self, block: i64, data: &[u8]) -> Option<Left> {
-        let (was, left) = self.0.get(&block)?;
-        (*was == digest(data)).then(|| left.clone())
+    /// The same as [`without`], if the block is still what it was, and `gone` has as many
+    /// of its rows.
+    fn take(&self, block: i64, data: &[u8], others: &BTreeSet<i64>) -> Option<Left> {
+        let (was, left) = self.blocks.get(&block)?;
+        (!others.contains(&block) && *was == digest(data)).then(|| left.clone())
     }
 }
 
@@ -211,12 +229,15 @@ thread_local! {
 
 /// Each block with one of `gone`, packed again without them.
 fn from_blocks(conn: &Connection, gone: &HashSet<i64>, ahead: &Ahead) -> Result<()> {
+    // A session can have come to those that go since, and one of its rows to `gone`.
+    let others = gone.symmetric_difference(&ahead.gone).copied().collect();
+    let others = blocks_with(conn, &others)?;
     for block in blocks_with(conn, gone)? {
         overwriting(conn, |conn| {
             let Some(data) = data_of(conn, block)? else {
                 return Ok(());
             };
-            let left = match ahead.take(block, &data) {
+            let left = match ahead.take(block, &data, &others) {
                 Some(left) => left,
                 None => match without(&data, gone)? {
                     Some(left) => {

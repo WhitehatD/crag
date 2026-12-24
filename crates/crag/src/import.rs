@@ -155,7 +155,7 @@ fn month(micros: u64) -> String {
 // ---------------------------------------------------------------------------
 
 fn all_copies() -> PathBuf {
-    crate::crag_home().join("import")
+    crag_core::import::store::copies(&crate::crag_home())
 }
 
 /// Where this run copies agents' databases to read them.
@@ -166,7 +166,8 @@ fn copies() -> PathBuf {
 /// Remove copies a run that was killed left. They can hold an agent's
 /// sign-in, so every command of this file does it.
 pub fn clear_copies() {
-    crag_core::import::store::clear_left(&all_copies());
+    // Another import can be running.
+    let _ = crag_core::import::store::clear_left(&all_copies());
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -1667,6 +1668,10 @@ mod tests {
 
         /// `crag import`, and its number.
         fn bring(&self) -> i64 {
+            self.bring_of("claude-code")
+        }
+
+        fn bring_of(&self, agent: &str) -> i64 {
             let rules = keep::load(&self.crag);
             let places = Places::new(&self.dir, crag_core::import::Os::Linux, []);
             let (import, _) = self.writer.step(ledger::begin).unwrap();
@@ -1678,7 +1683,7 @@ mod tests {
                 stop: &AtomicBool::new(false),
                 past: RefCell::new(Past::new(&rules)),
             };
-            let reader = *READERS.iter().find(|r| r.agent() == "claude-code").unwrap();
+            let reader = *READERS.iter().find(|r| r.agent() == agent).unwrap();
             let stores = Stores::reading(&self.dir.join("copies"));
             let sources = reader.find(&places, &stores).sources;
             let (late, now): (Vec<_>, Vec<_>) = sources.into_iter().partition(Source::of_many);
@@ -1809,6 +1814,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The plain transcript of Cursor has no times: all of it is as old as the file.
+    #[test]
+    fn a_thing_that_was_erased_does_not_come_back_out_of_a_transcript_without_times() {
+        let said = [
+            ("user", "hello"),
+            ("assistant", "hi"),
+            ("user", "the password is zanzibarquokka"),
+            ("assistant", "ok"),
+            ("user", "one more thing"),
+            ("assistant", "sure"),
+        ];
+        let write = |home: &Home, upto: usize, hours_ago: u64| {
+            let folder = home.dir.join(".cursor/projects/work/agent-transcripts/c1");
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = |(role, text): &(&str, &str)| {
+                let content = serde_json::json!([{ "type": "text", "text": text }]);
+                serde_json::json!({ "role": role, "message": { "content": content } }).to_string()
+                    + "\n"
+            };
+            let file = folder.join("c1.jsonl");
+            std::fs::write(&file, said[..upto].iter().map(line).collect::<String>()).unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(hours_ago * 3600);
+            let file = std::fs::File::options().append(true).open(&file).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let left = ["hello", "hi", "ok", "one more thing", "sure"];
+        let home = Home::new("undated");
+        write(&home, 4, 3);
+        let first = home.bring_of("cursor");
+        assert_eq!(home.all().len(), 4);
+        home.erase("zanz");
+        write(&home, 6, 2);
+        let second = home.bring_of("cursor");
+        assert_eq!(home.texts(), left);
+        home.undo(second);
+        home.undo(first);
+        write(&home, 6, 1);
+        home.bring_of("cursor");
+        assert_eq!(home.texts(), left);
+
+        // crag saw this one itself, and the file is from a while after that.
+        let home = Home::new("undated-live");
+        for (at, (_, text)) in ["10:00:00", "10:01:00", "10:02:00"].iter().zip(said) {
+            let o = crag_core::observe::Observation {
+                folder: "/work".into(),
+                project: None,
+                harness: Some("cursor".into()),
+                session_id: Some("c1".into()),
+                seen: crag_core::observe::Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: None,
+            };
+            let at = format!("2026-10-01T{at}.000000+00:00");
+            crag_core::observe::record_at(&home.writer.conn, &o, &at).unwrap();
+        }
+        home.erase("zanz");
+        write(&home, 6, 2);
+        home.bring_of("cursor");
+        assert_eq!(home.texts(), ["hello", "hi"]);
     }
 
     /// The log of prompts has several a minute, and only one of them was erased.

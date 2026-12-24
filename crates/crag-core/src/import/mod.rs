@@ -97,6 +97,11 @@ pub struct Entry {
     /// Which record of its session it is from.
     #[serde(default, skip_serializing_if = "Record::is_own")]
     pub record: Record,
+    /// The agent wrote down no time for it. Then `at` is made up from when its file was last
+    /// written, which is later each time the session goes on: it says nothing of when this
+    /// was, and tells it from no other entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undated: bool,
     #[serde(flatten)]
     pub seen: Observation,
     /// Every string in the arguments of a call. One can name a folder that crag was

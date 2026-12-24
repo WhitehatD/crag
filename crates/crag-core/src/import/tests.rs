@@ -442,6 +442,10 @@ fn cursor() {
         plain.record == Record::Copy && plain.seen.folder == "C:/work/candles",
         "{plain:?}"
     );
+    // What it wrote down without a time says so: that is later when the chat goes on.
+    let undated = |e: &&&Entry| e.undated;
+    assert_eq!([burn, four, plain].iter().filter(undated).count(), 3);
+    assert_eq!([boat, ran, nine].iter().filter(undated).count(), 0);
     assert!(!got.entries.iter().any(|e| e.seen.text.contains("never")));
 }
 

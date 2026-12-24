@@ -103,9 +103,14 @@ written over, or what the agent sent to its AI company.
 
 `crag forget thing <number>` erases one message, one answer, or one command with what it
 printed, and nothing else of the session. The words go from everywhere crag copies them
-to: the index, and what the next session is told of where this one stopped. It does
-not look for the same words elsewhere. When another entry says exactly the same, or
-recall shows others with it under one number, it names those and leaves them.
+to: the index, and what the next session is told of where this one stopped. What the
+session searched for, and what it says its runs in the background are for, lose the words
+that only the erased thing had. The name of its folder goes as well when nothing else was
+seen there, with what crag read of the pages there. A note that was saved there stays, and
+says where that was. So does the path of a file an import read, and an agent can name a
+folder of its own after yours. crag does not look for the same words elsewhere. When another
+entry says exactly the same, or recall shows others with it under one number, it names those
+and leaves them.
 
 The agent still has it in its own files, so crag keeps when it was, and of a session it saw
 itself which one. The folder and the tool are kept as a hash, and of the words nothing, but
@@ -118,6 +123,10 @@ for the last point here.
   time, or that stands in the same turn of a copy another program made.
 - A fork is known by its times, which agents leave as they were. Where one wrote them anew,
   as an older Codex can have done, an import from the fork brings the thing back.
+- The Grok Build desktop app, formerly Cursor, also writes a plain transcript, which is read
+  where its database does not have the session. It says no times. Of a session crag saw
+  itself, an import takes nothing from it. What came from it is known by its place in the
+  file. A fork of which only such a file is left brings the thing back.
 - Old chats of the Kiro editor have no name for what was said, so the import knows it by a
   hash of the words. That hash stays.
 

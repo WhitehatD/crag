@@ -18,7 +18,7 @@ use anyhow::Result;
 use crag_find::maths::ln_1p;
 use crag_find::{lists, rank, when, words, Doc, Encoder, Index, Note};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A passage grows by whole turns until it would pass this many characters, and a
 /// longer turn is cut into pieces of about this many. Which piece it is is part
@@ -72,6 +72,11 @@ const OWN: i64 = 0;
 /// ... and by those the encoder gave it.
 const READ: i64 = 1;
 
+/// Passages the encoder read before they are made ([`read_ahead`]), by their numbers: each
+/// with the turns joined to its first.
+pub(super) type Read = HashMap<i64, (Vec<i64>, Doc)>;
+
+#[derive(Clone)]
 struct Passage {
     number: i64,
     session: u32,
@@ -298,12 +303,18 @@ impl Passage {
         Some(Doc::of(&note, encoder))
     }
 
-    /// Put it with those that wait, unread. `now` it is found by its own words.
-    fn put(&self, conn: &Connection, now: bool) -> Result<()> {
+    /// Put it with those that wait, unread, unless it is one of those that were `read` ahead.
+    /// `now` it is found by its own words.
+    fn put(&self, conn: &Connection, now: bool, read: &Read) -> Result<()> {
         let mut doc = None;
+        let known = read.get(&self.number).filter(|read| read.0 == self.turns);
         if now {
             let said = self.said(&mut Rows::new(conn), false, false)?;
-            doc = said.as_ref().and_then(|s| self.doc(s, None)).zip(said);
+            let own = |said: &Said| match known {
+                Some((_, doc)) => Some(doc.clone()),
+                None => self.doc(said, None),
+            };
+            doc = said.as_ref().and_then(own).zip(said);
         }
         let doc = match doc {
             Some((doc, said)) => at_place(conn, doc, &said.row)?,
@@ -315,7 +326,11 @@ impl Passage {
         )?
         .execute(params![
             self.number,
-            if doc.is_empty() { CUT } else { OWN },
+            match (doc.is_empty(), known) {
+                (true, _) => CUT,
+                (_, None) => OWN,
+                (_, Some(_)) => READ,
+            },
             self.session,
             self.packed_turns(),
             doc,
@@ -392,7 +407,9 @@ pub(super) fn cut(conn: &Connection, now: bool) -> Result<()> {
             .execute([number])?;
         if let Some(row) = rows.get(number / PIECES)? {
             let before = right_before(conn, &row)?;
-            cut_one(conn, &row, before, now)?;
+            for p in made_of(&mut rows, &row, before)? {
+                p.put(conn, now, &Read::new())?;
+            }
         }
     }
     Ok(())
@@ -427,35 +444,87 @@ fn right_before(conn: &Connection, row: &Row) -> Result<Option<Passage>> {
     Ok(is_right_before.then_some(p))
 }
 
-/// Cuts the turn `row` into passages, the first of them joined to the one `before` it
-/// where both are short. Returns the one the next turn can be joined to.
-fn cut_one(
-    conn: &Connection,
-    row: &Row,
-    before: Option<Passage>,
-    now: bool,
-) -> Result<Option<Passage>> {
+/// The passages the turn `row` is cut into, the first of them joined to the one `before` it
+/// where both are short. The next turn can be joined to the last of them.
+fn made_of(rows: &mut Rows, row: &Row, before: Option<Passage>) -> Result<Vec<Passage>> {
     let all = pieces(&row.text);
-    let Some(first) = all.first() else {
-        return Ok(before);
-    };
-    let (mut joined, mut last) = (0, None);
-    if let Some(mut p) = before {
-        let long = p.said(&mut Rows::new(conn), false, false)?;
+    let mut made = Vec::new();
+    if let (Some(first), Some(mut p)) = (all.first(), before) {
+        let long = p.said(rows, false, false)?;
         let long = long.map_or(PASSAGE, |s| s.row.text.chars().count());
         if long + 1 + first.chars().count() <= PASSAGE {
             p.turns.push(row.id);
-            p.put(conn, now)?;
-            (joined, last) = (1, Some(p));
+            made.push(p);
         }
     }
-    for piece in joined..all.len() {
+    for piece in made.len()..all.len() {
         let number = row.id * PIECES + piece as i64;
-        let p = Passage::of(number, session_of(row), &[]);
-        p.put(conn, now)?;
-        last = Some(p);
+        made.push(Passage::of(number, session_of(row), &[]));
     }
-    Ok(last)
+    Ok(made)
+}
+
+/// The passages that are made of the turns that stay, once `gone` is out of the passages in
+/// `groups`, by their numbers.
+fn made_again(
+    rows: &mut Rows,
+    groups: &[BTreeSet<i64>],
+    gone: &HashSet<i64>,
+) -> Result<BTreeMap<i64, Passage>> {
+    let mut all = BTreeMap::new();
+    for group in groups {
+        let mut before: Option<Passage> = None;
+        for turn in group.iter().filter(|turn| !gone.contains(turn)) {
+            let Some(row) = rows.get(*turn)? else {
+                continue;
+            };
+            for p in made_of(rows, &row, before.clone())? {
+                before = Some(p.clone());
+                all.insert(p.number, p);
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Has the encoder read what [`take_out`] will make of the turns that stood beside one of
+/// `gone`, as far as it comes `until` then.
+pub(super) fn read_ahead(
+    conn: &Connection,
+    gone: &HashSet<i64>,
+    until: crate::Deadline,
+) -> Result<Read> {
+    let said = at_one_moment(conn, |conn| {
+        let mut rows = Rows::new(conn);
+        let mut said = Vec::new();
+        for (_, p) in made_again(&mut rows, &groups(&torn(conn, gone)?.1), gone)? {
+            said.extend(p.said(&mut rows, false, false)?.map(|said| (p, said)));
+        }
+        Ok(said)
+    })?;
+    if said.is_empty() {
+        return Ok(Read::new());
+    }
+    let encoder = crate::index::encoder();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let read = || -> Vec<(i64, (Vec<i64>, Doc))> {
+        let mut read = Vec::new();
+        while !until.passed() {
+            let next = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((p, said)) = said.get(next) else {
+                break;
+            };
+            let doc = p.doc(said, Some(&encoder));
+            read.extend(doc.map(|doc| (p.number, (p.turns.clone(), doc))));
+        }
+        read
+    };
+    Ok(std::thread::scope(|s| {
+        let hands = crate::index::hands().min(said.len());
+        let hands: Vec<_> = (0..hands).map(|_| s.spawn(read)).collect();
+        let all = hands.into_iter().map(|h| h.join().expect("a reader ran"));
+        all.flatten().collect()
+    }))
 }
 
 pub(super) fn unread_count(conn: &Connection) -> Result<i64> {
@@ -638,23 +707,8 @@ fn who(b: &[u8]) -> Vec<Who<'_>> {
 /// Take every passage out that a turn of `gone` is part of, whoever holds it. The turns
 /// of it that stay are cut again among themselves: they are neither the last that were
 /// said nor next to those of another passage.
-pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
-    // A turn that is cut again is cut whole: every passage with a piece of it goes
-    // too, and so on until no passage has only a part of one.
-    let mut touched = gone.clone();
-    let mut all = passages(conn)?;
-    loop {
-        let before = touched.len();
-        for p in &all {
-            if p.rows().any(|t| touched.contains(&t)) {
-                touched.extend(p.rows());
-            }
-        }
-        if touched.len() == before {
-            break;
-        }
-    }
-    all.retain(|p| touched.contains(&(p.number / PIECES)));
+pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>, read: &Read) -> Result<()> {
+    let (touched, all) = torn(conn, gone)?;
     super::gone::overwriting(conn, |conn| {
         given::take_back(conn, "said", || {
             let (mut rows, mut words) = (Rows::new(conn), Vec::new());
@@ -699,17 +753,32 @@ pub(super) fn take_out(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
             conn.prepare_cached("DELETE FROM seen_new WHERE row >= ?1 AND row < ?2")?
                 .execute([turn * PIECES, (turn + 1) * PIECES])?;
         }
-        let mut rows = Rows::new(conn);
-        for group in &groups(&all) {
-            let mut before = None;
-            for turn in group.iter().filter(|turn| !gone.contains(turn)) {
-                if let Some(row) = rows.get(*turn)? {
-                    before = cut_one(conn, &row, before, true)?;
-                }
-            }
+        for p in made_again(&mut Rows::new(conn), &groups(&all), gone)?.values() {
+            p.put(conn, true, read)?;
         }
         cut(conn, true)
     })
+}
+
+/// The passages that `gone` tears apart, and all of their turns. A turn that is cut again is
+/// cut whole: every passage with a piece of it is one of them too, and so on until no
+/// passage has only a part of one.
+fn torn(conn: &Connection, gone: &HashSet<i64>) -> Result<(HashSet<i64>, Vec<Passage>)> {
+    let mut touched = gone.clone();
+    let mut all = passages(conn)?;
+    loop {
+        let before = touched.len();
+        for p in &all {
+            if p.rows().any(|t| touched.contains(&t)) {
+                touched.extend(p.rows());
+            }
+        }
+        if touched.len() == before {
+            break;
+        }
+    }
+    all.retain(|p| touched.contains(&(p.number / PIECES)));
+    Ok((touched, all))
 }
 
 /// The turns of `passages`, those that share one together.

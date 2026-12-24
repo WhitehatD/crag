@@ -435,6 +435,19 @@ pub fn take_out(conn: &Connection, is_out: &dyn Fn(&str) -> bool) -> Result<bool
     Ok(true)
 }
 
+/// Takes out the places at folders that are `gone`, where nothing is left that says that
+/// somebody worked there, with their pages. A worktree of such a repository stays, and so
+/// does a project with such a folder in it.
+pub(crate) fn leave(conn: &Connection, gone: &dyn Fn(&str) -> bool) -> Result<()> {
+    let mut all = places(conn)?;
+    all.retain(|(_, top, ..)| gone(top));
+    if all.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = all.into_iter().map(|(place, ..)| place).collect();
+    overwriting(conn, |conn| forget_places(conn, &ids))
+}
+
 /// Takes out all of it: pages were turned off.
 pub fn clear(conn: &Connection) -> Result<()> {
     let sql = "SELECT 1 FROM page_place UNION ALL SELECT 1 FROM page_text LIMIT 1";

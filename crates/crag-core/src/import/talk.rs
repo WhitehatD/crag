@@ -26,6 +26,8 @@ pub struct Moment<'a> {
 pub struct Talk<'a, 'b> {
     agent: String,
     record: Record,
+    /// Whether what comes next has no time of its own ([`Entry::undated`]).
+    pub(super) undated: bool,
     out: &'a mut Sink<'b>,
     /// The agent's words so far this turn, and which message they are of:
     /// only the last message of a turn becomes the reply.
@@ -42,6 +44,7 @@ impl<'a, 'b> Talk<'a, 'b> {
         Talk {
             agent: agent.to_string(),
             record,
+            undated: false,
             out,
             reply: None,
         }
@@ -117,6 +120,7 @@ impl<'a, 'b> Talk<'a, 'b> {
             key: m.key,
             at: iso_of_micros(m.at),
             record: self.record,
+            undated: self.undated,
             seen: Observation {
                 folder: crate::paths::slash(folder),
                 project: None,

@@ -12,6 +12,7 @@
 //! ([`crate::import::ledger::never_again`]).
 
 use crate::index::seen::{self, Row, Which};
+use crate::keep::{self, Folder};
 use crate::moving::purge;
 use crate::observe::{Seen as Kind, OPERATOR};
 use crate::session::{self, Now, Started, State};
@@ -21,6 +22,7 @@ use anyhow::{bail, Result};
 use crag_find::words;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 /// One thing that was seen, as a person is shown it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,12 +172,27 @@ struct Lost<'r> {
     /// Of the words it searched for and those its runs are called by, the ones that it
     /// has nowhere but in what is erased.
     words: HashSet<u32>,
+    /// The searches that stand in what is erased as they are, and in nothing else of the
+    /// session.
+    quotes: Vec<String>,
     calls: Vec<Call>,
+    /// The call that began each run in the background, by the place of the run in what the
+    /// session is doing: how long after the run it was written down, its number, and
+    /// whether it is erased.
+    began: HashMap<usize, (u64, i64, bool)>,
     /// When it was last asked and last answered, of what is left.
     asked: Option<(String, i64)>,
     answered: Option<(String, i64)>,
     /// When and where it was last, of what is left.
     last: Option<(String, i64, String)>,
+}
+
+/// Whether `row` has `text`, which is on one line, as it stands.
+fn is_in(row: &Row, text: &str) -> bool {
+    let subject = row.subject.as_deref().unwrap_or_default();
+    [subject, &row.text]
+        .iter()
+        .any(|said| one_line(said).contains(text))
 }
 
 /// Whether a message can be what the session was last asked: not a notice of the agent
@@ -217,6 +234,11 @@ impl<'r> Lost<'r> {
                     }
                 });
             }
+            let asked = state.iter().flat_map(|s| &s.asked).map(|s| one_line(s));
+            lost.quotes = asked.filter(|search| lost.is_quote(search)).collect();
+            for row in lost.gone.clone() {
+                lost.begins(row, true);
+            }
         }
         let sessions: BTreeSet<&str> = all.keys().copied().collect();
         let which = Which {
@@ -233,7 +255,28 @@ impl<'r> Lost<'r> {
         Ok(all)
     }
 
+    /// Looks whether `row` is the call that began a run in the background. Its answer has
+    /// the name of the run on a line of its own. A later call that asks after the run can
+    /// have it as well, so the one next to when the run began counts.
+    fn begins(&mut self, row: &Row, is_erased: bool) {
+        let Lost { now, began, .. } = self;
+        if row.seen != Kind::Tool.as_str() {
+            return;
+        }
+        let runs = now.iter().flat_map(|now| &now.state.started).enumerate();
+        for (place, run) in runs.filter(|(_, run)| !run.id.is_empty()) {
+            if row.text.lines().any(|line| line.trim() == run.id) {
+                let at = crate::clock::unix_seconds(&row.seen_at).unwrap_or(0);
+                let this = (at.abs_diff(run.at), row.id, is_erased);
+                let first = began.entry(place).or_insert(this);
+                *first = this.min(*first);
+            }
+        }
+    }
+
     fn stays(&mut self, row: Row) {
+        self.begins(&row, false);
+        self.quotes.retain(|search| !is_in(&row, search));
         if !self.words.is_empty() {
             words_of(&row, |word| {
                 self.words.remove(&word);
@@ -313,25 +356,54 @@ impl<'r> Lost<'r> {
         }
     }
 
-    /// Whether a few words an agent wrote are out of what is erased: they are in it as
-    /// they stand, or have a word only it had.
-    fn says(&self, text: &str) -> bool {
-        let flat = one_line(text);
-        let is_quoted = || {
-            let texts = self.gone.iter().map(|row| &row.text);
-            let subjects = self.gone.iter().filter_map(|row| row.subject.as_ref());
-            texts.chain(subjects).any(|t| one_line(t).contains(&flat))
-        };
-        let has_its_own = |word: &u32| self.words.contains(word);
-        words::query(&flat).iter().any(has_its_own) || flat.split(' ').count() > 2 && is_quoted()
+    /// Whether a few words an agent wrote, on one line, stand in what is erased as they are.
+    fn is_quote(&self, text: &str) -> bool {
+        text.split(' ').count() > 2 && self.gone.iter().any(|row| is_in(row, text))
     }
 
-    /// Whether a run in the background was begun by a call that is erased.
-    fn began(&self, run: &Started) -> bool {
-        let seconds = |at: &str| crate::clock::unix_seconds(at).unwrap_or(0);
-        self.calls()
-            .any(|(_, _, at)| seconds(at).abs_diff(run.at) <= 1)
-            || self.says(&run.what)
+    /// What is left of a few words an agent wrote: all of them, but for those that the
+    /// session has nowhere but in what is erased. Nothing when no word is left that says
+    /// something.
+    fn left_of(&self, text: &str) -> Option<String> {
+        let has_its_own = |word: &u32| self.words.contains(word);
+        if words::query(text).iter().all(has_its_own) {
+            return None;
+        }
+        let (mut left, mut at) = (String::new(), 0);
+        words::each(text, |word, from, to| {
+            if has_its_own(&word) {
+                left.push_str(&text[at..from]);
+                at = to;
+            }
+        });
+        match at {
+            0 => Some(text.into()),
+            _ => Some(one_line(&(left + &text[at..]))),
+        }
+    }
+
+    /// Whether the run in the background at this place of what the session is doing was
+    /// begun by a call that is erased. Agents begin several in one second, so the time does
+    /// not say which call it was.
+    fn began(&self, place: usize, run: &Started) -> bool {
+        if let Some((.., is_erased)) = self.began.get(&place) {
+            return *is_erased;
+        }
+        // Its answer was cut before the name, or the program that wrote it down did not
+        // keep that. Then a call that says what the run is for is the one.
+        let what = one_line(run.what.trim_end_matches("..."));
+        let is_then = |at: Option<u64>| {
+            let run_at = u64::try_from(run.at).unwrap_or(0) * 1_000_000;
+            at.is_some_and(|at| at.abs_diff(run_at) <= 2 * AT_ONCE)
+        };
+        let is_its = |call: &Call| is_then(call.at) && one_line(&call.subject).contains(&what);
+        if !what.is_empty() && self.calls.iter().any(is_its) {
+            return false;
+        }
+        let has_its_own = |word: &u32| self.words.contains(word);
+        self.calls().any(|(.., at)| is_then(parse_iso_micros(at)))
+            || words::query(&run.what).iter().any(has_its_own)
+            || self.is_quote(&what)
     }
 
     /// Whether what is `kept` as the last prompt, or as the last answer, was erased.
@@ -361,8 +433,108 @@ impl<'r> Lost<'r> {
     }
 }
 
-/// Takes out what else has words of `gone`, which is out of the record already.
-pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
+/// What a folder is compared by. Elsewhere two folders can differ in capitals alone.
+fn spelled(folder: &str) -> String {
+    match cfg!(any(windows, target_os = "macos")) {
+        true => keep::key(folder),
+        false => crate::observe::folder_key(folder),
+    }
+}
+
+/// Where links lead: each folder something was seen in that is reached by one, with where
+/// it is. A repository is written down by that. Asked of the disk, so before anybody is kept
+/// from writing.
+pub(super) fn links(conn: &Connection, ids: &BTreeSet<i64>) -> Result<Vec<(String, String)>> {
+    let leads = |folder: String| {
+        // What is on another computer can take long to answer.
+        let is_near = !crate::pages::is_far(Path::new(&folder));
+        let real = is_near
+            .then(|| Folder::at(Path::new(&folder)).ok())
+            .flatten()?;
+        (spelled(&real.path) != spelled(&folder)).then_some((folder, real.path))
+    };
+    let gone: BTreeSet<String> = seen::by_ids(conn, ids)?
+        .into_iter()
+        .map(|row| row.folder)
+        .collect();
+    if gone.into_iter().filter_map(leads).next().is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(seen::folders(conn)?.into_iter().filter_map(leads).collect())
+}
+
+/// Where what is erased was seen, and where anything that stays was. The name of a folder
+/// nothing is left of goes from everything that was put down beside the entries.
+struct Places {
+    gone: BTreeSet<String>,
+    known: BTreeSet<String>,
+    /// Where a note was saved that stays. What says that of the note stays with it.
+    noted: BTreeSet<String>,
+}
+
+impl Places {
+    fn of(conn: &Connection, gone: &[Row], links: &[(String, String)]) -> Result<Places> {
+        let gone: BTreeSet<&str> = gone.iter().map(|row| row.folder.as_str()).collect();
+        let known = seen::folders(conn)?;
+        let noted = "SELECT folder FROM save_attempts WHERE folder IS NOT NULL
+                        AND note_id IN (SELECT id FROM insights WHERE status IS NOT 'deleted')
+                      UNION SELECT folder FROM project_folders WHERE project IN
+                         (SELECT project FROM insights WHERE status IS NOT 'deleted')";
+        let noted = super::strings(conn, noted)?;
+        let as_spelled = |folders: &mut dyn Iterator<Item = &str>| {
+            let mut all = BTreeSet::new();
+            for folder in folders {
+                all.insert(spelled(folder));
+                let leads = links.iter().filter(|(link, _)| link == folder);
+                all.extend(leads.map(|(_, real)| spelled(real)));
+            }
+            all
+        };
+        Ok(Places {
+            gone: as_spelled(&mut gone.into_iter()),
+            known: as_spelled(&mut known.iter().map(String::as_str)),
+            noted: as_spelled(&mut noted.iter().map(String::as_str)),
+        })
+    }
+
+    /// Whether nothing is left that was seen in `folder` or below it, where something
+    /// erased was. It can be the top of the repository that was in.
+    fn is_gone(&self, folder: &str) -> bool {
+        has_in(&self.gone, folder) && !has_in(&self.known, folder)
+    }
+
+    /// Whether an agent keeps this file of its own in a folder it named after one nothing is
+    /// left of, with a dash for whatever is no letter and no digit.
+    fn is_named_after(&self, file: &str) -> bool {
+        let plain = |text: &str| {
+            let text = text.to_lowercase();
+            let parts = text.split(|c: char| !c.is_ascii_alphanumeric());
+            let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+            parts.join("-")
+        };
+        let of_file: Vec<String> = file.split(['/', '\\']).map(plain).collect();
+        self.gone.iter().any(|folder| {
+            let above = Path::new(folder).ancestors().filter_map(Path::to_str);
+            above
+                .take_while(|folder| self.is_gone(folder))
+                .any(|folder| of_file.contains(&plain(folder)))
+        })
+    }
+}
+
+/// Whether one of `places` is `folder` or below it.
+fn has_in(places: &BTreeSet<String>, folder: &str) -> bool {
+    let folder = spelled(folder);
+    let is_in = |place: &String| {
+        let below = place.strip_prefix(&folder);
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    !folder.is_empty() && places.iter().any(is_in)
+}
+
+/// Takes out what else has words of `gone`, which is out of the record already. `links` says
+/// where the folders lead that it was seen in ([`links`]).
+pub(super) fn copies(conn: &Connection, gone: &[Row], links: &[(String, String)]) -> Result<()> {
     crate::import::ledger::never_again(conn, gone)?;
     for row in gone {
         // A message that was good for "ask me first". The mark stays with its note.
@@ -374,7 +546,7 @@ pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
     passages(conn, gone)?;
 
     let lost = Lost::of_all(conn, gone)?;
-    let known = seen::folders(conn)?;
+    let places = Places::of(conn, gone, links)?;
     let columns = ["session_id", "tool", "subject", "at"];
     purge(conn, "tool_calls", &columns, &mut |of| {
         let lost = lost.get(of[0].as_str());
@@ -413,34 +585,48 @@ pub(super) fn copies(conn: &Connection, gone: &[Row]) -> Result<()> {
         // What a reading for the first notes knows of the files it touched.
         conn.prepare_cached("DELETE FROM first_files WHERE session_id = ?1")?
             .execute([session])?;
-        now(conn, session, lost, &known, &|path| is_gone(session, path))?;
+        now(conn, session, lost, &places, &|path| is_gone(session, path))?;
     }
-    folders(conn, gone, &known)?;
+    folders(conn, &places)?;
     old_answers(conn, gone)
 }
 
-/// The name of a folder in which nothing else was seen. What a hook says of itself keeps
-/// where it ran last.
-fn folders(conn: &Connection, gone: &[Row], known: &HashSet<String>) -> Result<()> {
-    let mut only_there: BTreeSet<&str> = gone.iter().map(|row| row.folder.as_str()).collect();
-    only_there.retain(|folder| !known.contains(*folder));
-    if only_there.is_empty() {
-        return Ok(());
-    }
-    let sql = "SELECT DISTINCT last_cwd FROM harness_sightings WHERE last_cwd IS NOT NULL";
-    for place in super::strings(conn, sql)? {
-        if only_there.contains(crate::observe::folder_key(&place).as_str()) {
-            conn.execute(
-                "UPDATE harness_sightings SET last_cwd = NULL WHERE last_cwd = ?1",
-                [place],
-            )?;
-        }
-    }
-    for folder in only_there {
+/// The names of the folders nothing is left of, from every table that has one beside the
+/// entries, and the pages crag read there.
+fn folders(conn: &Connection, places: &Places) -> Result<()> {
+    let is_gone = |folder: &str| places.is_gone(folder);
+    let changes = [
+        // Where a hook ran last.
+        (
+            "harness_sightings",
+            "last_cwd",
+            "UPDATE harness_sightings SET last_cwd = NULL",
+        ),
         // Which notes a prompt there was given.
-        conn.execute("DELETE FROM notes_shown_in WHERE folder = ?1", [folder])?;
-    }
-    Ok(())
+        ("notes_shown_in", "folder", "DELETE FROM notes_shown_in"),
+        // The session goes on, and stands nowhere until its next hook says where.
+        (
+            "session_now",
+            "folder",
+            "UPDATE session_now SET folder = ''",
+        ),
+        super::BEGAN_THERE,
+    ];
+    super::out_of_folders(conn, &changes, &is_gone)?;
+    let of_no_note = [
+        (
+            "save_attempts",
+            "folder",
+            "UPDATE save_attempts SET folder = NULL",
+        ),
+        ("project_folders", "folder", "DELETE FROM project_folders"),
+    ];
+    let has_no_note = |folder: &str| is_gone(folder) && !has_in(&places.noted, folder);
+    super::out_of_folders(conn, &of_no_note, &has_no_note)?;
+    purge(conn, "git_watermarks", &["repo_path"], &mut |of| {
+        is_gone(&of[0])
+    })?;
+    crate::pages::leave(conn, &is_gone)
 }
 
 /// What was said, as an older crag cut it to find it.
@@ -466,29 +652,33 @@ fn now(
     conn: &Connection,
     session: &str,
     lost: &Lost,
-    known: &HashSet<String>,
+    places: &Places,
     is_gone: &dyn Fn(&str) -> bool,
 ) -> Result<()> {
     let Some(was) = &lost.now else {
         return Ok(());
     };
     let mut now = was.clone();
-    // Where it stands is the top of a repository, and an entry is of a folder in it.
-    let is_there = |folder: &str| {
-        let below = folder.strip_prefix(now.folder.as_str());
-        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
-    };
-    if let Some((.., last)) = &lost.last {
-        if lost.gone.iter().any(|row| is_there(&row.folder))
-            && !known.iter().any(|folder| is_there(folder))
-        {
-            now.folder.clone_from(last);
-        }
+    if let Some((.., last)) = lost.last.as_ref().filter(|_| places.is_gone(&now.folder)) {
+        now.folder.clone_from(last);
     }
     let state = &mut now.state;
     state.files.retain(|(_, path)| !is_gone(path));
-    state.asked.retain(|query| !lost.says(query));
-    state.started.retain(|run| !lost.began(run));
+    let searches = std::mem::take(&mut state.asked).into_iter();
+    let searches = searches.filter(|search| !lost.quotes.contains(&one_line(search)));
+    state.asked = searches.filter_map(|s| lost.left_of(&s)).collect();
+    let runs = std::mem::take(&mut state.started).into_iter().enumerate();
+    let runs = runs.filter(|(place, run)| !lost.began(*place, run));
+    state.started = runs
+        .map(|(_, run)| Started {
+            what: lost.left_of(&run.what).unwrap_or_default(),
+            ..run
+        })
+        .collect();
+    // It is only read to see which runs ended, and found by the session when it is not here.
+    if state.started.is_empty() || places.is_named_after(&state.transcript) {
+        state.transcript.clear();
+    }
     let is_prompt = lost.was_last(true, &state.prompt);
     let is_reply = lost.was_last(false, &state.reply);
     if is_prompt || is_reply {

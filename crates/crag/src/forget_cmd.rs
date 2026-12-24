@@ -40,10 +40,15 @@ without --notes, and your agents still get them.
 
 The number of a thing is the one recall shows for what was seen in sessions, like
 -4711. Ask your agent to search for it. You can leave out the minus. The rest of the
-session stays, and what it does next is recorded. `crag import` does not bring the
-thing back, though the agent still has it in its own history and in every fork of the
-session. With it an import leaves out what another session did in the same folder in the
-same quarter of a minute, unless crag saw that itself.
+session stays, and what it does next is recorded. What it searched for loses the words
+that only the erased thing had. The name of the folder goes too, unless something else was
+seen or a note was saved there.
+
+`crag import` does not bring the thing back, though the agent still has it in its own
+history and in every fork of the session. With it an import leaves out what another session
+did in the same folder in the same quarter of a minute, unless crag saw that itself. A fork
+that has no times brings it back: a plain transcript of the Grok Build desktop app, once
+its database no longer has the session.
 
 The ledger is written anew for this. That takes about three seconds for 100 MB, and
 for that time up to three times its size of free disk space. What your agents do

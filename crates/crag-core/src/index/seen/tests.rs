@@ -800,7 +800,7 @@ fn what_was_packed_ahead_is_taken_only_where_nothing_changed() {
     keep(&conn, &seen("/w", "a", Seen::Message, "who wrote this"));
     fold_all(&conn);
     let ids: std::collections::HashSet<i64> = [2, 5, 200, 280].into();
-    let ahead = Ahead::of(&conn, &ids).unwrap();
+    let ahead = Ahead::of(&conn, ids.clone()).unwrap();
     let last = all(&conn).last().unwrap().id;
     let mut expected = all(&conn);
     sign(&conn, &[(last, "peer".into())]).unwrap();
@@ -1088,4 +1088,76 @@ fn a_moment_is_opened_with_what_is_beside_it_in_its_session() {
         assert!(moment(&conn, 99).unwrap().is_empty());
         fold_all(&conn);
     }
+}
+
+/// What stood beside an erased turn is read before it is cut again. That gives what reading it
+/// afterwards does, to the byte, so no search is worse in between.
+#[test]
+fn what_is_read_ahead_is_what_would_be_read_after() {
+    let after = |is_ahead: bool| {
+        let conn = ledger();
+        for n in 0..90 {
+            let what = [Seen::Message, Seen::Reply][n % 2];
+            let words = "the kettle boils near the harbour ".repeat([1, 2, 30][n % 3]);
+            let text = format!("{words} and number{n}");
+            let session = ["a", "b"][n / 45];
+            keep(&conn, &seen(["/w", "/x"][n / 45], session, what, &text));
+        }
+        read_all(&conn);
+        fold_all(&conn);
+        let ids: std::collections::HashSet<i64> = [2, 5, 31, 32, 60].into();
+        let gone: Vec<Row> = all(&conn)
+            .into_iter()
+            .filter(|r| ids.contains(&r.id))
+            .collect();
+        let ahead = match is_ahead {
+            true => Ahead::of(&conn, ids).unwrap(),
+            false => Ahead::default(),
+        };
+        take_out_these(&conn, &gone, &ahead).unwrap();
+        let unread = unread_count(&conn).unwrap();
+        assert_eq!(unread == 0, is_ahead, "{unread}");
+        let ask = |query: &str| {
+            let found = said(&conn, &ask(query), 20).unwrap();
+            found.into_iter().map(|f| f.row.id).collect::<Vec<_>>()
+        };
+        let asks = || {
+            [
+                "harbour number7",
+                "kettle",
+                "number33 number61",
+                "boiling water",
+            ]
+            .map(ask)
+        };
+        let at_once = asks();
+        read_all(&conn);
+        let sql = "SELECT row, turns, doc, read FROM seen_new ORDER BY row";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let new = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+        type New = (i64, Vec<u8>, Vec<u8>, i64);
+        let new: Vec<New> = new.unwrap().map(Result::unwrap).collect();
+        (at_once, asks(), new)
+    };
+    let (ahead, late) = (after(true), after(false));
+    assert!(!ahead.2.is_empty());
+    assert_eq!((&ahead.1, &ahead.2), (&late.1, &late.2));
+    assert_eq!(ahead.0, ahead.1, "it is found at once as it is later");
+    assert_ne!(late.0, late.1);
+}
+
+/// A session can come to those that are erased after their blocks were packed again.
+#[test]
+fn what_was_packed_ahead_for_others_is_packed_once_more() {
+    let conn = ledger();
+    fill(&conn, 300);
+    fold_all(&conn);
+    let before = all(&conn);
+    let ahead = Ahead::of(&conn, [2, 5, 280].into()).unwrap();
+    let gone = |id: i64| [2, 7, 200].contains(&id);
+    let rows: Vec<Row> = before.iter().filter(|r| gone(r.id)).cloned().collect();
+    take_out_these(&conn, &rows, &ahead).unwrap();
+    let mut expected = before;
+    expected.retain(|r| !gone(r.id));
+    assert_eq!(all(&conn), expected);
 }

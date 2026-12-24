@@ -360,7 +360,9 @@ fn panel(conn: &Connection, source: &Source, tab: &str, out: &mut Sink<'_>) -> R
     let mut talk = Talk::new("cursor", out);
     for (i, b) in bubbles.iter().enumerate() {
         got.records += 1;
-        now = when(&b["timestamp"]).unwrap_or(now + 1000);
+        let at = when(&b["timestamp"]);
+        talk.undated = at.is_none();
+        now = at.unwrap_or(now + 1000);
         let id = text(b, "id").map_or_else(|| i.to_string(), str::to_string);
         let m = Moment {
             key: format!("{tab}:{id}"),
@@ -713,6 +715,7 @@ fn transcript(source: &Source, out: &mut Sink<'_>) -> Result<Readout> {
     let session = source.session.clone().unwrap_or_default();
     let folder = source.folder.clone().unwrap_or_default();
     let mut talk = Talk::of(Record::Copy, "cursor", out);
+    talk.undated = true;
     let mut known = 0;
     let mut got = lines::each(path, &|_| false, &mut |n, v| {
         let m = |part: String| Moment {
