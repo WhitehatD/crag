@@ -51,9 +51,7 @@ GitHub, a pull request that touches it then waits for your yes.
 - **It carries on where you stopped.** A new session hears what the last one was doing,
   also when that was in another tool.
 - **It finds old sessions.** crag keeps what you typed, what your agents answered and what
-  their commands printed, and any agent can search it. Claude Code
-  [deletes its sessions after 30 days](https://code.claude.com/docs/en/claude-directory)
-  unless you change that.
+  their commands printed, and any agent can search it.
 - **It reads your documents.** With a prompt comes the passage of your project's Markdown
   files that it is about.
 - **It starts with what you have.** At the install it offers to bring in the sessions your
