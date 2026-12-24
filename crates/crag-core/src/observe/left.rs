@@ -208,12 +208,15 @@ fn telling(replies: Vec<Row>) -> Vec<String> {
 impl LeftOff {
     /// Its messages, from `rows`, newest first. A message goes by who the harness
     /// recorded as saying it: the operator's own words, a message of no recorded
-    /// author, or a harness's own turn, which is left out. The number of the last.
+    /// author, or a harness's own turn, which is left out. So is a notice of its own that
+    /// it has not said the author of yet: the session ended before that turn did. The number
+    /// of the last.
     fn said_by_whom(&mut self, rows: &[Row]) -> Option<i64> {
         let mut last = None;
         for r in rows {
             let kept = match r.said_by.as_deref() {
                 Some(OPERATOR) => &mut self.said,
+                None if crate::keep::is_notice(&r.text) => continue,
                 None => &mut self.unattributed,
                 Some(_) => continue,
             };
@@ -442,6 +445,14 @@ mod tests {
         let got = session(&conn, "s", None, Depth::WHOLE).unwrap().unwrap();
         assert_eq!(got.asked.as_deref(), Some("and the links"));
         assert_eq!(got.said.last().unwrap(), "go on");
+        // But a notice says itself that nobody typed it.
+        let notice = "<task-notification>
+<summary>Build done</summary>
+</task-notification>";
+        lived(&conn, "s", &[("typed", notice)]);
+        let got = session(&conn, "s", None, Depth::WHOLE).unwrap().unwrap();
+        assert_eq!(got.asked.as_deref(), Some("and the links"));
+        assert_eq!(got.unattributed, ["and the links"]);
 
         lived(&conn, "short", &[("asked", "hi"), ("answered", "Hello.")]);
         let got = session(&conn, "short", None, Depth::WHOLE)

@@ -126,7 +126,7 @@ const LATE: Duration = Duration::from_secs(600);
 
 /// `crag hook --late`: writes down what a hook was told that could not, in the order
 /// they came ([`open::in_line`]). It prints nothing. Its clock stands at the moment the
-/// hook ran.
+/// hook ran. With `is_unheard` that one ended before it had answered.
 pub fn late(
     event: Event,
     harness_name: Option<&str>,
@@ -134,9 +134,10 @@ pub fn late(
     install: Signer,
     roots: Option<PathBuf>,
     crag_home: &Path,
+    is_unheard: bool,
 ) -> Result<()> {
     let mut run = Run::new(event, harness_name);
-    run.is_late = true;
+    run.late = Some(Late { is_unheard });
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
     let given = Given {
@@ -168,9 +169,10 @@ const WAITS: u8 = 0;
 const WRITES: u8 = 1;
 const DONE: u8 = 2;
 
-/// Somebody else holds the ledger for longer than this hook may wait. Whether what it
-/// was told is written all the same, once the ledger is free.
-fn hand_over() -> bool {
+/// This hook cannot write down what it was told, for as long as it may take. Whether that
+/// is written all the same, by a process that can wait. `is_unheard` says that the harness
+/// never had an answer.
+fn hand_over(is_unheard: bool) -> bool {
     let Some(told) = TOLD.get() else {
         return false;
     };
@@ -188,6 +190,9 @@ fn hand_over() -> bool {
     if let Some(roots) = &told.roots {
         args.push("--roots".as_ref());
         args.push(roots.as_os_str());
+    }
+    if is_unheard {
+        args.push("--unheard".as_ref());
     }
     crate::tidy::hand_over(&args, &told.db, &told.at, &told.raw).is_ok()
 }
@@ -222,7 +227,7 @@ fn give_up_after(patience: Duration, event: Event, harness: Harness) {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        if KEEPING.load(Ordering::SeqCst) != DONE && !(has_answered && hand_over()) {
+        if KEEPING.load(Ordering::SeqCst) != DONE && !hand_over(!has_answered) {
             usage::count_unkept(&crate::crag_home());
         }
         std::process::exit(0);
@@ -279,10 +284,17 @@ struct Run {
     ahead: Option<Ahead>,
     /// crag's own folder.
     crag_home: PathBuf,
-    /// Whether it is [`late`]: nobody waits for it.
-    is_late: bool,
+    /// Where it is [`late`]: nobody waits for it.
+    late: Option<Late>,
     /// The moment as the rules are asked about it.
     about: About,
+}
+
+/// A run that writes down what another one was told.
+#[derive(Clone, Copy)]
+struct Late {
+    /// Nothing that one found was put in front of the agent.
+    is_unheard: bool,
 }
 
 /// What [`keep::Rules::may`] is asked with.
@@ -334,7 +346,7 @@ impl Run {
             look_again: false,
             ahead: None,
             crag_home: PathBuf::new(),
-            is_late: false,
+            late: None,
             about: About::default(),
         }
     }
@@ -361,13 +373,16 @@ impl Run {
             say(&says);
             return;
         }
-        if self.event == Event::Prompt && self.speaks().dialect().prompt_context && !self.is_late {
+        if self.event == Event::Prompt
+            && self.speaks().dialect().prompt_context
+            && self.late.is_none()
+        {
             self.ahead = Ahead::begin(self.asks_about());
         }
         let mut ledger = None;
         let out = self.guarded(|run| {
             read?;
-            let ledger = ledger.insert(open::open(db, Who::Hook)?);
+            let ledger = ledger.insert(run.open(db)?);
             if !ledger.ready {
                 return Ok(String::new());
             }
@@ -376,6 +391,9 @@ impl Run {
         });
         let took = self.started.elapsed();
         say(&out);
+        if self.late.is_some_and(|late| late.is_unheard) {
+            self.nobody_heard();
+        }
         if self.reading.is_none() {
             // A payload that was never read opened nothing. That the hook ran and
             // could not do its job is kept all the same.
@@ -418,11 +436,12 @@ impl Run {
         };
         KEEPING.store(DONE, Ordering::SeqCst);
         if let Err(e) = kept {
-            let is_busy = e
-                .chain()
-                .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
-                .any(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy));
-            if is_busy && !self.is_late && hand_over() {
+            // Not of a ledger that can only be read: that does not pass.
+            let passes = match &ledger {
+                Some(l) => l.keeps && (!l.ready || open::is_busy(&e)),
+                None => true,
+            };
+            if passes && self.late.is_none() && hand_over(false) {
                 std::mem::forget(ledger);
                 return;
             }
@@ -432,6 +451,30 @@ impl Run {
         // Nothing is torn down: the ledger is safe at every commit, and the
         // system takes the rest back.
         std::mem::forget(ledger);
+    }
+
+    /// The ledger, as a hook opens it. One that nobody waits for waits itself, until it can
+    /// be opened and is brought up to date.
+    fn open(&self, db: &Path) -> Result<open::Opened> {
+        let until = Instant::now() + LATE;
+        loop {
+            let ledger = open::open(db, Who::Hook);
+            let is_there = ledger.as_ref().is_ok_and(|l| l.ready || !l.keeps);
+            if is_there || self.late.is_none() || Instant::now() >= until {
+                return ledger;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// The harness gave up on the hook that was told this. What is found now was put in
+    /// front of nobody, so none of it counts as given.
+    fn nobody_heard(&mut self) {
+        self.failed = Some(usage::fail_kind("crag did not answer within"));
+        self.delivered = None;
+        self.recalled = false;
+        self.did.given = 0;
+        self.did.told.clear();
     }
 
     /// Run `body` and return what the hook prints: `body`'s output, or, when it
@@ -877,12 +920,7 @@ impl Run {
     /// chose to write, the record what happened.
     fn opening(&self, conn: &Connection, here: &Standing, typed: &str) -> Result<Opening> {
         let folder = here.folder(self.incoming.cwd.as_deref());
-        if let Some(mut last) = session::before(conn, &folder, &here.session_id)? {
-            // A session an older crag recorded has a row without words. What it
-            // said was kept all the same.
-            if last.state.prompt.is_empty() && last.state.reply.is_empty() {
-                last.state.heard(conn, &last.session)?;
-            }
+        if let Some(last) = session::before(conn, &folder, &here.session_id)? {
             let goes_on = session::goes_on(conn, typed, &last.state)?;
             let ago = stamp::now().as_secs() as i64 - last.at;
             if !goes_on && ago > moments::HANDOFF_MAX_AGE_DAYS * 86_400 {
@@ -1093,7 +1131,7 @@ impl Run {
         let saved = self.saved.zip(self.incoming.session_id.as_deref());
         let saved = saved.map(|(note, session)| (note, session, install(db)));
         let at = stamp::now().as_secs() as i64;
-        if self.is_late {
+        if self.late.is_some() {
             conn.busy_timeout(LATE)?;
         }
         let _line = open::in_line(db);

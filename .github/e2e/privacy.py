@@ -475,6 +475,37 @@ def while_held(crag):
     check(f"all of {sessions} prompts are written once it is free", kept == sessions, kept)
 
 
+def not_answered(crag):
+    """A hook that has no answer in time ends. What it was told is written down all the same, and what
+    nobody heard is said again."""
+    if os.name == "nt":
+        return
+    c = Folders(crag, "unanswered", "work")
+    agent = Agent(c, c.root / "work")
+    agent.save(KEPT)
+    # Reading its rules, the hook waits for somebody who writes to them.
+    rules, pipe = c.own / "privacy.toml", c.own / "pipe"
+    os.mkfifo(pipe)
+    os.link(pipe, rules)
+    began = time.time()
+    said = c.typed("s", "work", KEPT)
+    check("a hook without an answer ends by itself", "did not answer within" in said and time.time() - began < 60, said)
+    check("and nothing is written yet", c.count("SELECT COUNT(*) FROM observations") == 0)
+    rules.unlink()
+    # The one that writes it down can wait there already. Opened for both, this waits for nobody.
+    os.close(os.open(pipe, os.O_RDWR))
+    until = time.time() + 30
+    while c.count("SELECT COUNT(*) FROM observations") == 0 and time.time() < until:
+        time.sleep(0.2)
+    kept = c.count("SELECT COUNT(*) FROM observations")
+    check("what it was told is written afterwards, once", kept == 1, kept)
+    check("it is known that it failed", c.count("SELECT SUM(errored) FROM harness_sightings") == 1)
+    check("no note counts as given", c.count("SELECT COUNT(*) FROM notes_shown WHERE session_id = 's'") == 0)
+    said = c.typed("s", "work", f"what is the {KEPT}")
+    check("and the next prompt is given it", f"the {KEPT}" in said, said)
+    agent.close()
+
+
 def everything(crag):
     root = Path(tempfile.mkdtemp(prefix="crag-privacy-")).resolve()
     c = Computer(crag, root)
@@ -871,8 +902,8 @@ def what_it_meant(crag):
     agent.close()
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, things, forks,
-         beside, pages, what_it_meant)
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, not_answered,
+         things, forks, beside, pages, what_it_meant)
 
 
 def main(crag, *names):

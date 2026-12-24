@@ -297,6 +297,18 @@ impl State {
         }
     }
 
+    /// Whether nothing came of the session, or only a command to the agent's own program
+    /// (`/resume`, `/login`).
+    fn is_only_opened(&self) -> bool {
+        let prompt = self.prompt.trim();
+        let is_command = prompt.strip_prefix('/').is_some_and(|command| {
+            let is_named = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | ':');
+            !command.is_empty() && command.chars().all(is_named)
+        });
+        let was_asked = !prompt.is_empty() && !is_command;
+        !was_asked && self.reply.is_empty() && self.files.is_empty() && self.asked.is_empty()
+    }
+
     /// Take what session `id` was last asked and last answered from its record.
     pub fn heard(&mut self, conn: &Connection, id: &str) -> Result<()> {
         if let Some(left) = crate::observe::session(conn, id, None, crate::observe::Depth::LAST)? {
@@ -358,27 +370,43 @@ fn end(text: &str, most: usize) -> &str {
     &text[from.map_or(0, |(i, _)| i)..]
 }
 
-/// Session `id`, when it has a row.
-pub fn read(conn: &Connection, id: &str) -> Result<Option<Now>> {
-    one(conn, "session = ?1", &[&id])
-}
+/// How many sessions in which nothing was done are passed over to find one that says
+/// where work stopped.
+const PASSED_OVER: usize = 8;
 
-/// The last session heard of in `folder` or below it, other than `id`.
+/// The last session heard of in `folder` or below it, other than `id`. One in which nothing
+/// was done is passed over: work did not stop there.
 pub fn before(conn: &Connection, folder: &str, id: &str) -> Result<Option<Now>> {
     // What is below a folder sorts between its name with a slash and its name
     // with the character after one. Both halves are read from the index alone.
-    let which = "rowid = (SELECT rowid FROM session_now
-                           WHERE (folder = ?1 OR (folder > ?1 || '/' AND folder < ?1 || '0'))
-                             AND session != ?2
-                           ORDER BY at DESC, session LIMIT 1)";
-    one(conn, which, &[&folder, &id])
+    let mut last = conn.prepare_cached(
+        "SELECT session FROM session_now
+          WHERE (folder = ?1 OR (folder > ?1 || '/' AND folder < ?1 || '0')) AND session != ?2
+          ORDER BY at DESC, session LIMIT ?3",
+    )?;
+    let last = last.query_map(params![folder, id, PASSED_OVER as i64], |r| r.get(0))?;
+    for session in last.collect::<rusqlite::Result<Vec<String>>>()? {
+        let Some(mut now) = read(conn, &session)? else {
+            continue;
+        };
+        // A session an older crag recorded has a row without words. What it said was
+        // kept all the same.
+        if now.state.prompt.is_empty() && now.state.reply.is_empty() {
+            now.state.heard(conn, &session)?;
+        }
+        if !now.state.is_only_opened() {
+            return Ok(Some(now));
+        }
+    }
+    Ok(None)
 }
 
-fn one(conn: &Connection, which: &str, of: &[&dyn rusqlite::ToSql]) -> Result<Option<Now>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT session, folder, at, state, meant FROM session_now WHERE {which}"
-    ))?;
-    let row = stmt.query_row(of, |r| {
+/// Session `id`, when it has a row.
+pub fn read(conn: &Connection, id: &str) -> Result<Option<Now>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT session, folder, at, state, meant FROM session_now WHERE session = ?1",
+    )?;
+    let row = stmt.query_row([id], |r| {
         let state: State = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
         let meant = r.get_ref(4)?.as_blob_or_null()?.and_then(Meant::from_bytes);
         Ok(Now {
@@ -466,6 +494,34 @@ mod tests {
         assert_eq!(read(&conn, "z").unwrap(), None);
         assert_eq!(before(&conn, "/w", "b").unwrap(), Some(at("c", "/w", 3)));
         assert_eq!(before(&conn, "/elsewhere", "b").unwrap(), None);
+    }
+
+    #[test]
+    fn a_session_that_was_only_opened_is_not_where_work_stopped() {
+        let conn = ledger();
+        write(&conn, &at("worked", "/w", 1)).unwrap();
+        let opened = |id: &str, when: i64, prompt: &str| Now {
+            state: State {
+                prompt: prompt.into(),
+                ..Default::default()
+            },
+            ..at(id, "/w", when)
+        };
+        write(&conn, &opened("a", 2, "/resume")).unwrap();
+        write(&conn, &opened("b", 3, " /plugin:login ")).unwrap();
+        write(&conn, &opened("c", 3, "")).unwrap();
+        let last = || before(&conn, "/w", "new").unwrap().unwrap().session;
+        assert_eq!(last(), "worked");
+        // Something was asked, though nobody answered.
+        for (n, asked) in ["/review the last commit", "/", "go on"].iter().enumerate() {
+            let id = format!("asked {n}");
+            write(&conn, &opened(&id, 4 + n as i64, asked)).unwrap();
+            assert_eq!(last(), id, "{asked}");
+        }
+        let mut answered = opened("answered", 9, "/review");
+        answered.state.reply = "It is fine.".into();
+        write(&conn, &answered).unwrap();
+        assert_eq!(last(), "answered");
     }
 
     #[test]

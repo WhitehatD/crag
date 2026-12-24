@@ -264,7 +264,8 @@ fn run(args: &[String]) -> Result<i32> {
             let (harness, home) = (harness.as_deref(), crag_home());
             // What a hook hands over that could not write (`hook::late`).
             if args.iter().any(|a| a == "--late") {
-                hook::late(event, harness, &db, &install, roots, &home)
+                let is_unheard = args.iter().any(|a| a == "--unheard");
+                hook::late(event, harness, &db, &install, roots, &home, is_unheard)
             } else {
                 let captures = crag_core::forget::captures(&crag_home());
                 hook::run(event, harness, &db, &install, roots, Some(&captures), &home)

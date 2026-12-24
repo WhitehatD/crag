@@ -167,6 +167,61 @@ fn a_prompt_is_answered_with_what_is_known_and_then_kept() {
     assert!(!again.contains(&format!("#{id} ")), "{again}");
 }
 
+/// The harness gave up on the hook, or the ledger was not to be written to.
+#[test]
+fn what_is_written_down_late_counts_as_given_only_where_it_was_heard() {
+    for is_unheard in [false, true] {
+        let (db, conn, w) = workspace(&format!("late-{is_unheard}"));
+        let asked = "when is the meeting slot";
+        let says = "The meeting slot is Tuesday at ten";
+        let id = note(&conn, Some("crag"), says, "We moved the meeting slot.");
+        let payload = prompt_at(&w.join("crag"), "s1", asked);
+        let mut run = Run::new(Event::Prompt, Some("claude-code"));
+        run.late = Some(Late { is_unheard });
+        run.whole(&payload.to_string(), given(&db, None), &|_| {});
+        assert_eq!(count(&conn, "observations WHERE seen = 'message'"), 1);
+        let now = session::read(&conn, "s1").unwrap().unwrap();
+        assert_eq!((now.state.prompts, &*now.state.prompt), (1, asked));
+        let failed = i64::from(is_unheard);
+        assert_eq!(tally(&conn, "claude-code", "prompt"), (1, 1, failed));
+        // It is told what it has not heard.
+        let shown = count(&conn, "notes_shown WHERE session_id = 's1'");
+        assert_eq!(shown, 1 - failed);
+        let next = hook(Event::Prompt, "claude-code", &db, &payload);
+        assert_eq!(next.contains(&format!("#{id} ")), is_unheard, "{next}");
+    }
+}
+
+/// A process that nobody waits for waits for the ledger.
+#[test]
+fn a_late_moment_is_kept_in_a_ledger_that_was_not_there_yet() {
+    let dir = place("late-ledger");
+    let db = dir.join("not/there/engine.db");
+    let payload = prompt_at(&dir, "s1", "when is the meeting slot");
+    let late = {
+        let (db, payload) = (db.clone(), payload.to_string());
+        std::thread::spawn(move || {
+            let mut run = Run::new(Event::Prompt, Some("claude-code"));
+            run.late = Some(Late { is_unheard: false });
+            let home = db.ancestors().nth(3).unwrap().to_path_buf();
+            let given = Given {
+                crag_home: &home,
+                db: &db,
+                install: &crate::calls::bed::own_key,
+                roots: None,
+                captures: None,
+            };
+            run.whole(&payload, given, &|_| {});
+        })
+    };
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!late.is_finished(), "it waits");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    late.join().unwrap();
+    let conn = open::open(&db, Who::Bridge).unwrap().conn;
+    assert_eq!(count(&conn, "observations WHERE seen = 'message'"), 1);
+}
+
 #[test]
 fn what_was_only_said_elsewhere_comes_with_a_search_and_with_no_prompt() {
     let (db, conn, w) = workspace("said");

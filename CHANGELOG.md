@@ -355,6 +355,11 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 - On macOS and Linux a new memory file can be read by your account only. One that an
   earlier version made keeps the permissions it had, until you share a core from it.
   `chmod 600 ~/.crag/engine.db*` closes it.
+- What a hook was told is written down later where it had no answer in time, could not
+  open the ledger, or found it being brought up to date. It was lost before. `crag status`
+  still says when a moment could not be kept.
+- "Where you left off" passes over a session that was only opened, for `/resume` say, and
+  never takes a notice of a background task for what you asked last.
 - The address for a security problem is support@crag.sh.
 
 ## [1.0.8] - 2026-12-21
