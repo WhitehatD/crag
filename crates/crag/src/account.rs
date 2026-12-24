@@ -380,14 +380,17 @@ pub fn logout(here: &Here) -> Result<()> {
 /// What the account service signs about whose machine this is, for a server of a core
 /// that works with that service: the core's id, the machine's key, the account. `None`
 /// when this machine is linked to none, when `server` is not one of that service, which is
-/// then told nothing of it, and when it does not answer.
-pub fn seat(server: &str, core: &str, key: &str) -> Option<String> {
-    let linked = linked()?;
+/// then told nothing of it, and when it does not answer. An error where it says that this
+/// account may not have a place in that core, with its reason.
+pub fn seat(server: &str, core: &str, key: &str) -> Result<Option<String>> {
+    let Some(linked) = linked() else {
+        return Ok(None);
+    };
     let api = linked.api.trim_end_matches('/');
-    if !is_one_service(api, server) {
-        return None;
+    match is_one_service(api, server) {
+        true => crate::sync::identity::ask_for_seat(api, &linked.token, core, key),
+        false => Ok(None),
     }
-    crate::sync::identity::ask_for_seat(api, &linked.token, core, key)
 }
 
 /// The account this machine is linked to.

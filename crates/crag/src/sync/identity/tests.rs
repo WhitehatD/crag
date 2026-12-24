@@ -348,3 +348,38 @@ fn a_company_token_is_shown_only_to_the_server_it_names() {
     }
     assert!(!is_for("no token at all", ours) && !is_for("a.b.c", ours));
 }
+
+/// Somebody who is logged in and is not in the team is told that, and not to log in.
+#[test]
+fn whoever_the_account_service_refuses_reads_its_reason() {
+    let answers = |status: &'static str, body: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = stream.read(&mut [0; 8192]).unwrap();
+            let length = body.len();
+            let reply = format!(
+                "HTTP/1.1 {status}
+content-length: {length}
+
+{body}"
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        ask_for_seat(&url, "t", "c", "k")
+    };
+    let why = "these notes belong to Harbor, and you are not in that team";
+    let refused = answers(
+        "403 Forbidden",
+        r#"{"error":"these notes belong to Harbor, and you are not in that team"}"#,
+    );
+    let refused = format!("{:#}", refused.unwrap_err());
+    assert!(refused.contains(why), "{refused}");
+    // A service that has a bad day, or knows nothing of the core, is no refusal.
+    for status in ["500 Internal Server Error", "404 Not Found"] {
+        assert_eq!(answers(status, "{}").unwrap(), None, "{status}");
+    }
+    let seat = answers("200 OK", r#"{"seat":"s"}"#).unwrap();
+    assert_eq!(seat.as_deref(), Some("s"));
+}

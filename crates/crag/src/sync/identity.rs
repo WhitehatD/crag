@@ -108,7 +108,8 @@ fn ask_with(r: &Remote, signer: &SigningKey, token: Option<String>) -> Result<Si
     let key = PublicKey::Ed25519(signer.verifying_key());
     let sign_in = SignIn {
         request,
-        account: account::seat(&r.url, &core, &key.to_string()),
+        // Who is refused one signs in as the member this machine is already.
+        account: account::seat(&r.url, &core, &key.to_string()).unwrap_or_default(),
     };
     r.post(TOKEN, &sign_in)
 }
@@ -157,10 +158,11 @@ fn kept(reply: &SignedIn, key: &[u8; 32]) -> Result<Vec<Link>> {
 
 /// What an account service says about whose machine this is, for joining a core with this
 /// key. `None` when this machine is linked to no account, or its server is not one of
-/// that service: an account service is told nothing of what goes on elsewhere.
+/// that service: an account service is told nothing of what goes on elsewhere. Where it
+/// refuses, that is why this machine cannot join, and nobody needs to log in again.
 pub fn account(r: &Remote, sealer: &Sealer) -> Result<Option<String>> {
     let key = PublicKey::Ed25519(sealer.signer().verifying_key());
-    Ok(account::seat(&r.url, &r.id.to_string(), &key.to_string()))
+    account::seat(&r.url, &r.id.to_string(), &key.to_string())
 }
 
 /// Asks the server of a core that whoever takes the open invite with this label is one
@@ -175,11 +177,19 @@ pub(super) fn co_owner(r: &Remote, label: &str) -> Result<()> {
 }
 
 /// Asks the account service at `api` for what [`crate::account::seat`] gives.
-pub(crate) fn ask_for_seat(api: &str, token: &str, core: &str, key: &str) -> Option<String> {
+pub(crate) fn ask_for_seat(
+    api: &str,
+    token: &str,
+    core: &str,
+    key: &str,
+) -> Result<Option<String>> {
     let body = serde_json::json!({ "core": core, "key": key });
     let bearer = format!("Bearer {token}");
-    let reply: serde_json::Value = post(api, "/v1/machine/core-seat", &bearer, &body).ok()?;
-    reply["seat"].as_str().map(String::from)
+    match post::<serde_json::Value>(api, "/v1/machine/core-seat", &bearer, &body) {
+        Ok(reply) => Ok(reply["seat"].as_str().map(String::from)),
+        Err(why) if super::status(&why) == Some(403) => Err(why),
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
