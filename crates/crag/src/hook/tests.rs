@@ -211,6 +211,68 @@ fn what_was_said_elsewhere_is_quoted_again_only_to_a_prompt_about_it() {
     assert!(quoted(&new), "{new}");
 }
 
+/// What a session was quoted is remembered by a number made of the words, by which
+/// somebody who guesses them could tell that they are right.
+#[test]
+fn what_was_erased_is_in_no_number_a_session_was_given_it_by() {
+    let (db, conn, w) = workspace("quoted-erased");
+    let at = w.join("crag");
+    let says = |session: &str, text: &str| {
+        let prompt = prompt_at(&at, session, text);
+        hook(Event::Prompt, "claude-code", &db, &prompt)
+    };
+    let erased = "The warehouse export runs at 03:40 since the index build overran";
+    let after = "And the warehouse reports run after it";
+    let crane = "The harbour crane is painted green by the crew of the ferry";
+    says("s0", erased);
+    says("other", crane);
+    for (k, of) in "kettle invoice gateway login carousel payroll scanner voucher compass                     garden bakery tractor lantern orchard puzzle violin museum"
+        .split_whitespace()
+        .enumerate()
+    {
+        let text = format!("Look at the {of} so that it is done before the page is built");
+        says(&format!("t{k}"), &text);
+    }
+    assert!(says("s1", "when does the warehouse export run").contains("03:40"));
+    // It is given once more, longer by then.
+    says("s0", after);
+    assert!(says("s2", "what was it that runs at 03:40").contains("export runs"));
+    assert!(says("s1", "who painted the harbour crane").contains("green"));
+
+    // How many numbers there are of any stretch of a text.
+    let numbers = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut all: Vec<String> = vec![text.into()];
+        for from in 0..words.len() {
+            all.extend((from + 1..=words.len()).map(|to| words[from..to].join(" ")));
+        }
+        let is_given = |words: &String| {
+            let key = session::given::key("said", words);
+            count(&conn, &format!("notes_shown WHERE note_id = {key}")) > 0
+        };
+        all.iter().filter(|words| is_given(words)).count()
+    };
+    let longer = format!(
+        "{erased}
+{after}"
+    );
+    let before = (numbers(erased), numbers(&longer), numbers(crane));
+    assert!(
+        before.0 > 0 && before.1 > before.0 && before.2 > 0,
+        "{before:?}"
+    );
+    let home = db.parent().unwrap();
+    let what = crag_core::forget::What::Things(vec![1]);
+    let install = crate::calls::bed::own_key(&db);
+    crag_core::forget::forget(&conn, &install, home, &what, false).unwrap();
+    assert_eq!((numbers(erased), numbers(&longer)), (0, 0));
+    assert_eq!(
+        numbers(crane),
+        before.2,
+        "what stays is still known to be given"
+    );
+}
+
 #[test]
 fn a_note_that_was_given_comes_again_when_its_number_or_its_subject_is_named() {
     let (db, conn, w) = workspace("named-again");

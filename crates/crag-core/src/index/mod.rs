@@ -24,6 +24,11 @@ pub fn encoder() -> notes::Encoder {
     notes::Encoder::open()
 }
 
+/// How many threads the encoder reads on: half the processors, four at most.
+pub fn hands() -> usize {
+    crate::processors::count().div_ceil(2).min(4)
+}
+
 /// What reads the pages of projects: the encoder of notes, and the network that also
 /// reads a prompt.
 pub fn page_reader() -> crag_find::pages::Reader {

@@ -110,10 +110,12 @@ USAGE:
                                             a while, or until `crag resume`. `crag pause
                                             pages`: no pages of your projects, only notes
     crag resume                             End the pause
-    crag forget    [last|session <number>|folder <folder>|note <number>] [--notes] [--yes]
-                                            Erase a session, a folder or a note from
-                                            the record. Alone it lists the last
-                                            sessions
+    crag forget    [last|session <number>|folder <folder>|thing <number>|note <number>]
+                                            Erase a session, a folder, a note or a
+                                            single thing from the record: one message,
+                                            one answer, one command with its output.
+                                            Alone it lists the last sessions, and
+                                            `crag forget -h` says more
     crag agents    [--json]                 Every agent crag supports and what it
                                             does in each
     crag login     [--no-browser]           Link this machine to a crag.sh account.
@@ -264,7 +266,7 @@ fn run(args: &[String]) -> Result<i32> {
             if args.iter().any(|a| a == "--late") {
                 hook::late(event, harness, &db, &install, roots, &home)
             } else {
-                let captures = captures_dir();
+                let captures = crag_core::forget::captures(&crag_home());
                 hook::run(event, harness, &db, &install, roots, Some(&captures), &home)
             }
         }
@@ -404,7 +406,6 @@ fn run(args: &[String]) -> Result<i32> {
                 folder: std::env::current_dir()?,
                 home: home_dir(),
                 crag_home: crag_home(),
-                captures: captures_dir(),
                 db,
                 install: &install,
             };
@@ -586,15 +587,6 @@ fn temporary_home() -> PathBuf {
 /// The file that records which ledger this machine uses.
 fn config_file() -> PathBuf {
     crag_home().join("config.toml")
-}
-
-/// Where a hook keeps a payload it could not read, so an unknown harness
-/// shape is seen whole rather than guessed at. `CRAG_CAPTURES` moves it,
-/// which is how a test keeps a hook out of the real home.
-fn captures_dir() -> PathBuf {
-    std::env::var_os("CRAG_CAPTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crag_home().join("captures"))
 }
 
 /// Where the ledger lives when nobody says otherwise.

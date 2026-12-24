@@ -52,7 +52,12 @@ pub(crate) fn begin(
         return Ok(None);
     };
     if let Some(now) = session::read(conn, session)? {
-        left.running = running(left.harness.as_deref(), &now.state);
+        left.running = running(
+            left.harness.as_deref(),
+            session,
+            &now.state,
+            Path::new(&home),
+        );
     }
     let until = Deadline::within(GIT_WAIT.min(until.left()));
     let (mut open, mut repos) = places(&left.places);
@@ -187,15 +192,22 @@ const TRANSCRIPT: u64 = 32 << 20;
 /// A hook hears of an end only when it opens a turn. One that comes while the
 /// agent works is in the transcript alone, so that is read, once, by whoever goes
 /// on with the session. Where it cannot be read nothing is said: most have ended.
-fn running(harness: Option<&str>, state: &session::State) -> Vec<String> {
+fn running(
+    harness: Option<&str>,
+    session: &str,
+    state: &session::State,
+    home: &Path,
+) -> Vec<String> {
     let of = harness.and_then(Harness::parse);
-    let Some(ways) = of.and_then(|h| h.dialect().background) else {
+    let ways = of.and_then(|h| Some((h, h.dialect().background?)));
+    let Some((of, ways)) = ways.filter(|_| !state.started.is_empty()) else {
         return Vec::new();
     };
-    if state.started.is_empty() {
-        return Vec::new();
-    }
-    let Some((since, ended)) = ended(Path::new(&state.transcript), &ways) else {
+    let transcript = match state.transcript.as_str() {
+        "" => kept_of(of, session, home),
+        path => Some(PathBuf::from(path)),
+    };
+    let Some((since, ended)) = transcript.and_then(|path| ended(&path, &ways)) else {
         return Vec::new();
     };
     let open = |s: &&Started| s.at >= since && !ended.contains(&s.id);
@@ -210,6 +222,14 @@ fn running(harness: Option<&str>, state: &session::State) -> Vec<String> {
         }
     }
     out
+}
+
+/// The transcript of a session whose row does not say where that is: its folder is named
+/// after one that a person had crag forget.
+fn kept_of(of: Harness, session: &str, home: &Path) -> Option<PathBuf> {
+    let all = crate::harness::transcripts(of, home).into_iter();
+    let mut its = all.filter(|path| path.file_stem().is_some_and(|name| name == session));
+    its.next()
 }
 
 /// What stands before the time of a line of a transcript, and how much of it is
@@ -293,14 +313,26 @@ mod tests {
             transcript: file.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        assert_eq!(running(Some("claude-code"), &state), ["run b3"]);
+        let running = |harness: &str, state: &session::State| {
+            super::running(Some(harness), "one", state, &dir)
+        };
+        assert_eq!(running("claude-code", &state), ["run b3"]);
+        // Where the row does not say where it is, it is found by its session.
+        let at = dir.join(".claude/projects/-clients-acme");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::copy(&file, at.join("one.jsonl")).unwrap();
+        let unsaid = session::State {
+            transcript: String::new(),
+            ..state.clone()
+        };
+        assert_eq!(running("claude-code", &unsaid), ["run b3"]);
         // A harness nobody has seen say so, and a transcript that is not there.
-        assert!(running(Some("kiro"), &state).is_empty());
+        assert!(running("kiro", &state).is_empty());
         let gone = session::State {
             transcript: dir.join("gone").to_string_lossy().into_owned(),
             ..state
         };
-        assert!(running(Some("claude-code"), &gone).is_empty());
+        assert!(running("claude-code", &gone).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -321,7 +353,8 @@ mod tests {
             transcript: file.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        assert_eq!(running(Some("claude-code"), &state), ["run new"]);
+        let told = running(Some("claude-code"), "one", &state, &dir);
+        assert_eq!(told, ["run new"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

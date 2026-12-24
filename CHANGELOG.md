@@ -187,6 +187,11 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   no import brings it back. It shows what it found and asks first. A session goes with
   its subagents. With `--notes` the notes saved there go too, and `crag forget note
   <number>` erases one.
+- `crag forget thing <number>` erases one message, one answer, or one command with its
+  output, by the number recall shows for it. The rest of the session stays and goes on
+  being recorded. An import leaves the thing out, also in a fork of the session;
+  `SECURITY.md` has the limits. `--file <path>` takes many numbers, one on a line.
+  `--dry-run` shows what any `crag forget` would erase.
 - `crag status` says whether crag records and what it leaves alone.
 - `crag telemetry status` prints your answer, when you gave it, and the next
   report as it will be sent. `crag status` says in one line what becomes of the

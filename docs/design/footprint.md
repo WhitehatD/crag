@@ -198,7 +198,8 @@ Where a second process cannot be started, the turn-end hook does one bounded pie
 SQLite allows one writer at a time and any number of readers beside it. Writes are kept under a few
 milliseconds: everything slow (reading, git, the encoder, packing) happens before the lock is asked
 for, and `BEGIN IMMEDIATE` takes it at once, so no transaction can fail half way for want of it. Waits
-are short, random and bounded: 3 s for a hook, 10 s for a save. Past that a hook still prints its
+are short, random and bounded: 3 s for a hook, 45 s for a save, which nobody can make later, and 10 s
+for whatever else a bridge writes. Past that a hook still prints its
 answer, says that the moment was not kept, and `crag status` counts it; a save is refused with the
 reason. There is no shared process whose silence can stop everybody, which was the live failure.
 

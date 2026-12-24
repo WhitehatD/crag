@@ -138,6 +138,7 @@ crag keep-out add <folder>    # record nothing in this folder
 crag pause 2h                 # record nothing for two hours
 crag pause pages              # hand over no pages of your projects, only notes
 crag forget last              # erase the last session
+crag forget thing 4711        # erase one message, answer or command by its number
 ```
 
 [SECURITY.md](./SECURITY.md) lists everything that can leave, what an account

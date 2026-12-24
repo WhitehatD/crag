@@ -36,7 +36,9 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SECRET = "zanzibarquokka"
@@ -613,6 +615,156 @@ def everything(crag):
     agent.close()
 
 
+def things(crag):
+    """One message, one command and one answer of a session that goes on."""
+    c = Folders(crag, "things", "work")
+    git("init", "-q", at=c.root / "work")
+    agent = Agent(c, c.root / "work")
+    for word in (KEPT, SECRET):
+        c.typed("one", "work", f"what of the {word}")
+        c.ran("one", "work", f"cat {word}.txt", f"the {word} is 12")
+        c.answers("one", "work", word)
+    check("the next session is told where this one stopped", SECRET in c.typed("next", "work", f"go on with {SECRET}"))
+    check("an agent finds the words", f"the {SECRET} is 12" in agent.call("recall", query=f"the {SECRET} is")[1])
+    with closing(sqlite3.connect(c.db, timeout=30)) as db, db:
+        ids = [str(-n) for n, in db.execute("SELECT id FROM observations WHERE text LIKE ? OR subject LIKE ?",
+                                            [f"%{SECRET}%"] * 2)]
+    check("four things have them", len(ids) == 4, ids)
+    code, said = c.run("forget", "thing", *ids, "--dry-run")
+    check("they are shown, each with how it begins", code == 0 and said.count(SECRET) == 4, said)
+    check("and nobody there to say yes erases none", c.run("forget", "thing", *ids)[0] == 1 and c.seen("one") == 6)
+    (c.root / "numbers").write_text("\n".join(ids))
+    code, said = c.run("forget", "thing", "--file", str(c.root / "numbers"), "--yes")
+    check("they are erased", code == 0 and "in its files any more" in said, said)
+    c.leaves_nothing("the words are in no byte crag keeps, though an agent has the ledger open")
+    check("the rest of the session is there", c.seen("one") == 3 and c.seen("next") == 0)
+    check("and found", f"the {KEPT} is 12" in agent.call("recall", query=f"the {KEPT} is")[1])
+    told = c.typed("later", "work", f"go on with the {KEPT}")
+    check("the next session is told where it stopped before that", KEPT in told and SECRET not in told, told)
+    c.answers("one", "work", KEPT)
+    check("the session goes on being recorded", c.seen("one") == 4)
+    code, said = c.run("forget", "thing", ids[0])
+    check("a second time it says that it is gone", code == 0 and "is gone" in said, said)
+    whole = c.count("PRAGMA integrity_check")
+    check("the ledger is whole", whole == "ok", whole)
+    agent.close()
+
+
+def forks(crag):
+    """One thing of a session is erased, and the agent has it in the session's file and in a fork."""
+    c = Folders(crag, "forks", "work", f"clients/{SECRET}")
+    one, fork = "11111111-1111-4111-8111-111111111111", "00000000-1111-4111-8111-111111111111"
+    lines = []
+
+    def says(text, later=0):
+        at = (datetime.now(timezone.utc) + timedelta(seconds=later)).isoformat(timespec="milliseconds")
+        lines.append({"type": "user", "uuid": str(uuid.uuid4()), "timestamp": at.replace("+00:00", "Z"),
+                      "cwd": c.at("work"), "version": "2.0.0", "message": {"role": "user", "content": text}})
+        if not later:
+            c.typed(one, "work", text)
+
+    for text in ("hello", f"the password is {SECRET}", f"now the {KEPT}"):
+        says(text)
+    c.ran(one, f"clients/{SECRET}", "ls", "one file")
+    c.typed(one, "work", "go on")
+    files = c.home / ".claude" / "projects" / "-work"
+    files.mkdir(parents=True)
+    write = lambda name: (files / f"{name}.jsonl").write_text(
+        "".join(json.dumps({**line, "sessionId": name}) + "\n" for line in lines))
+    write(one)
+    says(f"the fork and its {KEPT}", 3600)
+    write(fork)
+    with closing(sqlite3.connect(c.db, timeout=30)) as db, db:
+        ids = [str(n) for n, in db.execute("SELECT id FROM observations WHERE text LIKE ? OR folder LIKE ?",
+                                           [f"%{SECRET}%"] * 2)]
+    check("a prompt has the word, and the folder of a command", len(ids) == 2, ids)
+    code, said = c.run("forget", "thing", *ids, "--yes")
+    check("they are erased", code == 0 and "in its files any more" in said, said)
+    c.leaves_nothing("the word is nowhere, nor is the folder")
+    for what in ("an import", "an import after one was taken back"):
+        code, said = c.run("import", "--agent", "claude-code")
+        check(f"{what} runs", code == 0, said)
+        c.leaves_nothing(f"{what} does not bring it back, out of neither file")
+        check(f"{what} brings what the fork went on with", c.seen(fork) == 1, c.seen(fork))
+        check("and the rest of the session is there", c.seen(one) == 3, c.seen(one))
+        code, said = c.run("import", "--undo")
+        check("it is taken back", code == 0 and c.seen(fork) == 0, said)
+
+
+def beside(crag):
+    """What stands beside a thing that is erased: its folder, other calls of the same second, and copies."""
+    c = Folders(crag, "beside", "work", f"clients/{SECRET}")
+    for folder in ("work", f"clients/{SECRET}"):
+        git("init", "-q", at=c.root / folder)
+        (c.root / folder / "README.md").write_text("# The ferry\n\nThe ferry leaves at noon, on every day of the week.\n")
+    log = c.home / ".claude" / "projects" / "-work" / "one.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text('{"type":"user","timestamp":"2026-01-01T00:00:00.000Z"}\n')
+    c.typed("one", f"clients/{SECRET}", "send three helpers off")
+    c.answers("one", f"clients/{SECRET}", "for the work folder")
+    jobs = ("measure the harbour", "paint the lantern", "count the pears")
+    for n, job in enumerate(jobs):
+        c.claude("post-tool", "one", "work", tool_name="Task", transcript_path=str(log),
+                 tool_input={"description": job, "prompt": f"please {job}", "run_in_background": True},
+                 tool_response={"status": "async_launched", "agentId": f"ag{n}"})
+    c.claude("post-tool", "one", "work", tool_name="Bash", tool_input={"command": "ls"}, tool_response={"stdout": "a"})
+    search = "which pears does the harbour want"
+    c.claude("post-tool", "one", "work", tool_name="mcp__crag__recall", tool_input={"query": search},
+             tool_response={"content": "none"})
+    c.answers("one", "work", "at work with all three")
+    # As a `crag import` leaves it that is killed.
+    copy = c.own / "import" / "1"
+    copy.mkdir(parents=True)
+    (copy / "0.db").write_text(SECRET)
+
+    def number(what, *given):
+        with closing(sqlite3.connect(c.db, timeout=30)) as db, db:
+            return [str(n) for n, in db.execute(f"SELECT id FROM observations WHERE {what}", given)]
+
+    code, said = c.run("forget", "thing", *number("folder LIKE ?", f"%{SECRET}%"), "--yes")
+    check("what was typed and answered in a folder of its own is erased",
+          code == 0 and "in its files any more" in said, said)
+    c.leaves_nothing("the name of the folder is nowhere, and no copy is left")
+    c.run("index", "--db", str(c.db))
+    c.leaves_nothing("nor is it once crag has tidied up")
+    code, said = c.run("forget", "thing", *number("subject = 'ls' OR subject LIKE ?", f"%{jobs[1]}%"), "--yes")
+    check("one of three helpers is erased, and a command of the same second", code == 0, said)
+    told = c.typed("next", "work", "go on with the harbour and the pears")
+    check("the next session is told of the two that stay", jobs[0] in told and jobs[2] in told, told)
+    check("and not of the third", jobs[1] not in told, told)
+    state = json.loads(c.count("SELECT state FROM session_now WHERE session = 'one'"))
+    check("what it searched for stays", state["asked"] == [search], state["asked"])
+
+    # A plain transcript of Cursor has no times. Its file is as old as the last word in it.
+    chat = c.home / ".cursor" / "projects" / "work" / "agent-transcripts" / "c1" / "c1.jsonl"
+    chat.parent.mkdir(parents=True)
+    lines = [json.dumps({"role": role, "message": {"content": [{"type": "text", "text": text}]}}) + "\n"
+             for role, text in (("user", "hello"), ("assistant", "hi"), ("user", f"the password is {SECRET}"),
+                                ("assistant", "ok"), ("user", "one more thing"), ("assistant", "sure"))]
+
+    def comes_in(upto, hours_ago):
+        chat.write_text("".join(lines[:upto]))
+        os.utime(chat, (time.time() - hours_ago * 3600,) * 2)
+        code, said = c.run("import", "--agent", "cursor")
+        check("an import of Cursor runs", code == 0, said)
+        return c.seen("c1")
+
+    n = comes_in(4, 9)
+    check("a transcript without times is brought in", n == 4, n)
+    code, said = c.run("forget", "thing", *number("text LIKE ?", f"%{SECRET}%"), "--yes")
+    check("a thing of it is erased", code == 0, said)
+    n = comes_in(6, 8)
+    check("once the chat went on, what is new in it comes in", n == 5, n)
+    c.run("import", "--undo")
+    c.run("import", "--undo")
+    check("both imports are taken back", c.seen("c1") == 0)
+    n = comes_in(6, 7)
+    check("and all but what was erased comes in again", n == 5, n)
+    c.leaves_nothing("that is nowhere")
+    whole = c.count("PRAGMA integrity_check")
+    check("the ledger is whole", whole == "ok", whole)
+
+
 def pages(crag):
     """What crag read of the pages of a project, to find the one a prompt is about."""
     c = Folders(crag, "pages", "app/docs/private", "app/src", "site/docs", "site/.crag")
@@ -719,8 +871,8 @@ def what_it_meant(crag):
     agent.close()
 
 
-PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, pages,
-         what_it_meant)
+PARTS = (everything, what_git_shows, other_names, an_agent_saves, helpers, running, lost_rules, while_held, things, forks,
+         beside, pages, what_it_meant)
 
 
 def main(crag, *names):

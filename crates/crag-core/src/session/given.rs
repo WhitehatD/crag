@@ -145,6 +145,28 @@ pub fn before(conn: &Connection, session: &str, keys: &[i64]) -> Result<bool> {
     Ok(false)
 }
 
+/// Takes out that a session was given one of `words`, which are erased: somebody who
+/// guesses them could tell by the number that they are right. `words` is asked for only
+/// where a session was given anything of the kind.
+pub(crate) fn take_back(
+    conn: &Connection,
+    kind: &str,
+    words: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT DISTINCT note_id FROM notes_shown WHERE note_id < 0")?;
+    let given = stmt.query_map([], |r| r.get(0))?;
+    let given: HashSet<i64> = given.collect::<rusqlite::Result<_>>()?;
+    if given.is_empty() {
+        return Ok(());
+    }
+    let gone: HashSet<i64> = words()?.iter().map(|words| key(kind, words)).collect();
+    for key in gone.intersection(&given) {
+        conn.prepare_cached("DELETE FROM notes_shown WHERE note_id = ?1")?
+            .execute([key])?;
+    }
+    Ok(())
+}
+
 /// Whether `prompt` is about `text`: it has more of the prompt's words, the rare
 /// ones counting for more, than the best of everything that was said would have by
 /// chance.

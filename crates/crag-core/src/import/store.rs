@@ -144,21 +144,39 @@ fn own_folder(dir: &Path) -> Result<File> {
     made().with_context(|| format!("creating {}", dir.display()))
 }
 
+/// The folder of crag's own that copies are made in, one folder for each run.
+pub fn copies(crag_home: &Path) -> PathBuf {
+    crag_home.join("import")
+}
+
 /// Remove the copies under `base` that no run is reading: one that was killed,
-/// or a machine that lost power, removed nothing itself.
-pub fn clear_left(base: &Path) {
+/// or a machine that lost power, removed nothing itself. An error says why there is
+/// still one.
+pub fn clear_left(base: &Path) -> std::result::Result<(), String> {
+    let mut left = Ok(());
     for old in std::fs::read_dir(base).into_iter().flatten().flatten() {
         let old = old.path();
         // Asked for by opening what is there: one without the file was left
         // before it was made.
         let read_now = File::open(old.join(LOCK))
             .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-        if !read_now {
-            let _ = std::fs::remove_dir_all(&old);
+        if read_now {
+            left = Err("a `crag import` is running, with a copy of an agent's history".into());
+            continue;
+        }
+        match std::fs::remove_dir_all(&old) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                left = Err(format!(
+                    "{} cannot be erased: {e}",
+                    crate::paths::slash(&old)
+                ));
+            }
+            _ => {}
         }
     }
     // Only when it is empty.
     let _ = std::fs::remove_dir(base);
+    left
 }
 
 /// `path` opened in place, promising SQLite it does not change: nothing is
@@ -292,12 +310,13 @@ mod tests {
         for f in [LOCK, "0.db"] {
             std::fs::write(killed.join(f), "sign-in").unwrap();
         }
-        clear_left(&ours);
+        let still = clear_left(&ours).unwrap_err();
+        assert!(still.contains("is running"), "{still}");
         assert!(!killed.exists());
         assert!(ours.join("1/0.db").is_file(), "it is being read");
         drop(now);
         assert!(!ours.join("1").exists());
-        clear_left(&ours);
+        assert_eq!(clear_left(&ours), Ok(()));
         assert!(!ours.exists());
         drop(agent);
         let _ = std::fs::remove_dir_all(&base);

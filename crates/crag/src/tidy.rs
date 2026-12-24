@@ -57,7 +57,7 @@ pub(crate) const JOBS: &[Job] = &[
 /// A forget that was cut off, by the power for one, ends here.
 fn finish_forget(w: &Work) -> Result<bool> {
     if crag_core::forget::is_owed(w.conn)? {
-        if let Some(why) = crag_core::forget::finish(w.conn)? {
+        if let Some(why) = crag_core::forget::finish(w.conn, &w.home.join(".crag"))? {
             anyhow::bail!("{why}");
         }
     }
@@ -67,7 +67,9 @@ fn finish_forget(w: &Work) -> Result<bool> {
 /// They can hold an agent's sign-in, and a `crag import` that was killed removed
 /// none.
 fn left_copies(w: &Work) -> Result<bool> {
-    crag_core::import::store::clear_left(&w.home.join(".crag").join("import"));
+    use crag_core::import::store::{clear_left, copies};
+    // One that is running removes its own.
+    let _ = clear_left(&copies(&w.home.join(".crag")));
     Ok(false)
 }
 
@@ -85,13 +87,8 @@ fn end_service(w: &Work) -> Result<bool> {
 /// Notes the encoder reads in one piece: a few seconds of one processor.
 const NOTES_AT_ONCE: usize = 64;
 
-/// How many threads the encoder reads on: half the processors, four at most.
-fn hands() -> usize {
-    crate::calls::reading::processors().div_ceil(2).min(4)
-}
-
 fn read_notes(w: &Work) -> Result<bool> {
-    Ok(index::read_some(w.conn, w.encoder, NOTES_AT_ONCE, hands())? > 0)
+    Ok(index::read_some(w.conn, w.encoder, NOTES_AT_ONCE, index::hands())? > 0)
 }
 
 /// Notes the network reads in one piece: about a second.
@@ -108,7 +105,7 @@ fn read_meant(w: &Work) -> Result<bool> {
         return Ok(false);
     }
     gathered_meanwhile(w)?;
-    Ok(meant::read_some(w.conn, MEANT_AT_ONCE, hands())? > 0)
+    Ok(meant::read_some(w.conn, MEANT_AT_ONCE, index::hands())? > 0)
 }
 
 /// What gathered while a long job was at work.
@@ -215,7 +212,7 @@ fn pages(w: &Work) -> Result<bool> {
         rules: &|| crag_core::keep::load(&crag_home),
         outside: &outside,
         in_project: &in_project.concat(),
-        hands: hands(),
+        hands: index::hands(),
         reader: &index::page_reader,
     };
     // It holds the writer's place for a thousandth of its time, so nobody has to be let in.
@@ -606,7 +603,7 @@ pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
     let encoder = index::encoder();
     let mut done = 0;
     loop {
-        let read = index::read_some(&o.conn, &encoder, NOTES_AT_ONCE, hands())?;
+        let read = index::read_some(&o.conn, &encoder, NOTES_AT_ONCE, index::hands())?;
         if read == 0 {
             break;
         }
@@ -627,7 +624,7 @@ pub(crate) fn index(db: &Path, install: &Install) -> Result<()> {
 fn read_all_meant(conn: &Connection, db: &Path) -> Result<()> {
     let (mut done, mut said) = (0, Instant::now());
     loop {
-        let read = meant::read_some(conn, MEANT_AT_ONCE, hands())?;
+        let read = meant::read_some(conn, MEANT_AT_ONCE, index::hands())?;
         if read == 0 {
             break;
         }

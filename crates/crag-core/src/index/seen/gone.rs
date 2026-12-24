@@ -9,8 +9,9 @@ use super::rows::{self, get, put};
 use super::{talk, Row};
 use crate::store::together;
 use anyhow::{ensure, Result};
-use rusqlite::{params, Connection};
-use std::collections::HashSet;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 /// Take out every row from number `first` to `last` that `is_gone` says it of, one
 /// block or part at a time, so that others get their turn to write between them.
@@ -22,23 +23,28 @@ pub fn take_out(
     is_gone: impl Fn(&Row) -> bool,
 ) -> Result<Vec<Row>> {
     let gone = which(conn, first, last, &is_gone)?;
+    take_out_these(conn, &gone, &Ahead::default())?;
+    Ok(gone)
+}
+
+/// [`take_out`] for rows that are known, with the blocks that were packed `ahead`.
+pub(crate) fn take_out_these(conn: &Connection, gone: &[Row], ahead: &Ahead) -> Result<()> {
     if gone.is_empty() {
-        return Ok(gone);
+        return Ok(());
     }
     let ids: HashSet<i64> = gone.iter().map(|r| r.id).collect();
     // What a row is found by goes first: while the row is there, the next call
     // finds it again.
-    talk::take_out(conn, &ids)?;
+    talk::take_out(conn, &ids, &ahead.said)?;
     from_parts(conn, &ids)?;
-    from_blocks(conn, first, last, &ids)?;
+    from_blocks(conn, &ids, ahead)?;
     overwriting(conn, |conn| {
         for id in &ids {
             conn.prepare_cached("DELETE FROM observations WHERE id = ?1")?
                 .execute([id])?;
         }
         unused_folders(conn)
-    })?;
-    Ok(gone)
+    })
 }
 
 /// The names of folders nothing is left of go as well.
@@ -111,39 +117,142 @@ pub(super) fn overwriting<T>(
     done
 }
 
-/// Each block with one of `gone`, packed again without them.
-fn from_blocks(conn: &Connection, first: i64, last: i64, gone: &HashSet<i64>) -> Result<()> {
-    let blocks: Vec<i64> = conn
-        .prepare(
-            "SELECT first FROM seen_block WHERE first <= ?2 AND first >=
-               COALESCE((SELECT MAX(first) FROM seen_block WHERE first <= ?1), 0)",
-        )?
-        .query_map([first, last], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for block in blocks {
-        overwriting(conn, |conn| {
-            let data: Vec<u8> = conn
-                .prepare_cached("SELECT data FROM seen_block WHERE first = ?1")?
-                .query_row([block], |r| r.get(0))?;
-            let all = rows::from_block(&data)?;
-            let left: Vec<Row> = all
+/// What takes the place of a block some rows are taken out of. Nothing when none is left.
+type Left = Option<(i64, usize, Vec<u8>)>;
+
+/// `data` packed again without `gone`. None when it has none of them.
+fn without(data: &[u8], gone: &HashSet<i64>) -> Result<Option<Left>> {
+    let mut left = rows::from_block(data)?;
+    let count = left.len();
+    left.retain(|r| !gone.contains(&r.id));
+    if left.len() == count {
+        return Ok(None);
+    }
+    let Some(first) = left.first().map(|r| r.id) else {
+        return Ok(Some(None));
+    };
+    let data = rows::to_block(&left)?;
+    ensure!(
+        rows::from_block(&data)? == left,
+        "a block packed again differs"
+    );
+    Ok(Some(Some((first, left.len(), data))))
+}
+
+/// The most bytes that are packed ahead. What is over is packed when it is its turn.
+const AHEAD: usize = 64 << 20;
+
+/// How long the encoder reads ahead at most. What is over is found by its own words until
+/// `crag tidy` has it read.
+const READS: Duration = Duration::from_secs(120);
+
+/// What takes long, done before anybody is kept from writing. The blocks are packed again:
+/// that is most of the work when many scattered rows go. And the turns that stood beside
+/// one that goes are read again: a passage that is not read yet ranks by its own words
+/// alone, which puts it before others whatever is asked.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    /// The rows it was made without.
+    gone: HashSet<i64>,
+    blocks: HashMap<i64, ([u8; 32], Left)>,
+    said: talk::Read,
+}
+
+impl Ahead {
+    pub(crate) fn of(conn: &Connection, gone: HashSet<i64>) -> Result<Ahead> {
+        let (mut all, mut size) = (HashMap::new(), 0);
+        for block in blocks_with(conn, &gone)? {
+            let data = data_of(conn, block)?;
+            // Another one can have taken it apart since they were counted.
+            let Some(left) = data
+                .as_deref()
+                .map(|data| without(data, &gone))
+                .transpose()?
+            else {
+                continue;
+            };
+            size += left
                 .iter()
-                .filter(|r| !gone.contains(&r.id))
-                .cloned()
-                .collect();
-            if left.len() == all.len() {
-                return Ok(());
+                .flatten()
+                .map(|left| left.2.len())
+                .sum::<usize>();
+            if let (Some(data), Some(left)) = (data, left) {
+                all.insert(block, (digest(&data), left));
             }
+            if size > AHEAD {
+                break;
+            }
+        }
+        let said = talk::read_ahead(conn, &gone, crate::Deadline::within(READS))?;
+        Ok(Ahead {
+            gone,
+            blocks: all,
+            said,
+        })
+    }
+
+    /// The same as [`without`], if the block is still what it was, and `gone` has as many
+    /// of its rows.
+    fn take(&self, block: i64, data: &[u8], others: &BTreeSet<i64>) -> Option<Left> {
+        let (was, left) = self.blocks.get(&block)?;
+        (!others.contains(&block) && *was == digest(data)).then(|| left.clone())
+    }
+}
+
+fn digest(data: &[u8]) -> [u8; 32] {
+    crag_crypto::sha256(crag_crypto::Message::external(data))
+}
+
+fn data_of(conn: &Connection, block: i64) -> Result<Option<Vec<u8>>> {
+    let data = conn
+        .prepare_cached("SELECT data FROM seen_block WHERE first = ?1")?
+        .query_row([block], |r| r.get(0))
+        .optional()?;
+    Ok(data)
+}
+
+/// The blocks that have the place of one of `ids`.
+fn blocks_with(conn: &Connection, ids: &HashSet<i64>) -> Result<BTreeSet<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT MAX(first) FROM seen_block WHERE first <= ?1")?;
+    let mut blocks = BTreeSet::new();
+    for id in ids {
+        blocks.extend(stmt.query_row([id], |r| r.get::<_, Option<i64>>(0))?);
+    }
+    Ok(blocks)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread packed while nobody else could write.
+    pub(crate) static PACKED_LATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Each block with one of `gone`, packed again without them.
+fn from_blocks(conn: &Connection, gone: &HashSet<i64>, ahead: &Ahead) -> Result<()> {
+    // A session can have come to those that go since, and one of its rows to `gone`.
+    let others = gone.symmetric_difference(&ahead.gone).copied().collect();
+    let others = blocks_with(conn, &others)?;
+    for block in blocks_with(conn, gone)? {
+        overwriting(conn, |conn| {
+            let Some(data) = data_of(conn, block)? else {
+                return Ok(());
+            };
+            let left = match ahead.take(block, &data, &others) {
+                Some(left) => left,
+                None => match without(&data, gone)? {
+                    Some(left) => {
+                        #[cfg(test)]
+                        PACKED_LATE.set(PACKED_LATE.get() + 1);
+                        left
+                    }
+                    None => return Ok(()),
+                },
+            };
             conn.execute("DELETE FROM seen_block WHERE first = ?1", [block])?;
-            if let Some(new) = left.first() {
-                let data = rows::to_block(&left)?;
-                ensure!(
-                    rows::from_block(&data)? == left,
-                    "a block packed again differs"
-                );
+            if let Some((first, rows, data)) = left {
                 conn.execute(
                     "INSERT INTO seen_block (first, rows, data) VALUES (?1, ?2, ?3)",
-                    params![new.id, left.len() as i64, data],
+                    params![first, rows as i64, data],
                 )?;
             }
             Ok(())
@@ -152,8 +261,10 @@ fn from_blocks(conn: &Connection, first: i64, last: i64, gone: &HashSet<i64>) ->
     Ok(())
 }
 
-/// Each part of rows with one of `gone`, without them.
+/// Each part of rows with one of `gone`, without them. One that somebody is making of
+/// others has their words already, so it goes, and is made another time.
 fn from_parts(conn: &Connection, gone: &HashSet<i64>) -> Result<()> {
+    overwriting(conn, super::parts::sweep)?;
     for part in parts(conn, Of::Rows)? {
         overwriting(conn, |conn| {
             let facts: Option<Vec<u8>> = facts_of(conn, part)?;
@@ -197,7 +308,6 @@ pub(super) fn parts(conn: &Connection, of: Of) -> Result<Vec<i64>> {
 }
 
 pub(super) fn facts_of(conn: &Connection, part: i64) -> Result<Option<Vec<u8>>> {
-    use rusqlite::OptionalExtension;
     let facts = conn
         .prepare_cached("SELECT facts FROM seen_part WHERE id = ?1")?
         .query_row([part], |r| r.get(0))

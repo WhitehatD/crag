@@ -1,4 +1,5 @@
-//! Erasing what crag recorded: one session, or everything about a folder.
+//! Erasing what crag recorded: one session, everything about a folder, or single things
+//! by their numbers ([`things`]).
 //!
 //! Of a folder goes what [`crate::keep`] would have left out if crag had been kept
 //! out of it from the start. The same function decides both, so what a person
@@ -35,12 +36,15 @@ use crate::store::schema::has_table;
 use crate::store::{self, stamp};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+mod things;
+
+pub use things::{things, Thing, Things};
 
 /// What to erase.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +53,8 @@ pub enum What {
     /// that worked for it or that it worked for.
     Session(String),
     Folder(Folder),
+    /// What was seen under these numbers. The sessions they are of go on.
+    Things(Vec<i64>),
 }
 
 /// What the record holds of one session, or what is erased of it.
@@ -465,6 +471,7 @@ fn keep_ties(conn: &Connection, what: &What, found: &Found) -> Result<()> {
                 folders.extend(found.stays.keys().cloned());
             }
             What::Folder(folder) => folders.extend(folder.names().map(String::from)),
+            What::Things(_) => {}
         }
         let of_sessions = sessions
             .iter()
@@ -516,6 +523,10 @@ impl<'r> Within<'r> {
     }
 
     fn has(&self, folder: &str) -> bool {
+        // A session that stands nowhere for now.
+        if folder.is_empty() {
+            return false;
+        }
         let places = [PathBuf::from(folder)];
         let m = Moment {
             places: &places,
@@ -603,6 +614,15 @@ pub fn look(conn: &Connection, crag_home: &Path, what: &What) -> Result<Found> {
             }
             found.projects = projects(conn, &within, &skim)?;
             found.pages = crate::pages::count_in(conn, &|folder| here.has(folder))?;
+        }
+        What::Things(ids) => {
+            let mut taken = Taken::default();
+            for row in seen::by_ids(conn, &ids.iter().copied().collect())? {
+                taken.take(&mut found, &row, true, |_| false);
+            }
+            taken.put(&mut found);
+            // A session goes on, also when this was all that was seen of it.
+            found.whole.clear();
         }
     }
     found.sessions.sort_by(|a, b| b.last.cmp(&a.last));
@@ -735,6 +755,7 @@ fn notes(conn: &Connection, what: &What, crag_home: &Path, found: &Found) -> Res
             let names = folder.names();
             names.map(|name| folder_tie(&keep::key(name))).collect()
         }
+        What::Things(_) => Vec::new(),
     };
     for tie in ties {
         add("SELECT note_id FROM note_ties WHERE tie = ?1", &tie)?;
@@ -793,7 +814,8 @@ fn described(conn: &Connection, ids: BTreeSet<i64>) -> Result<Vec<Note>> {
 /// ([`keep::change`]). A session records nothing more from then on, also while its
 /// agent is open, and what a hook is just writing down is either refused or erased
 /// here. No import brings any of it back. Which sessions those are is asked once more
-/// when nobody else can write: one can have come to it meanwhile.
+/// when nobody else can write: one can have come to it meanwhile. Of single things
+/// nothing is written down before: they have their numbers, so they are written already.
 pub fn forget(
     conn: &Connection,
     install: &Install,
@@ -810,6 +832,7 @@ pub fn forget(
             let now = stamp::now_micros();
             keep::change(crag_home, |kept| kept.forget_folder(folder, now))?;
         }
+        What::Things(_) => {}
     }
     // Without a write-ahead log SQLite copies what it is about to overwrite into
     // another file first. Whoever else has the ledger open can keep it from having
@@ -818,6 +841,17 @@ pub fn forget(
     // Large changes are kept apart until they are done, else in a file as well.
     conn.execute_batch("PRAGMA temp_store = MEMORY")?;
     let mut done = Done::default();
+    // What takes longest is done before anybody is kept from writing.
+    let (rows, links) = match what {
+        What::Things(ids) => {
+            let ids: BTreeSet<i64> = ids.iter().copied().collect();
+            let links = things::links(conn, &ids)?;
+            (ids.into_iter().collect(), links)
+        }
+        // They can be more by the time they are erased.
+        _ => (look(conn, crag_home, what)?.rows, Vec::new()),
+    };
+    let ahead = seen::Ahead::of(conn, rows.into_iter().collect())?;
     let change = record::begin(conn)?;
     let found = look(&change, crag_home, what)?;
     match what {
@@ -830,11 +864,12 @@ pub fn forget(
         }
         // They still know what is erased here.
         What::Folder(folder) => leave_alone(&change, crag_home, folder, false)?,
+        What::Things(_) => {}
     }
     if !with_notes {
         keep_ties(&change, what, &found)?;
     }
-    erase(&change, crag_home, what, &found)?;
+    erase(&change, crag_home, what, &found, &ahead, &links)?;
     if with_notes {
         for note in &found.notes {
             let deleted = record::delete(&change, install, note.id)?;
@@ -845,12 +880,17 @@ pub fn forget(
     owe(&change)?;
     change.commit()?;
     conn.execute_batch("PRAGMA temp_store = DEFAULT")?;
-    done.left = finish(conn)?;
+    done.left = finish(conn, crag_home)?;
     Ok(done)
 }
 
 /// Erases the words of notes by their numbers, and gets them out of the files.
-pub fn forget_notes(conn: &Connection, install: &Install, ids: &[i64]) -> Result<Done> {
+pub fn forget_notes(
+    conn: &Connection,
+    install: &Install,
+    crag_home: &Path,
+    ids: &[i64],
+) -> Result<Done> {
     let mut done = Done::default();
     let change = record::begin(conn)?;
     for id in ids {
@@ -860,7 +900,7 @@ pub fn forget_notes(conn: &Connection, install: &Install, ids: &[i64]) -> Result
     }
     owe(&change)?;
     change.commit()?;
-    done.left = finish(conn)?;
+    done.left = finish(conn, crag_home)?;
     Ok(done)
 }
 
@@ -1033,11 +1073,20 @@ pub fn take_back(conn: &Connection, install: &Install, saved: &Saved) -> Result<
     Ok(Some(id))
 }
 
-fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Result<()> {
-    let rows: HashSet<i64> = found.rows.iter().copied().collect();
-    if let (Some(first), Some(last)) = (rows.iter().min(), rows.iter().max()) {
-        seen::take_out(conn, (*first, *last), |row| rows.contains(&row.id))?;
+fn erase(
+    conn: &Connection,
+    crag_home: &Path,
+    what: &What,
+    found: &Found,
+    ahead: &seen::Ahead,
+    links: &[(String, String)],
+) -> Result<()> {
+    let gone = seen::by_ids(conn, &found.rows.iter().copied().collect())?;
+    seen::take_out_these(conn, &gone, ahead)?;
+    if let What::Things(_) = what {
+        return things::copies(conn, &gone, links);
     }
+    drop(gone);
     // What was said, as an older crag cut it to find it.
     purge(conn, "passages", &["session_key"], &mut |of| {
         found.spoke.contains(&of[0])
@@ -1081,6 +1130,7 @@ fn erase(conn: &Connection, crag_home: &Path, what: &What, found: &Found) -> Res
     match what {
         What::Session(_) => by_time(conn, found)?,
         What::Folder(folder) => by_folder(conn, crag_home, folder, found)?,
+        What::Things(_) => {}
     }
     Ok(())
 }
@@ -1111,11 +1161,34 @@ fn by_time(conn: &Connection, found: &Found) -> Result<()> {
     Ok(())
 }
 
+/// A session that goes on in what it did elsewhere: where it began, and in which project.
+const BEGAN_THERE: (&str, &str, &str) = (
+    "session_meta",
+    "cwd",
+    "UPDATE session_meta SET cwd = NULL, project = ''",
+);
+
+/// Makes each of these changes, a table with its column of folders and what becomes of a
+/// row, for every folder that is `out`.
+fn out_of_folders(
+    conn: &Connection,
+    changes: &[(&str, &str, &str)],
+    is_out: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    for (table, column, change) in changes {
+        let sql = format!("SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL");
+        for here in strings(conn, &sql)?.iter().filter(|here| is_out(here)) {
+            conn.execute(&format!("{change} WHERE {column} = ?1"), [here])?;
+        }
+    }
+    Ok(())
+}
+
 /// Tables that know a folder: whatever is about it.
 fn by_folder(conn: &Connection, crag_home: &Path, folder: &Folder, found: &Found) -> Result<()> {
     let rules = Rules::only(folder, crag_home);
     let within = Within::of(&rules);
-    for (table, column, change) in [
+    let changes = [
         ("notes_shown_in", "folder", "DELETE FROM notes_shown_in"),
         ("session_now", "folder", "DELETE FROM session_now"),
         ("project_folders", "folder", "DELETE FROM project_folders"),
@@ -1129,18 +1202,9 @@ fn by_folder(conn: &Connection, crag_home: &Path, folder: &Folder, found: &Found
             "last_cwd",
             "UPDATE harness_sightings SET last_cwd = NULL, last_session = NULL",
         ),
-        // The session goes on in what it did elsewhere.
-        (
-            "session_meta",
-            "cwd",
-            "UPDATE session_meta SET cwd = NULL, project = ''",
-        ),
-    ] {
-        let sql = format!("SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL");
-        for here in strings(conn, &sql)?.iter().filter(|here| within.has(here)) {
-            conn.execute(&format!("{change} WHERE {column} = ?1"), [here])?;
-        }
-    }
+        BEGAN_THERE,
+    ];
+    out_of_folders(conn, &changes, &|here| within.has(here))?;
     crate::pages::take_out(conn, &|folder| within.has(folder))?;
     purge(conn, "git_watermarks", &["repo_path"], &mut |of| {
         within.has(&of[0])
@@ -1204,6 +1268,10 @@ fn instruction_files(conn: &Connection, project: &str) -> Result<()> {
 /// What `jobs_done` says while the file has still to be written anew.
 const OWED: &str = "the ledger is written anew after a forget";
 
+/// The same, once that is done, while something beside it is still to be erased. An import
+/// that is running can keep its copy for minutes, and nobody writes the file anew for that.
+const OWED_BESIDE: &str = "what is beside the ledger is erased after a forget";
+
 /// The full-text indexes an older crag made. Each is made anew from its table, which is the only way
 /// that leaves no word behind: merging one can keep a deleted word, marked as such.
 const INDEXES: [&str; 3] = ["observations_fts", "passages_fts", "insights_fts"];
@@ -1217,20 +1285,81 @@ fn owe(conn: &Connection) -> Result<()> {
     record::may_be_in_log(conn)
 }
 
-/// Whether erased words can still be in the files of the ledger.
-pub fn is_owed(conn: &Connection) -> Result<bool> {
+fn owes(conn: &Connection, what: &str) -> Result<bool> {
     let sql = "SELECT 1 FROM jobs_done WHERE name = ?1";
-    Ok(conn.prepare(sql)?.exists([OWED])? || record::has_erased_in_log(conn)?)
+    Ok(conn.prepare(sql)?.exists([what])?)
 }
 
-/// Writes the ledger anew without what was erased, and empties its log, if that is
-/// owed. Says why it could not, and then the next call tries again. Nothing that is
-/// kept depends on it.
-pub fn finish(conn: &Connection) -> Result<Option<String>> {
-    let owed = conn
-        .prepare("SELECT 1 FROM jobs_done WHERE name = ?1")?
-        .exists([OWED])?;
-    if owed {
+/// Whether erased words can still be in the files of the ledger.
+pub fn is_owed(conn: &Connection) -> Result<bool> {
+    Ok(owes(conn, OWED)? || owes(conn, OWED_BESIDE)? || record::has_erased_in_log(conn)?)
+}
+
+/// Where a hook keeps a payload it could not read, so an unknown harness shape is seen
+/// whole rather than guessed at. `CRAG_CAPTURES` moves it, which is how a test keeps a
+/// hook out of the real home.
+pub fn captures(crag_home: &Path) -> PathBuf {
+    std::env::var_os("CRAG_CAPTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crag_home.join("captures"))
+}
+
+/// Erases what crag keeps beside the ledger that can hold something of a session: payloads
+/// it could not read; the log of a daemon of an earlier version, which had the beginning of
+/// every prompt; and the copy of an agent's database that an import left which was killed.
+/// None of them says whose it is, so all of it goes.
+fn clean_beside(crag_home: &Path) -> std::result::Result<(), String> {
+    let mut left = Ok(());
+    let mut done = |path: &Path, done: std::io::Result<()>| match done {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            left = Err(format!(
+                "{} cannot be erased: {e}",
+                crate::paths::slash(path)
+            ));
+        }
+        _ => {}
+    };
+    let captures = captures(crag_home);
+    match std::fs::read_dir(&captures) {
+        Err(e) => done(&captures, Err(e)),
+        Ok(all) => {
+            for path in all.flatten().map(|capture| capture.path()) {
+                if path.extension().is_some_and(|x| x == "json") {
+                    done(&path, std::fs::remove_file(&path));
+                }
+            }
+        }
+    }
+    let log = crag_home.join("logs").join("daemon.log");
+    // A daemon that is still there goes on writing to the same file.
+    let emptied = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&log);
+    done(&log, emptied.map(drop));
+    left.and(crate::import::store::clear_left(
+        &crate::import::store::copies(crag_home),
+    ))
+}
+
+/// Writes the ledger anew without what was erased, empties its log, and erases what is
+/// beside it ([`clean_beside`]), if that is owed. Says why it could not, and then the
+/// next call tries again. Nothing that is kept depends on it.
+pub fn finish(conn: &Connection, crag_home: &Path) -> Result<Option<String>> {
+    // It is owed until what is beside the ledger is erased as well: whoever comes after a
+    // forget that was cut off finds nowhere else that it is to be done.
+    let (is_file_owed, is_beside_owed) = (owes(conn, OWED)?, owes(conn, OWED_BESIDE)?);
+    let mut beside = None;
+    if is_file_owed || is_beside_owed {
+        beside = clean_beside(crag_home).err();
+    }
+    let done = |conn: &Connection, what: &str| {
+        conn.execute("DELETE FROM jobs_done WHERE name = ?1", [what])
+    };
+    if is_beside_owed && beside.is_none() {
+        done(conn, OWED_BESIDE)?;
+    }
+    if is_file_owed {
         let mut anew = Vec::new();
         for index in INDEXES {
             if has_table(conn, index)? {
@@ -1247,12 +1376,16 @@ pub fn finish(conn: &Connection) -> Result<Option<String>> {
         }
         // The new pages are in the log now, and the old ones still in the file.
         store::together(conn, |conn| {
-            conn.execute("DELETE FROM jobs_done WHERE name = ?1", [OWED])?;
+            done(conn, OWED)?;
+            if beside.is_some() {
+                let sql = "INSERT OR REPLACE INTO jobs_done (name, done_at) VALUES (?1, ?2)";
+                conn.execute(sql, [OWED_BESIDE, &stamp::utcnow_iso()])?;
+            }
             record::may_be_in_log(conn)
         })?;
     }
     if !record::has_erased_in_log(conn)? {
-        return Ok(None);
+        return Ok(beside);
     }
     // Each try writes what it can of the log into the file, so the next has less to
     // do and needs the others to stand still for a shorter time.
@@ -1264,7 +1397,7 @@ pub fn finish(conn: &Connection) -> Result<Option<String>> {
     }
     // This finds it empty, and takes the note of it away.
     record::empty_log(conn)?;
-    Ok(None)
+    Ok(beside)
 }
 
 fn why_not(e: &rusqlite::Error) -> String {

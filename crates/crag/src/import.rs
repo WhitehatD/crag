@@ -19,7 +19,7 @@ use crag_core::observe::rows::Row;
 use crag_core::store::stamp::parse_iso_micros;
 use crag_core::store::{open, DeviceRoots};
 use crag_core::words::{grouped, many, plural};
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::Connection;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet};
@@ -155,7 +155,7 @@ fn month(micros: u64) -> String {
 // ---------------------------------------------------------------------------
 
 fn all_copies() -> PathBuf {
-    crate::crag_home().join("import")
+    crag_core::import::store::copies(&crate::crag_home())
 }
 
 /// Where this run copies agents' databases to read them.
@@ -166,7 +166,8 @@ fn copies() -> PathBuf {
 /// Remove copies a run that was killed left. They can hold an agent's
 /// sign-in, so every command of this file does it.
 pub fn clear_copies() {
-    crag_core::import::store::clear_left(&all_copies());
+    // Another import can be running.
+    let _ = crag_core::import::store::clear_left(&all_copies());
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -302,17 +303,8 @@ impl Writer {
                 Ok(done) => return Ok(done),
                 Err(e) => e,
             };
-            let busy = e.chain().any(|c| {
-                let code = c
-                    .downcast_ref()
-                    .and_then(rusqlite::Error::sqlite_error_code);
-                matches!(
-                    code,
-                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                )
-            });
             tries += 1;
-            if !busy || tries >= BUSY_TRIES || stopping() {
+            if !open::is_busy(&e) || tries >= BUSY_TRIES || stopping() {
                 return Err(e);
             }
         }
@@ -1610,5 +1602,308 @@ mod tests {
             .unwrap();
         assert_eq!(done, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The home of somebody who uses Claude Code, with transcripts in it.
+    struct Home {
+        dir: PathBuf,
+        writer: Writer,
+        crag: PathBuf,
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const ONE: &str = "11111111-1111-4111-8111-111111111111";
+    const OTHER: &str = "00000000-1111-4111-8111-111111111111";
+
+    impl Home {
+        fn new(tag: &str) -> Home {
+            let name = format!("crag-import-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let writer = writer(tag);
+            let crag = writer.db.with_extension("home");
+            Home { dir, writer, crag }
+        }
+
+        /// A transcript of `session`: when each was typed, and what. A line keeps its name
+        /// in a fork.
+        fn transcript(&self, session: &str, lines: &[(&str, &str)]) {
+            let folder = self.dir.join(".claude/projects/-work");
+            std::fs::create_dir_all(&folder).unwrap();
+            let lines = lines.iter().map(|(at, text)| {
+                serde_json::json!({ "sessionId": session, "cwd": "/work", "version": "2.0.0",
+                    "type": "user", "timestamp": format!("2026-10-01T{at}Z"), "uuid": at,
+                    "message": { "role": "user", "content": text } })
+                .to_string()
+                    + "\n"
+            });
+            std::fs::write(
+                folder.join(format!("{session}.jsonl")),
+                lines.collect::<String>(),
+            )
+            .unwrap();
+        }
+
+        /// crag saw this itself.
+        fn live(&self, session: &str, at: &str, text: &str) {
+            let o = crag_core::observe::Observation {
+                folder: "/work".into(),
+                project: None,
+                harness: Some("claude-code".into()),
+                session_id: Some(session.into()),
+                seen: crag_core::observe::Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: None,
+            };
+            let at = format!("2026-10-01T{at}.000000+00:00");
+            crag_core::observe::record_at(&self.writer.conn, &o, &at).unwrap();
+        }
+
+        /// `crag import`, and its number.
+        fn bring(&self) -> i64 {
+            self.bring_of("claude-code")
+        }
+
+        fn bring_of(&self, agent: &str) -> i64 {
+            let rules = keep::load(&self.crag);
+            let places = Places::new(&self.dir, crag_core::import::Os::Linux, []);
+            let (import, _) = self.writer.step(ledger::begin).unwrap();
+            let run = Run {
+                writer: &self.writer,
+                import,
+                places: &places,
+                read: HashMap::new(),
+                stop: &AtomicBool::new(false),
+                past: RefCell::new(Past::new(&rules)),
+            };
+            let reader = *READERS.iter().find(|r| r.agent() == agent).unwrap();
+            let stores = Stores::reading(&self.dir.join("copies"));
+            let sources = reader.find(&places, &stores).sources;
+            let (late, now): (Vec<_>, Vec<_>) = sources.into_iter().partition(Source::of_many);
+            for sources in [now, late] {
+                run.all(
+                    reader,
+                    "Claude Code",
+                    &stores,
+                    &sources,
+                    &mut Progress::quiet(),
+                )
+                .unwrap();
+            }
+            let conn = &self.writer.conn;
+            ledger::finish(conn, import).unwrap();
+            import
+        }
+
+        fn undo(&self, import: i64) {
+            let step = || self.writer.step(|conn| ledger::undo(conn, import, 10));
+            while !step().unwrap().done {}
+        }
+
+        /// The session, the number and the words of everything on record, in the order it
+        /// happened.
+        fn all(&self) -> Vec<(String, i64, String)> {
+            let sql = "SELECT session_id, id, text FROM observations ORDER BY seen_at, session_id";
+            let mut stmt = self.writer.conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+            rows.unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.all().into_iter().map(|(.., text)| text).collect()
+        }
+
+        /// Has crag erase what has `word` in it, as a person does by its number.
+        fn erase(&self, word: &str) {
+            use crag_core::forget::{forget, What};
+            let ids = self.all().into_iter();
+            let ids = ids
+                .filter(|(.., text)| text.contains(word))
+                .map(|one| one.1);
+            let install = crag_core::record::Install {
+                given: Some("01".repeat(32)),
+                ..Default::default()
+            };
+            let what = What::Things(ids.collect());
+            forget(&self.writer.conn, &install, &self.crag, &what, false).unwrap();
+        }
+    }
+
+    /// The transcript of an agent still has what a person had crag erase by its number.
+    #[test]
+    fn a_thing_that_was_erased_does_not_come_back_out_of_the_transcript() {
+        let home = Home::new("erased");
+        home.transcript(
+            ONE,
+            &[
+                ("09:00:00.100", "before crag"),
+                ("09:10:00.200", "the zanzibarquokka before crag"),
+                ("10:00:00.300", "seen live"),
+                ("10:10:00.400", "the zanzibarquokka, seen live"),
+            ],
+        );
+        home.live(ONE, "10:00:00", "seen live");
+        home.live(ONE, "10:10:00", "the zanzibarquokka, seen live");
+        let first = home.bring();
+        assert_eq!(home.all().len(), 4);
+        home.erase("zanz");
+        for is_taken_back in [false, true] {
+            if is_taken_back {
+                home.undo(first);
+                assert_eq!(home.all().len(), 1);
+            }
+            home.bring();
+            assert_eq!(
+                home.texts(),
+                ["before crag", "seen live"],
+                "{is_taken_back}"
+            );
+        }
+    }
+
+    /// A fork begins with what was said before it, under an id of its own. It can be read
+    /// before the session it is of: both began at the same time.
+    #[test]
+    fn a_thing_that_was_erased_does_not_come_back_out_of_a_fork() {
+        let said = [
+            ("10:00:00.300", "hello"),
+            ("10:10:00.400", "the password is zanzibarquokka"),
+            ("10:20:00.500", "and now the tests"),
+        ];
+        let after = [("11:00:00.100", "another way"), ("11:00:09.100", "go on")];
+        for is_live in [true, false] {
+            for (session, fork) in [(ONE, OTHER), (OTHER, ONE)] {
+                for is_gone in [false, true] {
+                    let home = Home::new("forked");
+                    let case = format!("live {is_live}, {session}, its file is gone: {is_gone}");
+                    home.transcript(session, &said);
+                    home.transcript(fork, &[&said[..], &after[..]].concat());
+                    let mut import = None;
+                    if is_live {
+                        for (at, text) in said {
+                            home.live(session, &at[..8], text);
+                        }
+                    } else {
+                        import = Some(home.bring());
+                    }
+                    home.erase("zanz");
+                    if let Some(import) = import {
+                        home.undo(import);
+                    }
+                    if is_gone {
+                        let file = format!(".claude/projects/-work/{session}.jsonl");
+                        std::fs::remove_file(home.dir.join(file)).unwrap();
+                    }
+                    let import = home.bring();
+                    let texts = home.texts();
+                    assert!(!texts.concat().contains("zanz"), "{case}: {texts:?}");
+                    for text in ["hello", "and now the tests", "another way", "go on"] {
+                        assert!(texts.iter().any(|t| t == text), "{case}: {text} {texts:?}");
+                    }
+                    // And not when that is taken back, either.
+                    home.undo(import);
+                    home.bring();
+                    assert_eq!(home.texts(), texts, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The plain transcript of Cursor has no times: all of it is as old as the file.
+    #[test]
+    fn a_thing_that_was_erased_does_not_come_back_out_of_a_transcript_without_times() {
+        let said = [
+            ("user", "hello"),
+            ("assistant", "hi"),
+            ("user", "the password is zanzibarquokka"),
+            ("assistant", "ok"),
+            ("user", "one more thing"),
+            ("assistant", "sure"),
+        ];
+        let write = |home: &Home, upto: usize, hours_ago: u64| {
+            let folder = home.dir.join(".cursor/projects/work/agent-transcripts/c1");
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = |(role, text): &(&str, &str)| {
+                let content = serde_json::json!([{ "type": "text", "text": text }]);
+                serde_json::json!({ "role": role, "message": { "content": content } }).to_string()
+                    + "\n"
+            };
+            let file = folder.join("c1.jsonl");
+            std::fs::write(&file, said[..upto].iter().map(line).collect::<String>()).unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(hours_ago * 3600);
+            let file = std::fs::File::options().append(true).open(&file).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let left = ["hello", "hi", "ok", "one more thing", "sure"];
+        let home = Home::new("undated");
+        write(&home, 4, 3);
+        let first = home.bring_of("cursor");
+        assert_eq!(home.all().len(), 4);
+        home.erase("zanz");
+        write(&home, 6, 2);
+        let second = home.bring_of("cursor");
+        assert_eq!(home.texts(), left);
+        home.undo(second);
+        home.undo(first);
+        write(&home, 6, 1);
+        home.bring_of("cursor");
+        assert_eq!(home.texts(), left);
+
+        // crag saw this one itself, and the file is from a while after that.
+        let home = Home::new("undated-live");
+        for (at, (_, text)) in ["10:00:00", "10:01:00", "10:02:00"].iter().zip(said) {
+            let o = crag_core::observe::Observation {
+                folder: "/work".into(),
+                project: None,
+                harness: Some("cursor".into()),
+                session_id: Some("c1".into()),
+                seen: crag_core::observe::Seen::Message,
+                tool: None,
+                subject: None,
+                text: text.into(),
+                said_by: None,
+            };
+            let at = format!("2026-10-01T{at}.000000+00:00");
+            crag_core::observe::record_at(&home.writer.conn, &o, &at).unwrap();
+        }
+        home.erase("zanz");
+        write(&home, 6, 2);
+        home.bring_of("cursor");
+        assert_eq!(home.texts(), ["hello", "hi"]);
+    }
+
+    /// The log of prompts has several a minute, and only one of them was erased.
+    #[test]
+    fn what_was_typed_right_before_and_after_an_erased_prompt_comes_back() {
+        let home = Home::new("log");
+        let typed = [
+            (0, "one"),
+            (12, "the zanzibarquokka"),
+            (24, "two"),
+            (90, "three"),
+        ];
+        let line = |(at, text): (i64, &str)| {
+            let line = serde_json::json!({ "display": text, "pastedContents": {},
+                "timestamp": 1_790_000_000_000i64 + at * 1000, "project": "/work",
+                "sessionId": ONE });
+            line.to_string() + "\n"
+        };
+        std::fs::create_dir_all(home.dir.join(".claude")).unwrap();
+        let log = home.dir.join(".claude/history.jsonl");
+        std::fs::write(log, typed.map(line).concat()).unwrap();
+        let import = home.bring();
+        assert_eq!(home.all().len(), 4);
+        home.erase("zanz");
+        assert_eq!(imports(&home.writer.db).unwrap()[0].entries, 3);
+        home.undo(import);
+        home.bring();
+        assert_eq!(home.texts(), ["one", "two", "three"]);
     }
 }

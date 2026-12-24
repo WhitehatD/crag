@@ -1,7 +1,7 @@
 //! The pages of the project a call is made from: which one a question is about. How they
 //! are kept is [`crag_core::pages`]; what is said of them [`crate::say::pages`].
 
-use super::reading::{beside, processors, together, Reading};
+use super::reading::{beside, together, Reading};
 use crate::standing::{is_ancestor_of, Standing};
 use anyhow::Result;
 use crag_core::pages::{self, Asks, Found, Place};
@@ -57,7 +57,9 @@ pub(crate) fn begin(conn: &Connection, ask: Ask) -> Option<Looking> {
     if pages::are_off(&ask.crag_home) {
         return None;
     }
-    let other = (processors() > 1).then(|| open::beside(conn)).flatten();
+    let other = (crag_core::processors::count() > 1)
+        .then(|| open::beside(conn))
+        .flatten();
     let Some(other) = other else {
         return Some(Looking::After(ask));
     };

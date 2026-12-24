@@ -19,9 +19,12 @@ mod talk;
 mod tests;
 
 pub use gone::take_out;
-pub(crate) use imported::{came_with, has_imported, Imported};
+#[cfg(test)]
+pub(crate) use gone::PACKED_LATE;
+pub(crate) use gone::{take_out_these, Ahead};
+pub(crate) use imported::{came_with, has_imported, import_of, Imported};
 pub use imported::{entries, forget_import, imported_rows, spans};
-pub(crate) use rows::{by_id, last_in_folders, newest, sign, Which};
+pub(crate) use rows::{by_id, by_ids, last_in_folders, newest, sign, Which};
 
 use super::{asked_for, at_one_moment};
 use crate::observe::Seen;
@@ -29,6 +32,7 @@ use crate::store::together;
 use anyhow::Result;
 use crag_find::{words, Encoder};
 use rusqlite::{params, Connection};
+use std::collections::{BTreeSet, HashSet};
 
 /// Every table named `seen_...` belongs to this module.
 /// A part with no rows is one that is being made.
@@ -180,7 +184,7 @@ pub fn search(conn: &Connection, ask: &Ask, most: usize) -> Result<Vec<Found>> {
 /// `whole`: then no turn is among the rows, the passages repeat nothing, and the
 /// operator's messages that are over come after the `most`.
 fn by_turns(rows: Vec<Found>, talk: Vec<talk::Talk>, most: usize, whole: bool) -> Vec<Found> {
-    let mut given = std::collections::HashSet::new();
+    let mut given = HashSet::new();
     let (mut rows, mut talk) = (rows.into_iter(), talk.into_iter());
     let mut out = Vec::new();
     loop {
@@ -242,6 +246,20 @@ pub fn moment(conn: &Connection, id: i64) -> Result<Vec<Row>> {
         }
         Ok(out)
     })
+}
+
+/// The rows that recall shows together with one of `ids`, under the number of the
+/// first of them: the turns of one passage.
+pub(crate) fn told_with(conn: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeSet<i64>> {
+    at_one_moment(conn, |conn| talk::told_with(conn, ids))
+}
+
+/// Every folder something was seen in.
+pub(crate) fn folders(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT folder FROM observations UNION SELECT name FROM seen_folder")?;
+    let folders = stmt.query_map([], |r| r.get(0))?;
+    Ok(folders.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Make what was just recorded findable, in the transaction that recorded it:

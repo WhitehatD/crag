@@ -65,7 +65,7 @@ pub(crate) fn has_imported(conn: &Connection) -> Result<bool> {
 }
 
 /// The import row `id` came with.
-pub(super) fn import_of(conn: &Connection, id: i64) -> Result<Option<i64>> {
+pub(crate) fn import_of(conn: &Connection, id: i64) -> Result<Option<i64>> {
     let run: Option<(i64, i64)> = conn
         .prepare_cached(
             "SELECT last, import_id FROM import_rows WHERE first <= ?1 ORDER BY first DESC LIMIT 1",
@@ -100,16 +100,32 @@ pub fn spans(conn: &Connection, import: i64) -> Result<Vec<(i64, i64)>> {
     Ok(runs.collect::<rusqlite::Result<_>>()?)
 }
 
-/// How many entries `import` brought in.
+/// How many entries of `import` there are. Some can have been erased since.
 pub fn entries(conn: &Connection, import: i64) -> Result<i64> {
     if !has_table(conn, "import_rows")? {
         return Ok(0);
     }
-    Ok(conn.query_row(
-        "SELECT COALESCE(SUM(last - first + 1), 0) FROM import_rows WHERE import_id = ?1",
-        [import],
-        |r| r.get(0),
-    )?)
+    let runs = spans(conn, import)?;
+    let mut waiting =
+        conn.prepare_cached("SELECT COUNT(*) FROM observations WHERE id BETWEEN ?1 AND ?2")?;
+    let mut count = 0;
+    for (first, last) in &runs {
+        count += waiting.query_row([first, last], |r| r.get::<_, i64>(0))?;
+    }
+    if !has_table(conn, "seen_part")? {
+        return Ok(count);
+    }
+    let is_of_it = |id: i64| {
+        let after = runs.partition_point(|run| run.0 <= id);
+        after > 0 && id <= runs[after - 1].1
+    };
+    let mut parts = conn.prepare("SELECT facts FROM seen_part WHERE said = 0 AND rows > 0")?;
+    let mut parts = parts.query([])?;
+    while let Some(part) = parts.next()? {
+        let facts = super::rows::facts(part.get_ref(0)?.as_blob()?);
+        count += facts.filter(|fact| is_of_it(fact.id.into())).count() as i64;
+    }
+    Ok(count)
 }
 
 /// The run that begins at `first` is gone.
