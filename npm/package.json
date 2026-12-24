@@ -1,7 +1,7 @@
 {
   "name": "@whitehatd/crag",
   "version": "1.1.0",
-  "description": "One memory on your computer that all your AI coding agents share, so the next session knows what the last one decided.",
+  "description": "Agents write the code. You decide. crag keeps who decided what, tells every coding agent, and has a pull request wait for whoever decided.",
   "bin": {
     "crag": "bin/crag.js"
   },

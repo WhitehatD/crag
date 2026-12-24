@@ -7,19 +7,37 @@
   </a>
 </p>
 
-<p align="center"><b>One memory on your computer that all your AI coding agents share,<br>so the next session knows what the last one decided.</b></p>
+<h3 align="center">Agents write the code. You decide.</h3>
 
-Sarah tells Claude Code that prices include tax, and Claude Code saves a short note.
-The next day she opens Codex in the same project and asks about the checkout. Before
-Codex answers, crag hands it the note.
+<p align="center">crag keeps who decided what, tells every agent,<br>and has a pull request wait for whoever decided.</p>
 
-```text
-#1 22 Dec: Prices include tax. Don't add it at checkout.
-```
+<p align="center">
+  <a href="./check/README.md">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="./assets/ask-first.png">
+      <img src="./assets/ask-first.webp" width="830" alt="Emily types into Claude Code, Prices include tax, ask me first. A pixel crab carries the note to Josh's Codex, which then builds the checkout without adding tax. Three weeks later a pull request adds tax at checkout. Its check is red, says Ask Emily Carter first, and quotes her note.">
+    </picture>
+  </a>
+</p>
+
+Emily tells Claude Code that prices include tax, and to ask her first. Claude Code saves
+that as a short note. The next day Josh asks Codex for the checkout total, and crag hands
+Codex the note before it answers. Three weeks later a pull request adds tax at checkout.
+Its check says who decided what, and stays red until Emily approves.
 
 ## Install
 
-On macOS and Linux
+Say this to your coding agent.
+
+```text
+Set up crag. Follow https://crag.sh/setup.md
+```
+
+It installs crag, connects the agents on your computer and tells you what it did. On one
+computer that is all, and it needs no account. A team, and the check on pull requests,
+also need [a server of your own](#teams).
+
+To install it yourself, on macOS and Linux
 
 ```bash
 curl -fsSL https://crag.sh/install.sh | sh
@@ -41,7 +59,28 @@ them is connected. Start a new session in any of them and work as usual.
 crag is one file with nothing to install or download beside it, and it works offline.
 It runs on Windows, macOS and Linux, on Intel, AMD and ARM processors, and on FreeBSD.
 Nothing runs in the background. crag starts when an agent needs it and ends when it has
-answered.
+answered. It calls no AI service, so there is no key and no second bill.
+
+## Ask me first
+
+Some decisions should not change without you. Say so to your agent, "Prices include tax.
+Ask me first before anyone changes this", and every agent on the team reads beside that
+note that you asked to be asked. crag tells an agent. It cannot stop one.
+
+The pull request is where it waits. When one changes a file the note is about, a check on
+GitHub fails and asks for your review.
+
+> **Ask Emily Carter first**
+>
+> Emily Carter asked to be asked before this changes. This pull request changes
+> `src/checkout/total.ts`.
+>
+> Prices include tax. Don't add it at checkout.
+
+It passes when you approve or no longer ask. Make the check required on GitHub, and
+nothing is merged before that. No AI reads your pull request. The check needs a memory
+your team shares. `crag check setup` gets a repository ready, and
+[the guide](./check/README.md) has every step.
 
 ## What your agents get
 
@@ -87,31 +126,15 @@ Cursor has been called Grok Build since November 30, 2026. Its desktop app, Devi
 Kiro do not run without an account, so we have not watched a whole session in them.
 Their rows follow their own documentation.
 
-## Results
+## Beside what you have
 
-Three public tests ask questions about long conversations that a memory has read
-before. With Claude Sonnet 5.5 answering, crag gets **94.7%** right on LoCoMo,
-**95.4%** on LongMemEval_S and **76.5 points** of 100 on BEAM 100K.
-
-<p align="center">
-  <a href="./bench/standard/README.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./assets/results-dark.svg">
-      <img src="./assets/results-light.svg" width="760" alt="crag beside Zep, Supermemory, Mem0 and Hindsight on LoCoMo, LongMemEval and BEAM 100K, with who answered and who graded.">
-    </picture>
-  </a>
-</p>
-
-Some makers report higher scores on each of these tests, most of them with other
-models. [`bench/standard`](./bench/standard/README.md) lists those we know, with who
-answered and who graded, and says how to run the tests yourself. With the smaller
-Claude Haiku 5.5, crag gets 91.4%, 88.6% and 71.5 points, and with Claude Opus 5.6
-96.2%, 97.8% and 72.8 points. The judges are gpt-4o-mini, gpt-4o and gpt-4o-mini. All of
-these runs, made in December 2026, used what crag handed over on December 1.
-
-A test build of version 1.1 had 98.6% on LongMemEval_S with Claude Opus 5.6 on
-December 23, 2026, graded by gpt-4o. It handed over about five times as much text for
-each question. That is no result of a release, so it is measured again on this one.
+- **AGENTS.md and CLAUDE.md** hold the rules for every session. crag keeps the decisions
+  that come after them, one by one, with their dates. It leaves your project's file alone
+  and adds one short block to your personal instructions.
+- **Your tool's own memory** stays in that tool. Claude Code also
+  [deletes its sessions after 30 days](https://code.claude.com/docs/en/claude-directory)
+  unless you change that. crag keeps yours for all your agents until you erase them.
+- **Git** says who committed a line. crag says who decided that it should be so.
 
 ## What stays on your computer
 
@@ -146,11 +169,11 @@ adds, and what crag cannot catch.
 
 ## Teams
 
-A team can share the memory of a project. Emily tells her agent that prices include
-tax, and within about five minutes Josh's agent can know it too. Notes are sealed
-on your computer before they leave, and the server cannot read them. What your
-sessions saw is never shared. One small file in the repository, `.crag/core`, says
-which memory its notes go to, so your other projects stay yours.
+A team can share the memory of a project. What Emily tells her agent, Josh's agent can
+know within about five minutes. Notes are sealed on your computer before they leave, and
+the server cannot read them. What your sessions saw is never shared. One small file in
+the repository, `.crag/core`, says which memory its notes go to, so your other projects
+stay yours.
 
 Every note is signed when it is saved, so you can check that nobody changed its
 words. `crag core verify` does that, and
@@ -159,32 +182,39 @@ crag.
 
 crag is free on one computer. To share a memory you set up a server of your own, with
 `crag serve`. [This guide](./deploy/serve/README.md) has every step, for you and for
-the people who join.
+the people who join. A company does the same, and its server cannot read the notes
+either. Write to support@crag.sh with any question.
 
-## Ask me first
+## Does it find the right note
 
-Some decisions should not change without you. Say so to your agent, "Prices include tax.
-Ask me first before anyone changes this", and every agent on the team reads beside that
-note that you asked to be asked. crag tells an agent. It cannot stop one.
+Three public tests ask questions about long conversations that a memory has read
+before. With Claude Sonnet 5.5 answering, crag gets **94.7%** right on LoCoMo,
+**95.4%** on LongMemEval_S and **76.5 points** of 100 on BEAM 100K.
 
-A GitHub check does the same on pull requests. When one changes a file the note is
-about, it says so and asks for your review.
+<details>
+<summary>crag beside other memories</summary>
 
-> **Ask Emily Carter first**
->
-> Emily Carter asked to be asked before this changes. This pull request changes
-> `src/checkout/total.ts`.
->
-> Prices include tax. Don't add it at checkout.
+<p align="center">
+  <a href="./bench/standard/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/results-dark.svg">
+      <img src="./assets/results-light.svg" width="760" alt="crag beside Zep, Supermemory, Mem0 and Hindsight on LoCoMo, LongMemEval and BEAM 100K, with who answered and who graded.">
+    </picture>
+  </a>
+</p>
 
-It passes when you approve or no longer ask. No AI reads your pull request. The check
-needs a memory your team shares. `crag check setup` gets a repository ready, and
-[the guide](./check/README.md) has every step.
+</details>
 
-## Companies
+Some makers report higher scores on each of these tests, most of them with other
+models. [`bench/standard`](./bench/standard/README.md) lists those we know, with who
+answered and who graded, and says how to run the tests yourself. With the smaller
+Claude Haiku 5.5, crag gets 91.4%, 88.6% and 71.5 points, and with Claude Opus 5.6
+96.2%, 97.8% and 72.8 points. The judges are gpt-4o-mini, gpt-4o and gpt-4o-mini. All of
+these runs, made in December 2026, used what crag handed over on December 1.
 
-A company keeps its shared notes on [its own server](./deploy/serve/README.md), and
-that server cannot read them either. Write to support@crag.sh with any question.
+A test build of version 1.1 had 98.6% on LongMemEval_S with Claude Opus 5.6 on
+December 23, 2026, graded by gpt-4o. It handed over about five times as much text for
+each question. That is no result of a release, so it is measured again on this one.
 
 ## Take crag out
 

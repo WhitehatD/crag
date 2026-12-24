@@ -46,7 +46,7 @@ use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-crag: the memory layer for AI agents
+crag: who decided what, for AI coding agents
 
 USAGE:
     crag init      [--db <path>] [--telemetry on|off] [--agent <name>]...

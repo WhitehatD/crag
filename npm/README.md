@@ -2,12 +2,23 @@
   <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/logo.svg" width="200" alt="crag">
 </p>
 
-<p align="center"><b>Your AI agents forget. crag doesn't.</b></p>
+<h3 align="center">Agents write the code. You decide.</h3>
 
-crag is one memory on your computer that all your AI coding agents share. What you
-decide in Claude Code today, Codex knows tomorrow.
+<p align="center">crag keeps who decided what, tells every agent,<br>and has a pull request wait for whoever decided.</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/WhitehatD/crag/master/assets/ask-first.webp" width="830" alt="Emily types into Claude Code, Prices include tax, ask me first. A pixel crab carries the note to Josh's Codex, which then builds the checkout without adding tax. Three weeks later a pull request adds tax at checkout. Its check is red, says Ask Emily Carter first, and quotes her note.">
+</p>
 
 ## Install
+
+Say this to your coding agent.
+
+```text
+Set up crag. Follow https://crag.sh/setup.md
+```
+
+Or do it yourself.
 
 ```bash
 npx @whitehatd/crag init
@@ -24,10 +35,13 @@ Code, Factory Droid and OpenCode. `crag agents` shows what each of them gets.
 
 ## What it does
 
-- **It remembers.** Your agents write short notes while you work, and crag also keeps
-  what each session saw.
+- **It keeps what you decide.** Your agents write short notes while you work, and crag
+  also keeps what each session saw.
 - **It tells the next agent.** A new session gets the notes that matter, in most agents
   before it starts to answer. It does not matter which agent wrote them.
+- **It waits for you.** Say "ask me first" about a decision, and every agent is told to ask
+  you. A team that shares its notes can have a pull request wait for you too.
+  [How to set that up](https://github.com/WhitehatD/crag/blob/master/check/README.md)
 - **The newest note wins.** When a decision changes, agents are shown the new one, with
   the old one and its date under it.
 - **It stays with you.** The memory is one file on your computer, and crag makes no paid
