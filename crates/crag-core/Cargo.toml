@@ -34,8 +34,8 @@ ruzstd.workspace = true
 zstd.workspace = true
 time.workspace = true
 
-# How much room a disk has left (`moving::room`), and which folders are another
-# machine's, on macOS and FreeBSD (`files::disk`).
+# The name of the machine (`origin`), how much room a disk has left (`moving::room`), and
+# which folders are another machine's, on macOS and FreeBSD (`files::disk`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

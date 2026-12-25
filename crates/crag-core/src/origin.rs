@@ -43,14 +43,27 @@ fn read_machine() -> Option<String> {
     let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        })?;
+        .or_else(host_name)?;
     let name: String = name.trim().chars().take(64).collect();
     (!name.is_empty()).then_some(name)
+}
+
+/// The host name as the system has it. No program is started for it: every hook asks, and
+/// one that hangs would hold them all.
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the system writes at most as many bytes as it is told there is room for.
+    let failed = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0;
+    // One that is cut short may come without the zero at its end.
+    let name = name.split(|b| *b == 0).next()?;
+    (!failed).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+/// Windows gives every process `COMPUTERNAME`.
+#[cfg(not(unix))]
+fn host_name() -> Option<String> {
+    None
 }
 
 /// One crag save a harness's transcript records: the note number its reply
@@ -432,5 +445,12 @@ mod tests {
         };
         assert_eq!(fill_sessions(&conn, &[near]).unwrap(), 0);
         assert_eq!(from(&conn, id), (None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_name_is_the_one_the_system_has() {
+        let kept = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(host_name().unwrap(), kept.trim());
     }
 }

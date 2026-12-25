@@ -318,6 +318,8 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
 - Hooks no longer wait for a daemon that has stopped answering.
 - A save is written whole or not at all, with its relations and its files.
 - A git that hangs is ended after 10 seconds.
+- On Linux and macOS crag no longer runs `hostname` each time it starts. One that hung
+  held up the hook, and the agent with it.
 - A recall and a prompt's hook no longer read whole tables of the ledger, which
   took seconds once it was hundreds of megabytes.
 - `crag core delete-note` left a note's words in the ledger's file when the search

@@ -115,23 +115,7 @@ fn os() -> &'static str {
 
 /// This machine's name, as the person would recognise it on the account page.
 fn machine_name() -> String {
-    let from_env = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok();
-    let name = from_env
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        })
-        .unwrap_or_default();
-    let name: String = name.trim().chars().take(64).collect();
-    if name.is_empty() {
-        "this machine".into()
-    } else {
-        name
-    }
+    crag_core::origin::this_machine().unwrap_or_else(|| "this machine".into())
 }
 
 fn machine() -> Value {
