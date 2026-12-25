@@ -39,8 +39,9 @@ fn proofs(m: &Machine) -> i64 {
     m.one("SELECT COUNT(*) + ?1 FROM record_proofs", 0)
 }
 
-fn why<T>(done: Result<T>) -> String {
-    format!("{:#}", done.err().expect("it worked"))
+#[track_caller]
+fn why<T: std::fmt::Debug>(done: Result<T>) -> String {
+    format!("{:#}", done.expect_err("it worked"))
 }
 
 fn page(m: &Machine, note: i64, on: Option<&str>) -> Result<String> {

@@ -51,6 +51,7 @@ mod company;
 mod identity;
 mod public_log;
 mod team;
+mod unread;
 
 use crate::load::Gate;
 use crate::wire::new_token;
@@ -905,6 +906,8 @@ async fn admit(State(s): State<Server>, req: Request, next: Next) -> Response {
     let (method, path) = (req.method().to_string(), req.uri().path().to_string());
     let started = Instant::now();
     let mut asked = None;
+    let unread = unread::Unread::default();
+    let req = req.map(|body| unread.lend(body));
     let resp = match admitted(&s, req, next, &mut asked).await {
         Ok(resp) => resp,
         Err(refusal) => refusal.into_response(),
@@ -916,7 +919,7 @@ async fn admit(State(s): State<Server>, req: Request, next: Next) -> Response {
         "method": method, "path": path, "status": resp.status().as_u16(),
         "ms": started.elapsed().as_millis() as u64,
     }));
-    resp
+    unread.follows(resp)
 }
 
 /// `asked` is who it came from, once that is known.
@@ -3307,6 +3310,43 @@ mod tests {
         let n = stream.read(&mut reply).unwrap();
         let reply = String::from_utf8_lossy(&reply[..n]).into_owned();
         reply.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// Who is refused by the head of its request is still sending the rest. It has to be
+    /// able to, or it reads that the connection broke off, and never why it was refused.
+    #[test]
+    fn whoever_is_refused_while_it_sends_can_read_the_answer() {
+        let bed = Bed::new("still-sending");
+        let addr = bed.url.strip_prefix("http://").unwrap();
+        for (path, token, length, status) in [
+            ("/v2/push", "nobody's", wire::PUSH_MAX, "401 Unauthorized"),
+            ("/v2/nothing", ADMIN, 100, "404 Not Found"),
+            (
+                "/v2/cores",
+                ADMIN,
+                wire::JSON_MAX + 1,
+                "413 Payload Too Large",
+            ),
+        ] {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let wait = Some(Duration::from_secs(20));
+            client.set_read_timeout(wait).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\ncontent-length: {length}\r\n\r\n");
+            client.write_all(head.as_bytes()).unwrap();
+            // It is answered by now, and there is nothing it would look at that for.
+            std::thread::sleep(Duration::from_millis(300));
+            for part in vec![b'x'; length].chunks(64 << 10) {
+                client.write_all(part).unwrap();
+            }
+            let mut said = String::new();
+            client.read_to_string(&mut said).unwrap();
+            let start = format!("HTTP/1.1 {status}\r\n");
+            assert!(said.starts_with(&start), "{path}: {said}");
+            assert!(
+                said.ends_with("0\r\n\r\n") || length == 100,
+                "{path}: {said}"
+            );
+        }
     }
 
     /// The body is announced and never sent. Whoever is answered was not waited
