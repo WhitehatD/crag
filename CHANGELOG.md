@@ -5,7 +5,7 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-25
 
 Nothing runs in the background any more, and there is no model to download. Every note
 is signed, and a team can share a memory. You can tell crag what to leave alone and what

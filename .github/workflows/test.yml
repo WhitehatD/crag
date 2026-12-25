@@ -256,6 +256,8 @@ jobs:
           fi
           IFS=',' read -r -a allowlist <<< "$ALLOWED_AUTHOR_EMAILS"
           allowlist+=("41898282+github-actions[bot]@users.noreply.github.com")
+          # The maintainer, by the address GitHub gives instead of a private one.
+          allowlist+=("70808336+WhitehatD@users.noreply.github.com")
 
           range="origin/${{ github.base_ref }}..HEAD"
           emails="$(git log --format='%ae%n%ce' "$range" | sort -u)"
