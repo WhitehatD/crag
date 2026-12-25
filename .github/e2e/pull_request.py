@@ -736,7 +736,9 @@ def main(crag):
 
         # What every process was started with, and every file that is left.
         started = runner.started.read_text()
-        expect("git and crag were seen", "git fetch" in started and "crag check --github" in started)
+        # What git is not to do comes before the word for what it is.
+        fetches = re.search(r"^git (\S+ )*fetch ", started, re.M)
+        expect("git and crag were seen", fetches and "crag check --github" in started, started)
         for seen in ("A SECRET IS IN A FILE", "GIT HAS THE KEY"):
             expect(f"never said while it ran: {seen}", seen not in started, started)
         left = {runner.started: started, "the log": "\n".join(runner.said)}
