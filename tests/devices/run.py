@@ -168,7 +168,8 @@ def of_crowd(out, ledger):
     n = got["numbers"]
     return judge(got, out) + judge_ledger(ledger, got["saved"]), (
         f"{n.get('notes_acknowledged', 0):.0f} notes and {n.get('prompts_acknowledged', 0):.0f} prompts kept in "
-        f"{n.get('crowd_seconds', 0):.0f} s; a hook {n.get('hook_p50_ms', 0):.0f} ms, p95 {n.get('hook_p95_ms', 0):.0f}")
+        f"{n.get('crowd_seconds', 0):.0f} s; a hook {n.get('hook_p50_ms', 0):.0f} ms, p95 {n.get('hook_p95_ms', 0):.0f}, "
+        f"{n.get('late', 0):.0f} gave up")
 
 
 # ---------------------------------------------------------------------------

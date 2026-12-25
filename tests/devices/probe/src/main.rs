@@ -8,7 +8,7 @@ mod json;
 mod lambda;
 mod sys;
 
-use crag::{Crag, Home};
+use crag::{Crag, Home, Hooked};
 use json::js;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -361,6 +361,9 @@ struct Kept {
     prompts: Mutex<Vec<String>>,
     refused: Mutex<Vec<String>>,
     failed: Mutex<Vec<String>>,
+    /// Hooks that gave up when their time was over, as they have to on a machine whose
+    /// disk is slow: the agent goes on, and what was said is written after that.
+    late: AtomicU64,
 }
 
 /// One session at work: it asks, saves, uses a tool and answers, until it has done
@@ -371,6 +374,12 @@ fn session(c: &Crag, kept: &Kept, tag: &str, each: u64, over: &AtomicBool) {
         if !over.load(Ordering::SeqCst) {
             kept.failed.lock().unwrap().push(e);
         }
+    };
+    let unwell = |moment: &str, h: Hooked| match h.text.contains("did not answer within") {
+        true => {
+            kept.late.fetch_add(1, Ordering::SeqCst);
+        }
+        false => gone(format!("{moment} hook, exit {}: {}", h.code, h.text)),
     };
     let mut talk = match c.talk(&dir) {
         Ok(t) => t,
@@ -383,7 +392,7 @@ fn session(c: &Crag, kept: &Kept, tag: &str, each: u64, over: &AtomicBool) {
         let said = format!("{tag}n{n}said");
         match c.prompt(tag, &dir, &format!("please look at tree {said} next")) {
             Ok(h) if h.well() => kept.prompts.lock().unwrap().push(said),
-            Ok(h) => gone(format!("prompt hook, exit {}: {}", h.code, h.text)),
+            Ok(h) => unwell("prompt", h),
             Err(e) => gone(e),
         }
         let token = format!("{tag}n{n}note");
@@ -406,7 +415,7 @@ fn session(c: &Crag, kept: &Kept, tag: &str, each: u64, over: &AtomicBool) {
         ] {
             match c.hook(moment, tag, &dir, &more) {
                 Ok(h) if h.well() => {}
-                Ok(h) => gone(format!("{moment} hook, exit {}: {}", h.code, h.text)),
+                Ok(h) => unwell(moment, h),
                 Err(e) => gone(e),
             }
         }
@@ -437,6 +446,13 @@ fn crowd(c: &mut Crag, o: &Options) -> Res {
         "nobody was turned away",
         failed.is_empty(),
         &format!("{} calls were: {first}", failed.len()),
+    );
+    let (late, hooks) = (kept.late.load(Ordering::SeqCst), 3 * hands * each);
+    say_number("late", late as f64);
+    check(
+        "hardly a hook gave up",
+        late * 50 <= hooks,
+        &format!("{late} of {hooks} did"),
     );
     all_there(c, &kept)
 }

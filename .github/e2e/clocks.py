@@ -53,7 +53,8 @@ class Computer:
 
     def run(self, *args, clock=None, may_fail=False):
         """Runs one command, under another clock when one is given, and gives what it said."""
-        before = ["faketime", "-f", clock] if clock else []
+        # Only the date is wrong on such a computer: how long something takes is not.
+        before = ["env", "FAKETIME_DONT_FAKE_MONOTONIC=1", "faketime", "-f", clock] if clock else []
         done = subprocess.run([*before, self.crag, *args], cwd=self.folder, env=self.env,
                               capture_output=True, text=True, timeout=120)
         if done.returncode and not may_fail:
