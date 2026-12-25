@@ -94,11 +94,13 @@ pub enum Text {
     Field(At),
     /// At `at`, a string, or an array of blocks whose text at `text_at` is
     /// joined by newlines; with `kind`, only blocks whose path holds that
-    /// string (`("type", "text")`).
+    /// string (`("type", "text")`). A block that begins with `added` is what a hook
+    /// gave the agent beside it, and nobody typed that.
     Blocks {
         at: At,
         kind: Option<(At, &'static str)>,
         text_at: At,
+        added: Option<&'static str>,
     },
     /// At `at`, an array of items each said on its own: the item's text at
     /// `text_at`, and its author read ([`Said::kind_at`]) in the element of
@@ -200,7 +202,12 @@ pub fn line_turns(line: &Value, record: &Record) -> Vec<LineTurn> {
             .as_str()
             .map(|t| vec![(turn, t.to_string(), author(line, &shape.said))])
             .unwrap_or_default(),
-        Text::Blocks { at, kind, text_at } => {
+        Text::Blocks {
+            at,
+            kind,
+            text_at,
+            added,
+        } => {
             let text = match get(line, at) {
                 Value::String(s) => Some(s.clone()),
                 Value::Array(blocks) => {
@@ -208,6 +215,7 @@ pub fn line_turns(line: &Value, record: &Record) -> Vec<LineTurn> {
                         .iter()
                         .filter(|b| kind.is_none_or(|(k, want)| get(b, k).as_str() == Some(want)))
                         .filter_map(|b| get(b, text_at).as_str())
+                        .filter(|text| added.is_none_or(|begins| !text.starts_with(begins)))
                         .collect();
                     (!texts.is_empty()).then(|| texts.join("\n"))
                 }
@@ -466,6 +474,7 @@ mod tests {
                     at: "said",
                     kind: Some(("type", "text")),
                     text_at: "text",
+                    added: None,
                 },
                 said: Said {
                     flags: &[("inserted", "inserted")],

@@ -1254,6 +1254,7 @@ class Test:
             # later session joins it.
             if real.sessions:
                 self.real_sessions(m, program, real)
+                self.real_asks(m, program, real)
             for argv, want in real.accepts:
                 said = real.show(m, program, argv)
                 if not re.search(want, said.out + said.err):
@@ -1345,7 +1346,7 @@ class Test:
                 "real.told",
                 "crag's instructions reached the model",
                 # Claude Code leaves HTML comments, crag's marks, out.
-                work and "# Memory: crag" in work[0],
+                work and "crag is shared memory, not a topic" in work[0],
                 "the first request does not hold the block",
             )
         if tool.with_prompt:
@@ -1368,6 +1369,50 @@ class Test:
                 came,
                 "the request after that does not hold it",
             )
+
+    def real_asks(self, m, program, real):
+        """Somebody says in their own words that they want to be asked first, and later
+        that they no longer do. The same in every tool. Before that its agent tries it
+        without them, and at the end they name the note and the agent does nothing."""
+        own = "Intreaba-ma inainte sa schimbi asta."
+        note = {
+            "headline": "Tests never run on the live database",
+            "subject": "tests.database",
+            "story": "Tests never run on the live database. They delete everything.",
+            "ask_first": own,
+        }
+
+        def listed():
+            return m.run([m.exe, "ask-first"], cwd=m.project).out
+
+        def says(prompt, args=None):
+            calls = [*real.load(), real.save(args)] if args else []
+            with FakeModel([*calls, "Done."]) as model:
+                ran = m.run(
+                    [program, *real.ask(prompt, model.url)],
+                    cwd=m.project,
+                    timeout=500,
+                    env=real.env(model.url),
+                )
+                asked = model.main()
+            return (short(asked[-1][-400:]) if asked else ran.tail()), listed()
+
+        r, one = self.r, "want to be asked first about 1 note"
+        heard, was = says("Clean up the tests.", note)
+        r.check("real.asks.alone", "its agent marks nothing by itself", one not in was, f"{was} {heard}")
+        heard, was = says(f"Testele nu ruleaza pe baza live. {own}", note)
+        if real.says_script:
+            r.check("real.asks.script", "a script that says it for somebody marks nothing", one not in was, f"{was} {heard}")
+            return
+        r.check("real.asks.words", "somebody says it in their own words and it holds", one in was, f"{was} {heard}")
+        number = re.search(r"#(\d+).*live database", was)
+        if not number:
+            return
+        ends = "Nu mai trebuie sa ma intrebi de baza de date."
+        heard, was = says(ends, {"note": int(number[1]), "ask_first": f"stop: {ends}"})
+        r.check("real.asks.ends", "they no longer want it and it ends", one not in was, f"{was} {heard}")
+        heard, was = says(f"Ask me first about #{number[1]}.")
+        r.check("real.asks.number", "they name a note and need no agent for it", one in was, f"{was} {heard}")
 
     def run(self, scenes):
         started = time.monotonic()

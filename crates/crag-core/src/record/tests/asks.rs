@@ -74,7 +74,7 @@ impl Machine {
             how,
             harness: Some("codex"),
             session,
-            message: None,
+            words: None,
         };
         super::ask(&self.conn, &self.install, &new).unwrap()
     }
@@ -400,6 +400,7 @@ fn a_mark_waits_for_the_session_it_was_said_in() {
         note: id,
         first: true,
         harness: Some("codex".into()),
+        said: None,
     };
     assert_eq!(unheard(&m.conn, id).unwrap(), Some(waits));
     heard(&m.conn, id, "s1", Heard::Said(None)).unwrap();
@@ -436,7 +437,7 @@ fn a_mark_nobody_knows_the_writer_of_waits_for_that() {
     let id = m.save_unsigned("tax", "Prices include tax.", &[]);
     assert_eq!(m.said(id, true, None, None), AskDone::Waits);
     assert!(unheard(&m.conn, id).unwrap().is_some());
-    heard(&m.conn, id, "s1", Heard::Unclear).unwrap();
+    heard(&m.conn, id, "s1", Heard::Unclear(None)).unwrap();
     assert!(unheard(&m.conn, id).unwrap().is_none());
     m.ages("asks_waiting");
     m.enter();
@@ -511,7 +512,7 @@ fn a_mark_that_cannot_be_signed_holds_here_and_is_signed_once_it_can() {
         how: Some("typed"),
         harness: None,
         session: None,
-        message: None,
+        words: None,
     };
     let done = super::ask(&m.conn, &locked, &new).unwrap();
     assert!(matches!(done, AskDone::Unsigned(_)), "{done:?}");

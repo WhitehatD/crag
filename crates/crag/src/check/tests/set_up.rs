@@ -340,7 +340,7 @@ fn a_mark_that_is_only_on_this_computer_is_said_with_the_way_out() {
             how: Some("typed"),
             harness: None,
             session: None,
-            message: None,
+            words: None,
         };
         record::ask(&bed.conn, &installed(EMILY), &ask).unwrap();
         id

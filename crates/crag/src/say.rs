@@ -506,21 +506,21 @@ pub(crate) fn tool_defs() -> Vec<Value> {
     let mut all = vec![
         tool(
             "save",
-            "Keep one thing. Story: \"When X or Y: ...\", dates, numbers.",
+            "Story: \"When X or Y: ...\", dates, numbers.",
             json!({
                 "story": text(),
                 "headline": said("12 words"),
                 "subject": said("like deploy.port"),
                 "files": { "type": "array", "items": text() },
                 "refs": { "type": "array", "items": relation },
-                "note": numbered("an older one"),
-                "ask_first": { "type": "boolean" },
+                "note": number(),
+                "ask_first": said("only to be asked before changes: their exact words"),
                 "project": text(),
             }),
         ),
         tool(
             "recall",
-            "Search notes and what sessions saw. Use names.",
+            "Search notes and sessions. Use names.",
             json!({
                 "query": text(),
                 "source_id": numbered("one note whole"),

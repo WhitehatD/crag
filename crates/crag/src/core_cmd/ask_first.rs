@@ -23,11 +23,10 @@ USAGE:
     crag ask-first <#id>                Ask me first before this changes
     crag ask-first --stop <#id>         No longer
 
-You can also say \"ask me first\" to your agent about something, and \"stop asking me
-first\" to end it, where its tool shows crag that you typed it. A sentence is good
-for one note, or for those it names, as in #12. Every agent on the team is told to ask you. In a
-repository with `crag check`, a pull request that changes a file it is about waits
-until you approve it.
+You need no command for it. Tell your agent in your own words that you want to be
+asked first, or no longer, in any tool, and ask it what you want to be asked about.
+Every agent on the team is told to ask you. In a repository with `crag check`, a
+pull request that changes a file it is about waits until you approve it.
 ";
 
 /// Runs the command. It needs somebody at a terminal for anything but the list.
@@ -154,7 +153,7 @@ fn done(conn: &Connection, install: &Install, note: i64, first: bool) -> Result<
         how: Some("typed"),
         harness: None,
         session: None,
-        message: None,
+        words: None,
     };
     let done = record::ask(conn, install, &new)?;
     for line in super::started_again(conn) {
@@ -216,7 +215,7 @@ fn answer(first: bool, person: &mut dyn BufRead, out: &mut dyn Write) -> Result<
 }
 
 /// `#12 acme/backend: Prices include tax`, so that a person sees what they say yes to.
-fn line(conn: &Connection, note: i64) -> Result<String> {
+pub(crate) fn line(conn: &Connection, note: i64) -> Result<String> {
     type Row = (Option<String>, String, Option<String>, Option<String>);
     let row: Option<Row> = conn
         .query_row(
@@ -282,7 +281,7 @@ mod tests {
             record::save(&self.conn, &self.install, &new).unwrap().id
         }
 
-        /// What an agent asks for in a tool that does not show who typed.
+        /// What an agent asks for in a tool that gave crag no message.
         fn agent_asks(&self, note: i64, first: bool) {
             let new = NewAsk {
                 note,
@@ -290,7 +289,7 @@ mod tests {
                 how: None,
                 harness: Some("cursor"),
                 session: Some("s1"),
-                message: None,
+                words: None,
             };
             record::ask(&self.conn, &self.install, &new).unwrap();
         }

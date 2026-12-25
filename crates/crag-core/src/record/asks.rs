@@ -21,6 +21,7 @@ use super::enter::{enter, Scope, SESSION_WAIT};
 use super::who::{called, Called};
 use super::write::{attempt, is_failure, Next, Writer};
 use super::{header_of, id_of, number, one_moment, within, Install};
+use crate::observe::Words;
 use crate::store::stamp;
 use anyhow::{ensure, Context, Result};
 use crag_record::{Asks, FileSeen, Header, Id, Link, Payload, Place};
@@ -536,8 +537,8 @@ pub struct NewAsk<'a> {
     pub harness: Option<&'a str>,
     /// The session it was said in. While that is not known, a hook is about to say it.
     pub session: Option<&'a str>,
-    /// The message it was said in, which is then not good for another note.
-    pub message: Option<i64>,
+    /// The words it was said in, which are then not good for another note.
+    pub words: Option<&'a Words>,
 }
 
 /// What came of [`ask`].
@@ -593,12 +594,13 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
         }
         // What nobody said yes to never takes the place of what somebody did.
         conn.execute(
-            "INSERT INTO asks_waiting (note_id, first, how, harness, session_id, created_at, message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO asks_waiting (note_id, first, how, harness, session_id, created_at,
+                                       message, starts, ends)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (note_id) DO UPDATE
                 SET first = excluded.first, how = excluded.how, harness = excluded.harness,
                     session_id = excluded.session_id, created_at = excluded.created_at,
-                    message = excluded.message
+                    message = excluded.message, starts = excluded.starts, ends = excluded.ends
               WHERE excluded.how IS NOT NULL OR how IS NULL",
             params![
                 id,
@@ -607,13 +609,15 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
                 new.harness,
                 new.session,
                 stamp::utcnow_iso(),
-                new.message,
+                new.words.map(|words| words.message),
+                new.words.map(|words| words.at.start),
+                new.words.map(|words| words.at.end),
             ],
         )?;
-        served(conn, new.message, id, new.first)?;
         let Some(how) = new.how else {
             return Ok(AskDone::Waits);
         };
+        served(conn, new.words, id, new.first)?;
         if how != "said" || new.session.is_some() {
             if let Some(why) = sign(conn, install, id)? {
                 return Ok(AskDone::Unsigned(why));
@@ -646,12 +650,15 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
     })
 }
 
-/// Keeps that a message was about this note, so that it is not good for another one
+/// Keeps that these words were about this note, so that they are not good for another one
 /// ([`crate::observe::asked_me_first`]).
-fn served(conn: &Connection, message: Option<i64>, note: i64, first: bool) -> Result<()> {
-    if message.is_some() {
-        let sql = "INSERT OR REPLACE INTO asks_said (message, note_id, first) VALUES (?1, ?2, ?3)";
-        conn.execute(sql, params![message, note, first])?;
+fn served(conn: &Connection, words: Option<&Words>, note: i64, first: bool) -> Result<()> {
+    if let Some(Words { message, at }) = words {
+        conn.execute(
+            "INSERT OR REPLACE INTO asks_said (message, note_id, first, starts, ends)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![message, note, first, at.start, at.end],
+        )?;
     }
     Ok(())
 }
@@ -684,6 +691,22 @@ fn holding_over(conn: &Connection, id: i64) -> Result<Vec<Cover>> {
     Ok(found)
 }
 
+/// The notes this ledger marked whose marks hold over note `id`. Somebody who saves
+/// something newer does not end them, not even whoever set them.
+pub fn own_marks_over(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    if !has_asks(conn)? {
+        return Ok(Vec::new());
+    }
+    // One they took back a moment ago is signed once its session is known.
+    let ends = "SELECT note_id FROM asks_waiting WHERE first = 0 AND how IS NOT NULL";
+    let mut ends = conn.prepare_cached(ends)?;
+    let ends = ends.query_map([], |r| r.get(0))?;
+    let ends: Vec<i64> = ends.collect::<rusqlite::Result<_>>()?;
+    let own = holding_over(conn, id)?.into_iter();
+    let own = own.filter(|cover| cover.mark.own && !ends.iter().any(|end| cover.is_about(*end)));
+    Ok(own.filter_map(|cover| cover.mark.note).collect())
+}
+
 /// An ask in `asks_waiting`, for whoever says whether a person stands behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unheard {
@@ -691,21 +714,39 @@ pub struct Unheard {
     pub first: bool,
     /// The tool it was said in.
     pub harness: Option<String>,
+    /// The words it was taken from, while the message with them is there.
+    pub said: Option<String>,
 }
 
 fn unheard_in(conn: &Connection, which: &str, given: &[&dyn ToSql]) -> Result<Vec<Unheard>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT note_id, first, harness FROM asks_waiting WHERE {which}
+        "SELECT note_id, first, harness, message, starts, ends FROM asks_waiting WHERE {which}
           ORDER BY created_at DESC, note_id DESC"
     ))?;
     let found = stmt.query_map(given, |r| {
-        Ok(Unheard {
+        let (message, starts, ends): (Option<i64>, Option<usize>, Option<usize>) =
+            (r.get(3)?, r.get(4)?, r.get(5)?);
+        let words = message.zip(starts.zip(ends)).map(|(message, at)| Words {
+            message,
+            at: at.0..at.1,
+        });
+        let unheard = Unheard {
             note: r.get(0)?,
             first: r.get(1)?,
             harness: r.get(2)?,
-        })
+            said: None,
+        };
+        Ok((unheard, words))
     })?;
-    Ok(found.collect::<rusqlite::Result<_>>()?)
+    let found: Vec<_> = found.collect::<rusqlite::Result<_>>()?;
+    let mut all = Vec::with_capacity(found.len());
+    for (mut unheard, words) in found {
+        if let Some(words) = words {
+            unheard.said = crate::observe::words_at(conn, &words)?;
+        }
+        all.push(unheard);
+    }
+    Ok(all)
 }
 
 /// The ask on note `id` that waits for the session it was said in, if one does.
@@ -722,11 +763,11 @@ pub fn unclear(conn: &Connection, harness: &str, session: &str) -> Result<Vec<Un
 
 /// What is known of an ask once its session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Heard {
-    /// The person said it there, in this message.
-    Said(Option<i64>),
-    /// The tool has not said who wrote it, and the person can still say yes.
-    Unclear,
+pub enum Heard<'a> {
+    /// The person said it there, in these words.
+    Said(Option<&'a Words>),
+    /// The tool has not said who wrote these words, and the person can still say yes.
+    Unclear(Option<&'a Words>),
     /// They did not. It is dropped, and nothing was ever signed of it.
     NotSaid,
 }
@@ -743,19 +784,28 @@ pub fn heard(conn: &Connection, id: i64, session: &str, heard: Heard) -> Result<
             AND message = (SELECT message FROM asks_waiting WHERE note_id = ?1)",
         [id],
     )?;
-    let (how, message) = match heard {
-        Heard::Said(message) => (Some("said"), message),
-        Heard::Unclear => (None, None),
+    let (how, words) = match heard {
+        Heard::Said(words) => (Some("said"), words),
+        Heard::Unclear(words) => (None, words),
         Heard::NotSaid => {
             conn.execute("DELETE FROM asks_waiting WHERE note_id = ?1", [id])?;
             return Ok(());
         }
     };
     conn.execute(
-        "UPDATE asks_waiting SET session_id = ?2, how = ?3, message = ?4 WHERE note_id = ?1",
-        params![id, session, how, message],
+        "UPDATE asks_waiting
+            SET session_id = ?2, how = ?3, message = ?4, starts = ?5, ends = ?6
+          WHERE note_id = ?1",
+        params![
+            id,
+            session,
+            how,
+            words.map(|words| words.message),
+            words.map(|words| words.at.start),
+            words.map(|words| words.at.end),
+        ],
     )?;
-    served(conn, message, id, first)
+    served(conn, words.filter(|_| how.is_some()), id, first)
 }
 
 /// Whether an ask still waits for its session.
@@ -891,7 +941,7 @@ pub struct OwnAsk {
 pub struct OwnAsks {
     /// The marked notes, the newest first.
     pub marked: Vec<OwnAsk>,
-    /// What agents asked for in tools that do not show who typed, the newest first.
+    /// What agents asked for in tools that gave crag no message, the newest first.
     pub waiting: Vec<Unheard>,
 }
 

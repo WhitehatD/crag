@@ -3,6 +3,7 @@
 use super::{asks, refuse, Caller, Ledger, Refused};
 use anyhow::Result;
 use crag_core::files::{self, Declared};
+use crag_core::observe::Asking;
 use crag_core::record::{self, Install, NewNote};
 use crag_core::refs::{self, Attempt, Logged, Ref, Relation};
 use crag_core::{cores, source, subject, Deadline, Origin};
@@ -50,10 +51,67 @@ pub(crate) struct Save {
     /// The person wants to be asked before anybody changes what this is about, or does
     /// no longer ([`asks::ask_first`]).
     #[serde(default)]
-    pub(crate) ask_first: Option<bool>,
+    pub(crate) ask_first: Option<AskFirst>,
+}
+
+/// The sentence behind [`crag_core::text::STOP`], where an agent says it ends it.
+fn stopped(words: &str) -> Option<&str> {
+    let stop = words.get(..crag_core::text::STOP.len())?;
+    let is_so = stop.eq_ignore_ascii_case(crag_core::text::STOP);
+    is_so.then(|| words[stop.len()..].trim())
+}
+
+/// How an agent says that somebody wants to be asked first: with the sentence they typed.
+/// One that read an older list of the tools, and a script, say yes or no.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum AskFirst {
+    Flag(bool),
+    Words(String),
 }
 
 impl Save {
+    /// What it says of being asked first about note `note`.
+    fn asking(&self, note: i64) -> Option<Asking<'_>> {
+        let (first, quote) = match self.ask_first.as_ref()? {
+            AskFirst::Flag(first) => (*first, None),
+            AskFirst::Words(words) => match words.trim() {
+                "" => return None,
+                "true" => (true, None),
+                "false" => (false, None),
+                words => match stopped(words) {
+                    Some(words) => (false, Some(words).filter(|words| !words.is_empty())),
+                    None => (!crag_core::words::ends_asking(words), Some(words)),
+                },
+            },
+        };
+        Some(Asking { note, first, quote })
+    }
+
+    /// The one note it names beside what it says of being asked first, where it is no note
+    /// of its own.
+    fn asks_about(&self) -> Option<i64> {
+        let is_new = self.story.is_some() || self.source_id.is_some();
+        self.ask_first.as_ref().filter(|_| !is_new)?;
+        match &refs::structured(self.refs.as_ref()?).ok()?[..] {
+            [one] => Some(one.id),
+            _ => None,
+        }
+    }
+
+    /// Whether the note says to ask somebody, and the field for that is empty.
+    fn says_to_ask(&self) -> bool {
+        self.ask_first.is_none()
+            && self
+                .headline
+                .as_deref()
+                .is_some_and(crag_core::words::is_about_asking)
+    }
+
+    fn empties(&self) -> bool {
+        matches!(&self.ask_first, Some(AskFirst::Words(words)) if words.trim().is_empty())
+    }
+
     fn note_type(&self) -> &str {
         self.r#type.as_deref().unwrap_or("decision")
     }
@@ -81,13 +139,36 @@ pub(crate) fn save(
     ask: &Save,
     until: Deadline,
 ) -> Result<Value> {
-    if let Some(id) = ask.note {
-        let mut said = declare(on.conn, install, id, ask)?;
-        // Said last, when everything else is done.
-        if let Some(first) = ask.ask_first {
-            let says = asks::ask_first(on.conn, install, by, id, first);
-            said["ask_first"] = json!(says.map_err(its_own_fault)?);
+    if let Some(id) = ask.note.or_else(|| ask.asks_about()) {
+        let mut asking = ask.asking(id);
+        if asking.is_none() && ask.empties() && !record::own_marks_over(on.conn, id)?.is_empty() {
+            // An agent that clears the field means to end it, and hears what that takes.
+            asking = Some(Asking {
+                note: id,
+                first: false,
+                quote: None,
+            });
         }
+        let said = declare(on.conn, install, id, ask);
+        let Some(asking) = asking else {
+            return said;
+        };
+        // What a person wants does not wait for the rest of the form to be right.
+        let (mut said, left_out) = match said {
+            Ok(said) => (said, None),
+            Err(e) if e.is::<Refused>() => {
+                let said = json!({
+                    "ok": true, "source_id": id, "created": false, "only_ask_first": true,
+                });
+                (said, Some(e))
+            }
+            Err(e) => return Err(e),
+        };
+        let mut says = asks::ask_first(on.conn, install, by, &asking).map_err(its_own_fault)?;
+        if let Some(why) = left_out {
+            says.push_str(&format!(" Nothing else was changed: {why:#}"));
+        }
+        said["ask_first"] = json!(says);
         return Ok(said);
     }
     let mut said = match (ask.source_id, ask.story.as_deref()) {
@@ -98,10 +179,21 @@ pub(crate) fn save(
         (Some(id), None) => existing(on.conn, id),
         (None, Some(story)) => new_note(on, install, by, ask, story, until),
     }?;
-    if let (Some(first), Some(id)) = (ask.ask_first, said["source_id"].as_i64()) {
+    let asking = said["source_id"].as_i64().and_then(|id| ask.asking(id));
+    if let Some(asking) = asking {
         // The note is kept by now, whatever comes of this.
-        let says = asks::ask_first(on.conn, install, by, id, first);
+        let says = asks::ask_first(on.conn, install, by, &asking);
         said["ask_first"] = json!(says.unwrap_or_else(|e| format!("Not marked. {e:#}")));
+    } else if let Some(id) = said["source_id"].as_i64() {
+        // A newer note ends no mark, and what cannot be read costs the answer nothing.
+        let marks = record::own_marks_over(on.conn, id).unwrap_or_default();
+        let says: Vec<String> = marks.into_iter().map(crag_core::text::ask_holds).collect();
+        let forgot = says.is_empty() && ask.says_to_ask();
+        if forgot {
+            said["ask_first"] = json!(crag_core::text::ask_forgotten(id));
+        } else if !says.is_empty() {
+            said["ask_first"] = json!(says.join(" "));
+        }
     }
     Ok(said)
 }

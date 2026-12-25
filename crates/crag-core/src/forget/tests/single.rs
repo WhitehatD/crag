@@ -373,7 +373,9 @@ fn single_things_go_from_every_place_and_all_else_stays() {
         for (table, rows) in &mut expected {
             rows.retain(|row| !row.contains(WORD));
             match table.as_str() {
-                "asks_said" => rows.retain(|row| row == "Integer(1) Integer(1) Integer(1)"),
+                "asks_said" => {
+                    rows.retain(|row| row == "Integer(1) Integer(1) Integer(1) Null Null");
+                }
                 "asks_waiting" => {
                     let message = format!("Integer({})", ids[0]);
                     for row in rows {

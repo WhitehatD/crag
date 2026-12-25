@@ -45,23 +45,27 @@ ask-first` says so, and `crag core move acme/backend 12` puts note 12 in the cor
 
 ## Mark a decision
 
-- **Say it to your agent.** "Prices include tax. Ask me first before anyone changes this."
-  The agent saves it and marks it. For a note that is there already, name it. "Ask me first
-  about #12."
-- **Or type it.** `crag ask-first 12` marks note 12, after you typed yes. `crag ask-first`
-  alone lists what you marked.
-- **Take it back** the same two ways, with words of its own. "Stop asking me first about
-  #12." or `crag ask-first --stop 12`.
+Talk to your agent as you always do. You need no command, no number and no certain words, and
+it is the same in every tool and in any language.
 
-An agent cannot mark anything without you. One of the last two messages you typed has to
-say "ask me first". To end it, one has to say "stop asking me first". A sentence is good for
-one note, or for the notes it names by number. "Don't ask me first" marks nothing.
+- **To be asked.** "Prices include tax. Run it by me before anyone changes that." The same goes
+  for something you decided long ago. "From now on nobody changes the refunds without me."
+- **To end it.** "You can change the tax on your own from now on." Or for several at once, "you
+  don't have to ask me about any of these anymore."
+- **To see it.** "What do I want to be asked about?"
+
+Your agent understands you and hands crag your sentence. crag looks whether you really typed
+it, so an agent cannot do either without you. When one ended because of words crag does not
+know itself, the agent is told to tell you, and "ask me first about the tax" brings it back.
+
+Whoever prefers commands has `crag ask-first`, `crag ask-first 12` and `crag ask-first --stop
+12`. The number is that of the note.
 
 crag looks in the session the agent works in. When no hook of the tool says which session
 that is, it looks at what you typed in that tool in the last day.
 
-In Claude Code, Codex, Qwen Code and OpenCode crag can see who typed a message. In the other
-tools it cannot, so there the agent asks, and you say yes with `crag ask-first`.
+Claude Code, Codex, Qwen Code and OpenCode tell crag which messages you wrote and which the
+tool wrote itself. The others do not, and there every message they pass on counts as yours.
 
 The mark stays when somebody saves a newer note about the same thing. Whoever changes the
 decision still has to ask you, and you see both notes. When you mark your own newer note,

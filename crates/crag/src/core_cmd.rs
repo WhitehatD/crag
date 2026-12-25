@@ -2401,7 +2401,7 @@ mod tests {
             how: Some("typed"),
             harness: None,
             session: None,
-            message: None,
+            words: None,
         };
         record::ask(&ana.conn(), ana.here().install, &ask).unwrap();
         let file = ana.dir.join("core.jsonl");
@@ -3013,7 +3013,7 @@ mod tests {
             how: Some("typed"),
             harness: None,
             session: None,
-            message: None,
+            words: None,
         };
         record::ask(&ben.conn(), &ben.install, &ask).unwrap();
         ben.here().sync(&[]).unwrap();

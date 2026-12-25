@@ -57,7 +57,7 @@ mod tests;
 
 pub use accept::{accept, Taken};
 pub use asks::{ask, asked_about, asked_first, asks_of, has_asks, heard};
-pub use asks::{own_asks, unclear, unheard};
+pub use asks::{own_asks, own_marks_over, unclear, unheard};
 pub use asks::{AskDone, Asked, AskedAbout, Asker, Heard, NewAsk, OwnAsk, OwnAsks, Unheard};
 pub use decisions::{decisions, named_files, projects, topics};
 pub use decisions::{Decision, Decisions, NamedFile, Topic, Topics};
