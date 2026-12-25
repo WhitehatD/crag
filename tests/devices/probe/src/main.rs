@@ -72,11 +72,12 @@ fn scenario(args: &[String]) -> bool {
     };
     // Where nothing has to stay, nothing may: what crag started for itself ends too.
     if cfg!(target_os = "linux") && r.is_ok() && !crag.has_service && what != "invoke" {
-        let left = crag.left_running(Duration::from_secs(60));
+        let within = o.quiet();
+        let left = crag.left_running(within);
         check(
             "nothing is left running",
             left == 0,
-            &format!("{left} processes after a minute"),
+            &format!("{left} processes after {} s", within.as_secs()),
         );
     }
     crag.kill_all();
@@ -133,6 +134,11 @@ impl Options {
 
     fn number(&self, name: &str, or: u64) -> u64 {
         self.0.get(name).and_then(|v| v.parse().ok()).unwrap_or(or)
+    }
+
+    /// How long what crag started for itself has to end: an emulated one is slow.
+    fn quiet(&self) -> Duration {
+        Duration::from_secs(self.number("--quiet", 60))
     }
 
     fn crag(&self) -> Crag {
@@ -454,6 +460,8 @@ fn crowd(c: &mut Crag, o: &Options) -> Res {
         late * 50 <= hooks,
         &format!("{late} of {hooks} did"),
     );
+    // A hook that has answered and cannot write in its time leaves that to a process.
+    c.left_running(o.quiet());
     all_there(c, &kept)
 }
 

@@ -256,7 +256,8 @@ class Places:
     def words(self, what, *more, crag="/opt/crag", home=None, db="/data/ledger.db", give_up=None):
         """The probe's words for one scenario."""
         return [what, "--crag", crag, "--dir", "/tmp/work", "--home", home or ("/tmp/home" if self.args.with_home else "none"),
-                *(["--db", db] if db else []), "--give-up", str(give_up or self.p.patience), *more]
+                *(["--db", db] if db else []), "--give-up", str(give_up or self.p.patience),
+                "--quiet", "600" if self.p.emulated else "60", *more]
 
     def answers(self, image, flags, home=None, db="/data/ledger.db", give_up=None):
         """Notes saved and asked for: each in a container of its own where there is a folder to
