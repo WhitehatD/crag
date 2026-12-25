@@ -34,14 +34,16 @@ const FOR_GRANTED: Duration = Duration::from_secs(10);
 /// is gone the ledger is not packed, and `crag status` says so.
 pub(crate) fn daemon_left(db: &Path) -> Result<bool> {
     static SAID: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, is)) = said.get(db) {
+    let said = || SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, is)) = said().get(db) {
         if at.elapsed() < FOR_GRANTED {
             return Ok(*is);
         }
     }
+    // Windows takes a second to say that nobody is there: whoever asks about another ledger
+    // does not wait for it.
     let left = has_open(&service::daemons(), db, &crate::default_db()) || answers(DAEMON_URL, db);
-    said.insert(db.to_path_buf(), (Instant::now(), left));
+    said().insert(db.to_path_buf(), (Instant::now(), left));
     Ok(left)
 }
 
