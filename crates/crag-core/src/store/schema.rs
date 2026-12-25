@@ -169,6 +169,8 @@ const MIGRATIONS: &[Migration] = &[
     (82, "project_folders", project_folders),
     (83, "pages", crate::pages::ensure),
     (84, "meant", meant),
+    // 85 is made on another branch.
+    (86, "server_mark", server_mark),
 ];
 
 /// What notes are found by ([`crate::index::notes`]), and every note there is
@@ -1709,6 +1711,31 @@ fn meant(conn: &Connection) -> Result<()> {
     conn.execute("DELETE FROM notes_shown WHERE note_id < 0", [])?;
     crate::index::meant::ensure(conn)?;
     add_column_if_missing(conn, "session_now", "meant", "BLOB")
+}
+
+/// The mark of the last change this copy saw on the server of a shared core. While there is
+/// none this copy reads the server from the start. `round` counts how often the server was
+/// put back to an earlier day, and `key_round` is what it was when `key` was registered.
+///
+/// In `core_teams`, `round` is what it was when this ledger last saw that the server has the
+/// team as it is here, and `lacks` says that the team was made without a key this ledger has.
+/// `core_other_keys` has each key whose number belongs to another one now.
+fn server_mark(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "core_remotes", "mark", "BLOB")?;
+    let count = "INTEGER NOT NULL DEFAULT 0";
+    add_column_if_missing(conn, "core_remotes", "round", count)?;
+    add_column_if_missing(conn, "core_remotes", "key_round", count)?;
+    add_column_if_missing(conn, "core_teams", "round", count)?;
+    add_column_if_missing(conn, "core_teams", "lacks", count)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS core_other_keys (
+             core   INTEGER NOT NULL,
+             epoch  INTEGER NOT NULL,
+             secret TEXT    NOT NULL,
+             PRIMARY KEY (core, epoch, secret)
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(())
 }
 
 /// One vector for each note, from a model an older crag found notes by. Nothing

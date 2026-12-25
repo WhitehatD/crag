@@ -20,14 +20,19 @@ pub const DROPPED: u8 = 3;
 /// Takes in an entry a server sent ([`super::accept`]), with the key its envelope
 /// names, and says what kind it is. [`open`] checks it, so it is not checked
 /// again. Who sealed it is for the caller to look at.
+///
+/// More than one key can have had the number in the envelope, when the server was put back
+/// to an earlier day. Each of `epoch_keys` is tried, and there is at least one.
 pub fn accept_sealed(
     conn: &Connection,
     core: i64,
     sealed: &Envelope,
-    epoch_key: &[u8; 32],
+    epoch_keys: &[[u8; 32]],
 ) -> Result<(Taken, Option<Kind>)> {
     let id = core_id(conn, core)?.context("the core has no id yet")?;
-    let entry = match open(&id, sealed, epoch_key) {
+    let mut opened = epoch_keys.iter().map(|key| open(&id, sealed, key));
+    let first = opened.next().context("no key was given")?;
+    let entry = match first.or_else(|why| opened.find_map(Result::ok).ok_or(why)) {
         Ok(entry) => entry,
         Err(why) => return Ok((Taken::Refused(why.to_string()), None)),
     };

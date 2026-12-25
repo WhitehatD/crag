@@ -55,7 +55,7 @@ mod unread;
 
 use crate::load::Gate;
 use crate::wire::new_token;
-use crate::wire::{self, ForMember, Page, Pushed, Wrapped};
+use crate::wire::{self, ForMember, Mark, Page, Pushed, Wrapped};
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, Request, State};
@@ -1087,6 +1087,26 @@ CREATE TABLE forgotten (
 PRAGMA user_version = 2;
 ";
 
+/// Every change of a core that its members rely on later ([`Mark`]). The database writes them
+/// itself for the entries, so that none is ever without one. One of the team has it from
+/// [`changed`].
+const MARKS: &str = "
+CREATE TABLE marks (
+    n    INTEGER PRIMARY KEY AUTOINCREMENT,
+    core INTEGER NOT NULL,
+    mark BLOB    NOT NULL
+);
+CREATE INDEX marks_core ON marks (core);
+INSERT INTO marks (core, mark) SELECT core, randomblob(16) FROM entries GROUP BY core;
+CREATE TRIGGER IF NOT EXISTS entries_come AFTER INSERT ON entries BEGIN
+    INSERT INTO marks (core, mark) VALUES (NEW.core, randomblob(16));
+END;
+CREATE TRIGGER IF NOT EXISTS entries_lose_words AFTER UPDATE OF payload ON entries
+WHEN OLD.payload IS NOT NULL AND NEW.payload IS NULL BEGIN
+    INSERT INTO marks (core, mark) VALUES (NEW.core, randomblob(16));
+END;
+";
+
 const VERSION: i64 = 2;
 /// The tables of the format before this one, whose files have no version.
 const V1_TABLES: [&str; 5] = ["cores", "events", "key_envelopes", "members", "entries"];
@@ -1145,6 +1165,17 @@ fn open_db(path: &Path) -> Result<Connection> {
     let has_reads = "SELECT 1 FROM pragma_table_info('members') WHERE name = 'reads'";
     if !tx.prepare(has_reads)?.exists([])? {
         tx.execute_batch("ALTER TABLE members ADD COLUMN reads INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let has_others = "SELECT 1 FROM pragma_table_info('cores') WHERE name = 'others'";
+    if !tx.prepare(has_others)?.exists([])? {
+        tx.execute_batch(
+            "ALTER TABLE cores ADD COLUMN others BLOB;
+             ALTER TABLE cores ADD COLUMN others_epoch INTEGER;",
+        )?;
+    }
+    let has_marks = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'marks'";
+    if !tx.prepare(has_marks)?.exists([])? {
+        tx.execute_batch(MARKS)?;
     }
     // Each makes what is not there yet, in a file from before it as well.
     for tables in [
@@ -1631,6 +1662,15 @@ async fn invite(
             }
             leave_key(&tx, core, &label, *epoch, key)?;
         }
+        if let Some(Wrapped { epoch, key }) = &b.others {
+            if !given.contains(epoch) || key.len() > wire::OTHERS_MAX {
+                return Err(bad(
+                    "the other keys are too many, or sealed under none of these",
+                ));
+            }
+            let sql = "UPDATE cores SET others = ?2, others_epoch = ?3 WHERE n = ?1";
+            tx.execute(sql, params![core, key, epoch])?;
+        }
         within_quota(&tx, core, &owner.name, 0)?;
         tx.commit()?;
         Ok(Json(wire::Invited { expires_at }))
@@ -1951,8 +1991,17 @@ async fn keys(
                 key: r.get(1)?,
             })
         })?;
+        let others = "SELECT others_epoch, others FROM cores WHERE n = ?1 AND others NOT NULL";
+        let wrapped = |r: &rusqlite::Row| {
+            Ok(Wrapped {
+                epoch: r.get(0)?,
+                key: r.get(1)?,
+            })
+        };
+        let others = db.prepare_cached(others)?.query_row([member.core], wrapped);
         Ok(Json(wire::Keys {
             envelopes: rows.collect::<rusqlite::Result<_>>()?,
+            others: others.optional()?,
             epoch: epoch(db, member.core)?,
             team: team::stand(db, &member)?,
             label: member.label,
@@ -1980,9 +2029,10 @@ async fn push(
     Extension(caller): Extension<Caller>,
     Query(q): Query<Asked>,
     req: Request,
-) -> Answer<Json<Pushed>> {
+) -> Answer<Response> {
     let member = caller.some_writer()?.of(&q.core()?)?.clone();
-    Ok(Json(take_in(&s, member, &q, req, false).await?))
+    let (done, mark) = take_in(&s, member, &q, req, false).await?;
+    Ok(marked(mark, Json(done)))
 }
 
 /// Takes back from the owner the words of entries that a member had asked to
@@ -1992,10 +2042,10 @@ async fn restore(
     Extension(caller): Extension<Caller>,
     Query(q): Query<Asked>,
     req: Request,
-) -> Answer<Json<Value>> {
+) -> Answer<Response> {
     let owner = caller.owner(&q.core()?)?.clone();
-    let done = take_in(&s, owner, &q, req, true).await?;
-    Ok(Json(json!({ "restored": done.added })))
+    let (done, mark) = take_in(&s, owner, &q, req, true).await?;
+    Ok(marked(mark, Json(json!({ "restored": done.added }))))
 }
 
 /// Reads and stores the envelopes of one request.
@@ -2005,8 +2055,9 @@ async fn take_in(
     q: &Asked,
     req: Request,
     restores: bool,
-) -> Answer<Pushed> {
+) -> Answer<(Pushed, Option<Mark>)> {
     let sealer = id_of(q.sealer.as_deref().unwrap_or_default())?;
+    let seen = seen(req.headers())?;
     let who = member.clone();
     // Nothing of the body is read for a key the caller has not registered.
     s.on_db(move |db| registered(db, &who, &sealer)).await?;
@@ -2017,8 +2068,11 @@ async fn take_in(
         .await
         .map_err(failed)??;
     let sent = company::lock(s, &member, &sealer, envelopes).await?;
-    s.on_db(move |db| store(db, &member, &sealer, &sent, restores))
-        .await
+    let work = move |db: &mut Connection| {
+        let done = store(db, &member, &sealer, &sent, restores, seen)?;
+        Ok((done, newest(db, member.core)?))
+    };
+    s.on_db(work).await
 }
 
 fn registered(db: &Connection, member: &Member, sealer: &[u8; 32]) -> Answer<i64> {
@@ -2056,7 +2110,9 @@ fn store(
     sealer: &[u8; 32],
     sent: &[ToStore],
     restores: bool,
+    seen: Option<Mark>,
 ) -> Answer<Pushed> {
+    still_has(db, member, seen)?;
     let tx = begin(db)?;
     let core = member.core;
     // Asked again: the owner can have removed this member while the body came.
@@ -2182,15 +2238,24 @@ async fn pull(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
     Query(q): Query<Asked>,
+    headers: HeaderMap,
 ) -> Answer<Response> {
     let member = caller.member(&q.core()?)?.clone();
-    let after = q.after()?;
+    let (after, seen) = (q.after()?, seen(&headers)?);
+    if after != 0 && seen.is_none() {
+        return Err(went_back());
+    }
     account::covers(&s, &member).await?;
     // How large the page is shows only once it is made.
     let turn = s.patience.turn;
     let mut held = s.memory.take(&member.who, wire::PAGE_MAX, turn).await?;
     let core = member.core;
-    let (page, locked) = s.on_db(move |db| page(db, core, after)).await?;
+    let asks = member.clone();
+    let look = move |db: &mut Connection| {
+        still_has(db, &asks, seen)?;
+        Ok((page(db, core, after)?, newest(db, core)?))
+    };
+    let ((page, locked), mark) = s.on_db(look).await?;
     let page = company::unlock(&s, &member, page, locked).await?;
     audit::read(&s, &member, page.entries.len()).await?;
     let page = page.to_bytes();
@@ -2200,7 +2265,75 @@ async fn pull(
         (header::CONTENT_LENGTH, page.len().to_string()),
     ];
     let body = Body::from_stream(parts_of(page, held, s.patience.page));
-    Ok((about, body).into_response())
+    Ok(marked(mark, (about, body)))
+}
+
+/// What a request says its sender saw last of a core. `None` from somebody who has seen
+/// nothing of it yet.
+fn seen(headers: &HeaderMap) -> Answer<Option<Mark>> {
+    let Some(given) = headers.get(wire::MARK) else {
+        return Ok(None);
+    };
+    let bytes = given.to_str().ok().and_then(|mark| unhex(mark).ok());
+    let mark = bytes.and_then(|bytes| bytes.try_into().ok());
+    mark.map(Some)
+        .ok_or_else(|| bad(format!("{} is not one", wire::MARK)))
+}
+
+/// Refuses whoever saw a change of the core that this file does not have. It was put back to
+/// an earlier day then, and what they take to be here may be gone. What their devices left to
+/// be let into the team with may have been used since, so it goes, and they leave it anew.
+fn still_has(db: &mut Connection, member: &Member, seen: Option<Mark>) -> Answer<()> {
+    let Some((n, mark)) = seen.as_ref().and_then(|seen| seen.split_first_chunk()) else {
+        return Ok(());
+    };
+    let is_here = db
+        .prepare_cached("SELECT 1 FROM marks WHERE n = ?1 AND core = ?2 AND mark = ?3")?
+        .exists(params![i64::from_be_bytes(*n), member.core, mark])?;
+    if is_here {
+        return Ok(());
+    }
+    let tx = begin(db)?;
+    team::leave_anew(&tx, member)?;
+    tx.commit()?;
+    Err(went_back())
+}
+
+/// Notes a change of the core's team, which its members rely on like on an entry.
+fn changed(tx: &Transaction, core: i64) -> Answer<()> {
+    let sql = "INSERT INTO marks (core, mark) VALUES (?1, randomblob(16))";
+    tx.execute(sql, [core])?;
+    Ok(())
+}
+
+fn went_back() -> Refusal {
+    let why = "this server does not have what you saw here last: look at it from the start";
+    Refusal(StatusCode::GONE, why.into())
+}
+
+/// The last change of a core. `None` while nothing was sent to it.
+fn newest(db: &Connection, core: i64) -> Answer<Option<Mark>> {
+    let sql = "SELECT n, mark FROM marks WHERE core = ?1 ORDER BY n DESC LIMIT 1";
+    let last = db
+        .prepare_cached(sql)?
+        .query_row([core], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, [u8; 16]>(1)?))
+        })
+        .optional()?;
+    Ok(last.map(|(n, mark)| {
+        let mut all = Mark::default();
+        all[..8].copy_from_slice(&n.to_be_bytes());
+        all[8..].copy_from_slice(&mark);
+        all
+    }))
+}
+
+/// A reply that says how far the core has come.
+fn marked(mark: Option<Mark>, reply: impl IntoResponse) -> Response {
+    match mark {
+        Some(mark) => ([(wire::MARK, hex(&mark))], reply).into_response(),
+        None => reply.into_response(),
+    }
 }
 
 /// A page in parts, each made when the connection has room for it. The page and
@@ -2308,14 +2441,16 @@ async fn forget(
     State(s): State<Server>,
     Extension(caller): Extension<Caller>,
     req: Request,
-) -> Answer<Json<wire::Dropped>> {
+) -> Answer<Response> {
     let member = caller.some_writer()?.clone();
+    let seen = seen(req.headers())?;
     let (b, _held) = s.said::<wire::Forget>(&member.who, req).await?;
     member.of(&b.core)?;
     let ids = b.ids.into_iter().map(|id| Id(id.0));
     let ids: Vec<Id> = ids.collect();
     let (in_log, parts) = (s.in_log.clone(), s.parts.clone());
     let work = move |db: &mut Connection| {
+        still_has(db, &member, seen)?;
         let tx = begin_as(db, &member)?;
         let core = member.core;
         if let Err(held) = audit::may_destroy(&tx, member.core(), Some(&ids)) {
@@ -2352,10 +2487,12 @@ async fn forget(
             member.did(&tx, Did::Dropped { ids: &dropped })?;
             in_log.store(true, Ordering::Relaxed);
         }
+        let mark = newest(&tx, core)?;
         tx.commit()?;
-        Ok(Json(wire::Dropped {
+        let done = wire::Dropped {
             dropped: dropped.len(),
-        }))
+        };
+        Ok(marked(mark, Json(done)))
     };
     let done = s.on_db(work).await?;
     company::finish_destroying(&s).await;
@@ -2417,6 +2554,7 @@ fn erase_core(tx: &Transaction, core: CoreRef, by: By) -> Answer<()> {
     )?;
     for table in [
         "entries",
+        "marks",
         "forgotten",
         "members",
         "invites",
@@ -2848,12 +2986,14 @@ mod tests {
         }
 
         pub(super) fn page(&self, token: &str, after: i64) -> Page {
-            let reply = ureq::get(&format!("{}/v2/pull", self.url))
+            let mut asked = ureq::get(&format!("{}/v2/pull", self.url))
                 .query("core", &self.ana.id.to_string())
                 .query("after", &after.to_string())
-                .set("authorization", &format!("Bearer {token}"))
-                .call()
-                .unwrap();
+                .set("authorization", &format!("Bearer {token}"));
+            if let Some(mark) = newest(&self.db, 1).ok().flatten() {
+                asked = asked.set(wire::MARK, &hex(&mark));
+            }
+            let reply = asked.call().unwrap();
             assert_eq!(reply.header("content-type"), Some(wire::ENTRIES_TYPE));
             let mut body = Vec::new();
             reply.into_reader().read_to_end(&mut body).unwrap();
@@ -2885,6 +3025,7 @@ mod tests {
                 reads,
                 token_hash: wire::token_hash(token),
                 envelopes: epochs.iter().map(envelope).collect(),
+                others: None,
             };
             self.post("/v2/members", OWNER, &body)
         }
@@ -3693,6 +3834,7 @@ mod tests {
                     epoch: 0,
                     key: vec![1; size],
                 }],
+                others: None,
             };
             let refused = bed.post("/v2/members", OWNER, &body);
             assert_eq!(refused.0, 400, "{size}");
@@ -3889,6 +4031,7 @@ mod tests {
             reads: false,
             token_hash: [9; 32],
             envelopes: vec![],
+            others: None,
         };
         assert_eq!(bed.post("/v2/members", "ben", &body).0, 403);
         let body = wire::Invite {
@@ -4265,6 +4408,7 @@ mod tests {
             "member_keys",
             "key_envelopes",
             "entries",
+            "marks",
             "entry_keys",
             "forgotten",
         ] {

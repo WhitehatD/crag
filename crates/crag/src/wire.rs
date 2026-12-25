@@ -139,6 +139,8 @@ pub struct Invite {
     /// Every key of the core so far.
     #[serde(deserialize_with = "at_most::<_, _, KEYS_MAX>")]
     pub envelopes: Vec<Wrapped>,
+    /// See [`Keys::others`].
+    pub others: Option<Wrapped>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,15 +210,32 @@ pub struct Keys {
     /// The keys that were wrapped for this member: all of them before it is on the
     /// team, and for an owner always.
     pub envelopes: Vec<Wrapped>,
+    /// The keys whose number is another one's, all together, sealed under the key with the
+    /// number here. There are some once a server was put back to an earlier day and two
+    /// computers went on from there without each other.
+    pub others: Option<Wrapped>,
     /// `None` while the core has no team.
     pub team: Option<team::Stand>,
 }
+
+/// The most bytes in [`Keys::others`].
+pub const OTHERS_MAX: usize = 36 * KEYS_MAX + 28;
 
 /// What came of it: the labels of everyone who is out.
 #[derive(Serialize, Deserialize)]
 pub struct Rotated {
     pub removed: Vec<String>,
 }
+
+/// The header in which a pull, a push and a request to drop words carry the [`Mark`] their
+/// sender saw last, and their replies the newest one.
+pub const MARK: &str = "crag-mark";
+
+/// One change of a core on its server: which one it is (8 bytes, a later one is greater) and
+/// 16 random bytes. A server that has it has everything from before it as well. One that was
+/// put back to an earlier day does not have it, whatever has happened there since, and says
+/// so with 410. Then whoever asked can rely on nothing they know of it.
+pub type Mark = [u8; 24];
 
 /// What came of `POST /v2/push`.
 #[derive(Debug, Default, Serialize, Deserialize)]

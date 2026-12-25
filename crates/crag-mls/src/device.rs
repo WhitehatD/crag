@@ -304,6 +304,68 @@ impl OpenMls {
             }),
         }
     }
+
+    /// Opens the welcome that comes with a commit, with the key package it is for. That is
+    /// not used up by it.
+    fn open_welcome(&self, core: &str, commit: &Commit) -> Result<Opened, Error> {
+        let welcome = commit.welcome.as_deref().unwrap_or_default();
+        let MlsMessageBodyIn::Welcome(welcome) = message(welcome)? else {
+            return Err(invalid("not a welcome"));
+        };
+        let asked = |package: &Package| {
+            let mut secrets = welcome.secrets().iter();
+            secrets.any(|secret| secret.new_member() == package.reference)
+        };
+        let mut package = None;
+        for (file, _) in self.dir.list(&self.sets(core))? {
+            let Some(mut set) = self.read::<Set>(&file)? else {
+                continue;
+            };
+            if let Some(i) = set.one_time.iter().position(asked) {
+                let store = set.one_time.remove(i).store;
+                package = Some((store, Some((file, set))));
+            } else if asked(&set.last_resort) {
+                package = Some((set.last_resort.store, None));
+            }
+        }
+        let Some((store, used)) = package else {
+            return Err(invalid("the welcome is for no key package of this device"));
+        };
+        let provider = Provider { store };
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        // The other members' key packages were checked when they were added.
+        // One that has run out since is no reason to stay outside (RFC 9420,
+        // section 7.3, leaves the check to us).
+        let staged = on_one_thread(|| {
+            StagedWelcome::build_from_welcome(&provider, &config, welcome)
+                .map_err(invalid)?
+                .skip_lifetime_validation()
+                .build()
+                .map_err(invalid)
+        })??;
+        self.check_leaf(staged.own_leaf_node())?;
+
+        // Without this a server could pass one core's welcome off as
+        // another's, and have the notes for one read by the members of both.
+        let context = staged.group_context();
+        if context.group_id().as_slice().get(ID_RANDOM..) != Some(core.as_bytes()) {
+            return Err(invalid("the welcome is to another core"));
+        }
+        if context.epoch().as_u64() != commit.epoch {
+            return Err(invalid("the welcome is to another epoch than it says"));
+        }
+        // `approve` may go by what the server says was done.
+        if commit.op != Op::Add(self.member()) {
+            return Err(invalid("a commit that does not do what it says"));
+        }
+        Ok(Opened {
+            staged,
+            provider,
+            used,
+        })
+    }
 }
 
 impl GroupKeys for OpenMls {
@@ -481,61 +543,13 @@ impl GroupKeys for OpenMls {
             }
             Ok(saved) => (saved.keys, saved.wanted),
         };
-        let welcome = commit.welcome.as_deref().unwrap_or_default();
-        let MlsMessageBodyIn::Welcome(welcome) = message(welcome)? else {
-            return Err(invalid("not a welcome"));
-        };
-        let asked = |package: &Package| {
-            let mut secrets = welcome.secrets().iter();
-            secrets.any(|secret| secret.new_member() == package.reference)
-        };
-        let mut package = None;
-        for (file, _) in self.dir.list(&self.sets(core))? {
-            let Some(mut set) = self.read::<Set>(&file)? else {
-                continue;
-            };
-            if let Some(i) = set.one_time.iter().position(asked) {
-                let store = set.one_time.remove(i).store;
-                package = Some((store, Some((file, set))));
-            } else if asked(&set.last_resort) {
-                package = Some((set.last_resort.store, None));
-            }
-        }
-        let Some((store, used)) = package else {
-            return Err(invalid("the welcome is for no key package of this device"));
-        };
-        let provider = Provider { store };
-        let config = MlsGroupJoinConfig::builder()
-            .use_ratchet_tree_extension(true)
-            .build();
-        // The other members' key packages were checked when they were added.
-        // One that has run out since is no reason to stay outside (RFC 9420,
-        // section 7.3, leaves the check to us).
-        let staged = on_one_thread(|| {
-            StagedWelcome::build_from_welcome(&provider, &config, welcome)
-                .map_err(invalid)?
-                .skip_lifetime_validation()
-                .build()
-                .map_err(invalid)
-        })??;
-        self.check_leaf(staged.own_leaf_node())?;
-
-        // Without this a server could pass one core's welcome off as
-        // another's, and have the notes for one read by the members of both.
-        let context = staged.group_context();
-        if context.group_id().as_slice().get(ID_RANDOM..) != Some(core.as_bytes()) {
-            return Err(invalid("the welcome is to another core"));
-        }
-        let epoch = context.epoch().as_u64();
-        if epoch != commit.epoch {
-            return Err(invalid("the welcome is to another epoch than it says"));
-        }
-        // `approve` may go by what the server says was done.
-        if commit.op != Op::Add(self.member()) {
-            return Err(invalid("a commit that does not do what it says"));
-        }
+        let Opened {
+            staged,
+            provider,
+            used,
+        } = self.open_welcome(core, commit)?;
         let change = Change {
-            epoch,
+            epoch: commit.epoch,
             by: leaf_member(staged.welcome_sender().map_err(invalid)?)?,
             added: members(staged.members())?,
             removed: Vec::new(),
@@ -544,8 +558,7 @@ impl GroupKeys for OpenMls {
             return Err(Error::Refused);
         }
 
-        let key = core_key(staged.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
-        let earlier = open_history(core, epoch, &key, commit)?;
+        let (key, earlier) = welcome_keys(core, commit, &staged, &provider)?;
         let same = earlier.expose().get(..before.0.len());
         if !same.is_some_and(|same| ct_eq(same, &before.0)) {
             return Err(Error::History);
@@ -562,6 +575,15 @@ impl GroupKeys for OpenMls {
             self.dir.edit(&lock, &file, &to_file(&rest)?)?;
         }
         Ok(change)
+    }
+
+    fn offered(&self, core: &str, commit: &Commit) -> Result<Vec<Secret<[u8; 32]>>, Error> {
+        let opened = self.open_welcome(core, commit)?;
+        let (key, earlier) = welcome_keys(core, commit, &opened.staged, &opened.provider)?;
+        let all = Keys(Zeroizing::new(earlier.expose().clone())).and(&key);
+        Ok((0..all.epochs())
+            .filter_map(|epoch| all.of(epoch))
+            .collect())
     }
 
     fn process(
@@ -700,6 +722,26 @@ impl GroupKeys for OpenMls {
         }
         Ok(self.dir.remove(&lock, &core_file(core))?)
     }
+}
+
+/// A welcome that was opened, and what is left of the key packages without the one it is
+/// for, when that is good for one use.
+struct Opened {
+    staged: StagedWelcome,
+    provider: Provider,
+    used: Option<(String, Set)>,
+}
+
+/// The key of the epoch a welcome is to, and those of every one before it.
+fn welcome_keys(
+    core: &str,
+    commit: &Commit,
+    staged: &StagedWelcome,
+    provider: &Provider,
+) -> Result<(Secret<[u8; KEY]>, Secret<Vec<u8>>), Error> {
+    let key = core_key(staged.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
+    let earlier = open_history(core, commit.epoch, &key, commit)?;
+    Ok((key, earlier))
 }
 
 /// A core's file.

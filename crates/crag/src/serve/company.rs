@@ -2041,8 +2041,7 @@ pub(super) mod tests {
         assert_eq!(bed.push(OWNER, &other, &[again]).0, 503);
 
         let asked = office.cloud.asked();
-        let last = bed.one("SELECT MAX(seq) FROM entries").to_string();
-        assert_eq!(bed.get("/v2/pull", OWNER, &[("after", &last)]).0, 200);
+        bed.page(OWNER, bed.one("SELECT MAX(seq) FROM entries"));
         assert_eq!(
             office.cloud.asked(),
             asked,

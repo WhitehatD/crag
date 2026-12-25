@@ -270,6 +270,7 @@ fn every_table_is_known_to_keep_words_of_an_entry_or_not_to() {
         // The signed record, and shared cores.
         "core_keys",
         "core_members",
+        "core_other_keys",
         "core_remotes",
         "core_said",
         "core_sign_ins",

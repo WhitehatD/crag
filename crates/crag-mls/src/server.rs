@@ -149,6 +149,14 @@ pub fn forget(tx: &Transaction<'_>, core: &str, key: &PublicKey) -> rusqlite::Re
         .map(|_| ())
 }
 
+/// The same for everybody. After a database was put back to an earlier day it can have key
+/// packages that were used since, and nobody can be let in with one of those a second time.
+/// Each device leaves what it still has when it syncs.
+pub fn forget_all(tx: &Transaction<'_>, core: &str) -> rusqlite::Result<()> {
+    let sql = "DELETE FROM mls_key_packages WHERE core = ?1";
+    tx.execute(sql, [without_team(core)]).map(|_| ())
+}
+
 /// Takes back every commit after `epoch`. For the owner of a core whose last
 /// commit no member can apply: its author's device is broken or hostile, and
 /// the server cannot tell by itself (RFC 9420, section 16.12; RFC 9750,

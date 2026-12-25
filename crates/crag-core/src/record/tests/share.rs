@@ -421,7 +421,7 @@ fn sealed(m: &Machine, id: Id) -> Envelope {
 
 fn take_sealed(m: &Machine, sealed: &Envelope) -> (Taken, Option<Kind>) {
     let tx = begin(&m.conn).unwrap();
-    let taken = server::accept_sealed(&tx, m.core, sealed, &EPOCH_KEY).unwrap();
+    let taken = server::accept_sealed(&tx, m.core, sealed, &[EPOCH_KEY]).unwrap();
     tx.commit().unwrap();
     taken
 }
