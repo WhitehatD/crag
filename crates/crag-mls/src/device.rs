@@ -732,13 +732,16 @@ struct Opened {
     used: Option<(String, Set)>,
 }
 
-/// The key of the epoch a welcome is to, and those of every one before it.
+/// The key of an epoch, and those of every one before it.
+type EpochKeys = (Secret<[u8; KEY]>, Secret<Vec<u8>>);
+
+/// Those of the epoch a welcome is to.
 fn welcome_keys(
     core: &str,
     commit: &Commit,
     staged: &StagedWelcome,
     provider: &Provider,
-) -> Result<(Secret<[u8; KEY]>, Secret<Vec<u8>>), Error> {
+) -> Result<EpochKeys, Error> {
     let key = core_key(staged.export_secret(provider.crypto(), LABEL, core.as_bytes(), KEY))?;
     let earlier = open_history(core, commit.epoch, &key, commit)?;
     Ok((key, earlier))
