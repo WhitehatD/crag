@@ -1325,6 +1325,7 @@ mod tests {
     const GUIDE: &str = include_str!("../../../../check/README.md");
     const WORKFLOW: &str = include_str!("../../../../check/workflows/crag.yml");
     const ASKS: &str = include_str!("../../../../check/workflows/crag-asks.yml");
+    const FIX: &str = include_str!("../../../../check/workflows/crag-fix.yml");
 
     /// People copy these files, and nothing else tells them that one is out of date.
     #[test]
@@ -1370,6 +1371,35 @@ mod tests {
             .collect();
         let settings = Settings::read(&settings).unwrap();
         assert_eq!(settings.ignore, ["**/*.lock"]);
+    }
+
+    /// It reads the status and the comment with patterns of its own.
+    #[test]
+    fn the_workflow_of_the_agent_reads_what_crag_writes() {
+        assert!(WORKFLOW.contains("\nname: crag\n") && FIX.contains("workflows: [crag]\n"));
+        assert!(WORKFLOW.contains("\n  workflow_dispatch:\n"));
+        assert!(FIX.contains("gh workflow run crag.yml\n"));
+        for pattern in [
+            format!("context(name: \"{NAME}\")"),
+            format!("$lines[0] == \"{}\"", print::MARK),
+            format!("startswith(\"{ASKED}\")"),
+            format!("ltrimstr(\"{ASKED}\") | rtrimstr(\" -->\")"),
+            format!("{}|@)", BOX.replace("- [ ]", "- \\\\[.\\\\]")),
+            "^crag (does not know who|only guesses that) ".into(),
+        ] {
+            assert!(FIX.contains(&pattern), "{pattern}");
+        }
+        assert!(GUIDE.contains("workflows/crag-fix.yml"));
+
+        // What runs code of a pull request can write nothing, and what can write runs none.
+        let (find, rest) = FIX.split_once("\n  repair:\n").unwrap();
+        let (repair, push) = rest.split_once("\n  push:\n").unwrap();
+        assert!(!repair.contains(": write") && repair.contains("persist-credentials: false"));
+        assert!(repair.contains("secrets.") && repair.contains("env.TEST"));
+        for writes in [find, push] {
+            assert!(!writes.contains("secrets.") && !writes.contains("env.TEST"));
+        }
+        assert!(FIX.contains("\npermissions: {}\n") && !FIX.contains("id-token"));
     }
 
     fn about(name: &str, event: Value) -> About {

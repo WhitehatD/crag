@@ -208,6 +208,8 @@ jobs:
         run: shellcheck -s sh install.sh tools/build/build.sh tests/devices/setup.sh .github/e2e/same_bytes.sh
       - name: The scripts of the action (shellcheck, bash)
         run: shellcheck check/get.sh check/run.sh
+      - name: Which pull requests an agent gets
+        run: python3 .github/e2e/repair.py
       - name: install.ps1 (parses)
         shell: pwsh
         run: |
