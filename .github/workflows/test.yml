@@ -84,6 +84,15 @@ jobs:
           # Pull requests read master's cache and never write their own.
           save-if: ${{ github.event_name != 'pull_request' }}
 
+      # Every test has a ledger of its own and waits for the disk, and the usual folder is
+      # on the slow one.
+      - name: Temporary files on the fast disk
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check

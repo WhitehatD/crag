@@ -298,8 +298,12 @@ class Places:
         data, seconds = self.folder(), self.args.seconds
         # Under emulation some seconds pass before the first note is kept.
         within = "20000" if self.p.emulated else "900"
+        # With ten at once a hook there is not done in its time, and leaves what it was told to
+        # a process that is killed too.
+        hands = ["--hands", "2"] if self.p.emulated else []
         seconds = max(seconds, 120) if self.p.emulated else seconds
-        out = self.run(self.empty, READ_ONLY, self.words("kill", "--seconds", str(seconds), "--within", within), data, wait=seconds + 1800)
+        words = self.words("kill", "--seconds", str(seconds), "--within", within, *hands)
+        out = self.run(self.empty, READ_ONLY, words, data, wait=seconds + 1800)
         return of_kill(out, os.path.join(data, "ledger.db"))
 
     def full(self):
