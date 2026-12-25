@@ -125,26 +125,24 @@ crag runs on Windows, macOS, Linux and FreeBSD, on Intel, AMD and ARM processors
 Claude Code, Codex, GitHub Copilot, Gemini CLI, Kiro, Devin (Windsurf), Qwen
 Code, Factory Droid, OpenCode and Grok Build (formerly Cursor).
 
-Every one saves notes, searches them and shares them with your team. The rest depends on
-what the tool lets crag do.
+Every one saves notes, searches them, shares them with your team and understands "ask me first".
+The rest depends on what the tool lets crag do.
 
-| | Notes with your message | A note with the file | Told before a change | "Ask me first" in one step |
-|---|:---:|:---:|:---:|:---:|
-| Claude Code | yes | yes | yes | yes |
-| Codex | yes | yes | yes | yes |
-| Qwen Code | yes | yes | at the first touch | yes |
-| OpenCode | yes | yes | at the first touch | yes |
-| GitHub Copilot | yes | yes | at the first touch | confirm it once |
-| Gemini CLI | yes | yes | at the first touch | confirm it once |
-| Kiro | yes | yes | at the first touch | confirm it once |
-| Devin (Windsurf) | yes | yes | at the first touch | confirm it once |
-| Factory Droid | yes | yes | at the first touch | confirm it once |
-| Grok Build | no | yes | at the first touch | confirm it once |
+| | Notes with your message | A note with the file | Told before a change |
+|---|:---:|:---:|:---:|
+| Claude Code | yes | yes | yes |
+| Codex | yes | yes | yes |
+| Qwen Code | yes | yes | at the first touch |
+| OpenCode | yes | yes | at the first touch |
+| GitHub Copilot | yes | yes | at the first touch |
+| Gemini CLI | yes | yes | at the first touch |
+| Kiro | yes | yes | at the first touch |
+| Devin (Windsurf) | yes | yes | at the first touch |
+| Factory Droid | yes | yes | at the first touch |
+| Grok Build | no | yes | at the first touch |
 
-To confirm, you type `crag ask-first` in a terminal and say yes. Those tools don't show
-crag who typed a message, and only you may mark a decision. We have not watched a whole
-session in Kiro, Devin and the Grok Build desktop app, because they need an account. What
-we say of them follows their own documentation.
+Kiro, Devin and the Grok Build desktop app need an account, so we could test those three
+only in part.
 
 ## For a team and for pull requests
 
@@ -157,13 +155,21 @@ Sharing through crag.sh is not open yet.
 
 ## How "ask me first" works
 
-**1. Say it.** Tell your agent, "Tests never run on the live database. Ask me first." It
-saves the note, with the files it is about, and marks it. For a note you already have,
-say "Ask me first about #12". Only you can do that, never an agent by itself. In
-[some tools](#works-with) you also confirm it once.
+**1. Say it to your agent.** You need no command, and it is the same in every tool.
 
-**2. A pull request changes one of those files.** You are asked for a review, the check
-`crag / decisions` turns red, and one comment says why.
+```text
+you    Tests never run on the live database. They delete everything. Ask me first.
+crag   Saved #12 in shop. Marked #12 ask me first.
+```
+
+For something you decided earlier, say "ask me first about #12". An agent can't mark a
+decision by itself. crag looks for the words in what you typed.
+
+**2. Agents are told.** When an agent on your team is about to change it, crag tells it that
+you want to be asked.
+
+**3. A pull request waits.** If one changes a file the decision is about, you are asked for a
+review, the check `crag / decisions` turns red, and one comment says why.
 
 > **Ask Emily Carter first**
 >
@@ -174,10 +180,13 @@ say "Ask me first about #12". Only you can do that, never an agent by itself. In
 >
 > It waits until Emily Carter approves this pull request or no longer asks.
 
-**3. It ends in one of three ways.** You approve. You say "stop asking me first about
-#12". Or the pull request is changed so that it leaves the file as it was, and an agent
-can do that by itself. A newer note never counts as your yes, whoever saved it. The check
-goes by files, so it does not see the same mistake in a file no note is about.
+It turns green when you approve, or when the pull request is changed so that it leaves the
+file as it was. An agent can do that by itself. A newer note never counts as your yes,
+whoever saved it. The check goes by files, so it does not see the same mistake in a file no
+note is about.
+
+**4. It ends when you say so.** "Stop asking me about #12", or "you don't have to ask me about
+that anymore". `crag ask-first` lists what you still want to be asked about.
 
 Your own workflows can react as well. The action says whether it waits and for whom, so
 it can start an agent or send you a message. [The guide](./check/README.md) has it all.
