@@ -163,9 +163,9 @@ you    Tests never run on the live database. They delete everything. Ask me firs
 crag   Saved #12 in shop. Marked #12 ask me first.
 ```
 
-"Run it by me before anyone changes that" does as well. Your agent understands you, and crag
-checks that you really typed that sentence, so an agent can't just claim it. For something you
-decided earlier, say "ask me first about #12".
+"Run it by me before anyone changes that" does as well, also for something you decided long
+ago. Your agent understands you, and crag checks that you really typed that sentence, so an
+agent can't just claim it.
 
 **2. The other agents are told.** Josh's agent wasn't there when you decided. When it gets to
 that file, crag tells it that you want to be asked.
@@ -187,8 +187,9 @@ file as it was. An agent can do that by itself. A newer note never counts as you
 whoever saved it. The check goes by files, so it does not see the same mistake in a file no
 note is about.
 
-**4. It ends when you say so.** "Stop asking me about #12", or "you don't have to ask me about
-that anymore". `crag ask-first` lists what you still want to be asked about.
+**4. It ends when you say so.** "You can change the test database on your own from now on", or
+"you don't have to ask me about any of these anymore". And when you've lost track, ask your
+agent, "What do I want to be asked about?"
 
 Your own workflows can react as well. The action says whether it waits and for whom, so
 it can start an agent or send you a message. [The guide](./check/README.md) has it all.
