@@ -382,13 +382,24 @@ pub(crate) struct Turn(std::fs::File);
 impl Turn {
     /// Take it, or `None` when another process has it.
     fn take(db: &Path) -> Result<Option<Turn>> {
-        let path = lock_path(db);
+        Turn::by(&lock_path(db))
+    }
+
+    /// The right to read ahead on the ledger at `db`, which is another one: that takes a
+    /// moment, and does not wait for a run of `crag tidy` to end.
+    pub(crate) fn ahead(db: &Path) -> Result<Option<Turn>> {
+        let mut path = db.as_os_str().to_owned();
+        path.push("-ahead");
+        Turn::by(Path::new(&path))
+    }
+
+    fn by(path: &Path) -> Result<Option<Turn>> {
         let file = std::fs::File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Turn(file))),
@@ -432,7 +443,8 @@ pub(crate) fn last_failure(db: &Path) -> (bool, String) {
 /// Start `crag tidy` on the ledger at `db`, detached and at low priority, and
 /// return at once. It is no error that one is running already.
 pub(crate) fn start(db: &Path) -> Result<()> {
-    if Turn::take(db)?.is_none() {
+    // One that was just started has no lock yet.
+    if is_at_work("--db") || Turn::take(db)?.is_none() {
         return Ok(());
     }
     let args = ["tidy".as_ref(), "--db".as_ref(), db.as_os_str()];
@@ -446,6 +458,29 @@ pub(crate) fn hand_over(args: &[&std::ffi::OsStr], db: &Path, at: &str, said: &[
     detached(args, db, Some((Some(at), said)))
 }
 
+/// The processes this one started, by the first of their options, that had not ended when it
+/// last looked. The system keeps one that has ended until it is asked after, so none is let
+/// go of before.
+#[cfg(not(test))]
+static STARTED: std::sync::Mutex<Vec<(String, std::process::Child)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether a `crag tidy` that this process started with `option` is still at work. Notes are
+/// saved in bursts, faster than a process begins, and on a small computer a dozen of them
+/// have no room beside each other.
+#[cfg(not(test))]
+pub(crate) fn is_at_work(option: &str) -> bool {
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    started.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+    started.iter().any(|(with, _)| with == option)
+}
+
+/// A test starts none.
+#[cfg(test)]
+pub(crate) fn is_at_work(_: &str) -> bool {
+    false
+}
+
 /// This program with `args`, on its own: it outlives whoever starts it, holds
 /// none of the pipes its harness waits on, and stands in no folder of the user's. What it
 /// is `told` is on its input, with the time that it is to take for now, if any.
@@ -456,13 +491,6 @@ pub(crate) fn detached(
     told: Option<(Option<&str>, &[u8])>,
 ) -> Result<()> {
     use std::process::{Command, Stdio};
-    // One this process started before has ended by now, or will: it is asked
-    // after so that the system can forget it.
-    static LAST: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(child) = last.as_mut() {
-        let _ = child.try_wait();
-    }
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(args)
@@ -480,7 +508,10 @@ pub(crate) fn detached(
     if let (Some((_, said)), Some(mut input)) = (told, child.stdin.take()) {
         input.write_all(said)?;
     }
-    *last = Some(child);
+    let option = args.get(1).map(|a| a.to_string_lossy().into_owned());
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    started.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+    started.push((option.unwrap_or_default(), child));
     Ok(())
 }
 

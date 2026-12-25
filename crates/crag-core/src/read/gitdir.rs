@@ -146,6 +146,9 @@ impl Repo {
     /// anything of each, in seconds since 1970, the last first.
     pub fn others(&self) -> Vec<(PathBuf, i64)> {
         let kept = std::fs::read_dir(self.common.join("worktrees"));
+        // Git writes where a tree is with its links followed, and this one may have been
+        // come to by one.
+        let real = crate::identity::resolved(&self.work);
         let changed = |file: PathBuf| {
             let at = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
             let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -163,7 +166,7 @@ impl Repo {
             let work = PathBuf::from(crate::files::named::full(&crate::paths::slash(&work), ""));
             let last = [own.join("index"), own.join("logs/HEAD"), own.join("HEAD")];
             let last = last.into_iter().filter_map(changed).max()?;
-            (work != self.work).then_some((work, last))
+            (work != self.work && work != real).then_some((work, last))
         };
         let mut out: Vec<(PathBuf, i64)> = Vec::new();
         // There are few, so each is put in its place.
@@ -335,7 +338,8 @@ mod tests {
         }
         let kept = dir.join(format!(".git/worktrees/{name}-two/gitdir"));
         std::fs::write(&kept, format!("../../../../{name}-two/.git\n")).unwrap();
-        let slash = |p: &Path| crate::paths::slash(p);
+        // Git writes a folder with its links followed, and a person need not.
+        let slash = |p: &Path| crate::paths::slash(crate::identity::resolved(p));
         let others = |at: &Path| {
             let mut all: Vec<String> = discover(at)
                 .unwrap()

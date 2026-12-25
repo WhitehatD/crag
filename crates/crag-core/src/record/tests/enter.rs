@@ -1476,7 +1476,9 @@ fn five_thousand_notes_are_signed_in_seconds() {
     let start = std::time::Instant::now();
     assert_eq!(m.enter(), 5000);
     let took = start.elapsed();
-    assert!(took.as_secs() < 20, "{took:?}");
+    // It took 20 on four cores that ran the other tests beside it, unoptimised, and one that
+    // grows with the square of the notes would take minutes.
+    assert!(took.as_secs() < 60, "{took:?}");
     assert_eq!(all_heads(&m), current);
 }
 

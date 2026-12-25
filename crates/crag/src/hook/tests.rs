@@ -303,7 +303,8 @@ fn a_prompt_is_asked_with_the_reply_it_answers_and_what_the_session_did() {
     let now = session::read(&conn, "s").unwrap().unwrap();
     assert_eq!(now.state.reply, end);
     assert_eq!(now.state.record().as_deref(), Some("src hook deploy key"));
-    assert_eq!(now.folder, crag_core::paths::slash(&at));
+    let real = crate::left_off::resolved(&at);
+    assert_eq!(now.folder, crag_core::paths::slash(&real));
     // What was asked of memory is not kept as something that was seen.
     assert_eq!(count(&conn, "observations"), 2);
     assert_eq!(count(&conn, "tool_calls"), 0, "the session's row has it");

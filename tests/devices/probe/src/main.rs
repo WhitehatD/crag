@@ -648,10 +648,11 @@ fn fill(path: &Path) -> Result<u64, String> {
 
 /// The clock jumps years between the calls. On a machine of our own only.
 fn clock(c: &mut Crag) -> Res {
-    /// 2026, the first day there was, 2001, a second past what 32 bits hold, 2099, 2026 again.
+    /// 2026, the second day there was, 2001, a second past what 32 bits hold, 2099, 2026 again.
     const TIMES: [i64; 6] = [
         1_796_115_600,
-        30,
+        // Linux sets no clock to less than it has been running for.
+        90_000,
         1_000_000_000,
         2_147_483_648,
         4_080_000_000,

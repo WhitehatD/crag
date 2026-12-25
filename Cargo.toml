@@ -7,7 +7,7 @@ members = ["crates/crag-core", "crates/crag-find", "crates/crag", "crates/progra
 [workspace.package]
 version = "1.1.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.91"
 authors = ["Alexandru Cioc (WhitehatD)"]
 repository = "https://github.com/WhitehatD/crag"
 

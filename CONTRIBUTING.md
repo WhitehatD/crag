@@ -11,7 +11,7 @@ cargo test --workspace
 cargo run -p crag -- --help
 ```
 
-You need Rust 1.90 or newer and a C compiler. With Python 3.11 and its
+You need Rust 1.91 or newer and a C compiler. With Python 3.11 and its
 `cryptography` package the tests also compare crag with the program that checks a
 record without it. When they are not there, that part is skipped.
 

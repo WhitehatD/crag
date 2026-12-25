@@ -91,7 +91,7 @@ pub fn main_worktree(repo: &Path) -> Option<PathBuf> {
 /// then has a plain path on one side of a prefix comparison and a verbatim one
 /// on the other, and the two never match. That silently drops the decomposed
 /// fingerprint for exactly the checks whose answer is "it is not there".
-fn resolved(p: &Path) -> PathBuf {
+pub(crate) fn resolved(p: &Path) -> PathBuf {
     // A file that no longer exists cannot be canonicalized; its directory
     // can. Without this a deleted file kept the spelling it was given while
     // its repository's root was resolved (macOS's /var -> /private/var, a

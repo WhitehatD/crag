@@ -101,7 +101,7 @@ held against the same reading, and with most prompts that no note fits comes non
 
 ## Build and test
 
-- Toolchain: Rust 1.90 or newer (`rust-version` in `Cargo.toml`).
+- Toolchain: Rust 1.91 or newer (`rust-version` in `Cargo.toml`).
 - Before every commit, all four must pass:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`

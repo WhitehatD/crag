@@ -295,7 +295,9 @@ class Places:
 
     def kill(self):
         data, seconds = self.folder(), self.args.seconds
-        within = "5000" if self.p.emulated else "900"
+        # Under emulation some seconds pass before the first note is kept.
+        within = "20000" if self.p.emulated else "900"
+        seconds = max(seconds, 120) if self.p.emulated else seconds
         out = self.run(self.empty, READ_ONLY, self.words("kill", "--seconds", str(seconds), "--within", within), data, wait=seconds + 1800)
         return of_kill(out, os.path.join(data, "ledger.db"))
 
@@ -383,7 +385,9 @@ def machine(files, words, kernel, work):
             with open(path, "rb") as src:
                 put(f"opt/{name}", 0o100755, src.read())
         put("TRAILER!!!", 0)
-    argv = ["qemu-system-x86_64", "-m", "512", "-smp", "2", "-nographic", "-no-reboot", "-net", "none", "-kernel", kernel, "-initrd", disk,
+    # As fast as this machine is, where it lets a machine run in it: an emulator inside an
+    # emulator takes longer for a prompt than a hook has.
+    argv = ["qemu-system-x86_64", "-accel", "kvm", "-accel", "tcg", "-m", "512", "-smp", "2", "-nographic", "-no-reboot", "-net", "none", "-kernel", kernel, "-initrd", disk,
             "-append", "console=ttyS0 quiet loglevel=0 panic=-1 rdinit=/opt/probe -- " + " ".join(words)]
     try:
         r = sh(*argv, stdin=subprocess.DEVNULL, timeout=900)

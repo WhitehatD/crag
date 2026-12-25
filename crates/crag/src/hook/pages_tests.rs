@@ -202,6 +202,28 @@ fn an_agent_that_writes_a_page_has_it_read() {
     assert!(said.contains("second drawer"), "{said}");
 }
 
+/// `~/work` can lead to another disk, and the agent names the file by it.
+#[cfg(unix)]
+#[test]
+fn a_page_that_is_written_by_way_of_a_link_is_read() {
+    let shop = Shop::new("by-link");
+    let link = shop.top.with_file_name("a-link");
+    std::os::unix::fs::symlink(&shop.top, &link).unwrap();
+    prompt(&shop, &link, "s0", ASKS_PORT);
+    shop.tidy();
+    assert!(!crag_core::pages::waits(&shop.conn()).unwrap());
+    let page = link.join("docs/tea.md");
+    std::fs::write(&page, "# Tea\n\nThe tea is in the second drawer.\n").unwrap();
+    let payload = json!({
+        "session_id": "s1", "cwd": link.to_string_lossy(),
+        "hook_event_name": "PostToolUse", "tool_name": "Write",
+        "tool_input": { "file_path": page.to_string_lossy() },
+        "tool_response": {},
+    });
+    hook(&shop, Event::PostTool, "claude-code", &payload);
+    assert!(crag_core::pages::waits(&shop.conn()).unwrap());
+}
+
 #[test]
 fn a_folder_that_only_holds_projects_has_no_pages_of_its_own() {
     let shop = Shop::new("holds");

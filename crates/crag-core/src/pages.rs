@@ -224,10 +224,15 @@ pub fn wrote(conn: &Connection, file: &Path) -> Result<()> {
     if !which::is_page(&name) {
         return Ok(());
     }
-    let at = crate::observe::folder_key(&file.to_string_lossy()).to_lowercase();
+    // A project is known by its folder with every link followed, and an agent names the file
+    // the way it came there.
+    let real = crate::identity::resolved(file);
+    let at = [file, &real].map(|f| crate::observe::folder_key(&f.to_string_lossy()).to_lowercase());
     let is_above = |folder: &str| {
-        let rest = at.strip_prefix(&folder.to_lowercase());
-        rest.is_some_and(|rest| rest.starts_with('/'))
+        let folder = folder.to_lowercase();
+        at.iter()
+            .filter_map(|at| at.strip_prefix(&folder))
+            .any(|rest| rest.starts_with('/'))
     };
     let mut stmt =
         conn.prepare_cached("SELECT id, folder, folders FROM page_place WHERE looked_at > 0")?;

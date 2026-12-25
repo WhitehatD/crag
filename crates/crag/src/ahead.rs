@@ -11,6 +11,7 @@
 //! still has that reply ([`crag_core::session::Meant`]): of a session that was
 //! forgotten or went on meanwhile nothing is kept.
 
+use crate::tidy::Turn;
 use anyhow::Result;
 use crag_core::index::meant;
 use crag_core::keep::{self, Moment};
@@ -19,14 +20,21 @@ use crag_core::store::open::{self, Who};
 use rusqlite::Connection;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How many notes are read beside: the one just saved, and a few that came from elsewhere.
 const NOTES: usize = 4;
 
+/// How long a reply waits for its turn. Most prompts come later than that.
+const WAITS: Duration = Duration::from_secs(5);
+
 /// Has it begin on the ledger at `db`, with the last reply of `session` where one is
 /// named. Returns at once. That it cannot be started is no trouble.
 pub(crate) fn begin(db: &Path, session: Option<&str>) {
-    if !cfg!(feature = "vectors") {
+    // Of notes that are saved in a burst, those that come while the first are read are left
+    // for `crag tidy`.
+    let is_read = session.is_none() && crate::tidy::is_at_work("--ahead");
+    if !cfg!(feature = "vectors") || is_read {
         return;
     }
     let args = ["tidy".as_ref(), "--ahead".as_ref(), "--db".as_ref()];
@@ -41,6 +49,16 @@ pub(crate) fn command(db: &Path, crag_home: &Path) -> Result<()> {
     crate::tidy::idle_priority();
     let mut session = String::new();
     std::io::stdin().read_to_string(&mut session)?;
+    // Each has the network in its memory, and ten sessions on a small computer have no room
+    // for ten. A note is read by whoever is at it, or by `crag tidy`.
+    let waits = Instant::now();
+    let _turn = loop {
+        match Turn::ahead(db)? {
+            Some(turn) => break turn,
+            None if session.is_empty() || waits.elapsed() > WAITS => return Ok(()),
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
     let ledger = open::open(db, Who::Hook)?;
     if ledger.ready && ledger.keeps {
         if !session.is_empty() {
