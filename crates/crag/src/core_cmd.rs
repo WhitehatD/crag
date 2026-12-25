@@ -19,6 +19,7 @@ use crag_core::store::{open as ledger, schema, DeviceRoots, Store};
 use crag_core::words::{many, printable};
 use rusqlite::{Connection, OpenFlags};
 use std::fmt::Write as _;
+use std::io::{BufRead, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 pub mod device;
@@ -98,7 +99,8 @@ Sharing a core between machines and people, through a `crag serve` server:
     crag core log <owner/name>     Who made the core, invited, joined, removed,
                                    changed its key and dropped words (owner)
     crag core delete <owner/name>  Delete the core on its server (owner); the notes
-                                   stay on this machine
+                                   stay on this machine. It asks first, and --yes
+                                   answers beforehand
 
 Without .crag/core a note goes to the core `personal`.
 ";
@@ -161,7 +163,12 @@ fn run(args: &[String], db: &Path, install: &Install) -> Result<i32> {
         Some("remove-member") => here.remove_member(rest),
         Some("restore") => here.restore(rest),
         Some("log") => here.log(rest),
-        Some("delete") => here.delete(rest),
+        Some("delete") => {
+            let (input, output) = (std::io::stdin(), std::io::stderr());
+            let is_there = input.is_terminal() && output.is_terminal();
+            let mut input = input.lock();
+            here.delete(rest, is_there.then_some(&mut input as &mut dyn BufRead))
+        }
         Some(other) => bail!("unknown core command {other:?}\n\n{USAGE}"),
     };
     done.map(|text| shown(&text, 0))
@@ -952,6 +959,9 @@ impl Here<'_> {
                 Ok(done) => {
                     code = code.max(i32::from(done.list.wrong.is_some()));
                     out.push_str(&synced_text(&name, &done));
+                    let core = self.core(&conn, &name)?;
+                    let unsigned = record::unsigned(&conn, self.install, Some(core))?;
+                    out.push_str(&not_sent_yet(&unsigned));
                 }
                 Err(why) => {
                     code = 1;
@@ -1067,10 +1077,27 @@ impl Here<'_> {
         Ok(out)
     }
 
-    fn delete(&self, args: &[String]) -> Result<String> {
-        let name = Given::one(args, "delete <owner/name>")?;
+    /// Takes a core off its server, for everybody in it. That cannot be undone, so a person
+    /// says it twice.
+    fn delete(&self, args: &[String], person: Option<&mut dyn BufRead>) -> Result<String> {
+        let (yes, args): (Vec<String>, Vec<String>) =
+            args.iter().cloned().partition(|arg| arg == "--yes");
+        let name = Given::one(&args, "delete <owner/name> [--yes]")?;
         let conn = self.open()?;
         let core = self.core(&conn, name)?;
+        if yes.is_empty() {
+            let Some(person) = person else {
+                bail!(
+                    "nothing was deleted, because nobody is here to ask. An agent asks the person                      first. The same command with --yes deletes {name}"
+                );
+            };
+            eprint!(
+                "{name} goes off its server for everybody in it, and that cannot be undone. Type                  its name to delete it: "
+            );
+            let mut line = String::new();
+            person.read_line(&mut line)?;
+            ensure!(line.trim() == name, "nothing was deleted");
+        }
         sync::delete_remote(&conn, core)?;
         Ok(format!(
             "{name} is deleted on its server, and no copy of it syncs any more. Its notes stay on \
@@ -1760,7 +1787,7 @@ fn deleted_text(id: i64, deleted: &record::Deleted) -> String {
 
 /// What is said to somebody who deleted a note that others want to be asked about.
 fn still_asked(askers: &[record::Asker]) -> String {
-    let names: Vec<&str> = askers.iter().map(|asker| &*asker.name).collect();
+    let names: Vec<&str> = askers.iter().map(record::Asker::shown).collect();
     if names.is_empty() {
         return String::new();
     }
@@ -1912,6 +1939,24 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
         ));
     }
     out + "\n" + &done.team.text() + &done.list.text() + &trouble(done)
+}
+
+/// What a sync says of the notes that are not signed, and so did not go. One is signed a
+/// few seconds after it was saved, once it is clear in which session that was.
+fn not_sent_yet(unsigned: &record::Unsigned) -> String {
+    if unsigned.waiting == 0 {
+        return String::new();
+    }
+    let (are, they) = match unsigned.waiting {
+        1 => ("is", "It goes"),
+        _ => ("are", "They go"),
+    };
+    let notes = many(unsigned.waiting, "note");
+    let line = match &unsigned.why {
+        Some(why) => format!("{notes} {are} not signed yet: {why}."),
+        None => format!("{notes} {are} not signed yet. {they} with the next sync."),
+    };
+    wrapped(2, &line)
 }
 
 /// A line about everything a sync left out, and why.
@@ -2139,6 +2184,67 @@ mod tests {
             .contains("No note stands on other."));
         let early = why(here.show(&args("personal --at 2026-03-01")));
         assert_eq!(early, "nothing in personal is from then or before");
+    }
+
+    /// It takes the notes of everybody off their server, and an agent runs commands too.
+    #[test]
+    fn a_core_is_deleted_once_somebody_said_its_name() {
+        let bed = Bed::new("delete", "laptop");
+        let here = bed.here();
+        here.make(&args("acme/backend")).unwrap();
+        let deletes = |words: &str, types: Option<&str>| {
+            let mut types = types.map(str::as_bytes);
+            let person = types.as_mut().map(|types| types as &mut dyn BufRead);
+            why(here.delete(&args(words), person))
+        };
+        let nobody = deletes("acme/backend", None);
+        assert!(nobody.starts_with("nothing was deleted, because nobody is here to ask."));
+        for types in [
+            "",
+            "yes
+",
+            "acme/shop
+",
+        ] {
+            assert_eq!(
+                deletes("acme/backend", Some(types)),
+                "nothing was deleted",
+                "{types:?}"
+            );
+        }
+        // It is on no server, so there it ends.
+        let none = deletes("acme/backend --yes", None);
+        assert!(!none.contains("nothing was deleted"), "{none}");
+        assert_eq!(
+            deletes(
+                "acme/backend",
+                Some(
+                    "acme/backend
+"
+                )
+            ),
+            none
+        );
+    }
+
+    /// Somebody who saves a note and syncs at once would think that it is gone.
+    #[test]
+    fn a_sync_says_what_was_not_signed_yet() {
+        let mut unsigned = record::Unsigned::default();
+        assert_eq!(not_sent_yet(&unsigned), "");
+        unsigned.waiting = 1;
+        assert_eq!(
+            not_sent_yet(&unsigned),
+            "  1 note is not signed yet. It goes with the next sync.
+"
+        );
+        unsigned.waiting = 2;
+        unsigned.why = Some("the key of this ledger is not there".into());
+        assert_eq!(
+            not_sent_yet(&unsigned),
+            "  2 notes are not signed yet: the key of this ledger is not there.
+"
+        );
     }
 
     #[test]
@@ -2914,7 +3020,7 @@ mod tests {
         tower.here().sync(&[]).unwrap();
         let deleted = tower.here().delete_note(&[three.to_string()]).unwrap();
         let still =
-            "desktop still asks to be asked first about its files. Only they can end that.\n";
+            "ana (desktop) still asks to be asked first about its files. Only they can end that.\n";
         assert!(deleted.ends_with(still), "{deleted}");
         tower.here().sync(&[]).unwrap();
         ana.here().sync(&[]).unwrap();
@@ -2956,7 +3062,9 @@ mod tests {
         assert_eq!(says.last(), Some(&"laptop               key changed 4"));
         assert!(why(tower.here().log(&args("acme/backend"))).contains("only an owner of"));
         assert_eq!(
-            ana.here().delete(&args("acme/backend")).unwrap(),
+            ana.here()
+                .delete(&args("acme/backend --yes"), None)
+                .unwrap(),
             "acme/backend is deleted on its server, and no copy of it syncs any more. Its notes \
              stay on this machine, and on every other one that had them.\n"
         );
