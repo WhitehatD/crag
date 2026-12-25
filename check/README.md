@@ -7,9 +7,9 @@ it.
 > **Ask Emily Carter first**
 >
 > Emily Carter asked to be asked before this changes. This pull request changes
-> `src/checkout/total.ts`.
+> `.env.test`.
 >
-> Prices include tax. Don't add it at checkout.
+> Tests never run on the live database. They delete everything.
 >
 > It waits until Emily Carter approves this pull request or no longer asks.
 
@@ -48,15 +48,17 @@ ask-first` says so, and `crag core move acme/backend 12` puts note 12 in the cor
 Talk to your agent as you always do. You need no command, no number and no certain words, and
 it is the same in every tool and in any language.
 
-- **To be asked.** "Prices include tax. Run it by me before anyone changes that." The same goes
-  for something you decided long ago. "From now on nobody changes the refunds without me."
-- **To end it.** "You can change the tax on your own from now on." Or for several at once, "you
-  don't have to ask me about any of these anymore."
+- **To be asked.** "Tests never run on the live database. Run it by me before anyone changes
+  that." The same goes for something you decided long ago. "From now on nobody changes the
+  refunds without me."
+- **To end it.** "You can change the test database on your own from now on." Or for several at
+  once, "you don't have to ask me about any of these anymore."
 - **To see it.** "What do I want to be asked about?"
 
 Your agent understands you and hands crag your sentence. crag looks whether you really typed
 it, so an agent cannot do either without you. When one ended because of words crag does not
-know itself, the agent is told to tell you, and "ask me first about the tax" brings it back.
+know itself, the agent is told to tell you, and "ask me first about the test database" brings
+it back.
 
 Whoever prefers commands has `crag ask-first`, `crag ask-first 12` and `crag ask-first --stop
 12`. The number is that of the note.
