@@ -38,6 +38,7 @@ mod status;
 mod sync;
 mod telemetry;
 mod tidy;
+mod warm;
 // What only a server reads of it is not used in a program without one.
 #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
 mod wire;

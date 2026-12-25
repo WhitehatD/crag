@@ -28,6 +28,7 @@ pub mod identity;
 pub mod public_log;
 pub mod team;
 
+use crate::warm::Warm;
 use crate::wire::new_token;
 use crate::wire::public_log::About;
 use crate::wire::{self, address, as_hex, token_hash, Page, Wrapped};
@@ -47,7 +48,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// The most entries sent in one push.
@@ -306,9 +307,8 @@ fn typed(url: &str) -> Result<String> {
     Ok(url)
 }
 
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
+fn agent() -> ureq::Agent {
+    static AGENT: Warm = Warm::new(|| {
         ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             // Between two pieces and not for the whole: a page takes a while on
@@ -318,7 +318,8 @@ fn agent() -> &'static ureq::Agent {
             // A token is for the server it was made for.
             .redirects(0)
             .build()
-    })
+    });
+    AGENT.agent()
 }
 
 /// Makes one call and gives the body of the reply, which has at most `most`

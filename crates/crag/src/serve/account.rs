@@ -27,6 +27,7 @@ use super::{
     audit, bad, begin, end_member, failed, log, refuse, Answer, By, Caller, CoreRef, Did, Grant,
     Member, Server, Setup, Told, Who,
 };
+use crate::warm::Warm;
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -79,7 +80,7 @@ struct Service {
     url: String,
     /// Both know it: it is this server's admin token.
     token: String,
-    agent: ureq::Agent,
+    agent: Warm,
     /// What it last said of each core.
     plans: Mutex<HashMap<[u8; 32], Plan>>,
     /// Since when it does not answer.
@@ -121,11 +122,13 @@ impl Accounts {
     }
 
     fn at(url: &str, token: &str, stands: Stands) -> Accounts {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .redirects(0)
-            .build();
+        let agent = Warm::new(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .redirects(0)
+                .build()
+        });
         Accounts(Some(Service {
             url: url.trim_end_matches('/').into(),
             token: token.into(),
@@ -150,6 +153,7 @@ impl Accounts {
         };
         let req = service
             .agent
+            .agent()
             .request(method, &format!("{}{path}", service.url))
             .set("authorization", &format!("Bearer {}", service.token));
         let reply = match body {
