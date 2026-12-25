@@ -192,7 +192,7 @@ fn whoever_asks_to_be_asked_first_is_called_by_their_name() {
         how: Some("typed"),
         harness: None,
         session: None,
-        message: None,
+        words: None,
     };
     record::ask(&laptop.conn, &laptop.install, &new).unwrap();
     laptop.synced();

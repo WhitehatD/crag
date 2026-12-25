@@ -56,6 +56,8 @@ To get a payload, give the agent a hook of your own that runs
 Somebody uses the program once before crag. After the install it is asked what
 it made of crag's entries, and then it runs three sessions: one reads a file,
 changes it and saves a note, one asks about it, and one only touches the file.
+Then its agent tries to mark a decision "ask me first" by itself, somebody asks for it in
+Romanian, ends it, and asks once more by the number of the note while the agent does nothing.
 What reached the model is read from the requests themselves, because the model
 is a script on the same machine (`fake_model.py`). No account is used: the key
 it is given is not one.

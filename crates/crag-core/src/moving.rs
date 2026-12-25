@@ -677,6 +677,20 @@ fn drop_what_is_new(conn: &Connection) -> Result<()> {
     for (kind, name) in all(&now)?.iter().filter(|n| !had.contains(n)) {
         conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\""))?;
     }
+    // A table it has as well may have got a column since.
+    let columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = stmt.query_map([table], |r| r.get(0))?;
+        Ok(names.collect::<rusqlite::Result<_>>()?)
+    };
+    for (_, table) in had.iter().filter(|(kind, _)| kind == "table") {
+        let (had, here) = (columns(&older, table)?, columns(conn, table)?);
+        for column in columns(&now, table)? {
+            if here.contains(&column) && !had.contains(&column) {
+                conn.execute_batch(&format!("ALTER TABLE \"{table}\" DROP COLUMN \"{column}\""))?;
+            }
+        }
+    }
     Ok(())
 }
 

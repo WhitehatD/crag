@@ -285,6 +285,8 @@ struct Run {
     touched: Vec<Touched>,
     /// The note a crag `save` call saved.
     saved: Option<i64>,
+    /// The notes the prompt itself marks, or no longer ([`asks::in_prompt`]).
+    asks: Vec<(i64, bool)>,
     /// What was put in front of the agent.
     delivered: Option<Delivered>,
     recalled: bool,
@@ -351,6 +353,7 @@ impl Run {
             did: Did::default(),
             touched: Vec::new(),
             saved: None,
+            asks: Vec::new(),
             delivered: None,
             recalled: false,
             place: None,
@@ -683,7 +686,10 @@ impl Run {
         let said = match self.event {
             Event::Prompt => {
                 self.look_for_a_fold(FOLD_AT_PROMPT, false);
-                self.prompt(conn, roots)?
+                let asks = self.asks(conn);
+                let said = self.prompt(conn, roots)?;
+                let both = [asks, said].into_iter().filter(|said| !said.is_empty());
+                both.collect::<Vec<_>>().join("\n")
             }
             Event::PostTool => self.after_tool(conn, roots)?,
             Event::Reply | Event::PreTool => String::new(),
@@ -699,6 +705,29 @@ impl Run {
         }
         // What is handed over can be older than what crag knows of secrets now.
         Ok(self.render(&crag_core::read::redact::black_out(&said)))
+    }
+
+    /// What the prompt says of being asked first, that no agent has to understand
+    /// ([`asks::in_prompt`]). It is done when the message is kept.
+    fn asks(&mut self, conn: &Connection) -> String {
+        let typed = self.typed();
+        let is_named = !crag_core::words::notes_named(typed).is_empty();
+        if !is_named && crag_core::words::asks_in(typed).is_empty() {
+            return String::new();
+        }
+        let harness = self.speaks();
+        let prompt = self.incoming.prompt.as_deref().unwrap_or_default();
+        let by = harness::said_by(harness, &self.payload, prompt);
+        let found = asks::in_prompt(conn, harness, typed, by.as_deref(), &self.now.told);
+        let found = found.unwrap_or_else(|e| {
+            eprintln!("crag: what was typed about ask me first is not known: {e:#}");
+            asks::InPrompt::default()
+        });
+        self.asks = found.about;
+        match harness.dialect().prompt_context {
+            true => found.says,
+            false => String::new(),
+        }
     }
 
     /// What the agent has to hear of an ask it saved: that no person said it in this
@@ -1149,6 +1178,7 @@ impl Run {
         // now ([`moments::edited`]).
         let saved = self.saved.zip(self.incoming.session_id.as_deref());
         let saved = saved.map(|(note, session)| (note, session, install(db)));
+        let asks = (!self.asks.is_empty()).then(|| (install(db), self.asks.clone()));
         let at = stamp::now().as_secs() as i64;
         if self.late.is_some() {
             conn.busy_timeout(LATE)?;
@@ -1200,6 +1230,9 @@ impl Run {
             }
             if let Some((note, session, install)) = &saved {
                 moments::edited(conn, install, session, *note)?;
+            }
+            if let Some((install, about)) = &asks {
+                asks::from_prompt(conn, install, &by, about);
             }
             if let Some(block) = &self.delivered {
                 moments::delivered(conn, &by, block)?;

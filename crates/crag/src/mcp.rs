@@ -28,6 +28,7 @@ use crag_core::read::redact::black_out;
 use crag_core::record::{self, Install, Scope};
 use crag_core::store::open::{self, Opened, Who};
 use crag_core::store::DeviceRoots;
+use crag_core::words::is_about_asking;
 use crag_core::{index, usage, Deadline};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -435,6 +436,11 @@ impl Bridge {
         let mut found = recall(on, &by, &ask, until)?;
         self.after.shown = found.shown;
         self.after.searched = ask.query.is_some();
+        if ask.query.as_deref().is_some_and(is_about_asking) {
+            if let Some(marks) = crate::calls::asks::listed(on.conn)? {
+                found.reply["marks"] = json!(marks);
+            }
+        }
         let page = page.map(|page| page.end(on.conn)).unwrap_or_default();
         if !page.text.is_empty() {
             found.reply["pages"] = json!(page.text);
@@ -612,11 +618,12 @@ fn render(tool: &str, args: &Value, body: &Value, ok: bool) -> String {
         ("recall", true) if given("source_id") => text::whole_note(body),
         ("recall", true) if given("session") && body["within"].is_null() => text::session(body),
         ("recall", true) => {
+            let marks = body["marks"].as_str().map(|marks| safe(marks.into()));
+            let pages = pages(body["pages"].as_str().unwrap_or_default());
             let found = safe(text::recall_hits(body));
-            return match pages(body["pages"].as_str().unwrap_or_default()) {
-                pages if pages.is_empty() => found,
-                pages => format!("{found}\n{pages}"),
-            };
+            let all = [marks.unwrap_or_default(), found, pages].into_iter();
+            let all: Vec<String> = all.filter(|said| !said.is_empty()).collect();
+            return all.join("\n");
         }
         ("save", true) => text::saved(body),
         _ => body.to_string(),

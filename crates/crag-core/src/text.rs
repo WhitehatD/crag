@@ -674,12 +674,39 @@ pub enum AskReply<'a> {
     Done(&'a AskDone),
     /// Nobody typed it.
     NotSaid,
+    /// Nobody typed the sentence the agent gives.
+    NotQuoted,
+    /// They asked for it before, and the sentence is none crag knows. It may be meant to end
+    /// that.
+    Already,
+    /// It ended with a sentence crag does not know, so they have to hear of it.
+    Understood(&'a AskDone),
     /// They did, about this other note.
     Used(i64),
     /// It is in a message whose writer the tool has not said yet.
     Unclear,
-    /// This tool does not say who typed.
+    /// crag is given no message of this tool.
     Unseen(&'a str),
+}
+
+/// What an agent puts before the sentence in which somebody ends it.
+pub const STOP: &str = "stop:";
+
+/// What an agent reads that saved something over note `id`, which stays marked. Agents take
+/// a newer note for the end of it, and tell the person so.
+pub fn ask_holds(id: i64) -> String {
+    format!(
+        "#{id} is still marked ask me first. If they no longer want that, save with note {id} and \
+         ask_first \"{STOP} \" and their sentence, word for word."
+    )
+}
+
+/// What an agent reads that wrote "ask before" into note `id`, which asks for nothing.
+pub fn ask_forgotten(id: i64) -> String {
+    format!(
+        "#{id} is not marked ask me first. If they want to be asked before it changes, save with \
+         note {id} and ask_first their sentence, word for word."
+    )
 }
 
 /// The answer to somebody who marks note `id`, or takes that back.
@@ -695,16 +722,38 @@ pub fn ask_reply(id: i64, first: bool, reply: AskReply) -> String {
         "Not taken back"
     };
     match (reply, first) {
-        (AskReply::NotSaid, _) => format!(
-            "{not}. Only a person can, and nobody wrote \"{words}\" here. They can say it, or run \
-             {command}"
+        (AskReply::NotSaid, true) => format!(
+            "{not}. Only a person can. If they asked for it, set ask_first to their sentence, \
+             word for word. They can also run {command}"
         ),
+        (AskReply::NotQuoted, _) => format!(
+            "{not}. They typed no such sentence here. ask_first is theirs, word for word. They \
+             can also run {command}"
+        ),
+        (AskReply::Already, _) => format!(
+            "#{id} is marked ask me first already. If they no longer want that, set ask_first to \
+             \"{STOP} \" and their sentence, word for word"
+        ),
+        (AskReply::NotSaid, false) => format!(
+            "{not}. Only a person can. If they no longer want it, set ask_first to \"{STOP} \" and \
+             their sentence, word for word. They can also run {command}"
+        ),
+        (AskReply::Understood(done), _) => {
+            let says = ask_done(id, first, done);
+            match done {
+                AskDone::TakenBack(_) => format!(
+                    "{says} Tell them so. \"{} about #{id}\" brings it back.",
+                    crate::words::ask_words(true)
+                ),
+                _ => says,
+            }
+        }
         (AskReply::Used(other), _) => format!(
-            "{not}. What they wrote was for #{other}. For this one they can write \
+            "{not}. What they wrote there was for #{other}. For this one they can write \
              \"{words} about #{id}\", or run {command}"
         ),
         (AskReply::Unseen(tool), _) => format!(
-            "{not} yet. crag cannot see who typed in {tool}. Ask the person to run crag ask-first"
+            "{not} yet. crag was given no message from {tool}. Ask the person to run {command}"
         ),
         (AskReply::Unclear, true) => {
             format!("Marking #{id} ask me first once crag sees who wrote that.")
@@ -1286,23 +1335,38 @@ mod tests {
         );
         assert_eq!(
             ask_reply(12, true, AskReply::NotSaid),
-            "Not marked. Only a person can, and nobody wrote \"ask me first\" here. They can say \
-             it, or run crag ask-first 12"
+            "Not marked. Only a person can. If they asked for it, set ask_first to their \
+             sentence, word for word. They can also run crag ask-first 12"
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::NotQuoted),
+            "Not marked. They typed no such sentence here. ask_first is theirs, word for word. \
+             They can also run crag ask-first 12"
+        );
+        assert_eq!(
+            ask_reply(12, true, AskReply::Already),
+            "#12 is marked ask me first already. If they no longer want that, set ask_first to \
+             \"stop: \" and their sentence, word for word"
         );
         assert_eq!(
             ask_reply(12, true, AskReply::Unseen("Cursor")),
-            "Not marked yet. crag cannot see who typed in Cursor. Ask the person to run crag \
-             ask-first"
+            "Not marked yet. crag was given no message from Cursor. Ask the person to run crag \
+             ask-first 12"
         );
         assert_eq!(
             ask_reply(12, false, AskReply::NotSaid),
-            "Not taken back. Only a person can, and nobody wrote \"stop asking me first\" here. \
-             They can say it, or run crag ask-first --stop 12"
+            "Not taken back. Only a person can. If they no longer want it, set ask_first to \
+             \"stop: \" and their sentence, word for word. They can also run crag ask-first --stop 12"
+        );
+        let ended = AskDone::TakenBack(vec![]);
+        assert_eq!(
+            ask_reply(12, false, AskReply::Understood(&ended)),
+            "Took ask me first off #12. Tell them so. \"ask me first about #12\" brings it back."
         );
         assert_eq!(
             ask_reply(12, true, AskReply::Used(9)),
-            "Not marked. What they wrote was for #9. For this one they can write \"ask \
-             me first about #12\", or run crag ask-first 12"
+            "Not marked. What they wrote there was for #9. For this one they can write \"ask me \
+             first about #12\", or run crag ask-first 12"
         );
 
         let saved_with = |only: bool| {

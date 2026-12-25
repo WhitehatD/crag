@@ -353,7 +353,7 @@ def emily_says_it(team):
              "story": f"{CART}."}
     reply, after = team.agent_saves("emily-1", alone)
     show("Her agent marks something she never asked for", reply + told(after))
-    expect("an agent cannot mark anything by itself", "Not marked. Only a person can" in reply, reply)
+    expect("an agent cannot mark anything by itself", "Not marked. Only a person can." in reply, reply)
     says = "Prices include tax, so don't add it at checkout. Ask me first before anyone changes this."
     team.types("emily-1", says)
     show("Emily types", says)
@@ -366,13 +366,12 @@ def emily_says_it(team):
     marked = int(re.search(r"Marked #(\d+)", reply).group(1))
     reply, _ = team.agent_saves("emily-1", {"note": marked, "ask_first": False})
     show("Her agent tries to take it off again", reply)
-    expect("what she said does not end it", reply.startswith("Not taken back.") and
-           'nobody wrote "stop asking me first" here' in reply, reply)
+    expect("what she said does not end it", reply.startswith("Not taken back. Only a person can."), reply)
     reply, after = team.agent_saves("emily-1", {
         "headline": "Logs are kept a year", "subject": "logs.kept", "files": ["src/other.ts"],
         "ask_first": True, "story": "Logs are kept a year."})
     show("Her agent marks something else with the same words", reply)
-    expect("one sentence is for one note", "Not marked. What they wrote was for #" in reply, reply)
+    expect("one sentence is for one note", "Not marked. What they wrote there was for #" in reply, reply)
 
 
 def josh_is_told(josh):

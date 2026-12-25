@@ -49,14 +49,16 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   whenever it reads the note. crag can tell an agent. It cannot stop one. The mark is
   a signed entry of its own, so it reaches everybody in the core. It stays when somebody
   saves a newer note about the same thing, and when somebody else deletes the note. You
-  end it with "stop asking me first". The team reads your name, as crag.sh or your
+  end it by saying so. The team reads your name, as crag.sh or your
   company's login knows you. A name only you say has that of your computer beside it.
-- An agent cannot mark anything by itself. One of the last two messages a person typed
-  in the session has to say "ask me first", and to end it "stop asking me first". A
-  sentence is good for one note, or for those it names by number. When no hook says which
-  session it is, those of that tool in the last day count. Claude Code, Codex, Qwen Code
-  and OpenCode show crag who typed a message. In the other tools the mark waits on your
-  computer until you say yes with `crag ask-first`, and for a week at most.
+- You ask for it, end it and see it by talking to your agent, in your own words, in any
+  language and in every tool. "Run it by me before anyone changes that", "you can change
+  the tax on your own from now on", "what do I want to be asked about?" Your agent hands
+  crag your sentence, and crag looks whether you typed it, so an agent can do neither by
+  itself. Where crag's hooks do not run, it has seen no message, and the mark waits for
+  `crag ask-first` for a week at most.
+- crag knows again who wrote a message in Qwen Code 0.31, which keeps what a hook adds in
+  the same message.
 - `crag ask-first` lists what you want to be asked about, with what is only on this
   computer and what somebody else deleted. `crag ask-first 12` marks
   a note and `crag ask-first --stop 12` takes it back. It wants a terminal and the

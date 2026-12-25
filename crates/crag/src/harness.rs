@@ -1714,13 +1714,9 @@ impl Harness {
         Self::of_client(client).is_some_and(|h| Event::PostTool.key_for(h).is_some())
     }
 
-    /// How a person asks here to be asked first: `say` it to the agent, or `confirm` what
-    /// the agent asked for with a command, where nothing shows crag who typed a message.
-    pub fn ask_first(self) -> &'static str {
-        match self.dialect().author {
-            Author::Unrecorded => "confirm",
-            Author::Typed(_) | Author::Recorded(_) => "say",
-        }
+    /// Whether it says who wrote a message, the person or the tool itself.
+    pub fn says_who_typed(self) -> bool {
+        self.dialect().author != Author::Unrecorded
     }
 
     /// The file crag's hooks go into.
@@ -2045,8 +2041,6 @@ pub fn catalog() -> Value {
                     "name": f.legacy.name,
                     "command": f.legacy.command,
                 })),
-                // How a person asks to be asked first about a note.
-                "ask_first": h.ask_first(),
                 // How the first notes are asked for and read in it.
                 "shell_env": d.shell_env,
                 "asks_with": d.asks_with,
@@ -5566,6 +5560,13 @@ mod qwen_code_record {
         assert_eq!(by("p4", "from a mod").as_deref(), Some("mod_prompt"));
         assert_eq!(by("p5", "no provenance written"), None);
         assert_eq!(author::turns(&path, &super::QWEN_CODE_RECORD).len(), 5);
+        // 0.31.1 keeps what crag said with a prompt in the same message.
+        let mut told = base("p6", "ask me first");
+        told["provenance"] = json!("real_user");
+        let said = "<qwen:user-prompt-submit-context>\n&lt;crag-memory&gt;";
+        told["message"]["parts"] = json!([{ "text": "ask me first" }, { "text": said }]);
+        std::fs::write(&path, told.to_string()).unwrap();
+        assert_eq!(by("p6", "ask me first").as_deref(), Some(OPERATOR));
     }
 
     #[test]

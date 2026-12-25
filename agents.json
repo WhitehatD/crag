@@ -95,7 +95,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say",
       "shell_env": [
         "CLAUDECODE"
       ],
@@ -112,7 +111,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say",
       "shell_env": [
         "CODEX_THREAD_ID",
         "CODEX_SANDBOX",
@@ -135,7 +133,6 @@
         "name": "Cursor CLI",
         "command": "cursor-agent"
       },
-      "ask_first": "confirm",
       "shell_env": [
         "CURSOR_AGENT"
       ],
@@ -155,7 +152,6 @@
         "name": "Grok CLI 1.x",
         "command": "grok"
       },
-      "ask_first": "confirm",
       "shell_env": [
         "GROK_AGENT"
       ],
@@ -172,7 +168,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm",
       "shell_env": [
         "COPILOT_CLI"
       ],
@@ -188,7 +183,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm",
       "shell_env": [
         "GEMINI_CLI"
       ],
@@ -205,7 +199,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm",
       "shell_env": [],
       "part_bytes": 9000
     },
@@ -219,7 +212,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm",
       "shell_env": [],
       "part_bytes": 9000
     },
@@ -233,7 +225,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say",
       "shell_env": [
         "QWEN_CODE"
       ],
@@ -250,7 +241,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "confirm",
       "shell_env": [
         "FACTORY_SESSION_ID"
       ],
@@ -267,7 +257,6 @@
       "save_and_recall": true,
       "records_session": true,
       "instructions": true,
-      "ask_first": "say",
       "shell_env": [
         "OPENCODE"
       ],

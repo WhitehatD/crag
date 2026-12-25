@@ -169,7 +169,7 @@ const MIGRATIONS: &[Migration] = &[
     (82, "project_folders", project_folders),
     (83, "pages", crate::pages::ensure),
     (84, "meant", meant),
-    // 85 is made on another branch.
+    (85, "asks_words", asks_words),
     (86, "server_mark", server_mark),
 ];
 
@@ -299,6 +299,16 @@ fn asks(conn: &Connection) -> Result<()> {
     // The first program that had it kept no message.
     add_column_if_missing(conn, "asks_waiting", "message", "INTEGER")?;
     crate::record::learn(conn)
+}
+
+/// Where in the message a person said it, in bytes. Their words stay in the message, and go
+/// with it.
+fn asks_words(conn: &Connection) -> Result<()> {
+    for table in ["asks_waiting", "asks_said"] {
+        add_column_if_missing(conn, table, "starts", "INTEGER")?;
+        add_column_if_missing(conn, table, "ends", "INTEGER")?;
+    }
+    Ok(())
 }
 
 /// What migration 63 creates.

@@ -297,7 +297,13 @@ crag hands to the agent are part of it.
   Nothing about the notes or the pull request is sent to us.
 - **"Ask me first" does not show who sat at the computer.** The mark is signed after a
   message typed there, or after a yes in a terminal. An agent runs as the same user, and
-  one that sets out to pretend can. crag tells agents of a mark and stops none of them.
+  one that sets out to pretend can. GitHub Copilot, Gemini CLI, Kiro, Devin, Factory Droid
+  and Grok Build do not say whether a message came from you or from the tool itself, so
+  one the tool wrote counts too when it holds the words and the agent asks for the mark.
+  Which sentence asks for a mark or ends one is for your agent to understand. One that is
+  wrong marks what you never asked about, or ends what you still want. It has to give a
+  sentence you typed in one of your last two messages to end one, and is told to tell you.
+  `crag ask-first` lists them all. crag tells agents of a mark and stops none of them.
 - **`crag check setup` guesses who is who on GitHub.** Anybody can make up what it goes
   by. A guess lets nobody answer until a person takes `guess = true` out.
 - **`crag check --page` writes notes in plain text into one file.** Only your account can

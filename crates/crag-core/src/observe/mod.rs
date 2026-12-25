@@ -102,40 +102,73 @@ pub struct Observation {
 /// [`Observation::said_by`] for a message a person typed.
 pub const OPERATOR: &str = "operator";
 
-/// Whether the person wrote that they want to be asked first about a note, or no longer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Words in a message, by where they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Words {
+    pub message: i64,
+    /// In bytes of its text.
+    pub at: std::ops::Range<usize>,
+}
+
+/// What is asked of the messages of a person: whether they want to be asked first about
+/// note `note`, or no longer.
+#[derive(Debug, Clone, Copy)]
+pub struct Asking<'a> {
+    pub note: i64,
+    pub first: bool,
+    /// The sentence an agent took for that, in whatever words the person has. Without one
+    /// it takes the words of [`crate::words::ask_words`].
+    pub quote: Option<&'a str>,
+}
+
+/// Whether the person wrote that.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskedMeFirst {
-    /// In this message.
-    Yes(i64),
+    /// With these words.
+    Yes(Words),
     /// Somebody did, and the harness has not said yet who.
-    Unclear,
+    Unclear(Words),
     /// They wrote it, and it was for this other note.
     Used(i64),
     No,
+    /// crag was given no message of theirs at all, so nobody knows.
+    Unseen,
 }
 
 /// How many of the last messages of a person are looked at.
 const LAST_TYPED: usize = 2;
 
+/// How many are looked at for a sentence the agent gives. It says which one it means, and
+/// agents save what was decided when the work is done.
+const LAST_QUOTED: usize = 20;
+
 /// How many messages from before the last day are read before it is taken that no more of
 /// that day follow.
 const OLDER: usize = 100;
 
-/// Looks for the words of [`crate::words::ask_words`] in the last two messages a person
-/// typed: in `session` of `harness`, or in any of its sessions of the last day. Only what
-/// the harness says a person typed counts, whatever a message says of itself: a file the
-/// agent read, a notice and a message from another agent can all hold the words.
+/// Looks for it in the last messages a person typed: in `session` of `harness`, or in any
+/// of its sessions of the last day. A harness that `says_who` wrote a message is taken at
+/// its word, and only what a person typed counts: a notice and a message from another
+/// agent can hold the words as well. In one that does not, what it gives to its prompt
+/// hook is what the person sent. What a file or a tool says is never a message.
 ///
-/// An agent says which note it is for, so a sentence is good for the notes it names, or
-/// for one when it names none. Otherwise what a person said about one thing would do for
-/// everything there is. What they said last about note `note` is what counts for it.
+/// A sentence the agent gives is for the notes it says: "you don't have to ask me about any
+/// of these" is about several, and it is the agent that knows which. Without one, words are
+/// good for the notes their sentence names, or for one when it names none. What they said
+/// last about note `note` is what counts for it.
 pub fn asked_me_first(
     conn: &Connection,
     harness: &str,
     session: Option<&str>,
-    note: i64,
-    first: bool,
+    says_who: bool,
+    asking: &Asking,
 ) -> Result<AskedMeFirst> {
+    let Asking { note, first, .. } = *asking;
+    // As a message is kept.
+    let quote = asking.quote.map(|quote| scrub_lines(quote, TEXT_CAP));
+    // What ends it was said just now. Nobody goes back for that.
+    let is_far = first && quote.is_some();
+    let last = if is_far { LAST_QUOTED } else { LAST_TYPED };
     let since = crate::store::stamp::utc_iso_days_ago(1);
     let which = seen::Which {
         session,
@@ -145,7 +178,7 @@ pub fn asked_me_first(
         ..Default::default()
     };
     let mut typed: std::collections::HashMap<String, usize> = Default::default();
-    let mut found = AskedMeFirst::No;
+    let mut found = AskedMeFirst::Unseen;
     let mut older = 0;
     seen::newest(conn, &which, |row| {
         let Some(id) = row.session_id else {
@@ -156,56 +189,107 @@ pub fn asked_me_first(
             older += 1;
             return Ok(older < OLDER);
         }
+        if found == AskedMeFirst::Unseen {
+            found = AskedMeFirst::No;
+        }
         if row.said_by.as_deref().is_some_and(|by| by != OPERATOR) {
             return Ok(true);
         }
         let count = typed.entry(id).or_default();
-        if *count == LAST_TYPED {
+        if *count == last {
             return Ok(session.is_none());
         }
-        let is_typed = row.said_by.is_some();
+        let is_recent = *count < LAST_TYPED;
+        let is_typed = row.said_by.is_some() || !says_who;
         *count += usize::from(is_typed);
-        let message = row.id;
-        let said = crate::words::asks_in(&row.text);
-        if said.is_empty() {
+        let quoted = quote.as_deref();
+        let quoted = quoted.and_then(|quote| crate::words::quoted_in(&row.text, quote, first));
+        let known = crate::words::asks_in(&row.text);
+        if quoted.is_none() && known.is_empty() {
             return Ok(true);
         }
-        let served = served_by(conn, message)?;
-        if served.contains(&(note, !first)) {
+        let served = served_by(conn, row.id)?;
+        let is_over = |said: &crate::words::AskWords| {
+            said.first != first && (said.about.is_empty() || said.about.contains(&note))
+        };
+        if served.iter().any(|s| s.note == note && s.first != first)
+            || !is_recent && known.iter().any(is_over)
+        {
             // What was said before that about this note is over.
             return Ok(false);
         }
-        let said: Vec<_> = said
-            .into_iter()
-            .filter(|said| said.first == first)
-            .collect();
+        let is_meant = quoted.is_some() || quote.is_none();
+        // What the agent points at comes first: the other words are left for another note.
+        let known = known.into_iter();
+        let known = known.filter(|said| said.first == first && is_recent);
+        let said: Vec<_> = quoted.clone().into_iter().chain(known).collect();
         let is_named = |note: &i64| said.iter().any(|said| said.about.contains(note));
-        let open = said.iter().filter(|said| said.about.is_empty()).count();
-        let others = served
-            .iter()
-            .filter(|(other, of)| *of == first && *other != note && !is_named(other));
-        let others: Vec<i64> = others.map(|(other, _)| *other).collect();
-        let named = || said.iter().find_map(|said| said.about.first());
-        if is_named(&note) || others.len() < open {
+        let taken_by = |said: &crate::words::AskWords| {
+            let others = served.iter().filter(|s| s.first == first && s.note != note);
+            let mut others = others.filter(|s| !is_named(&s.note));
+            others.find(|s| s.has(&said.at)).map(|s| s.note)
+        };
+        let points_at = quoted.as_ref().map(|said| said.at.clone());
+        let is_free = |said: &&crate::words::AskWords| {
+            said.about.contains(&note)
+                || said.about.is_empty()
+                    && (points_at.as_ref() == Some(&said.at) || taken_by(said).is_none())
+        };
+        if let Some(said) = said.iter().find(is_free) {
+            let words = Words {
+                message: row.id,
+                at: said.at.clone(),
+            };
             if is_typed {
-                found = AskedMeFirst::Yes(message);
+                found = AskedMeFirst::Yes(words);
                 return Ok(false);
             }
-            found = AskedMeFirst::Unclear;
-        } else if let (Some(other), AskedMeFirst::No) = (others.first().or_else(named), found) {
-            found = AskedMeFirst::Used(*other);
+            found = AskedMeFirst::Unclear(words);
+        } else if found == AskedMeFirst::No && is_meant {
+            let named = || said.iter().find_map(|said| said.about.first().copied());
+            let other = said.iter().find_map(taken_by).or_else(named);
+            found = other.map_or(AskedMeFirst::No, AskedMeFirst::Used);
         }
         Ok(true)
     })?;
     Ok(found)
 }
 
-/// The notes a message was taken to be about, each with whether it set the mark.
-fn served_by(conn: &Connection, message: i64) -> Result<Vec<(i64, bool)>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT note_id, first FROM asks_said WHERE message = ?1")?;
-    let served = stmt.query_map([message], |row| Ok((row.get(0)?, row.get(1)?)))?;
+/// Words that were taken to be about a note, and whether they set the mark.
+struct Served {
+    note: i64,
+    first: bool,
+    /// Where they are in the message. A program from before that was kept took the whole
+    /// message.
+    at: Option<std::ops::Range<usize>>,
+}
+
+impl Served {
+    fn has(&self, at: &std::ops::Range<usize>) -> bool {
+        self.at
+            .as_ref()
+            .is_none_or(|own| crate::words::overlap(own, at))
+    }
+}
+
+fn served_by(conn: &Connection, message: i64) -> Result<Vec<Served>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT note_id, first, starts, ends FROM asks_said WHERE message = ?1")?;
+    let served = stmt.query_map([message], |row| {
+        let (starts, ends): (Option<usize>, Option<usize>) = (row.get(2)?, row.get(3)?);
+        Ok(Served {
+            note: row.get(0)?,
+            first: row.get(1)?,
+            at: starts.zip(ends).map(|(starts, ends)| starts..ends),
+        })
+    })?;
     Ok(served.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The words at that place, while the message is there.
+pub fn words_at(conn: &Connection, words: &Words) -> Result<Option<String>> {
+    let row = seen::by_id(conn, words.message)?;
+    Ok(row.and_then(|row| row.text.get(words.at.clone()).map(str::to_string)))
 }
 
 impl Observation {
@@ -553,21 +637,30 @@ mod tests {
             };
             record(&conn, &said).unwrap();
         };
-        let found = |session| asked_me_first(&conn, "codex", session, 1, true).unwrap();
+        const ASKING: &Asking = &Asking {
+            note: 1,
+            first: true,
+            quote: None,
+        };
+        let found = |session| asked_me_first(&conn, "codex", session, true, ASKING).unwrap();
         let is_yes = |session| matches!(found(session), Yes(_));
-        assert_eq!(found(None), No);
+        let is_unclear = |session| matches!(found(session), Unclear(_));
+        assert_eq!(found(None), Unseen);
         // A notice, a file, and another agent can all hold the words.
         says("s1", ASK, Some("task-notification"));
         says("s1", ASK, Some("peer"));
         assert_eq!((found(None), found(Some("s1"))), (No, No));
         says("s2", ASK, None);
-        assert_eq!(found(None), Unclear);
+        assert!(is_unclear(None));
         says("s1", ASK, Some(OPERATOR));
         assert!(is_yes(None) && is_yes(Some("s1")));
-        assert_eq!(found(Some("s2")), Unclear);
-        assert_eq!(found(Some("s3")), No);
-        let elsewhere = asked_me_first(&conn, "claude-code", None, 1, true).unwrap();
-        assert_eq!(elsewhere, No);
+        assert!(is_unclear(Some("s2")));
+        assert_eq!(found(Some("s3")), Unseen);
+        let elsewhere = asked_me_first(&conn, "claude-code", None, true, ASKING).unwrap();
+        assert_eq!(elsewhere, Unseen);
+        // Where a tool never says who wrote a message, the person did.
+        let never = asked_me_first(&conn, "codex", Some("s2"), false, ASKING).unwrap();
+        assert!(matches!(never, Yes(_)));
         // One more message of theirs does not take it away, and two do.
         says("s1", "and use whole cents", Some(OPERATOR));
         says("s1", ASK, Some("task-notification"));
@@ -579,17 +672,24 @@ mod tests {
         let old = "UPDATE observations SET seen_at = '2026-01-01T00:00:00.000000+00:00'
                     WHERE session_id = 's4'";
         conn.execute(old, []).unwrap();
-        assert!(found(None) == Unclear && is_yes(Some("s4")));
+        assert!(is_unclear(None) && is_yes(Some("s4")));
     }
 
-    /// An agent says which note a sentence was for. So it is good for one, or for those it
-    /// names, and what was said last about a note is what counts for it.
-    #[test]
-    fn a_sentence_is_good_for_one_note_and_for_what_it_says() {
-        use AskedMeFirst::*;
-        let conn = Connection::open_in_memory().unwrap();
-        crate::store::schema::ensure(&conn).unwrap();
-        let says = |text: &str| {
+    /// One session of one person, and an agent that says which note a sentence is for.
+    struct Talk(Connection);
+
+    impl Talk {
+        fn new() -> Talk {
+            let conn = Connection::open_in_memory().unwrap();
+            crate::store::schema::ensure(&conn).unwrap();
+            Talk(conn)
+        }
+
+        fn says(&self, text: &str) {
+            self.hears(text, OPERATOR);
+        }
+
+        fn hears(&self, text: &str, by: &str) {
             let said = Observation {
                 folder: "D:/w".into(),
                 project: None,
@@ -599,20 +699,134 @@ mod tests {
                 tool: None,
                 subject: None,
                 text: text.into(),
-                said_by: Some(OPERATOR.into()),
+                said_by: Some(by.into()),
             };
-            record(&conn, &said).unwrap();
+            record(&self.0, &said).unwrap();
+        }
+
+        fn found(&self, note: i64, first: bool, quote: Option<&str>) -> AskedMeFirst {
+            let asking = Asking { note, first, quote };
+            asked_me_first(&self.0, "codex", Some("s1"), true, &asking).unwrap()
+        }
+
+        /// What a save does once it takes a sentence for a note.
+        fn takes(&self, note: i64, first: bool, quote: Option<&str>) -> bool {
+            let AskedMeFirst::Yes(words) = self.found(note, first, quote) else {
+                return false;
+            };
+            let (from, to) = (words.at.start, words.at.end);
+            self.0
+                .execute(
+                    "INSERT OR REPLACE INTO asks_said (message, note_id, first, starts, ends)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![words.message, note, first, from, to],
+                )
+                .unwrap();
+            true
+        }
+    }
+
+    /// In whatever words, in whatever language: the agent understands them, and the person
+    /// wrote them.
+    #[test]
+    fn the_sentence_an_agent_gives_counts_when_the_person_wrote_it() {
+        use AskedMeFirst::*;
+        let talk = Talk::new();
+        let ask = "Intreaba-ma inainte sa schimbi asta";
+        let quote = Some("Întreabă-mă înainte să schimbi asta.");
+        talk.says(&format!("Testele nu ruleaza pe baza live. {ask}!"));
+        assert_eq!(
+            talk.found(1, true, None),
+            No,
+            "crag does not know the words"
+        );
+        let Yes(words) = talk.found(1, true, quote) else {
+            panic!("they wrote it");
         };
-        let found = |note, first| asked_me_first(&conn, "codex", Some("s1"), note, first).unwrap();
-        // What a save does once it takes a sentence for a note.
-        let takes = |note: i64, first: bool| match found(note, first) {
-            Yes(message) => {
-                let sql = "INSERT OR REPLACE INTO asks_said VALUES (?1, ?2, ?3)";
-                conn.execute(sql, params![message, note, first]).unwrap();
-                true
-            }
-            _ => false,
-        };
+        assert_eq!(words_at(&talk.0, &words).unwrap().as_deref(), Some(ask));
+        assert_eq!(
+            talk.found(1, true, Some("Ask me first")),
+            No,
+            "nobody wrote that"
+        );
+        // The agent knows which notes it is about.
+        assert!(talk.takes(1, true, quote) && talk.takes(2, true, quote));
+        assert_eq!(
+            talk.found(1, false, quote),
+            No,
+            "what set it does not end it"
+        );
+        talk.says("Never change the prices without my OK. Same for the texts, run them by me.");
+        assert!(talk.takes(2, true, Some("Never change the prices without my OK")));
+        assert!(talk.takes(3, true, Some("same for the texts, run them by me")));
+        // One that names a note is about no other.
+        talk.says("Run #8 by me before you change it.");
+        let names = Some("run #8 by me before you change it");
+        assert_eq!(talk.found(4, true, names), Used(8));
+        assert!(talk.takes(8, true, names));
+        // The words crag knows are left for what the agent did not point at.
+        talk.says("Run the logo by me. And ask me first about the colors.");
+        assert!(talk.takes(5, true, Some("Run the logo by me")) && talk.takes(6, true, None));
+        // A notice can hold the sentence as well, and the person did not write it.
+        talk.hears("The report says: run the fonts by me", "task-notification");
+        assert_eq!(talk.found(7, true, Some("run the fonts by me")), No);
+    }
+
+    /// It ends in any words too, and only with one that was typed just now.
+    #[test]
+    fn the_sentence_that_ends_it_was_typed_just_now() {
+        use AskedMeFirst::*;
+        let talk = Talk::new();
+        talk.says("Ask me first about the tax.");
+        assert!(talk.takes(1, true, None));
+        let quote = Some("nu mai trebuie să mă întrebi de taxe");
+        assert_eq!(talk.found(1, false, quote), No);
+        talk.says("Nu mai trebuie sa ma intrebi de taxe, e ok.");
+        assert_eq!(
+            talk.found(1, false, None),
+            No,
+            "crag does not know the words"
+        );
+        talk.says("go on");
+        assert!(matches!(talk.found(1, false, quote), Yes(_)));
+        talk.says("and on");
+        assert_eq!(talk.found(1, false, quote), No);
+        talk.hears("nu mai trebuie sa ma intrebi de taxe", "task-notification");
+        assert_eq!(talk.found(1, false, quote), No);
+    }
+
+    /// An agent saves when the work is done, some messages later. Whoever took it back in
+    /// the meantime is not asked for it again.
+    #[test]
+    fn a_sentence_is_found_some_messages_later_unless_it_was_taken_back() {
+        use AskedMeFirst::*;
+        let talk = Talk::new();
+        let quote = Some("run it by me before you change the refunds");
+        talk.says("Run it by me before you change the refunds.");
+        for _ in 1..LAST_QUOTED {
+            talk.says("go on");
+        }
+        assert!(matches!(talk.found(1, true, quote), Yes(_)));
+        talk.says("and on");
+        assert_eq!(talk.found(1, true, quote), No);
+
+        talk.says("Run it by me before you change the refunds.");
+        talk.says("Oh, you don't have to ask me about that.");
+        for text in ["go on", "and on"] {
+            talk.says(text);
+        }
+        assert_eq!(talk.found(1, true, quote), No);
+    }
+
+    /// An agent says which note a sentence was for. So it is good for one, or for those it
+    /// names, and what was said last about a note is what counts for it.
+    #[test]
+    fn a_sentence_is_good_for_one_note_and_for_what_it_says() {
+        use AskedMeFirst::*;
+        let talk = Talk::new();
+        let says = |text: &str| talk.says(text);
+        let found = |note, first| talk.found(note, first, None);
+        let takes = |note, first| talk.takes(note, first, None);
         says("Prices include tax. Ask me first before anyone changes this.");
         assert_eq!(found(1, false), No, "it ends nothing");
         assert!(takes(1, true) && takes(1, true), "one note, however often");

@@ -760,11 +760,101 @@ fn a_mark_nobody_asked_for_here_is_taken_back_in_front_of_the_agent() {
         hook(Event::PostTool, tool, &bed.db, &p)
     };
     let told = run("s2");
-    assert!(told.contains("Not marked. Only a person can"), "{told}");
+    assert!(told.contains("Not marked. Only a person can."), "{told}");
     assert_eq!(marks(), 0);
     // Where it was said it is still good.
     assert_eq!(run("s1"), "");
     assert_eq!(marks(), 1);
+}
+
+/// "Ask me first about #12" is done as it is typed, in every tool. No agent has to
+/// understand it, and it is told what was done.
+#[test]
+fn a_prompt_that_names_a_note_marks_it_and_ends_that() {
+    for tool in Harness::ALL {
+        let bed = crate::calls::bed::Bed::new(&format!("hook-asks-{}", tool.name()));
+        let at = repository(&bed.dir.join("shop"));
+        let by = Caller::new(None, None, Some(&at.to_string_lossy()));
+        let note = json!({ "story": "x", "headline": "Prices include tax", "subject": "s" });
+        let id = bed.save_by(&by, note)["source_id"].as_i64().unwrap();
+        let types = |text: &str| {
+            // Each finds in it what it calls the session, the folder and the prompt.
+            let mut p = prompt_at(&at, "s1", text);
+            for (name, of) in [
+                ("sessionId", "session_id"),
+                ("conversation_id", "session_id"),
+                ("workspacePath", "cwd"),
+            ] {
+                p[name] = p[of].clone();
+            }
+            hook(Event::Prompt, tool.name(), &bed.db, &p)
+        };
+        let marks = || {
+            let own = crag_core::record::own_asks(&bed.conn).unwrap();
+            (own.marked.len(), own.waiting.len())
+        };
+        // Who wrote it these tools say at the end of the turn.
+        let is_clear =
+            !tool.says_who_typed() || matches!(tool.dialect().author, harness::Author::Typed(_));
+        let hears = |said: &str, what: &str| {
+            // Some take it as JSON.
+            let said = said.replace("\\n", "\n");
+            assert_eq!(
+                said.contains(what),
+                tool.dialect().prompt_context,
+                "{}: {said}",
+                tool.name()
+            );
+        };
+        let said = types(&format!("Ask me first about #{id}."));
+        match is_clear {
+            true => {
+                hears(
+                    &said,
+                    &format!("Marked ask me first: #{id} shop: Prices include tax"),
+                );
+                assert_eq!(marks(), (1, 0), "{}", tool.name());
+            }
+            false => {
+                hears(
+                    &said,
+                    &format!("Marking #{id} ask me first once crag sees who wrote that."),
+                );
+                assert_eq!(marks(), (0, 1), "{}", tool.name());
+                continue;
+            }
+        }
+        // Another number, and somebody who only talks about one.
+        for text in [
+            "Ask me first about #999",
+            &format!("Merge #{id}, but ask me first"),
+        ] {
+            assert!(
+                !types(text).contains("Marked ask me first"),
+                "{}",
+                tool.name()
+            );
+            assert_eq!(marks(), (1, 0), "{}", tool.name());
+        }
+        // In words crag does not know, the agent reads what it can do.
+        let said = types(&format!("#{id} braucht mein OK nicht mehr"));
+        hears(
+            &said,
+            &format!("#{id} is still marked ask me first. If they no longer"),
+        );
+        assert_eq!(marks(), (1, 0), "{}", tool.name());
+        // They do not say which: the agent does.
+        let said = types("ok, stop asking me about that");
+        hears(
+            &said,
+            &format!("ask_first.\n#{id} shop: Prices include tax"),
+        );
+        assert_eq!(marks(), (1, 0), "{}", tool.name());
+        let said = types(&format!("You don't have to ask me about #{id} anymore"));
+        hears(&said, &format!("No longer marked ask me first: #{id} shop"));
+        assert_eq!(marks(), (0, 0), "{}", tool.name());
+        assert!(!types("stop asking me about that").contains("ask_first"));
+    }
 }
 
 /// Before the call where the tool shows that to its agent, once a session, and kept in the
@@ -788,7 +878,7 @@ fn a_session_is_told_of_a_mark_once() {
         how: Some("typed"),
         harness: None,
         session: None,
-        message: None,
+        words: None,
     };
     crag_core::record::ask(&bed.conn, &bed.install, &ask).unwrap();
     let call = |event: Event, session: &str| {

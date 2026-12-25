@@ -28,6 +28,7 @@ pub const CLAUDE_CODE_RECORD: super::author::Record = {
                     at: "message.content",
                     kind: Some(("type", "text")),
                     text_at: "text",
+                    added: None,
                 },
                 said: Said {
                     flags: &[("isCompactSummary", "compact-summary"), ("isMeta", "meta")],
@@ -65,6 +66,7 @@ pub const CLAUDE_CODE_RECORD: super::author::Record = {
                     at: "attachment.prompt",
                     kind: Some(("type", "text")),
                     text_at: "text",
+                    added: None,
                 },
                 said: Said {
                     flags: &[],
@@ -80,8 +82,9 @@ pub const CLAUDE_CODE_RECORD: super::author::Record = {
 };
 
 /// How Qwen Code records who wrote a prompt, as its source writes it
-/// (QwenLM/qwen-code, packages/core/src/services/chatRecordingService.ts;
-/// not yet seen in a transcript on this machine). Transcripts are
+/// (QwenLM/qwen-code, packages/core/src/services/chatRecordingService.ts), and
+/// as 0.31.1 was seen to, with what a prompt hook said in a part of its own behind
+/// what was typed. Transcripts are
 /// `~/.qwen/projects/<project>/chats/<session>.jsonl` (`~/.qwen/tmp/...`
 /// before). Every user record gets `provenance: "real_user"` from
 /// `createBaseRecord('user')` unless its writer says otherwise: a Mod's
@@ -106,6 +109,7 @@ pub const QWEN_CODE_RECORD: super::author::Record = {
                 at: "message.parts",
                 kind: None,
                 text_at: "text",
+                added: Some("<qwen:user-prompt-submit-context>"),
             },
             said: Said {
                 flags: &[

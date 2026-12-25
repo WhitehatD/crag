@@ -177,6 +177,9 @@ class Real:
     refuses = ()
     # What a session must not say, on the screen or to a log.
     never = None
+    # Whether it says that a prompt given like this is a script's. That is how an agent
+    # starts another one, so "ask me first" in it is nobody's word.
+    says_script = False
     # What another program of its maker leaves in a home, for a second round
     # with both there.
     beside = None
@@ -406,6 +409,7 @@ class RealClaudeCode(Real):
     """npm: @anthropic-ai/claude-code, bin/claude."""
 
     accepts = ((("mcp", "list"), r"crag:.*Connected"),)
+    says_script = True
 
     def set_up(self, m):
         path = m.home / ".claude.json"
