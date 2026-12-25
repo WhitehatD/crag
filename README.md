@@ -7,17 +7,96 @@
   </a>
 </p>
 
-<p align="center"><b>One memory on your computer that all your AI coding agents share,<br>so the next session knows what the last one decided.</b></p>
+<h3 align="center">Agents write the code. You decide.</h3>
 
-Sarah tells Claude Code that prices include tax, and Claude Code saves a short note.
-The next day she opens Codex in the same project and asks about the checkout. Before
-Codex answers, crag hands it the note.
+<p align="center">crag remembers what you decided and tells every AI coding agent you use,<br>so the next one doesn't undo it.</p>
 
-```text
-#1 22 Dec: Prices include tax. Don't add it at checkout.
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="./assets/ask-first.png">
+    <img src="./assets/ask-first.webp" width="830" alt="Emily tells Claude Code that tests never run on the live database, because they delete everything, and to ask her first. A pixel crab carries her note along the shore to Josh. He tells Codex to fix the failing tests, and Codex won't point them at the live database. Two weeks later another agent opens a pull request that does it anyway. crag stops it and asks Emily, and an agent fixes it before she looks. The live data is safe. crag works with Claude Code, Codex, Grok Build, GitHub Copilot, Gemini CLI, Kiro, Devin, Qwen Code, Factory Droid and OpenCode.">
+  </picture>
+</p>
+
+## What is crag?
+
+Your coding agents don't know what you told another one last week. They ask again, or
+they change back something you had already settled.
+
+crag is a small program that keeps your decisions for them. You tell one agent, "Tests
+never run on the live database. They delete everything." It saves that as a short note,
+with the date and who said it. From then on every agent you use is handed the note when it
+matters, in whatever tool, without you saying it again.
+
+If a decision should not change without you, add "ask me first". With crag's check on
+GitHub, a pull request that touches it then waits for your yes.
+
+## What it does
+
+### It keeps what you decide
+
+- **It writes things down while you work.** Your agent saves a note when something is
+  decided, fixed or turned out not to work. You can also just say "remember that".
+- **The newest decision counts.** When you change your mind, agents get the new one, with
+  the old one and its date under it. When two people decided differently, agents see both
+  until somebody settles it.
+- **It shows who decided.** Every note is signed on the computer it was written on. If
+  anybody changes its words later, it shows. You can also look up what stood on any day.
+
+### It tells your agents
+
+- **You don't have to ask.** The notes that fit come with your prompt, a line each. When
+  an agent opens a file, the note about that file comes along, and it says when the file
+  has changed since.
+- **It carries on where you stopped.** A new session hears what the last one was doing,
+  also when that was in another tool.
+- **It finds old sessions.** crag keeps what you typed, what your agents answered and what
+  their commands printed, and any agent can search it.
+- **It reads your documents.** With a prompt comes the passage of your project's Markdown
+  files that it is about.
+- **It starts with what you have.** At the install it offers to bring in the sessions your
+  agents already kept, so you don't begin with nothing.
+
+### It asks you first
+
+- **Agents are told to ask.** Say "ask me first" about a decision, and every agent reads
+  that you want to be asked before it changes.
+- **Pull requests wait.** A check on GitHub names who decided, quotes the decision and
+  asks that person for a review. No AI reads your code for it.
+- **An agent can fix it before you look.** What crag writes is all an agent needs to
+  repair the pull request. It can't say yes for you. The check turns green when you
+  approve, or when the change leaves your decision alone.
+- **You see it all on one page.** crag writes every decision about a repository into one
+  page, with who made it and who wants to be asked.
+
+### It works for a team
+
+- **One memory for each project.** What Emily tells her agent, Josh's agent knows within
+  about five minutes. Your other projects stay yours.
+- **Nobody else can read it.** Notes are encrypted on your computer before they leave, and
+  the server that passes them on can't open them.
+
+### It stays yours
+
+- **Everything is one file on your computer.** You need no account, and it works offline.
+- **It costs nothing to run.** Nothing runs in the background, and crag calls no AI
+  service, so there is no key and no second bill.
+- **You decide what it leaves alone.** It blacks out the passwords and keys it recognizes.
+  You can keep it out of a folder, pause it, and erase anything it kept.
 
 ## Install
+
+Say this to your coding agent.
+
+```text
+Set up crag. Follow https://crag.sh/setup.md
+```
+
+It installs crag, connects the agents on your computer and tells you what it did. Start
+a new session, and work as always.
+
+<details>
+<summary>Install it yourself</summary>
 
 On macOS and Linux
 
@@ -31,181 +110,144 @@ On Windows
 irm https://crag.sh/install.ps1 | iex
 ```
 
-With npm it is `npx @whitehatd/crag init`. After that, write `npx @whitehatd/crag`
-where this page says `crag`.
-
-crag connects the agents it finds and asks whether to bring in the sessions they
-already have. Then open a new terminal and run `crag status`, which says how each of
-them is connected. Start a new session in any of them and work as usual.
-
-crag is one file with nothing to install or download beside it, and it works offline.
-It runs on Windows, macOS and Linux, on Intel, AMD and ARM processors, and on FreeBSD.
-Nothing runs in the background. crag starts when an agent needs it and ends when it has
-answered.
-
-## What your agents get
-
-Your agents write short notes while they work, and crag keeps what every session
-saw. The next session is handed the notes that fit your prompt before it answers.
-When it opens a file that a note is about, it is handed that note. The newest note
-on a subject counts, and the older one stays below it with its date. When a new session
-goes on with the work of the last one in the folder, it also hears where that one
-stopped.
-
-With a prompt your agent also gets the page of your project that it is about, if one is.
-A page is a Markdown file you or your agents wrote, like docs, rules and an agent's own
-notes on the project. crag quotes the part that fits, as the file is at that moment, and
-says where two others are. It reads the pages of a project once, after your first prompt
-there, and again when they change, at low priority. On a laptop 225 short pages took
-between 37 and 80 seconds. A small network inside crag does this on your computer. It knows English,
-German and Dutch. `crag pause pages` turns it off.
-
-At the start there are no notes. If you want some from the work you did before, say
-"Run crag first-notes and do what it says" to an agent. It says what it would read and
-how many tokens that takes, and reads nothing before you say yes.
-
-<!-- The rows are agents.json, notes_with_prompt and notes_after_tool. -->
-
-| Notes come | with your prompt | when a file is opened |
-|---|:---:|:---:|
-| Claude Code | yes | yes |
-| Codex | yes | yes |
-| GitHub Copilot | yes | yes |
-| Gemini CLI | yes | yes |
-| Kiro | yes | yes |
-| Devin (Windsurf) | yes | yes |
-| Qwen Code | yes | yes |
-| Factory Droid | yes | yes |
-| OpenCode | yes | yes |
-| Grok Build desktop app (formerly Cursor) | no | yes |
-| Grok Build CLI | no | yes |
-
-Each of these agents can also save a note or search the memory at any time. Where
-the table says no, ask the agent to look in crag. It then gets the page as well.
-
-Cursor has been called Grok Build since November 30, 2026. Its desktop app, Devin and
-Kiro do not run without an account, so we have not watched a whole session in them.
-Their rows follow their own documentation.
-
-## Results
-
-Three public tests ask questions about long conversations that a memory has read
-before. With Claude Sonnet 5.5 answering, crag gets **94.7%** right on LoCoMo,
-**95.4%** on LongMemEval_S and **76.5 points** of 100 on BEAM 100K.
-
-<p align="center">
-  <a href="./bench/standard/README.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./assets/results-dark.svg">
-      <img src="./assets/results-light.svg" width="760" alt="crag beside Zep, Supermemory, Mem0 and Hindsight on LoCoMo, LongMemEval and BEAM 100K, with who answered and who graded.">
-    </picture>
-  </a>
-</p>
-
-Some makers report higher scores on each of these tests, most of them with other
-models. [`bench/standard`](./bench/standard/README.md) lists those we know, with who
-answered and who graded, and says how to run the tests yourself. With the smaller
-Claude Haiku 5.5, crag gets 91.4%, 88.6% and 71.5 points, and with Claude Opus 5.6
-96.2%, 97.8% and 72.8 points. The judges are gpt-4o-mini, gpt-4o and gpt-4o-mini. All of
-these runs, made in December 2026, used what crag handed over on December 1.
-
-A test build of version 1.1 had 98.6% on LongMemEval_S with Claude Opus 5.6 on
-December 23, 2026, graded by gpt-4o. It handed over about five times as much text for
-each question. That is no result of a release, so it is measured again on this one.
-
-## What stays on your computer
-
-crag is one program, and your memory is one file, `~/.crag/engine.db`. It holds the
-notes, and also what you type, what your agents answer and what their commands
-print. It also holds what crag read of your pages, to find them again. crag sends none of
-it anywhere, except the notes you choose to share.
-
-- crag blacks out passwords and keys it can tell by their form or by the word beside
-  them, in what a session types and prints and in the notes. It misses others. Treat
-  the file like the history of your shell.
-- Your agent sends what crag hands it to its AI company, like everything else in
-  the session.
-- An account is optional. crag offers one after the install, and on one computer it
-  works the same without it.
-- crag asks whether it may send counts of how it runs and which agents you use, under
-  a random number. Nothing goes out before you say yes, and then at most one report a
-  day. `crag telemetry show` prints it, and `crag telemetry off` stops it.
-
-You decide what crag leaves alone.
+With npm
 
 ```bash
-crag keep-out add <folder>    # record nothing in this folder
-crag pause 2h                 # record nothing for two hours
-crag pause pages              # hand over no pages of your projects, only notes
-crag forget last              # erase the last session
-crag forget thing 4711        # erase one message, answer or command by its number
+npx @whitehatd/crag init
 ```
 
-[SECURITY.md](./SECURITY.md) lists everything that can leave, what an account
-adds, and what crag cannot catch.
+crag runs on Windows, macOS, Linux and FreeBSD, on Intel, AMD and ARM processors.
 
-## Teams
+</details>
 
-A team can share the memory of a project. Emily tells her agent that prices include
-tax, and within about five minutes Josh's agent can know it too. Notes are sealed
-on your computer before they leave, and the server cannot read them. What your
-sessions saw is never shared. One small file in the repository, `.crag/core`, says
-which memory its notes go to, so your other projects stay yours.
+## Works with
 
-Every note is signed when it is saved, so you can check that nobody changed its
-words. `crag core verify` does that, and
-[a short Python script](./crates/crag-record/tests/verify_core.py) does it without
-crag.
+Claude Code, Codex, GitHub Copilot, Gemini CLI, Kiro, Devin (Windsurf), Qwen
+Code, Factory Droid, OpenCode and Grok Build (formerly Cursor).
 
-crag is free on one computer. To share a memory you set up a server of your own, with
-`crag serve`. [This guide](./deploy/serve/README.md) has every step, for you and for
-the people who join.
+Every one saves notes, searches them, shares them with your team and understands "ask me first".
+The rest depends on what the tool lets crag do.
 
-## Ask me first
+| | Notes with your message | A note with the file | Told before a change |
+|---|:---:|:---:|:---:|
+| Claude Code | yes | yes | yes |
+| Codex | yes | yes | yes |
+| Qwen Code | yes | yes | at the first touch |
+| OpenCode | yes | yes | at the first touch |
+| GitHub Copilot | yes | yes | at the first touch |
+| Gemini CLI | yes | yes | at the first touch |
+| Kiro | yes | yes | at the first touch |
+| Devin (Windsurf) | yes | yes | at the first touch |
+| Factory Droid | yes | yes | at the first touch |
+| Grok Build | no | yes | at the first touch |
 
-Some decisions should not change without you. Say so to your agent, "Prices include tax.
-Ask me first before anyone changes this", and every agent on the team reads beside that
-note that you asked to be asked. crag tells an agent. It cannot stop one.
+Kiro, Devin and the Grok Build desktop app need an account, so we could test those three
+only in part.
 
-A GitHub check does the same on pull requests. When one changes a file the note is
-about, it says so and asks for your review.
+## For a team and for pull requests
+
+On one computer crag is free and works right after the install. To share decisions with
+others, or to have pull requests wait, you also need a small server of your own for now.
+Sharing through crag.sh is not open yet.
+
+1. [Set up the server and invite your team](./deploy/serve/README.md)
+2. [Turn on the check for pull requests](./check/README.md)
+
+## How "ask me first" works
+
+**1. Say it to your agent.** In your own words and your own language, in every tool. You need
+no command.
+
+```text
+you    Tests never run on the live database. They delete everything. Ask me first.
+crag   Saved #12 in shop. Marked #12 ask me first.
+```
+
+"Run it by me before anyone changes that" does as well, also for something you decided long
+ago. Your agent understands you, and crag checks that you really typed that sentence, so an
+agent can't just claim it.
+
+**2. The other agents are told.** Josh's agent wasn't there when you decided. When it gets to
+that file, crag tells it that you want to be asked.
+
+**3. A pull request waits.** If one changes a file the decision is about, you are asked for a
+review, the check `crag / decisions` turns red, and one comment says why.
 
 > **Ask Emily Carter first**
 >
 > Emily Carter asked to be asked before this changes. This pull request changes
-> `src/checkout/total.ts`.
+> `.env.test`.
 >
-> Prices include tax. Don't add it at checkout.
+> Tests never run on the live database. They delete everything.
+>
+> It waits until Emily Carter approves this pull request or no longer asks.
 
-It passes when you approve or no longer ask. No AI reads your pull request. The check
-needs a memory your team shares. `crag check setup` gets a repository ready, and
-[the guide](./check/README.md) has every step.
+It turns green when you approve, or when the pull request is changed so that it leaves the
+file as it was. An agent can do that by itself. A newer note never counts as your yes,
+whoever saved it. The check goes by files, so it does not see the same mistake in a file no
+note is about.
 
-## Companies
+**4. It ends when you say so.** "You can change the test database on your own from now on", or
+"you don't have to ask me about any of these anymore". And when you've lost track, ask your
+agent, "What do I want to be asked about?"
 
-A company keeps its shared notes on [its own server](./deploy/serve/README.md), and
-that server cannot read them either. Write to support@crag.sh with any question.
+Your own workflows can react as well. The action says whether it waits and for whom, so
+it can start an agent or send you a message. [The guide](./check/README.md) has it all.
 
-## Take crag out
+## Questions
 
-```bash
-crag uninstall
-```
+**I already have an AGENTS.md or CLAUDE.md. Why crag?**
+Keep it. That file holds the rules for every session. crag keeps the decisions that come
+after it, one by one, and brings only those that fit. It leaves your project's file alone.
 
-That takes crag out of every agent and puts your settings files back as they were.
-`crag uninstall --agent codex` takes it out of one. Your notes stay in the folder
-`~/.crag` until you delete it.
+**My tool already has a memory. Why crag?**
+That memory stays in that one tool, and other people's agents never see it. crag is the
+same memory in all of them, and it knows who said what.
+
+**Is "ask me first" not what CODEOWNERS does?**
+CODEOWNERS asks somebody to review everything in a folder. "Ask me first" is about one
+decision. The pull request shows the sentence itself, and agents know it before they
+write the code.
+
+**Can crag stop an agent?**
+No. It tells an agent, and the agent can still ignore it. The pull request is where a
+change has to wait, once you make the check required on GitHub.
+
+**What leaves my computer?**
+Nothing crag keeps, unless you share it. Your agent sends what it reads to its AI company,
+as it does today. crag asks once whether it may send counts of how it runs, and they never
+hold your words. [Everything that can leave](./SECURITY.md)
+
+**How well does it find the right note?**
+Three public tests ask questions about long chats a memory has read. With Claude Sonnet
+5.5 answering, crag gets 94.7% on LoCoMo, 95.4% on LongMemEval_S and 76.5 of 100 points
+on BEAM 100K. Some makers report higher scores, most of them with other models.
+[All results, theirs too, and how to run the tests](./bench/standard/README.md)
+
+## When you need a command
+
+Most of the time you only talk to your agent. These are for the rest.
+
+| To | Type |
+|---|---|
+| see that crag works in each of your agents | `crag status` |
+| see what you want to be asked about | `crag ask-first` |
+| have crag record nothing for two hours | `crag pause 2h` |
+| keep crag out of a folder | `crag keep-out add <folder>` |
+| erase the last session | `crag forget last` |
+| take crag out of every agent, and keep your notes | `crag uninstall` |
+
+`crag --help` prints the others. If you installed with npm, write `npx @whitehatd/crag`
+where it says `crag`.
 
 ## Read more
 
-- `crag --help` prints every command, and `crag core -h` those for shared memories
-- [What crag keeps and how to report a security problem](./SECURITY.md)
-- [The format of the signed record](./crates/crag-record/README.md), and what a check does not prove
-- [How crag is measured](./bench/README.md)
-- [What changed](./CHANGELOG.md)
-- [Working on crag](./CONTRIBUTING.md)
+- [What crag keeps, and how to report a security problem](./SECURITY.md)
+- [What changed in each version](./CHANGELOG.md)
+- [How the signed record works](./crates/crag-record/README.md)
+- [How to work on crag](./CONTRIBUTING.md)
 
-crag is Fair Source, under the [FSL-1.1-ALv2](./LICENSE). You can use, read and
-change it for free, also at work. You can't sell it as a competing product. Each
-version becomes Apache 2.0 after two years. Built by
+You can use, read and change crag for free, also at work. You can't sell it as a competing
+product. Each version becomes Apache 2.0 after two years. The license is
+[FSL-1.1-ALv2](./LICENSE). For help, write to support@crag.sh. Built by
 [Alexandru Cioc](https://github.com/WhitehatD).
