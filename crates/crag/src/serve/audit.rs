@@ -1104,7 +1104,7 @@ pub(super) mod tests {
         bed.member("josh", 2);
         let sealed = office.says("Prices include tax.");
         assert_eq!(office.all("josh").len(), 1);
-        assert_eq!(bed.get("/v2/pull", "josh", &[("after", "1")]).0, 200);
+        bed.page("josh", 1);
         assert_eq!(office.forgets("josh", &sealed).0, 200);
         let restore = bed.send("/v2/restore", OWNER, &bed.ana.sealer(), &sealed.to_bytes());
         assert_eq!(restore.0, 200);

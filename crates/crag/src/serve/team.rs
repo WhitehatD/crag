@@ -259,6 +259,10 @@ async fn start(
             if let Some(had) = had {
                 mls::delete_group(&tx, &said::name(&owner.id, had))?;
             }
+            if b.put_back {
+                mls::forget_all(&tx, &team)?;
+            }
+            super::changed(&tx, core)?;
             tx.execute(
                 "INSERT OR REPLACE INTO team_cores (core, first, before) VALUES (?1, ?2, ?3)",
                 params![core, b.first, b.before],
@@ -382,6 +386,7 @@ async fn commit(
         // removed since.
         if mls::epoch(&tx, &team)? != before {
             taken(&tx, &owner, b.first, &b.commit, &b.ends)?;
+            super::changed(&tx, owner.core)?;
         }
         tx.commit()?;
         Ok(Json(posted))
@@ -498,6 +503,18 @@ pub(super) fn lacks_key(
     let has: Option<u32> = db.query_row(sql, params![owner.core, label], |r| r.get(0))?;
     let team = on_it(db, owner.core, &owner.id)?;
     Ok(has < Some(current) && !team.iter().any(|device| device.name == label))
+}
+
+/// Drops what a member's devices left to be let into the team with.
+pub(super) fn leave_anew(tx: &Transaction, member: &Member) -> Answer<()> {
+    let sql = "SELECT key FROM member_keys WHERE core = ?1 AND token_hash = ?2";
+    let mut stmt = tx.prepare_cached(sql)?;
+    let keys = stmt.query_map(params![member.core, member.who.token], |r| r.get(0))?;
+    for key in keys.collect::<rusqlite::Result<Vec<[u8; 32]>>>()? {
+        let key = PublicKey::from_bytes(&key).map_err(failed)?;
+        mls::forget(tx, &said::name(&member.id, 0), &key)?;
+    }
+    Ok(())
 }
 
 /// The core has a key that whoever had this label has not got.
@@ -670,6 +687,7 @@ pub(super) mod tests {
                 member: self.keys.member(),
                 fingerprint: print.try_into().unwrap(),
                 before: None,
+                put_back: false,
             };
             self.bed.post(said::START, self.token, &body)
         }

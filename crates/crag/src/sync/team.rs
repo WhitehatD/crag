@@ -35,6 +35,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -154,6 +155,8 @@ pub(super) struct Said {
     /// The number of the key entries are sealed with now.
     pub(super) epoch: u32,
     pub(super) team: Option<wire::Stand>,
+    /// Whether an owner left that key for this machine.
+    pub(super) is_wrapped: bool,
 }
 
 /// Follows the team to where the server has it, and gives the number of the key to seal
@@ -172,11 +175,14 @@ pub(super) fn follow(
     done: &mut Synced,
 ) -> Result<u32> {
     let (first, taken) = (said.team.map_or(0, |team| team.first), taken(conn, r.core)?);
-    // Without a team a core has no keys but those an owner wrapped. An owner makes one.
-    if said.team.is_none() && !r.is_owner {
+    // A server that was put back to an earlier day can have none again, or one from before
+    // the team this ledger is on. Nobody goes back to that: whoever was taken out since is on
+    // it. An owner makes a new one, whose keys come after all there were.
+    let is_gone = said.team.is_none() || taken > Some(first);
+    if is_gone && !r.is_owner {
         ensure!(
             taken.is_none(),
-            "the server does not have the team of {} any more",
+            "the server goes back to a team of {} from before the one it had. A computer of its              owner makes a new one when it syncs, and what you save here is sent after that",
             r.name
         );
         return Ok(said.epoch);
@@ -188,6 +194,8 @@ pub(super) fn follow(
         first,
         name: wire::name(&r.id.0, first),
         is_whole: taken == Some(first),
+        is_unsure: taken == Some(first) && !is_in_step(conn, r)?,
+        lacks: lacks(conn, r.core)?,
         own: Own::all(conn, install, r)?,
         seats: team::seats(conn, r.core)?,
         out: BTreeSet::new(),
@@ -195,14 +203,9 @@ pub(super) fn follow(
         reading,
         done,
     };
-    if said.team.is_none() {
-        work.begin(said.epoch)?;
+    if is_gone {
+        work.begin(said.epoch, taken.is_some())?;
     } else {
-        ensure!(
-            taken <= Some(first),
-            "the server goes back to a team of {} from before the one it has",
-            r.name
-        );
         let is_held = said.team.is_some_and(|team| team.is_held);
         if work.is_settled(said)? && !is_held {
             if r.is_owner {
@@ -298,6 +301,19 @@ pub(super) fn was_on(conn: &Connection, core: i64) -> Result<bool> {
 fn taken(conn: &Connection, core: i64) -> Result<Option<u32>> {
     let sql = "SELECT first FROM core_teams WHERE core = ?1";
     Ok(conn.query_row(sql, [core], |r| r.get(0)).optional()?)
+}
+
+/// Whether the server was not put back to an earlier day since this ledger last saw that it
+/// has the team as it is here.
+fn is_in_step(conn: &Connection, r: &Remote) -> Result<bool> {
+    let sql = "SELECT 1 FROM core_teams WHERE core = ?1 AND round = ?2";
+    Ok(conn.prepare_cached(sql)?.exists([r.core, r.round])?)
+}
+
+/// Whether the team this ledger is on was made without a key it has.
+fn lacks(conn: &Connection, core: i64) -> Result<bool> {
+    let sql = "SELECT 1 FROM core_teams WHERE core = ?1 AND lacks";
+    Ok(conn.prepare_cached(sql)?.exists([core])?)
 }
 
 fn after(number: u32) -> Result<u32> {
@@ -404,6 +420,13 @@ struct Work<'a> {
     name: String,
     /// Whether the team's keys and those from before it are all in the ledger.
     is_whole: bool,
+    /// Whether the server was put back to an earlier day since, and may have another team by
+    /// that name.
+    is_unsure: bool,
+    /// Whether this ledger has a key that whoever made the team had not: after the server was
+    /// put back, two computers of an owner each went on without the other. An owner makes the
+    /// team again then, with all of them.
+    lacks: bool,
     own: Vec<Own>,
     seats: Vec<Seat>,
     /// The labels of those who are out since this began, on the team or not.
@@ -426,8 +449,9 @@ impl Work<'_> {
             r: self.r,
             first: self.first,
             member: self.own[at].member.clone(),
-            needs_before: !self.is_whole,
+            needs_before: !self.is_whole || self.is_unsure,
             before: RefCell::default(),
+            welcome: RefCell::default(),
             ends: Vec::new(),
         }
     }
@@ -484,6 +508,8 @@ impl Work<'_> {
             return Ok(false);
         };
         if !self.is_whole
+            || self.is_unsure
+            || self.lacks
             || self.number(epoch)? != said.epoch
             || said.team.is_some_and(|team| team.waits)
             || self.own[1..].iter().any(|own| own.keys.is_some())
@@ -525,6 +551,11 @@ impl Work<'_> {
                 place = older;
             }
         }
+        if matches!(place, Place::On(..)) && self.is_unsure {
+            let sql = "UPDATE core_teams SET round = ?2 WHERE core = ?1";
+            self.conn.execute(sql, [self.r.core, self.r.round])?;
+            self.is_unsure = false;
+        }
         if matches!(place, Place::On(0, _)) {
             self.drop_older()?;
         }
@@ -565,7 +596,7 @@ impl Work<'_> {
                 team: &self.signed(None),
             }
             .sync(&self.name);
-            let before = line.before.take();
+            let (before, welcome) = (line.before.take(), line.welcome.take());
             let is_new = match synced {
                 // It may have a key of its own there, which nobody else has.
                 Err(Error::OutOfStep) => false,
@@ -593,10 +624,16 @@ impl Work<'_> {
                 Err(Error::Server(why)) if !why.is::<Went>() => {}
                 Err(Error::Refused | Error::Credential { .. }) if is_new => {}
                 Err(Error::Refused | Error::Credential { .. }) if !is_fresh => {
-                    self.read()?;
+                    self.read_with(at, welcome)?;
                     is_fresh = true;
                 }
                 Err(Error::Clock) => return Ok(Place::Late(at, self.is_off())),
+                // What this device has of the team is in the way of being let in again. An
+                // owner's makes a new team instead.
+                Err(why @ Error::OutOfStep) if !self.r.is_owner => {
+                    self.own[at].keys()?.set_aside(&self.name)?;
+                    return Ok(Place::Stuck(at, self.gone(&why)));
+                }
                 Err(
                     why @ (Error::Refused
                     | Error::Credential { .. }
@@ -619,6 +656,42 @@ impl Work<'_> {
     /// Reads what the server has that the keys here open.
     fn read(&mut self) -> Result<()> {
         super::pull(self.conn, self.r, self.reading, self.keys, self.done)
+    }
+
+    /// The same with the keys that whoever lets this device in offers. The entry that lets
+    /// somebody else in can be sealed with one of those, when they came before this device
+    /// came back to a team that was made again. A key from anybody else opens nothing that a
+    /// writer of this core sealed, and what it did not open is read again.
+    fn read_with(&mut self, at: usize, welcome: Option<Commit>) -> Result<()> {
+        let offered = match welcome {
+            Some(welcome) => self.own[at].keys()?.offered(&self.name, &welcome),
+            None => Ok(Vec::new()),
+        };
+        let mut lent = Vec::new();
+        for (epoch, key) in (0..).zip(offered.unwrap_or_default()) {
+            let number = self.number(epoch)?;
+            if let Entry::Vacant(place) = self.keys.entry(number) {
+                place.insert(*key.expose());
+                lent.push(number);
+            }
+        }
+        let read = self.read();
+        for number in &lent {
+            self.keys.remove(number);
+        }
+        if !lent.is_empty() {
+            self.reread()?;
+        }
+        read
+    }
+
+    /// Has everything the server has read from the start the next time.
+    fn reread(&mut self) -> Result<()> {
+        let sql = "UPDATE core_remotes SET pulled = 0 WHERE core = ?1";
+        self.conn.execute(sql, [self.r.core])?;
+        *self.reading = Reading::after(0);
+        self.done.unread.clear();
+        Ok(())
     }
 
     /// Why a device cannot go on with the team, and what helps.
@@ -651,63 +724,102 @@ impl Work<'_> {
     /// Takes the team's keys into the ledger, and with them those from before the team.
     /// Says whether there were any new ones.
     ///
-    /// Until this ledger is on the team it has keys that were wrapped with the secret of an
+    /// Until this ledger is on a team it has keys that were wrapped with the secret of an
     /// invite. Others can have read that, and with the server's help put another key in
     /// the place of one. So each is compared with the team's own, which nobody else can
     /// make, and gives way to it. The secret is of no more use then, and goes.
-    fn take(&mut self, at: usize, before: Option<Vec<u8>>) -> Result<bool> {
+    ///
+    /// A key that came from a team is nobody else's. When the server was put back to an
+    /// earlier day another one can have its number all the same, and then both are kept.
+    ///
+    /// `before` has what the server said of the keys from before the team, once it was asked.
+    fn take(&mut self, at: usize, before: Option<Option<Vec<u8>>>) -> Result<bool> {
         let Some(last) = self.own[at].at(&self.name)? else {
             return Ok(false);
         };
-        let place = self.own[at].keys()?;
-        let mut new = Keys::new();
-        let mut is_false = Vec::new();
-        for epoch in 0..=last {
-            let number = self.number(epoch)?;
-            let known = self.keys.get(&number);
-            if known.is_some() && self.is_whole {
-                continue;
-            }
-            let key = *place.core_key(&self.name, epoch)?.expose();
-            if known != Some(&key) {
-                is_false.extend(known.map(|_| number));
-                new.insert(number, key);
-            }
-        }
-        if self.is_whole && new.is_empty() {
+        let (core, place) = (self.r.core, self.own[at].keys()?);
+        let looks_at_all = !self.is_whole || self.is_unsure;
+        if looks_at_all && before.is_none() {
             return Ok(false);
         }
-        if let Some(sealed) = before {
+        let mut given = Vec::new();
+        for epoch in 0..=last {
+            let number = self.number(epoch)?;
+            if looks_at_all || !self.keys.contains_key(&number) {
+                given.push((number, *place.core_key(&self.name, epoch)?.expose()));
+            }
+        }
+        if let Some(sealed) = before.flatten() {
             let first = place.core_key(&self.name, 0)?;
             let before = open_before(&self.name, first.expose(), &sealed)?;
             // Whoever had the team's first key can seal this anew, also after they were
             // removed. So nothing in it is taken for a key that came with the team or later.
-            let missing =
-                |(number, _): &(u32, _)| *number < self.first && !self.keys.contains_key(number);
-            new.extend(before.into_iter().filter(missing));
+            given.extend(
+                before
+                    .into_iter()
+                    .filter(|(number, _)| *number < self.first),
+            );
         }
-        let (core, change) = (self.r.core, record::begin(self.conn)?);
-        for (number, key) in &new {
-            if is_false.contains(number) {
-                let sql = "DELETE FROM core_keys WHERE core = ?1 AND epoch = ?2";
-                change.execute(sql, params![core, number])?;
+
+        let had = super::all_keys(self.conn, core)?;
+        let (mut new, mut others, mut is_false) = (Keys::new(), Vec::new(), Vec::new());
+        let was_on_one = was_on(self.conn, core)?;
+        for (number, key) in &given {
+            let known = new.get(number).or_else(|| self.keys.get(number));
+            match known {
+                _ if had.contains(&(*number, *key)) && *number < self.first => {}
+                None => drop(new.insert(*number, *key)),
+                Some(known) if known == key => {}
+                // The team's own.
+                Some(_) if *number >= self.first => {
+                    match was_on_one {
+                        true => others.push((*number, *key, true)),
+                        false => is_false.push(*number),
+                    }
+                    new.insert(*number, *key);
+                }
+                Some(_) => others.push((*number, *key, false)),
             }
+        }
+        let lacks = match looks_at_all {
+            true => self.r.is_owner && was_on_one && had.iter().any(|one| !given.contains(one)),
+            false => self.lacks,
+        };
+        if self.is_whole && new.is_empty() && others.is_empty() && lacks == self.lacks {
+            return Ok(false);
+        }
+
+        let change = record::begin(self.conn)?;
+        for (number, key, is_number) in &others {
+            super::keep_other(&change, core, (*number, key), *is_number)?;
+        }
+        for number in &is_false {
+            let sql = "DELETE FROM core_keys WHERE core = ?1 AND epoch = ?2";
+            change.execute(sql, params![core, number])?;
+        }
+        for (number, key) in &new {
             keep_key(&change, core, *number, key)?;
         }
-        if taken(&change, core)?.is_none() {
+        if !was_on_one {
             let sql = "UPDATE core_remotes SET member = ?2 WHERE core = ?1";
             change.execute(sql, params![core, hex(&random()?)])?;
         }
         raise_floor(&change, core, self.number(last)?)?;
         change.execute(
-            "INSERT OR REPLACE INTO core_teams (core, first) VALUES (?1, ?2)",
-            params![core, self.first],
+            "INSERT INTO core_teams (core, first, round, lacks) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (core) DO UPDATE
+                SET round = CASE first WHEN excluded.first THEN round ELSE excluded.round END,
+                    first = excluded.first, lacks = excluded.lacks",
+            params![core, self.first, self.r.round, lacks],
         )?;
         change.commit()?;
-        self.is_whole = true;
+        if !others.is_empty() {
+            self.reread()?;
+        }
+        (self.is_whole, self.lacks) = (true, lacks);
         self.done.team.false_keys.extend(is_false);
         self.done.new_keys += new.len();
-        let is_new = !new.is_empty();
+        let is_new = !new.is_empty() || !others.is_empty();
         self.keys.append(&mut new);
         Ok(is_new)
     }
@@ -721,7 +833,9 @@ impl Work<'_> {
     /// with like everybody else. The others have to know who made a team before they have
     /// a key of it, and that a newer key is this owner's can be sealed with a key they
     /// have not got.
-    fn begin(&mut self, current: u32) -> Result<()> {
+    ///
+    /// `is_gone` says that the server has none any more that this ledger could go on with.
+    fn begin(&mut self, current: u32, is_gone: bool) -> Result<()> {
         let newest = self.keys.keys().last().copied();
         let reached = floor_of(self.conn, self.r.core)?.max(current);
         let first = match newest {
@@ -737,7 +851,7 @@ impl Work<'_> {
 
         self.first = first;
         self.name = wire::name(&self.r.id.0, first);
-        self.is_whole = false;
+        (self.is_whole, self.is_unsure) = (false, false);
         let oldest = self.own.len() - 1;
         self.own[oldest].open()?;
         let place = self.own[oldest].keys()?;
@@ -746,11 +860,12 @@ impl Work<'_> {
             Ok(()) | Err(Error::AlreadyAMember(_)) => {}
             Err(why) => return Err(why.into()),
         }
-        let before = match self.keys.is_empty() {
+        let had = super::all_keys(self.conn, self.r.core)?;
+        let before = match had.is_empty() {
             true => None,
             false => {
                 let key = place.core_key(&self.name, 0)?;
-                Some(seal_before(&self.name, key.expose(), self.keys)?)
+                Some(seal_before(&self.name, key.expose(), &had)?)
             }
         };
         let start = wire::Start {
@@ -758,7 +873,8 @@ impl Work<'_> {
             first,
             member: self.own[oldest].member.clone(),
             fingerprint: place.fingerprint(&self.name)?.as_slice().try_into()?,
-            before,
+            before: before.clone(),
+            put_back: self.r.round > 0 || is_gone,
         };
         if let Err(why) = self.r.post::<Value>(wire::START, &start) {
             // Another computer of this owner was faster, and the keys made here are
@@ -768,7 +884,7 @@ impl Work<'_> {
             }
             return Err(why);
         }
-        self.take(oldest, None)?;
+        self.take(oldest, Some(before))?;
         Ok(())
     }
 
@@ -782,14 +898,15 @@ impl Work<'_> {
         // cannot be let in. What is left after so many rounds waits for the next sync.
         for _ in 0..20 + 4 * self.seats.len() {
             let (at, epoch) = match place {
-                Place::On(at, epoch) => (at, epoch),
+                Place::On(at, epoch) if !self.lacks => (at, epoch),
                 Place::Late(_, why) => bail!(why),
                 // Another device of this owner is on the team, and lets this one in.
                 Place::Off if !self.is_urgent(said, &out)? => break,
-                // Nobody else could take this one out and let it in again.
-                Place::Off | Place::Stuck(..) => {
+                // Nobody else could take this one out and let it in again, or give the team
+                // the keys that only this one has.
+                Place::Off | Place::Stuck(..) | Place::On(..) => {
                     ensure!(!has_begun, "the team of {} cannot be made", self.r.name);
-                    self.begin(said.epoch)?;
+                    self.begin(said.epoch, false)?;
                     (has_begun, has_changed) = (true, true);
                     (place, out) = (self.catch_up()?, self.out()?);
                     continue;
@@ -1123,6 +1240,18 @@ impl Work<'_> {
     /// the server is at, once an owner has passed it on.
     fn number_to_seal_with(&self, place: &Place, said: Said) -> Result<u32> {
         let Place::On(at, epoch) = place else {
+            // This machine's key of that number can be another one than the server's.
+            let is_theirs = match self.is_whole {
+                true => !self.is_unsure,
+                false => self.r.round == 0 || said.is_wrapped,
+            };
+            ensure!(
+                is_theirs || !self.keys.contains_key(&said.epoch),
+                "the server of {} was put back to an earlier day, and this computer has to be let \
+                 in again: that is done when a computer of its owner syncs, and what you save \
+                 here is sent after that",
+                self.r.name
+            );
             return Ok(said.epoch);
         };
         let inside = self.members(*at)?;
@@ -1274,9 +1403,12 @@ struct Line<'a> {
     r: &'a Remote,
     first: u32,
     member: Member,
-    /// Whether to ask for the keys from before the team, and what came of it.
+    /// Whether to ask for the keys from before the team, and what the server said when it
+    /// was asked.
     needs_before: bool,
-    before: RefCell<Option<Vec<u8>>>,
+    before: RefCell<Option<Option<Vec<u8>>>>,
+    /// The commit that lets this key in, while it has not joined.
+    welcome: RefCell<Option<Commit>>,
     /// Whose seats end with the change that is posted.
     ends: Vec<Member>,
 }
@@ -1318,9 +1450,12 @@ impl Line<'_> {
 impl DeliveryService for Line<'_> {
     fn fetch(&self, _team: &str, at: Option<u64>) -> Result<News, ServerError> {
         let fetched: Fetched = self.ask(wire::FETCH, &self.fetches(at, false))?;
-        if fetched.before.is_some() {
-            self.before.replace(fetched.before);
+        if self.needs_before {
+            self.before.replace(Some(fetched.before));
         }
+        let mut commits = fetched.news.commits.iter();
+        let welcome = commits.find(|commit| commit.welcome.is_some());
+        self.welcome.replace(welcome.cloned());
         Ok(fetched.news)
     }
 
@@ -1361,19 +1496,28 @@ impl DeliveryService for Line<'_> {
 
 /// Every key a core had before its team was made, sealed under the first one of the team.
 /// Whoever is let in gets that one with the team's others, and can read what is older too.
-fn seal_before(team: &str, first: &[u8; 32], keys: &Keys) -> Result<Vec<u8>> {
+fn seal_before(team: &str, first: &[u8; 32], keys: &[(u32, [u8; 32])]) -> Result<Vec<u8>> {
+    Ok(Cipher::new(first).seal(BEFORE, &[team.as_bytes()], &numbered(keys))?)
+}
+
+fn open_before(team: &str, first: &[u8; 32], sealed: &[u8]) -> Result<Vec<(u32, [u8; 32])>> {
+    let opened = Cipher::new(first).open(BEFORE, &[team.as_bytes()], sealed);
+    let opened = opened.context("the keys from before the team do not open")?;
+    from_numbered(opened.expose())
+}
+
+/// Keys one after another, each behind its number.
+pub(super) fn numbered(keys: &[(u32, [u8; 32])]) -> Vec<u8> {
     let mut all = Vec::with_capacity(keys.len() * NUMBERED);
     for (number, key) in keys {
         all.extend(number.to_be_bytes());
         all.extend(key);
     }
-    Ok(Cipher::new(first).seal(BEFORE, &[team.as_bytes()], &all)?)
+    all
 }
 
-fn open_before(team: &str, first: &[u8; 32], sealed: &[u8]) -> Result<Keys> {
-    let opened = Cipher::new(first).open(BEFORE, &[team.as_bytes()], sealed);
-    let opened = opened.context("the keys from before the team do not open")?;
-    let (all, rest) = opened.expose().as_chunks::<NUMBERED>();
+pub(super) fn from_numbered(all: &[u8]) -> Result<Vec<(u32, [u8; 32])>> {
+    let (all, rest) = all.as_chunks::<NUMBERED>();
     ensure!(
         rest.is_empty(),
         "the keys from before the team are cut short"
@@ -1526,6 +1670,7 @@ mod tests {
             member: ashleys[0].member.clone(),
             needs_before: false,
             before: RefCell::default(),
+            welcome: RefCell::default(),
             ends: vec![],
         }
         .fetch("", at)
@@ -1683,9 +1828,7 @@ mod tests {
         let sealed = sealer
             .seal(&stolen, newest, &laptop.keys()[&newest])
             .unwrap();
-        let r = laptop.remote();
-        r.send::<Value>("/v2/push", &sealer, &sealed.to_bytes())
-            .unwrap();
+        laptop.push(&sealer, &sealed.to_bytes());
         let done = laptop.synced();
         assert_eq!(done.team.twice, ["desktop"]);
         assert_eq!(on(&laptop), ["desktop", "laptop"]);
@@ -2252,9 +2395,9 @@ mod tests {
 
     #[test]
     fn the_keys_from_before_a_team_open_only_for_it() {
-        let keys = Keys::from([(0, [1; 32]), (7, [2; 32])]);
+        let keys = vec![(0, [1; 32]), (7, [2; 32]), (7, [5; 32])];
         let sealed = seal_before("core#8", &[3; 32], &keys).unwrap();
-        assert_eq!(sealed.len(), 12 + 2 * NUMBERED + 16);
+        assert_eq!(sealed.len(), 12 + 3 * NUMBERED + 16);
         assert_eq!(open_before("core#8", &[3; 32], &sealed).unwrap(), keys);
         for (team, key) in [("core#9", [3; 32]), ("core#8", [4; 32])] {
             assert!(open_before(team, &key, &sealed).is_err());

@@ -1932,6 +1932,11 @@ pub(crate) fn synced_text(name: &str, done: &Synced) -> String {
     if done.new_keys > 0 {
         out.push_str(" The core has a new key.");
     }
+    if done.went_back {
+        out.push_str(
+            " The server had been put back to an earlier day, and has again what this computer has.",
+        );
+    }
     if done.forgotten > 0 {
         out.push_str(&format!(
             " The server dropped the words of {}.",

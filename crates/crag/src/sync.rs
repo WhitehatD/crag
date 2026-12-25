@@ -28,17 +28,22 @@ pub mod identity;
 pub mod public_log;
 pub mod team;
 
+#[cfg(test)]
+mod put_back;
+
 use crate::warm::Warm;
 use crate::wire::new_token;
 use crate::wire::public_log::About;
-use crate::wire::{self, address, as_hex, token_hash, Page, Wrapped};
+use crate::wire::{self, address, as_hex, token_hash, Mark, Page, Wrapped};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use crag_core::cores;
 use crag_core::record::{self, server, Install, Scope, Sealer, Taken};
 use crag_core::store::{open, stamp};
 use crag_core::words::printable;
+use crag_crypto::aead::Key as Cipher;
 use crag_crypto::ed25519::SigningKey;
 use crag_crypto::encoding::{base64url, hex, unbase64url, unhex};
+use crag_crypto::Domain;
 use crag_record::seal::{open_epoch, wrap_epoch, Form};
 use crag_record::{Entry, Id, Kind};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -69,8 +74,11 @@ pub struct Remote {
     /// The secret the core's keys are wrapped with for this machine.
     member: [u8; 32],
     pub is_owner: bool,
-    pulled: i64,
     pushed: i64,
+    /// How often its server was put back to an earlier day.
+    round: i64,
+    /// What `round` was when the key was registered.
+    key_round: i64,
     /// The writer key last registered with the server. While there is none, the
     /// core was not shared or joined to the end.
     key: Option<[u8; 32]>,
@@ -85,8 +93,8 @@ impl Remote {
 
     fn read(conn: &Connection, which: &str, given: impl rusqlite::Params) -> Result<Vec<Remote>> {
         let mut stmt = conn.prepare(&format!(
-            "SELECT r.core, c.id, c.name, r.url, r.token, r.label, r.member, r.owner, r.pulled,
-                    r.pushed, r.key, r.synced_at
+            "SELECT r.core, c.id, c.name, r.url, r.token, r.label, r.member, r.owner, r.pushed,
+                    r.round, r.key_round, r.key, r.synced_at
                FROM core_remotes r JOIN cores c ON c.n = r.core {which} ORDER BY c.name"
         ))?;
         let mut rows = stmt.query(given)?;
@@ -101,10 +109,11 @@ impl Remote {
                 label: r.get(5)?,
                 member: secret(&r.get::<_, String>(6)?)?,
                 is_owner: r.get(7)?,
-                pulled: r.get(8)?,
-                pushed: r.get(9)?,
-                key: r.get(10)?,
-                synced_at: r.get(11)?,
+                pushed: r.get(8)?,
+                round: r.get(9)?,
+                key_round: r.get(10)?,
+                key: r.get(11)?,
+                synced_at: r.get(12)?,
             });
         }
         Ok(found)
@@ -189,6 +198,69 @@ fn keep_key(conn: &Connection, core: i64, epoch: u32, key: &[u8; 32]) -> Result<
         params![core, epoch, hex(key)],
     )?;
     Ok(())
+}
+
+/// Every key of a core this machine has, also those whose number is another one's now.
+fn all_keys(conn: &Connection, core: i64) -> Result<Vec<(u32, [u8; 32])>> {
+    let sql = "SELECT epoch, secret FROM core_other_keys WHERE core = ?1";
+    let mut all: Vec<_> = keys_of(conn, core)?.into_iter().collect();
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query([core])?;
+    while let Some(r) = rows.next()? {
+        all.push((r.get(0)?, secret(&r.get::<_, String>(1)?)?));
+    }
+    Ok(all)
+}
+
+/// Keeps a key that has the number of another one. Each opens entries: two computers of an
+/// owner each made one after the server was put back to an earlier day. An entry that was
+/// passed over because its key was not here is met again, so the server is read from the
+/// start. A new one of `is_number` is what the others know by that number from now on.
+fn keep_other(
+    conn: &Connection,
+    core: i64,
+    (epoch, key): (u32, &[u8; 32]),
+    is_number: bool,
+) -> Result<()> {
+    if is_number {
+        let sql = "INSERT OR IGNORE INTO core_other_keys (core, epoch, secret)
+                   SELECT core, epoch, secret FROM core_keys WHERE core = ?1 AND epoch = ?2";
+        conn.execute(sql, params![core, epoch])?;
+        let sql = "UPDATE core_keys SET secret = ?3 WHERE core = ?1 AND epoch = ?2";
+        conn.execute(sql, params![core, epoch, hex(key)])?;
+    } else {
+        let sql = "INSERT OR IGNORE INTO core_other_keys (core, epoch, secret) VALUES (?1, ?2, ?3)";
+        conn.execute(sql, params![core, epoch, hex(key)])?;
+    }
+    conn.execute("UPDATE core_remotes SET pulled = 0 WHERE core = ?1", [core])?;
+    Ok(())
+}
+
+/// What the keys are sealed for that have the number of another one, under the newest of a
+/// core.
+const OTHERS: Domain = Domain::new("crag/other-keys/v1");
+
+fn seal_others(r: &Remote, keys: &Keys, others: &[(u32, [u8; 32])]) -> Result<Option<Wrapped>> {
+    let Some((epoch, under)) = keys.last_key_value().filter(|_| !others.is_empty()) else {
+        return Ok(None);
+    };
+    let about = [&r.id.0[..], &epoch.to_be_bytes()];
+    let sealed = Cipher::new(under).seal(OTHERS, &about, &team::numbered(others))?;
+    Ok(Some(Wrapped {
+        epoch: *epoch,
+        key: sealed,
+    }))
+}
+
+fn open_others(
+    r: &Remote,
+    epoch: u32,
+    under: &[u8; 32],
+    sealed: &[u8],
+) -> Result<Vec<(u32, [u8; 32])>> {
+    let about = [&r.id.0[..], &epoch.to_be_bytes()];
+    let opened = Cipher::new(under).open(OTHERS, &about, sealed)?;
+    team::from_numbered(opened.expose())
 }
 
 /// The oldest key number this ledger still seals with in a core.
@@ -325,6 +397,16 @@ fn agent() -> ureq::Agent {
 /// Makes one call and gives the body of the reply, which has at most `most`
 /// bytes.
 fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Result<Vec<u8>> {
+    Ok(call_marked(req, authorization, sent, most)?.0)
+}
+
+/// The same with the mark the server gives with it.
+fn call_marked(
+    req: ureq::Request,
+    authorization: &str,
+    sent: Sent,
+    most: usize,
+) -> Result<(Vec<u8>, Option<Mark>)> {
     let url = req.url().to_string();
     let req = match authorization {
         "" => req,
@@ -346,7 +428,10 @@ fn call(req: ureq::Request, authorization: &str, sent: Sent, most: usize) -> Res
     };
     match reply {
         Ok(reply) if reply.status() == 200 => {
-            body_of(reply, most).context("the server's reply cannot be read")
+            let mark = reply.header(wire::MARK).and_then(|mark| unhex(mark).ok());
+            let mark = mark.and_then(|mark| mark.try_into().ok());
+            let body = body_of(reply, most).context("the server's reply cannot be read")?;
+            Ok((body, mark))
         }
         Ok(reply) | Err(ureq::Error::Status(_, reply)) => {
             let status = reply.status();
@@ -412,14 +497,49 @@ impl Remote {
         serde_json::from_slice(&reply).context("the server's reply is not one this crag reads")
     }
 
+    /// Makes a call that relies on what the server has, and gives the mark of its last change
+    /// with the reply, unless this copy has seen that. When the server was put back to an earlier day, this copy forgets what
+    /// it knew of it and has to begin again.
+    fn relying(
+        &self,
+        conn: &Connection,
+        req: ureq::Request,
+        sent: Sent,
+        most: usize,
+        done: &mut Synced,
+    ) -> Result<(Vec<u8>, Option<Mark>)> {
+        let sql = "SELECT mark FROM core_remotes WHERE core = ?1";
+        let seen: Option<Mark> = conn.query_row(sql, [self.core], |r| r.get(0))?;
+        let req = match seen {
+            Some(seen) => req.set(wire::MARK, &hex(&seen)),
+            None => req,
+        };
+        match self.known(call_marked(req, &self.bearer(), sent, most)) {
+            Err(e) if status(&e) == Some(410) => {
+                begin_again(conn, self)?;
+                done.went_back = true;
+                Err(WentBack(self.name.clone()).into())
+            }
+            reply => reply.map(|(body, mark)| (body, mark.filter(|_| mark != seen))),
+        }
+    }
+
     /// Sends sealed entries, as the member whose key sealed them.
-    fn send<R: DeserializeOwned>(&self, path: &str, sealer: &Sealer, body: &[u8]) -> Result<R> {
+    fn send<R: DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        path: &str,
+        (sealer, body): (&Sealer, &[u8]),
+        done: &mut Synced,
+    ) -> Result<(R, Option<Mark>)> {
         let req = agent()
             .post(&format!("{}{path}", self.url))
             .query("core", &self.id.to_string())
             .query("sealer", &hex(&sealer.key()));
-        let reply = self.known(call(req, &self.bearer(), Sent::Entries(body), REPLY_MAX))?;
-        serde_json::from_slice(&reply).context("the server's reply is not one this crag reads")
+        let (reply, mark) = self.relying(conn, req, Sent::Entries(body), REPLY_MAX, done)?;
+        let reply = serde_json::from_slice(&reply);
+        let reply = reply.context("the server's reply is not one this crag reads")?;
+        Ok((reply, mark))
     }
 }
 
@@ -435,6 +555,8 @@ pub struct Synced {
     pub deletions: usize,
     /// How many entries of the core wait for one that is not here.
     pub waiting: usize,
+    /// The server had been put back to an earlier day, and was read from the start.
+    pub went_back: bool,
     /// Whose key signs as another computer than before: the label, and both names.
     pub renamed: BTreeSet<(String, String, String)>,
     /// Entries nobody can do anything with, counted by who sealed them and why.
@@ -475,7 +597,7 @@ fn sync_into(conn: &Connection, install: &Install, core: i64, done: &mut Synced)
     for _ in 0..OVERTAKEN {
         let r = shared(conn, core)?;
         match run(conn, install, &r, done) {
-            Err(e) if e.is::<Overtaken>() || status(&e) == Some(409) => {}
+            Err(e) if e.is::<Overtaken>() || e.is::<WentBack>() || status(&e) == Some(409) => {}
             ran => return ran.map(drop),
         }
     }
@@ -497,6 +619,46 @@ impl std::fmt::Display for Overtaken {
 }
 
 impl std::error::Error for Overtaken {}
+
+/// The server does not have the last change this copy saw there: its file was put back to an
+/// earlier day. This copy has forgotten what it knew of the server, so the next look begins
+/// at the start and sends whatever is missing there. It holds the core's name.
+#[derive(Debug)]
+struct WentBack(String);
+
+impl std::fmt::Display for WentBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the server of {} was put back to an earlier day: sync again, and it gets what it lost",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for WentBack {}
+
+/// Forgets how far this copy has read the server and what is there, unless another sync of
+/// it did so already.
+fn begin_again(conn: &Connection, r: &Remote) -> Result<()> {
+    let change = record::begin(conn)?;
+    let sql = "UPDATE core_remotes SET round = round + 1, pulled = 0, mark = NULL, pushed = 0
+                WHERE core = ?1 AND round = ?2";
+    if change.execute(sql, [r.core, r.round])? > 0 {
+        server::no_server(&change, r.core)?;
+    }
+    change.commit()
+}
+
+/// Keeps the last change of the server this copy saw, together with what it learned from it.
+/// That is worth nothing when another sync has found meanwhile that the server was put back.
+fn keep_mark(conn: &Connection, r: &Remote, mark: Option<Mark>) -> Result<()> {
+    let sql = "UPDATE core_remotes SET mark = MAX(IFNULL(mark, x''), IFNULL(?3, mark))
+                WHERE core = ?1 AND round = ?2";
+    let kept = conn.execute(sql, params![r.core, r.round, mark])?;
+    ensure!(kept > 0, WentBack(r.name.clone()));
+    Ok(())
+}
 
 /// Syncs every shared core of this ledger. One that fails does not stop the
 /// others.
@@ -736,7 +898,7 @@ fn run<'a>(
     done: &mut Synced,
 ) -> Result<Sending<'a>> {
     let (mut keys, said) = take_keys(conn, r, done)?;
-    let mut reading = Reading::after(r.pulled);
+    let mut reading = Reading::of(conn, r)?;
     pull(conn, r, &mut reading, &keys, done)?;
     // Before anything is signed, so that what the server says of whose this machine is goes
     // into the first identity its key signs.
@@ -744,7 +906,7 @@ fn run<'a>(
     // The server and the team know this machine by the key it seals with.
     let sealer = sits(conn, install, r.core)?;
     let known = sealer.key();
-    if r.key != Some(known) {
+    if r.key != Some(known) || r.key_round != r.round {
         register(conn, r, &sealer)?;
     }
     let followed = team::follow(conn, install, r, said, &mut keys, &mut reading, done);
@@ -839,21 +1001,54 @@ fn take_keys(conn: &Connection, r: &Remote, done: &mut Synced) -> Result<(Keys, 
     let member = "SELECT member FROM core_remotes WHERE core = ?1";
     let member = secret(&conn.query_row(member, [r.core], |r| r.get::<_, String>(0))?)?;
     for Wrapped { epoch, key } in &given.envelopes {
-        if from_team || keys.contains_key(epoch) {
+        if from_team || keys.contains_key(epoch) && r.round == 0 {
             continue;
         }
-        let key = open_epoch(&member, &r.id, &r.label, *epoch, key)
-            .with_context(|| format!("key {epoch} of {} did not open", r.name))?;
+        // After the server was put back another key can have the number, or it was left with
+        // a secret this machine had then.
+        let key = match open_epoch(&member, &r.id, &r.label, *epoch, key) {
+            Err(_) if r.round > 0 => continue,
+            opened => opened.with_context(|| format!("key {epoch} of {} did not open", r.name))?,
+        };
         let key: [u8; 32] = key.expose().as_slice().try_into()?;
-        keep_key(conn, r.core, *epoch, &key)?;
+        match keys.get(epoch) {
+            Some(known) if *known == key => continue,
+            Some(_) => {
+                let change = record::begin(conn)?;
+                keep_other(&change, r.core, (*epoch, &key), true)?;
+                change.commit()?;
+            }
+            None => keep_key(conn, r.core, *epoch, &key)?,
+        }
         // Whoever made this key made it because somebody may not have the ones
         // before it.
         raise_floor(conn, r.core, *epoch)?;
         keys.insert(*epoch, key);
         done.new_keys += 1;
     }
+    let on_none = !team::was_on(conn, r.core)?;
+    if let Some(Wrapped { epoch, key }) = given.others.filter(|_| on_none) {
+        let under = keys
+            .get(&epoch)
+            .map(|under| open_others(r, epoch, under, &key));
+        // Whoever has none of the keys it is sealed under has the ones from the team.
+        if let Some(Ok(others)) = under {
+            let known = all_keys(conn, r.core)?;
+            let change = record::begin(conn)?;
+            for (epoch, key) in others.iter().filter(|other| !known.contains(other)) {
+                keep_other(&change, r.core, (*epoch, key), false)?;
+            }
+            change.commit()?;
+        }
+    }
     let (epoch, team) = (given.epoch, given.team);
-    Ok((keys, team::Said { epoch, team }))
+    let is_wrapped = !from_team && given.envelopes.iter().any(|one| one.epoch == epoch);
+    let said = team::Said {
+        epoch,
+        team,
+        is_wrapped,
+    };
+    Ok((keys, said))
 }
 
 /// How far this copy has read what the server has.
@@ -868,6 +1063,14 @@ struct Reading {
 }
 
 impl Reading {
+    /// Where a copy goes on. One that kept no mark cannot show that its position is good, and
+    /// begins at the start.
+    fn of(conn: &Connection, r: &Remote) -> Result<Reading> {
+        let sql = "SELECT pulled FROM core_remotes WHERE core = ?1 AND mark IS NOT NULL";
+        let position = conn.query_row(sql, [r.core], |r| r.get(0)).optional()?;
+        Ok(Reading::after(position.unwrap_or(0)))
+    }
+
     fn after(position: i64) -> Reading {
         Reading {
             after: position,
@@ -893,7 +1096,11 @@ fn pull(
 ) -> Result<()> {
     loop {
         let after = reading.after;
-        let reply = r.get("/v2/pull", &[("after", &after.to_string())], wire::PAGE_MAX)?;
+        let req = agent()
+            .get(&format!("{}/v2/pull", r.url))
+            .query("core", &r.id.to_string())
+            .query("after", &after.to_string());
+        let (reply, mark) = r.relying(conn, req, Sent::Nothing, wire::PAGE_MAX, done)?;
         let page = Page::read(&reply)?;
         let is_empty = page.entries.is_empty() && !page.more;
         ensure!(
@@ -901,7 +1108,9 @@ fn pull(
             "the server's reply goes back to what this copy has read"
         );
         if page.last > after {
-            take_page(conn, r, reading, keys, &page, done)?;
+            take_page(conn, r, reading, keys, (&page, mark), done)?;
+        } else if mark.is_some() {
+            keep_mark(conn, r, mark)?;
         }
         if reading.stopped.is_some() || !page.more {
             return Ok(());
@@ -914,13 +1123,14 @@ fn take_page(
     r: &Remote,
     reading: &mut Reading,
     keys: &Keys,
-    page: &Page,
+    (page, mark): (&Page, Option<Mark>),
     done: &mut Synced,
 ) -> Result<()> {
     let mut unread = |sealer: &[u8; 32], why: String| {
         *done.unread.entry((hex(&sealer[..4]), why)).or_insert(0) += 1;
     };
     let change = record::begin(conn)?;
+    let others = all_keys(&change, r.core)?;
     reading.stopped = None;
     for (sealer, sealed) in &page.entries {
         if reading.begun.contains(&(*sealer, sealed.id)) {
@@ -932,7 +1142,11 @@ fn take_page(
             continue;
         }
         let key = match (sealed.check(&r.id, sealer), keys.get(&sealed.epoch)) {
-            (Ok(()), Some(key)) => Ok(key),
+            (Ok(()), Some(key)) => {
+                let same = others.iter().filter(|(n, _)| *n == sealed.epoch);
+                let same = same.map(|(_, other)| *other).filter(|other| other != key);
+                Ok(std::iter::once(*key).chain(same).collect::<Vec<_>>())
+            }
             (Err(why), _) => Err(why.to_string()),
             (Ok(()), None) => {
                 reading.stopped = Some(sealed.epoch);
@@ -948,7 +1162,12 @@ fn take_page(
                 continue;
             }
         };
-        match server::accept_sealed(&change, r.core, sealed, key)? {
+        let taken = server::accept_sealed(&change, r.core, sealed, &key)?;
+        if done.went_back && matches!(taken.0, Taken::Known) {
+            // It did not come now.
+            done.pulled -= 1;
+        }
+        match taken {
             (Taken::Refused(why), _) => unread(sealer, why),
             (Taken::Known, _) => {}
             (Taken::New | Taken::Waits, Some(Kind::Note)) => done.notes += 1,
@@ -960,6 +1179,7 @@ fn take_page(
             (Taken::New | Taken::Waits, _) => {}
         }
     }
+    keep_mark(&change, r, mark)?;
     if reading.stopped.is_some() {
         return change.commit();
     }
@@ -1013,8 +1233,8 @@ fn register(conn: &Connection, r: &Remote, sealer: &Sealer) -> Result<()> {
     };
     r.post::<Value>("/v2/writers", &body)?;
     conn.execute(
-        "UPDATE core_remotes SET key = ?2 WHERE core = ?1",
-        params![r.core, sealer.key()],
+        "UPDATE core_remotes SET key = ?2, key_round = ?3 WHERE core = ?1",
+        params![r.core, sealer.key(), r.round],
     )?;
     Ok(())
 }
@@ -1121,12 +1341,16 @@ impl Sending<'_> {
     }
 
     fn send(&self, batch: &Batch, position: i64, done: &mut Synced) -> Result<()> {
-        let mut forgotten = BTreeSet::new();
+        let (mut forgotten, mut mark) = (BTreeSet::new(), None);
         if !batch.sealed.is_empty() {
-            let reply: wire::Pushed = self.r.send("/v2/push", &self.sealer, &batch.body)?;
+            let sealed = (&self.sealer, &batch.body[..]);
+            let (reply, now): (wire::Pushed, _) =
+                self.r.send(self.conn, "/v2/push", sealed, done)?;
             forgotten.extend(reply.forgotten);
+            mark = now;
         }
         let change = record::begin(self.conn)?;
+        keep_mark(&change, self.r, mark)?;
         for (n, id, is_wordless) in &batch.sealed {
             let has = if forgotten.contains(&id.to_string()) {
                 server::DROPPED
@@ -1157,14 +1381,19 @@ fn forget(conn: &Connection, r: &Remote, done: &mut Synced) -> Result<()> {
             core: r.id.0,
             ids: some.iter().map(|(_, id)| wire::EntryId(id.0)).collect(),
         };
-        let reply: wire::Dropped = match r.post("/v2/forget", &body) {
+        let body = serde_json::to_value(&body)?;
+        let req = agent().post(&format!("{}/v2/forget", r.url));
+        let (reply, mark) = match r.relying(conn, req, Sent::Json(&body), REPLY_MAX, done) {
             Err(e) if status(&e) == Some(423) => {
                 done.held += some.len();
                 continue;
             }
             reply => reply?,
         };
+        let reply: wire::Dropped = serde_json::from_slice(&reply)
+            .context("the server's reply is not one this crag reads")?;
         let change = record::begin(conn)?;
+        keep_mark(&change, r, mark)?;
         for (n, _) in some {
             server::on_server(&change, *n, server::DROPPED)?;
         }
@@ -1247,8 +1476,9 @@ pub fn share(
                 label: record::team::called(&made.label),
                 member: random()?,
                 is_owner: true,
-                pulled: 0,
                 pushed: 0,
+                round: 0,
+                key_round: 0,
                 key: None,
                 synced_at: None,
             };
@@ -1290,7 +1520,13 @@ pub fn share(
 /// Forgets where a core was shared, and the keys, the members and the team it had there.
 fn unshare(conn: &Connection, core: i64) -> Result<()> {
     team::forget(conn, core);
-    for table in ["core_remotes", "core_keys", "core_members", "core_teams"] {
+    for table in [
+        "core_remotes",
+        "core_keys",
+        "core_other_keys",
+        "core_members",
+        "core_teams",
+    ] {
         conn.execute(&format!("DELETE FROM {table} WHERE core = ?1"), [core])?;
     }
     server::no_server(conn, core)
@@ -1436,7 +1672,14 @@ pub fn invite(conn: &Connection, install: &Install, core: i64, label: &str) -> R
         },
     };
     let line = to_line(INVITE_PREFIX, &new)?;
-    let opened = open_to(conn, &r, &keys, &new.pass, &line, false)?;
+    let opened = match open_to(conn, &r, &keys, &new.pass, &line, false) {
+        // It was put back to an earlier day and has not heard of the last keys.
+        Err(e) if status(&e) == Some(400) => {
+            sync(conn, install, core)?;
+            return invite(conn, install, core, &label);
+        }
+        opened => opened?,
+    };
     let expires_at = opened.expires_at.context("the server opened no invite")?;
     let key = SigningKey::from_seed(&new.seed)?;
     let change = record::begin(conn)?;
@@ -1497,6 +1740,8 @@ fn open_to(
          ON CONFLICT (core, label) DO UPDATE SET invite = excluded.invite",
         params![core, label, hex(&pass.member), line],
     )?;
+    let mut others = all_keys(conn, core)?;
+    others.retain(|(epoch, key)| keys.get(epoch) != Some(key));
     let wrapped = |(epoch, key): (&u32, &[u8; 32])| {
         Ok(Wrapped {
             epoch: *epoch,
@@ -1509,6 +1754,7 @@ fn open_to(
         reads: only_reads,
         token_hash: token_hash(&pass.token),
         envelopes: keys.iter().map(wrapped).collect::<Result<_>>()?,
+        others: seal_others(r, keys, &others)?,
     };
     let opened = r.post::<wire::Invited>("/v2/members", &body);
     if opened.as_ref().is_err_and(is_final) {
@@ -1620,7 +1866,7 @@ fn take_core(
             pass.core, pass.epoch
         )));
     }
-    pull(conn, r, &mut Reading::after(r.pulled), &keys, done)?;
+    pull(conn, r, &mut Reading::of(conn, r)?, &keys, done)?;
     if !server::has_first(conn, r.core)? {
         return Ok(Some(format!(
             "the server does not have the first entry of core {}: what it has is not the core \
@@ -1676,8 +1922,9 @@ fn begin_join(conn: &Connection, install: &Install, invite: &Invite) -> Result<R
         label: pass.label.clone(),
         member: pass.member,
         is_owner: false,
-        pulled: 0,
         pushed: 0,
+        round: 0,
+        key_round: 0,
         key: None,
         synced_at: None,
     };
@@ -1806,8 +2053,9 @@ impl ReadKey {
             label: pass.label.clone(),
             member: pass.member,
             is_owner: false,
-            pulled: 0,
             pushed: 0,
+            round: 0,
+            key_round: 0,
             key: None,
             synced_at: None,
         };
@@ -1915,8 +2163,10 @@ pub fn restore(conn: &Connection, install: &Install, core: i64) -> Result<usize>
             if batch.sealed.is_empty() {
                 continue;
             }
-            r.send::<Value>("/v2/restore", &sending.sealer, &batch.body)?;
+            let sealed = (&sending.sealer, &batch.body[..]);
+            let (_, mark): (Value, _) = r.send(conn, "/v2/restore", sealed, &mut done)?;
             let change = record::begin(conn)?;
+            keep_mark(&change, &r, mark)?;
             for (n, ..) in &batch.sealed {
                 server::on_server(&change, *n, server::WHOLE)?;
             }
@@ -2200,6 +2450,15 @@ mod tests {
             self.conn.query_row(sql, [with], |r| r.get(0)).unwrap()
         }
 
+        /// Sends what no sync would.
+        pub(super) fn push(&self, sealer: &Sealer, body: &[u8]) {
+            let done = &mut Synced::default();
+            let sent = self
+                .remote()
+                .send(&self.conn, "/v2/push", (sealer, body), done);
+            let _: (wire::Pushed, _) = sent.unwrap();
+        }
+
         pub(super) fn remote(&self) -> Remote {
             Remote::of(&self.conn, self.core()).unwrap().unwrap()
         }
@@ -2446,6 +2705,8 @@ mod tests {
         loses: Arc<Mutex<Option<&'static str>>>,
         /// No call of this path arrives.
         refuses: Arc<Mutex<Option<&'static str>>>,
+        /// Another server takes over right before the next call of this path.
+        turns: Arc<Mutex<Option<(&'static str, String)>>>,
     }
 
     impl Between {
@@ -2457,6 +2718,7 @@ mod tests {
                 asked: Default::default(),
                 loses: Default::default(),
                 refuses: Default::default(),
+                turns: Default::default(),
             };
             between.leads_to(server);
             let server = between.server.clone();
@@ -2464,13 +2726,14 @@ mod tests {
                 between.asked.clone(),
                 between.loses.clone(),
                 between.refuses.clone(),
+                between.turns.clone(),
             );
             std::thread::spawn(move || {
                 for client in listener.incoming() {
-                    let server = server.lock().unwrap().clone();
-                    let (asked, loses, refuses) = line.clone();
+                    let server = server.clone();
+                    let (asked, loses, refuses, turns) = line.clone();
                     std::thread::spawn(move || {
-                        pass_on(client.unwrap(), &server, &asked, &loses, &refuses)
+                        pass_on(client.unwrap(), &server, &asked, &loses, &refuses, &turns)
                     });
                 }
             });
@@ -2491,8 +2754,17 @@ mod tests {
             *self.refuses.lock().unwrap() = Some(path);
         }
 
+        pub(super) fn turn(&self, path: &'static str, server: &str) {
+            *self.turns.lock().unwrap() = Some((path, server.into()));
+        }
+
+        /// Everything arrives again, both ways.
         pub(super) fn allow(&self) {
             *self.refuses.lock().unwrap() = None;
+            *self.loses.lock().unwrap() = None;
+            if let Some((_, server)) = self.turns.lock().unwrap().take() {
+                self.leads_to(&server);
+            }
         }
 
         fn asked(&self) -> Vec<String> {
@@ -2503,10 +2775,11 @@ mod tests {
     /// Hands on one request, and closes both ends behind it.
     fn pass_on(
         mut client: TcpStream,
-        server: &str,
+        server: &Mutex<String>,
         asked: &Mutex<Vec<String>>,
         loses: &Mutex<Option<&'static str>>,
         refuses: &Mutex<Option<&'static str>>,
+        turns: &Mutex<Option<(&'static str, String)>>,
     ) -> Option<()> {
         let mut request = Vec::new();
         let mut piece = [0; 64 << 10];
@@ -2535,6 +2808,11 @@ mod tests {
         let close = b"\r\nconnection: close";
         let at = request.windows(2).position(|two| two == b"\r\n")?;
         request.splice(at..at, close.iter().copied());
+        let turn = turns.lock().unwrap().take_if(|(at, _)| *at == path);
+        if let Some((_, to)) = turn {
+            *server.lock().unwrap() = to.trim_start_matches("http://").into();
+        }
+        let server = server.lock().unwrap().clone();
         let mut there = TcpStream::connect(server).ok()?;
         there.write_all(&request).ok()?;
         let mut reply = Vec::new();
@@ -3317,9 +3595,7 @@ mod tests {
         // The id is in what is sealed, so the envelope is signed for a false one
         // by sealing with a key only the forger has.
         let forged = sealer.seal(&entry(&laptop), newest, &[9; 32]).unwrap();
-        let r = desktop.remote();
-        r.send::<wire::Pushed>("/v2/push", &sealer, &forged.to_bytes())
-            .unwrap();
+        desktop.push(&sealer, &forged.to_bytes());
         let done = tower.sync().unwrap();
         assert_eq!(done.notes, 1);
         let short = |key: [u8; 32]| hex(&key[..4]);
@@ -3330,7 +3606,7 @@ mod tests {
         tower.synced();
 
         let stranger = bed.machine("stranger", "x");
-        let core = cores::arrive(&stranger.conn, &r.id, NAME).unwrap();
+        let core = cores::arrive(&stranger.conn, &desktop.remote().id, NAME).unwrap();
         let key = record::newcomer(&stranger.conn, &stranger.install, core).unwrap();
         let first = "SELECT MIN(n) FROM record_entries WHERE core = ?1";
         let first = desktop.one(first, desktop.core());
@@ -3474,13 +3750,12 @@ mod tests {
             });
             let r = Remote {
                 url,
-                pulled: 5,
                 ..Remote::of(&laptop.conn, real.core).unwrap().unwrap()
             };
             pull(
                 &laptop.conn,
                 &r,
-                &mut Reading::after(r.pulled),
+                &mut Reading::after(5),
                 &Keys::new(),
                 &mut Synced::default(),
             )

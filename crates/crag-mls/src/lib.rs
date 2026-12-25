@@ -190,6 +190,12 @@ pub trait GroupKeys {
         approve: &dyn Fn(&Change) -> bool,
     ) -> Result<Change, Error>;
 
+    /// The keys of every epoch so far that this commit would bring, without joining. It
+    /// changes nothing. Who is in the core can be written down in what they seal: whoever
+    /// refused to join may read that with them and be asked again. Until then they are good
+    /// for nothing else.
+    fn offered(&self, core: &str, commit: &Commit) -> Result<Vec<Secret<[u8; 32]>>, Error>;
+
     /// Applies the commit that follows the current epoch, if it does what its
     /// [`op`](Commit::op) says and `approve` accepts it. `approve` is asked
     /// about a commit made here as well: the others will be, and this device

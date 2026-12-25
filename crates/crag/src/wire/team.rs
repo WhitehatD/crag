@@ -72,6 +72,9 @@ pub struct Start {
     /// The keys the core had before this team, sealed under its first one.
     #[serde(with = "bytes::option")]
     pub before: Option<Vec<u8>>,
+    /// The server was put back to an earlier day. So it can have what a device left to be let
+    /// in with and used since, and lets nobody in before they have synced.
+    pub put_back: bool,
 }
 
 #[derive(Serialize, Deserialize)]
