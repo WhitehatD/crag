@@ -779,6 +779,15 @@ mod tests {
             let open = std::fs::Permissions::from_mode(0o644);
             std::fs::set_permissions(record::file_of(&db), open).unwrap();
         }
+        // In a folder of one's own Windows gives it to nobody else by itself.
+        #[cfg(windows)]
+        {
+            let mut to_all = std::process::Command::new("icacls");
+            to_all
+                .arg(record::file_of(&db))
+                .args(["/grant", "*S-1-1-0:R"]);
+            assert!(to_all.output().unwrap().status.success());
+        }
         let said = key_line(&conn, &own);
         let more = said.strip_prefix(&line).unwrap();
         assert_eq!(more.lines().count(), 1, "{more}");

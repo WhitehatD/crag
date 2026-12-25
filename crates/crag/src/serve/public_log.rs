@@ -1063,12 +1063,20 @@ mod tests {
     /// The same data under another server, as after a restart. It has another address,
     /// and the name of its list stays.
     fn restarted(bed: &mut Bed, witnesses: &str, nearby: Arc<Nearby>) {
+        restarted_after("", bed, witnesses, nearby);
+    }
+
+    /// The same, after `sql` was done to its database: the server before still has its own
+    /// open, and would mend it.
+    fn restarted_after(sql: &str, bed: &mut Bed, witnesses: &str, nearby: Arc<Nearby>) {
         // The one before goes on, on a database of its own.
         let dir = folder(&format!("again-{}", bed.url.rsplit(':').next().unwrap()));
         let old = bed.dir.clone();
-        let sql = "VACUUM INTO ?1";
         let to = dir.join("cores.db");
-        bed.db.execute(sql, [to.to_string_lossy()]).unwrap();
+        let copy = "VACUUM INTO ?1";
+        bed.db.execute(copy, [to.to_string_lossy()]).unwrap();
+        bed.db = Connection::open(&to).unwrap();
+        bed.db.execute_batch(sql).unwrap();
         for file in ["list.key", "list.pub"] {
             if old.join(file).exists() {
                 std::fs::copy(old.join(file), dir.join(file)).unwrap();
@@ -1078,7 +1086,6 @@ mod tests {
             copy_folder(&old.join("list"), &dir.join("list"));
         }
         bed.url = for_test(&to, witnesses, nearby);
-        bed.db = Connection::open(&to).unwrap();
         bed.dir = dir;
         std::fs::remove_dir_all(old).ok();
     }
@@ -1261,8 +1268,7 @@ mod tests {
     fn a_list_that_starts_later_has_what_was_there() {
         let mut bed = Bed::new("later-list");
         let codes = push(&bed);
-        bed.db.execute_batch("DROP TABLE log_leaves").unwrap();
-        restarted(&mut bed, "", Arc::default());
+        restarted_after("DROP TABLE log_leaves", &mut bed, "", Arc::default());
         assert_eq!(check(&all_proven(&bed, &codes)).size, codes.len() as u64);
     }
 
@@ -1322,8 +1328,7 @@ mod tests {
         // As if it had stopped right after the codes went on the list.
         let undo = "UPDATE log_leaves SET leaf = NULL; UPDATE log_list SET leaves = 0;
                     DELETE FROM log_checkpoints;";
-        bed.db.execute_batch(undo).unwrap();
-        restarted(&mut bed, "", Arc::default());
+        restarted_after(undo, &mut bed, "", Arc::default());
         let said = all_proven(&bed, &codes);
         assert_eq!(check(&said).size, codes.len() as u64, "none is on it twice");
     }

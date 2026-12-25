@@ -123,12 +123,12 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y python3-cryptography
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # Without the server and the network that reads pages, as a very small device has it.
       - name: Test, the small program
         if: runner.os == 'Linux'
-        run: cargo test --workspace --no-default-features --locked
+        run: cargo test --workspace --no-default-features --locked --no-fail-fast
 
       # A browser or an edge function can sign and check entries with it. ring
       # is partly C, which clang builds for wasm; the runner has it.
