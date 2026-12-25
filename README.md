@@ -155,18 +155,20 @@ Sharing through crag.sh is not open yet.
 
 ## How "ask me first" works
 
-**1. Say it to your agent.** You need no command, and it is the same in every tool.
+**1. Say it to your agent.** In your own words and your own language, in every tool. You need
+no command.
 
 ```text
 you    Tests never run on the live database. They delete everything. Ask me first.
 crag   Saved #12 in shop. Marked #12 ask me first.
 ```
 
-For something you decided earlier, say "ask me first about #12". An agent can't mark a
-decision by itself. crag looks for the words in what you typed.
+"Run it by me before anyone changes that" does as well. Your agent understands you, and crag
+checks that you really typed that sentence, so an agent can't just claim it. For something you
+decided earlier, say "ask me first about #12".
 
-**2. Agents are told.** When an agent on your team is about to change it, crag tells it that
-you want to be asked.
+**2. The other agents are told.** Josh's agent wasn't there when you decided. When it gets to
+that file, crag tells it that you want to be asked.
 
 **3. A pull request waits.** If one changes a file the decision is about, you are asked for a
 review, the check `crag / decisions` turns red, and one comment says why.
