@@ -460,7 +460,7 @@ impl Run {
                 return;
             }
             eprintln!("crag: this moment was not kept: {e:#}");
-            usage::count_unkept(&crate::crag_home());
+            usage::count_unkept(crag_home);
         }
         // Nothing is torn down: the ledger is safe at every commit, and the
         // system takes the rest back.

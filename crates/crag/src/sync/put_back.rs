@@ -35,6 +35,15 @@ fn put_back(between: &Between, copy: &Path) -> Connection {
     Connection::open(copy).unwrap()
 }
 
+/// Somebody came or left after the copy was made, so the team in it is an old one. The owner
+/// makes it anew, the other computer asks to be let in, and the owner's next sync does that.
+fn in_again(owner: &Machine, other: &Machine) {
+    owner.synced();
+    let _ = other.sync();
+    owner.synced();
+    other.synced();
+}
+
 fn count(db: &Connection, sql: &str) -> i64 {
     db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -145,12 +154,11 @@ fn whoever_was_taken_out_since_gets_nothing_from_a_server_that_was_put_back() {
     put_back(&between, &copy);
     desktop.save("s", "not for the tower");
     let why = format!("{:#}", desktop.sync().unwrap_err());
-    assert!(why.contains("older key"), "{why}");
+    assert!(why.contains("let in again"), "{why}");
     let _ = tower.sync();
     assert!(!stories(&tower).contains(&"not for the tower".into()));
 
-    laptop.synced();
-    desktop.synced();
+    in_again(&laptop, &desktop);
     assert!(tower.sync().is_err());
     laptop.save("s", "nor is this");
     laptop.synced();
@@ -179,8 +187,7 @@ fn whoever_came_since_is_let_in_again_with_everything_they_wrote() {
     put_back(&between, &copy);
     let why = format!("{:#}", den.sync().unwrap_err());
     assert!(why.contains("not a member"), "{why}");
-    laptop.synced();
-    desktop.synced();
+    in_again(&laptop, &desktop);
     assert!(stories(&desktop).contains(&"from the den".into()));
     den.save("s", "saved while it was out");
     let line = laptop.invite("den").unwrap().line;
@@ -342,8 +349,9 @@ fn whatever_happens_in_between_everybody_ends_with_the_same() {
 
 /// The server is put back once, while people are taken out and let in again, each time with
 /// another key of the core, by an owner who has two computers. Those go on without anybody's
-/// help, although each may have made keys the other never saw. Whoever the server does not know any more is let in once
-/// more in the end, and then everybody has everything, also what was written outside.
+/// help, although each may have made keys the other never saw. Whoever the server does not
+/// know any more is let in once more in the end, and then everybody has everything, also what
+/// was written outside.
 #[test]
 fn whoever_comes_and_goes_in_between_everybody_ends_with_the_same() {
     for seed in 1..=8_u64 {

@@ -2238,6 +2238,7 @@ mod tests {
                 "checks",
                 "core_keys",
                 "core_members",
+                "core_other_keys",
                 "core_remotes",
                 "core_said",
                 "core_sign_ins",

@@ -3753,9 +3753,10 @@ mod catalog_tests {
         assert!(counted > 0, "no file says how many tools there are");
         for h in Harness::ALL {
             let d = h.dialect();
+            // A row for each tool, which is right for all of its programs.
             let row = readme
                 .lines()
-                .find(|l| l.starts_with(&format!("| {}", h.title())))
+                .find(|l| l.starts_with(&format!("| {} ", h.product().name)))
                 .unwrap_or_else(|| panic!("README.md has no row for {}", h.title()));
             let says: Vec<&str> = row.split('|').skip(2).map(str::trim).collect();
             let gets = [d.prompt_context, d.tool_context].map(|is| if is { "yes" } else { "no" });
