@@ -105,5 +105,7 @@ reach the others within about five minutes, and `crag core sync` brings them at 
   key. What he already had stays with him.
 - Everything the server has is in one folder, `~/.crag/serve`, or `/data` in the
   container. Stop the server before you copy it.
+- After you put a copy back, each computer sends what the server lost since, by itself, at its
+  next sync. Whoever joined after the copy was made needs a new invite.
 - `crag core delete acme/shop` takes the memory off the server. It asks you first, and a
   script says `--yes`. The notes stay on the computers that had them.

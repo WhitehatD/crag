@@ -115,6 +115,9 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   the server cannot read them. `crag core share`, `invite`, `join` and `remove-member` do
   it, and `crag core log` shows who came and went. Sharing through crag.sh is not open
   yet.
+- A server that was put back from a backup gets back what it lost. Each computer sees at
+  its next sync that the server is at an earlier day, and sends what is missing there,
+  deletions too. Whoever joined after the backup was made needs a new invite.
 - When two people answer the same subject without having seen each other's note, both
   answers are shown and the subject is called open. The next note on it, saved where both
   are known, settles it.
