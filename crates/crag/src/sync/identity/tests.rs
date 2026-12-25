@@ -6,7 +6,7 @@ use super::*;
 use crate::account::{Linked, FOR_TEST};
 use crate::serve::signs_in_for_test;
 use crate::sync::devices;
-use crag_core::record::WriterSeen;
+use crag_core::record::{self, WriterSeen};
 use crag_crypto::encoding::base64url;
 use crag_crypto::Message;
 use rusqlite::params;
@@ -176,6 +176,58 @@ fn a_ledger_from_before_says_whose_it_is_by_itself_and_only_once() {
     assert_eq!(person.name.as_deref(), Some("sarah"));
     assert_eq!(person.also_says_server, [] as [String; 0]);
     laptop.assert_verifies();
+}
+
+/// Whoever is to be asked first is a person, so that is who the others are told. Where
+/// only they say the name, the one the owner gave their computer stands beside it.
+#[test]
+fn whoever_asks_to_be_asked_first_is_called_by_their_name() {
+    let bed = signs_in("asks-first");
+    let laptop = bed.owner();
+    let desktop = bed.member(&laptop, "desktop");
+    let words = "Prices include tax.";
+    let new = record::NewAsk {
+        note: laptop.save("tax", words),
+        first: true,
+        how: Some("typed"),
+        harness: None,
+        session: None,
+        message: None,
+    };
+    record::ask(&laptop.conn, &laptop.install, &new).unwrap();
+    laptop.synced();
+    desktop.synced();
+    let note = desktop.one("SELECT id FROM insights WHERE content = ?1", words);
+    let asks = |m: &Machine, note: i64| {
+        let found = record::asked_first(&m.conn, &[note]).unwrap();
+        let who = found[&note].iter().map(|asker| asker.shown().to_string());
+        who.collect::<Vec<_>>()
+    };
+    assert_eq!(asks(&desktop, note), ["laptop"]);
+
+    identity::call_me(&laptop.conn, Some("Emily Carter")).unwrap();
+    laptop.save("other", "Something else.");
+    laptop.synced();
+    desktop.synced();
+    assert_eq!(asks(&desktop, note), ["Emily Carter (laptop)"]);
+
+    let service = Accounts::new("a7", "emily-c");
+    service.linked(|| sync_later(&laptop));
+    desktop.synced();
+    assert_eq!(asks(&desktop, note), ["emily-c"]);
+    let login = seen(&desktop, "laptop").person.login;
+    assert_eq!(login.as_deref(), Some("emily-c"));
+    // On her own computer it is hers, and nobody looks for her name.
+    let own = &record::asked_first(&laptop.conn, &[new.note]).unwrap()[&new.note][0];
+    assert!(own.own && own.person.is_none(), "{own:?}");
+
+    // An owner can have nobody named.
+    let core = laptop.remote().id;
+    identity::show_people(&laptop.conn, &core, false).unwrap();
+    laptop.save("other", "And something else.");
+    laptop.synced();
+    desktop.synced();
+    assert_eq!(asks(&desktop, note), ["laptop"]);
 }
 
 #[test]
@@ -359,12 +411,7 @@ fn whoever_the_account_service_refuses_reads_its_reason() {
             let mut stream = listener.accept().unwrap().0;
             let _ = stream.read(&mut [0; 8192]).unwrap();
             let length = body.len();
-            let reply = format!(
-                "HTTP/1.1 {status}
-content-length: {length}
-
-{body}"
-            );
+            let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\r\n{body}");
             stream.write_all(reply.as_bytes()).unwrap();
         });
         ask_for_seat(&url, "t", "c", "k")

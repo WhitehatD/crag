@@ -156,7 +156,7 @@ pub(crate) fn say_who<'a>(conn: &Connection, hits: impl IntoIterator<Item = &'a 
 
 fn asker_json(asker: &record::Asker) -> Value {
     let at = crag_core::store::stamp::iso_of_micros(asker.at);
-    json!({ "name": asker.name, "own": asker.own, "at": at })
+    json!({ "name": asker.shown(), "own": asker.own, "at": at })
 }
 
 /// The notes to say for the marks on the file at `path` that are not among `told`, each

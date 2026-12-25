@@ -68,6 +68,7 @@ pub use identity::is_owner;
 pub use key::{file_of, Install, Seen};
 pub use verify::{verify, verify_file, Missing, Verified};
 pub use who::{about, entry_named, outside, own_keys_used_twice, uncounted, unsigned, writers};
+pub use who::{called, Called};
 pub use who::{told, About, Person, Signed, Twice, Unsigned, Words, WriterSeen, Writers};
 pub use write::{attempt, declare, delete, label, may_write, save, started_again, writer};
 pub use write::{let_in, maker, new_key, newcomer, remove, take_seat, Maker, Sealer};

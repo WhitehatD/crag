@@ -967,6 +967,16 @@ impl Identity {
         Some((server.as_str(), how, link.name.as_str()))
     }
 
+    /// The login of the account a server knows them by, when its account service says it.
+    pub(super) fn login(&self) -> Option<String> {
+        let is_account = |link: &Link| {
+            let by = link.vouched.as_ref();
+            link.kind == PERSON && by.is_some_and(|by| by.proof_kind == ACCOUNT)
+        };
+        let (_, said, _) = self.vouched.iter().find(|(link, ..)| is_account(link))?;
+        said.get("login").cloned()
+    }
+
     /// What the person is called, and who says so besides the writer.
     pub(super) fn name(&self) -> Option<(String, Option<String>)> {
         let vouched = self.vouched.iter().find(|(link, ..)| link.kind == PERSON);

@@ -14,7 +14,7 @@
 //! that changed and who has approved, and the settings of the repository. Nothing here
 //! opens a file, runs git, uses the network or looks at a clock.
 
-use crate::record::{Asked, Decision, Decisions, NamedFile};
+use crate::record::{Asked, Called, Decision, Decisions, NamedFile};
 use crate::words::{clip, many, printable, quote};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -130,6 +130,9 @@ pub struct Settings {
     stand_in: Vec<String>,
     /// Paths that never bring a note up, as git's path patterns.
     pub ignore: Vec<String>,
+    /// What the core calls the person of a writer. It is only shown: a name there answers
+    /// for nobody.
+    called: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +273,19 @@ impl Settings {
         self.guesses.iter().find(|person| person.wrote_as(writer))
     }
 
+    /// Names the people of a core whom nothing in here does. The computer stands beside
+    /// each: that is what goes under `writers`.
+    pub fn call(&mut self, people: HashMap<String, Called>) {
+        let shown = people.into_iter().map(|(label, called)| {
+            let shown = match called.name == label {
+                true => label.clone(),
+                false => called.with(&label),
+            };
+            (label, shown)
+        });
+        self.called = shown.collect();
+    }
+
     /// Who a writer is, by the name the settings give them or else by the one the
     /// owner of the core gave.
     pub fn who(&self, writer: &str) -> Who {
@@ -282,7 +298,7 @@ impl Settings {
         });
         Who {
             guess,
-            ..Who::new(writer, None)
+            ..Who::new(self.called.get(writer).map_or(writer, |name| name), None)
         }
     }
 

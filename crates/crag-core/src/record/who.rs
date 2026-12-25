@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use crag_crypto::encoding::hex;
 use crag_record::{json, Header, Id, Kind, Late, LetIn, Link, Payload, State};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 // --- Keys and seats
 
@@ -126,6 +126,8 @@ pub struct Person {
     /// The server that knows their account or their company's login. It can know that
     /// without a name.
     pub known_by: Option<String>,
+    /// The login of their account, as the account service of that server says it.
+    pub login: Option<String>,
     /// The other seats of the core that are the same person's, by label: each says so of
     /// the other, and nobody else can.
     pub also: Vec<String>,
@@ -194,6 +196,7 @@ fn people(conn: &Connection, core: i64) -> Result<Vec<(Seat, Identity, Person)>>
             name,
             named_by: named_by.flatten(),
             known_by: identity.account().map(|(server, ..)| server.into()),
+            login: identity.login(),
             also: labels(&mut theirs),
             also_says_server: labels(&mut on_word),
         });
@@ -202,6 +205,45 @@ fn people(conn: &Connection, core: i64) -> Result<Vec<(Seat, Identity, Person)>>
     Ok(all
         .map(|((seat, identity, _), person)| (seat, identity, person))
         .collect())
+}
+
+/// What somebody in a core is called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Called {
+    pub name: String,
+    /// Whether the server of the core says so, and not they alone.
+    pub is_vouched: bool,
+}
+
+impl Called {
+    /// The name, for somebody who is to ask them. Anybody can say any name of themselves,
+    /// so without a server behind it the name the owner gave their computer is beside it.
+    pub fn in_full(&self, label: &str) -> String {
+        match self.is_vouched || self.name == label {
+            true => self.name.clone(),
+            false => self.with(label),
+        }
+    }
+
+    pub fn with(&self, label: &str) -> String {
+        format!("{} ({label})", self.name)
+    }
+}
+
+/// The people behind the seats of core `core`, by the label of each. One that gave no name
+/// is not in it, and nobody is where an owner wants no people named.
+pub fn called(conn: &Connection, core: i64) -> Result<HashMap<String, Called>> {
+    if !identity::shows_people(conn, core)? {
+        return Ok(HashMap::new());
+    }
+    let named = people(conn, core)?
+        .into_iter()
+        .filter_map(|(seat, _, person)| {
+            let is_vouched = person.named_by.is_some();
+            let name = person.name.filter(|name| !name.trim().is_empty())?;
+            Some((seat.label, Called { name, is_vouched }))
+        });
+    Ok(named.collect())
 }
 
 /// The keys of a core that signed two entries with one number: the first

@@ -538,9 +538,11 @@ impl Asked {
         let core = cores::name_of(conn, record.core).map_err(unreadable)?;
         let mut remarks = record.remarks.clone();
         remarks.extend(record.must_be_whole().err().map(|why| format!("{why}.")));
+        let mut settings = basis.merged.settings.clone();
+        settings.call(record::called(conn, record.core).map_err(unreadable)?);
         let page = page::Page {
             topics: &topics,
-            settings: &basis.merged.settings,
+            settings: &settings,
             core: crate::core_cmd::plain(&core),
             project: project.unwrap_or("this repository"),
             is_numbered: record.is_ledger,
@@ -682,7 +684,11 @@ impl Asks {
         record: &Record,
         project: Option<&str>,
     ) -> std::result::Result<Shown, Failed> {
-        let (base, settings) = (&self.base, &merged.settings);
+        let base = &self.base;
+        let conn = record.store.conn();
+        let mut settings = merged.settings.clone();
+        settings.call(record::called(conn, record.core).map_err(unreadable)?);
+        let settings = &settings;
         let last = match &self.head {
             Some(head) => head.clone(),
             None => repo.commit("HEAD")?,
@@ -696,7 +702,6 @@ impl Asks {
             opened: self.opened,
             reviews: Vec::new(),
         };
-        let conn = record.store.conn();
         let core = cores::name_of(conn, record.core).map_err(unreadable)?;
         let named = record::named_files(conn, record.core, project);
         let named = named.map_err(unreadable)?;

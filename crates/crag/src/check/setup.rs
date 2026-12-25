@@ -252,7 +252,9 @@ struct Member {
     github: Option<String>,
     name: String,
     writers: Vec<String>,
-    /// Where the guess comes from.
+    /// Whether that name is known, and not only guessed.
+    is_sure: bool,
+    /// Where it comes from.
     why: String,
     has_left: bool,
 }
@@ -261,7 +263,8 @@ fn team(writers: &[&WriterSeen], committers: &[Committer]) -> Vec<Member> {
     let mut team: Vec<Member> = Vec::new();
     for writer in writers {
         let label = writer.label.clone();
-        let mut member = guessed(writer, committers);
+        let member = known(writer, committers);
+        let mut member = member.unwrap_or_else(|| guessed(writer, committers));
         let is_known = |known: &&mut Member| match (&known.github, &member.github) {
             (Some(known), Some(github)) => is_same(known, github),
             _ => false,
@@ -269,6 +272,11 @@ fn team(writers: &[&WriterSeen], committers: &[Committer]) -> Vec<Member> {
         if let Some(known) = team.iter_mut().find(is_known) {
             known.writers.push(label);
             known.has_left &= writer.is_removed;
+            // What is only guessed of one computer is not known of the two.
+            if !member.is_sure {
+                known.is_sure = false;
+                known.why = member.why;
+            }
             continue;
         }
         member.writers.push(label);
@@ -276,6 +284,37 @@ fn team(writers: &[&WriterSeen], committers: &[Committer]) -> Vec<Member> {
         team.push(member);
     }
     team
+}
+
+/// Whether the logins an account service gives are names on GitHub. Those of crag.sh are:
+/// it gives one of nobody who did not sign in with GitHub. Any other may call people what
+/// it likes.
+fn has_github_logins(server: &str) -> bool {
+    let host = server.strip_prefix("https://").map(sync::host);
+    host.is_some_and(|host| host.ends_with(".crag.sh"))
+}
+
+/// Who a writer is, when the server of the core knows their account on GitHub.
+fn known(writer: &WriterSeen, committers: &[Committer]) -> Option<Member> {
+    let person = &writer.person;
+    let server = person
+        .known_by
+        .as_ref()
+        .filter(|by| has_github_logins(by))?;
+    let github = person.login.as_ref().filter(|name| is_github_name(name))?;
+    let here = committers.iter().find(|who| is_same(&who.github, github));
+    Some(Member {
+        github: Some(github.clone()),
+        name: printable(here.map_or(github, |who| &who.name)),
+        writers: Vec::new(),
+        is_sure: true,
+        why: format!(
+            "{} is {github}, who signed in to {} with GitHub.",
+            printable(&writer.label),
+            sync::host(server)
+        ),
+        has_left: false,
+    })
 }
 
 /// Who a writer may be: the account it says it is of, or somebody who commits here
@@ -286,6 +325,7 @@ fn guessed(writer: &WriterSeen, committers: &[Committer]) -> Member {
         github: Some(who.github.clone()),
         name: printable(&who.name),
         writers: Vec::new(),
+        is_sure: false,
         why: format!("{} commits here as {}.", printable(&who.name), who.github),
         has_left: false,
     };
@@ -320,6 +360,7 @@ fn guessed(writer: &WriterSeen, committers: &[Committer]) -> Member {
         github: github.map(String::from),
         name: printable(label),
         writers: Vec::new(),
+        is_sure: false,
         why: match github {
             Some(github) => format!("{} says it is {github} on crag.sh.", printable(label)),
             None => format!(
@@ -377,6 +418,7 @@ impl Member {
             )
         };
         match &self.github {
+            Some(github) if self.is_sure => said + &part(github),
             Some(github) => format!("{said}{}\nguess = true", part(github)),
             // A name nobody can have, so that one that is left in is noticed.
             None => said + comment(&part("\"NAME ON GITHUB\"")).trim_end(),
@@ -610,7 +652,8 @@ fn new_who_step(team: &[Member]) -> Vec<Line> {
         let names: Vec<String> = member.writers.iter().map(|w| printable(w)).collect();
         listed(&names)
     };
-    let guesses = team.iter().filter_map(|member| {
+    let guesses = team.iter().filter(|member| !member.is_sure);
+    let guesses = guesses.filter_map(|member| {
         let github = member.github.clone()?;
         Some((label(member), github))
     });
@@ -821,6 +864,73 @@ mod tests {
         let none = is(None, "sarah-laptop");
         assert_eq!(guess("sarah-laptop", Some("Sarah Jones")), none);
         assert_eq!(guess("---", None), is(None, "---"));
+    }
+
+    /// What crag.sh says of an account is what GitHub said, and nobody has to look whether
+    /// it is right. The word of any other server is a guess, and so is one computer of two.
+    #[test]
+    fn whoever_signed_in_with_github_is_known_and_not_guessed() {
+        let of = |label: &str, server: &str, login: &str| WriterSeen {
+            person: record::Person {
+                name: Some(login.into()),
+                named_by: Some(server.into()),
+                known_by: Some(server.into()),
+                login: Some(login.into()),
+                ..record::Person::default()
+            },
+            ..writer(label, None)
+        };
+        let here = [Committer {
+            name: "Emily Carter".into(),
+            github: "emilycarter".into(),
+        }];
+        let sure = of("DESKTOP-1", "https://api.crag.sh", "EmilyCarter");
+        let member = known(&sure, &here).unwrap();
+        assert_eq!(member.github.as_deref(), Some("EmilyCarter"));
+        assert_eq!(member.name, "Emily Carter");
+
+        let text = |writers: &[&WriterSeen]| settings_text("acme/shop", &team(writers, &here));
+        let one = text(&[&sure]);
+        assert!(
+            !one.contains(
+                "
+guess = true"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.contains("# DESKTOP-1 is EmilyCarter, who signed in to api.crag.sh with GitHub."),
+            "{one}"
+        );
+        let settings = Settings::read(&one).unwrap();
+        let who = settings.who("DESKTOP-1");
+        assert_eq!(who.github.as_deref(), Some("EmilyCarter"));
+
+        // Her other computer is only called like her.
+        let other = writer("emily-old", None);
+        let two = text(&[&sure, &other]);
+        assert!(
+            two.contains(
+                "
+guess = true"
+            ),
+            "{two}"
+        );
+        assert_eq!(Settings::read(&two).unwrap().who("DESKTOP-1").github, None);
+
+        for server in [
+            "https://cores.acme.com",
+            "http://api.crag.sh",
+            "https://api.crag.sh.example.com",
+            "https://notcrag.sh",
+        ] {
+            assert!(!has_github_logins(server), "{server}");
+            assert_eq!(known(&of("a", server, "emilycarter"), &here), None);
+        }
+        assert_eq!(
+            known(&of("a", "https://api.crag.sh", "Emily Carter"), &here),
+            None
+        );
     }
 
     fn steps(app: Option<App>, command: Option<&str>) -> String {

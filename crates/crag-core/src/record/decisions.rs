@@ -14,7 +14,7 @@
 //! [`topics`] is the same for somebody who reads them all: each decision with what
 //! stood before it.
 
-use super::asks::{covers, in_order, Asked, Asker, Cover};
+use super::asks::{covers, in_order, Asked, Asker, Cover, People};
 use super::place::{self, placed, At, Placed, Places, PLACED};
 use super::{header_of, id_of, one_moment, payload_of, rest_of, view};
 use crate::store::stamp;
@@ -168,6 +168,7 @@ pub fn topics(conn: &Connection, core: i64, project: Option<&str>) -> Result<Top
     let others = without_files(conn, core, project)?;
     let mut covers = covers(&mut subjects, core)?;
     covers.retain(|cover| cover.holds() && !cover.is_deleted());
+    let mut people = People::default();
     for note in naming.into_iter().chain(others) {
         if seen.contains(&note.placed.id) {
             continue;
@@ -195,7 +196,9 @@ pub fn topics(conn: &Connection, core: i64, project: Option<&str>) -> Result<Top
         }
         let earlier = subjects.under(&answers)?;
         let is_about = |cover: &&Cover| read.iter().any(|answer| cover.is_about(answer.note));
-        let mut askers = covers.iter().filter(is_about).map(Cover::asker).collect();
+        let askers = covers.iter().filter(is_about);
+        let askers = askers.map(|cover| cover.asker(conn, &mut people));
+        let mut askers = askers.collect::<Result<_>>()?;
         in_order(&mut askers);
         found.all.push(Topic {
             earlier: subjects.read_all(&earlier)?,

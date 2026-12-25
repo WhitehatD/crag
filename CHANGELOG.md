@@ -49,7 +49,8 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   whenever it reads the note. crag can tell an agent. It cannot stop one. The mark is
   a signed entry of its own, so it reaches everybody in the core. It stays when somebody
   saves a newer note about the same thing, and when somebody else deletes the note. You
-  end it with "stop asking me first".
+  end it with "stop asking me first". The team reads your name, as crag.sh or your
+  company's login knows you. A name only you say has that of your computer beside it.
 - An agent cannot mark anything by itself. One of the last two messages a person typed
   in the session has to say "ask me first", and to end it "stop asking me first". A
   sentence is good for one note, or for those it names by number. When no hook says which
@@ -92,6 +93,7 @@ had 189 MB afterwards. It may be cut off at any moment and goes on where it was.
   is there, and says what is left to do with the commands and the addresses for this
   repository. It guesses names on GitHub from the commits and marks each with
   `guess = true`. A guess counts for nothing until somebody takes that line out.
+  Whoever is logged in to crag.sh with GitHub is known, and not guessed.
 - `crag check --page` writes every note about the files of a repository as one page to
   open in a browser: who said it, when, whether it is signed, who wants to be asked
   first, what is still open and what stood before. It has no script and loads nothing,

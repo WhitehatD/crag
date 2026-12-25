@@ -18,6 +18,7 @@
 use super::accept::{judge_again, words};
 use super::decisions::{writer, Decision, NamedFile, Spot, Subjects};
 use super::enter::{enter, Scope, SESSION_WAIT};
+use super::who::{called, Called};
 use super::write::{attempt, is_failure, Next, Writer};
 use super::{header_of, id_of, number, one_moment, within, Install};
 use crate::store::stamp;
@@ -25,6 +26,7 @@ use anyhow::{ensure, Context, Result};
 use crag_record::{Asks, FileSeen, Header, Id, Link, Payload, Place};
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -37,10 +39,33 @@ pub struct Asker {
     /// What the core calls them ([`Decision::writer`]). Empty for a mark this ledger
     /// has not signed yet.
     pub name: String,
+    /// The person behind that, as somebody is told who has to ask them ([`called`]).
+    /// `None` when nobody says a name, and for a mark of this ledger.
+    pub person: Option<String>,
     /// Whether it is this ledger's own.
     pub own: bool,
     /// When, in microseconds since the epoch.
     pub at: u64,
+}
+
+impl Asker {
+    /// Who that is.
+    pub fn shown(&self) -> &str {
+        self.person.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// The people of every core that was looked into, by the label of their seat.
+#[derive(Default)]
+pub(super) struct People(HashMap<i64, HashMap<String, Called>>);
+
+impl People {
+    fn of(&mut self, conn: &Connection, core: i64) -> Result<&HashMap<String, Called>> {
+        Ok(match self.0.entry(core) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(called(conn, core)?),
+        })
+    }
 }
 
 /// Something somebody asked to be asked first about.
@@ -350,12 +375,19 @@ impl Cover {
         self.marked.is_none()
     }
 
-    pub fn asker(&self) -> Asker {
-        Asker {
-            name: self.mark.by.clone(),
-            own: self.mark.own,
-            at: self.mark.at,
-        }
+    pub fn asker(&self, conn: &Connection, people: &mut People) -> Result<Asker> {
+        let Mark { core, own, at, .. } = self.mark;
+        let name = self.mark.by.clone();
+        let called = match own {
+            true => None,
+            false => people.of(conn, core)?.get(&name),
+        };
+        Ok(Asker {
+            person: called.map(|called| called.in_full(&name)),
+            name,
+            own,
+            at,
+        })
     }
 
     /// Whether this note is one of those the mark holds over.
@@ -417,9 +449,11 @@ pub fn asked_first(conn: &Connection, notes: &[i64]) -> Result<HashMap<i64, Vec<
         return Ok(found);
     }
     let _one_moment = one_moment(conn)?;
+    let mut people = People::default();
     for cover in told(&mut Subjects::new(conn)?)? {
         for note in notes.iter().filter(|note| cover.is_about(**note)) {
-            found.entry(*note).or_default().push(cover.asker());
+            let asker = cover.asker(conn, &mut people)?;
+            found.entry(*note).or_default().push(asker);
         }
     }
     found.values_mut().for_each(in_order);
@@ -450,6 +484,7 @@ pub fn asked_about(
     }
     let _one_moment = one_moment(conn)?;
     let mut found = Vec::new();
+    let mut people = People::default();
     for cover in told(&mut Subjects::new(conn)?)? {
         let is_here = cover.mark.core == core && cover.project == project.unwrap_or_default();
         let (Some(marked), true) = (cover.mark.note, is_here) else {
@@ -461,7 +496,7 @@ pub fn asked_about(
                 current.push(marked);
             }
             found.push(AskedAbout {
-                asker: cover.asker(),
+                asker: cover.asker(conn, &mut people)?,
                 marked,
                 current,
             });
@@ -484,7 +519,7 @@ pub fn has_asks(conn: &Connection) -> Result<bool> {
 pub(super) fn in_order(askers: &mut Vec<Asker>) {
     askers.sort_by(|a, b| (a.at, &a.name).cmp(&(b.at, &b.name)));
     let mut seen = HashSet::new();
-    askers.retain(|asker| seen.insert((!asker.own).then(|| asker.name.clone())));
+    askers.retain(|asker| seen.insert((!asker.own).then(|| asker.shown().to_string())));
 }
 
 // --- Asking, and taking it back
@@ -540,13 +575,15 @@ pub fn ask(conn: &Connection, install: &Install, new: &NewAsk) -> Result<AskDone
         ensure!(is_there, "there is no note #{id}");
         let mut theirs = Vec::new();
         if !new.first {
-            let (own, others): (Vec<_>, Vec<_>) = holding_over(conn, id)?
-                .into_iter()
-                .map(|cover| cover.asker())
-                .partition(|asker| asker.own);
-            let mut others = others;
+            let mut people = People::default();
+            let mut askers = Vec::new();
+            for cover in holding_over(conn, id)? {
+                askers.push(cover.asker(conn, &mut people)?);
+            }
+            let (own, mut others): (Vec<_>, Vec<_>) =
+                askers.into_iter().partition(|asker| asker.own);
             in_order(&mut others);
-            theirs.extend(others.into_iter().map(|asker| asker.name));
+            theirs.extend(others.iter().map(|asker| asker.shown().to_string()));
             if own.is_empty() {
                 return Ok(match theirs.is_empty() {
                     true => AskDone::Nobody,
