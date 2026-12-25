@@ -36,6 +36,28 @@ struct Accounts {
     asked: Arc<Mutex<Vec<Value>>>,
 }
 
+/// The head and the body of what was sent, all of it: a server that leaves some unread
+/// resets the connection, and its reply may be lost on the way.
+fn request(stream: &mut std::net::TcpStream) -> (String, String) {
+    let mut said = Vec::new();
+    loop {
+        let mut part = [0; 4096];
+        let n = stream.read(&mut part).unwrap();
+        assert!(n > 0, "it hung up");
+        said.extend_from_slice(&part[..n]);
+        let text = String::from_utf8_lossy(&said).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let length = head.to_ascii_lowercase();
+        let length = length.split("content-length: ").nth(1).unwrap();
+        let length: usize = length.lines().next().unwrap().trim().parse().unwrap();
+        if body.len() >= length {
+            return (head.to_string(), body.to_string());
+        }
+    }
+}
+
 impl Accounts {
     fn new(account: &str, login: &str) -> Accounts {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -45,24 +67,10 @@ impl Accounts {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut said = Vec::new();
-                let body = loop {
-                    let mut part = [0; 4096];
-                    let n = stream.read(&mut part).unwrap();
-                    said.extend_from_slice(&part[..n]);
-                    let text = String::from_utf8_lossy(&said).into_owned();
-                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                        continue;
-                    };
-                    let length = head.to_ascii_lowercase();
-                    let length = length.split("content-length: ").nth(1).unwrap();
-                    let length: usize = length.lines().next().unwrap().trim().parse().unwrap();
-                    if body.len() >= length {
-                        assert!(head.starts_with("POST /v1/machine/core-seat "), "{head}");
-                        assert!(head.contains("Bearer crag_m_test"), "{head}");
-                        break serde_json::from_str::<Value>(body).unwrap();
-                    }
-                };
+                let (head, body) = request(&mut stream);
+                assert!(head.starts_with("POST /v1/machine/core-seat "), "{head}");
+                assert!(head.contains("Bearer crag_m_test"), "{head}");
+                let body: Value = serde_json::from_str(&body).unwrap();
                 let now = stamp::now_micros() / 1_000_000;
                 let payload = json!({
                     "aud": "crag-cores", "seat": true, "core": body["core"], "key": body["key"],
@@ -409,7 +417,7 @@ fn whoever_the_account_service_refuses_reads_its_reason() {
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let mut stream = listener.accept().unwrap().0;
-            let _ = stream.read(&mut [0; 8192]).unwrap();
+            request(&mut stream);
             let length = body.len();
             let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\r\n{body}");
             stream.write_all(reply.as_bytes()).unwrap();

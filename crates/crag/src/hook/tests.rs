@@ -1174,7 +1174,8 @@ fn a_session_launched_in_a_workspace_narrows_to_the_projects_it_touched() {
         let here = standing_in(conn, &w, "codex-2").unwrap();
         let mut p: Vec<String> = here.projects().into_iter().map(str::to_string).collect();
         p.sort();
-        assert_eq!(here.folder(Some(&w)), crag_core::paths::slash(&w));
+        let real = crate::left_off::resolved(&w);
+        assert_eq!(here.folder(Some(&w)), crag_core::paths::slash(&real));
         p
     };
     assert_eq!(names(&conn), ["crag", "harbor"], "no evidence yet");

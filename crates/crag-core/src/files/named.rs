@@ -37,7 +37,11 @@ pub fn full(path: &str, folder: &str) -> String {
     let path = crate::paths::slash(path);
     let path = match rooted(&path) {
         true => path,
-        false => format!("{}/{path}", crate::paths::slash(folder)),
+        // `/` already ends in the slash: two of them would name another computer.
+        false => match crate::paths::slash(folder).as_str() {
+            "/" => format!("/{path}"),
+            folder => format!("{folder}/{path}"),
+        },
     };
     let path = match path.len() {
         2 if drive(&path).is_some() => format!("{path}/"),
@@ -377,6 +381,8 @@ mod tests {
             ("/", "", "/"),
             ("D:", "", "D:/"),
             ("a.rs", "D:", "D:/a.rs"),
+            // Where macOS says that `/var` leads.
+            ("private/var", "/", "/private/var"),
         ] {
             assert_eq!(full(path, folder), want, "{path}");
         }
