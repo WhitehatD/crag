@@ -1308,7 +1308,7 @@ fn a_file_that_does_not_come_is_not_one_that_is_not_there() {
         let away = hub.bed.dir.join("away.pack");
         std::fs::rename(pack, &away).unwrap();
         std::fs::remove_file(pack.with_extension("idx")).unwrap();
-        let mut unpack = std::process::Command::new("git");
+        let mut unpack = crag_core::start::program("git");
         let input = std::fs::File::open(&away).unwrap();
         let unpack = unpack.args(["unpack-objects", "-q"]).current_dir(&there);
         assert!(unpack.stdin(input).status().unwrap().success());

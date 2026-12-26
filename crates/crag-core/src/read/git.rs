@@ -13,6 +13,7 @@
 //! is told to start none ([`command`]).
 
 use super::gitdir;
+use crate::start;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -47,7 +48,7 @@ pub fn command(args: &[&str], cwd: &Path) -> std::io::Result<Command> {
     if reads_files && has_filters(cwd) {
         return refused("the repository has its own commands to read files with");
     }
-    let mut git = quiet(args, cwd);
+    let mut git = quiet(args, cwd)?;
     // What a copy has no contents of would be fetched, with a program it names.
     git.env("GIT_NO_LAZY_FETCH", "1");
     git.env("GIT_ALLOW_PROTOCOL", "none");
@@ -55,8 +56,12 @@ pub fn command(args: &[&str], cwd: &Path) -> std::io::Result<Command> {
 }
 
 /// git without what every repository can have it start.
-fn quiet(args: &[&str], cwd: &Path) -> Command {
-    let mut git = Command::new("git");
+fn quiet(args: &[&str], cwd: &Path) -> std::io::Result<Command> {
+    #[cfg(target_os = "macos")]
+    if apple::only_offers_git() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let mut git = start::program("git");
     git.args(["-c", "safe.bareRepository=explicit"])
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.hooksPath=/dev/null"])
@@ -64,7 +69,40 @@ fn quiet(args: &[&str], cwd: &Path) -> Command {
         .args(args)
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0");
-    git
+    Ok(git)
+}
+
+/// Every Mac has a `/usr/bin/git`. Without Apple's developer tools it is no git: it opens a
+/// window that offers to install them. crag asks git by itself, so there it has none.
+#[cfg(any(test, target_os = "macos"))]
+mod apple {
+    use std::path::{Path, PathBuf};
+
+    /// Where the tools are, as `/usr/bin/git` looks for them: the place somebody chose, and
+    /// the two they are installed in.
+    #[cfg(target_os = "macos")]
+    const TOOLS: [&str; 3] = [
+        "/var/db/xcode_select_link",
+        "/Applications/Xcode.app/Contents/Developer",
+        "/Library/Developer/CommandLineTools",
+    ];
+
+    #[cfg(target_os = "macos")]
+    pub fn only_offers_git() -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin".into());
+        let chosen = std::env::var_os("DEVELOPER_DIR").map(PathBuf::from);
+        let tools: Vec<PathBuf> = chosen.into_iter().chain(TOOLS.map(PathBuf::from)).collect();
+        let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        is_only_an_offer(Path::new("/usr/bin/git"), &path, &tools)
+    }
+
+    /// Whether the first git on `path` is `offer`, and no folder of `tools` has the git that
+    /// it would run.
+    pub fn is_only_an_offer(offer: &Path, path: &[PathBuf], tools: &[PathBuf]) -> bool {
+        let mut gits = path.iter().map(|dir| dir.join("git"));
+        gits.find(|git| git.is_file()).as_deref() == Some(offer)
+            && !tools.iter().any(|dir| dir.join("usr/bin/git").is_file())
+    }
 }
 
 /// The folder at `cwd` or above it that git takes for a repository without a working
@@ -110,7 +148,7 @@ fn has_filters(cwd: &Path) -> bool {
         "--get-regexp",
         names,
     ];
-    match output_within(quiet(&ask, cwd), GIT_WAIT) {
+    match quiet(&ask, cwd).and_then(|git| output_within(git, GIT_WAIT)) {
         Ok(out) if out.status.success() => {
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
             let ours = |line: &str| line.starts_with("global\t") || line.starts_with("system\t");
@@ -137,9 +175,9 @@ pub enum At<'a> {
 /// argument is for everybody on the machine to read.
 pub fn run_at(args: &[&str], at: At, env: &[(String, Option<String>)]) -> std::io::Result<Output> {
     let mut git = match at {
-        At::Files(top) => quiet(args, top),
+        At::Files(top) => quiet(args, top)?,
         At::Bare(folder) => {
-            let mut git = quiet(args, folder);
+            let mut git = quiet(args, folder)?;
             git.env("GIT_DIR", folder);
             git
         }
@@ -273,9 +311,32 @@ mod tests {
         crate::identity::strip_verbatim(&path.to_string_lossy()).into()
     }
 
+    #[test]
+    fn a_mac_without_the_developer_tools_has_no_git() {
+        let dir = empty("apple");
+        let has_git = |folder: &str| {
+            let folder = dir.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("git"), "").unwrap();
+        };
+        has_git("bin");
+        has_git("brew");
+        let offer = dir.join("bin/git");
+        let path = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| dir.join(n)).collect() };
+        let tools = path(&["chosen", "xcode"]);
+        let is_offer = |names: &[&str]| apple::is_only_an_offer(&offer, &path(names), &tools);
+        assert!(is_offer(&["none", "bin"]));
+        assert!(is_offer(&["bin/", "brew"]));
+        assert!(!is_offer(&["brew", "bin"]), "another git comes first");
+        assert!(!is_offer(&["none"]), "there is no git at all");
+        has_git("xcode/usr/bin");
+        assert!(!is_offer(&["none", "bin"]), "it runs that one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// As whoever is at the computer runs it, with everything a repository can say.
     fn as_is(dir: &Path, args: &[&str]) {
-        let mut git = Command::new("git");
+        let mut git = start::program("git");
         git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
         let out = git.args(args).current_dir(dir).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -328,7 +389,7 @@ mod tests {
         assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(!ran.exists());
         // git by itself does start it, as long as it is not told otherwise.
-        let mut git = Command::new("git");
+        let mut git = start::program("git");
         git.args([
             "-c",
             "safe.bareRepository=all",
@@ -398,11 +459,11 @@ mod tests {
     /// A command that runs for about `seconds`.
     fn sleeps(seconds: u32) -> Command {
         let mut c = if cfg!(windows) {
-            let mut c = Command::new("ping");
+            let mut c = start::program("ping");
             c.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
             c
         } else {
-            let mut c = Command::new("sleep");
+            let mut c = start::program("sleep");
             c.arg(seconds.to_string());
             c
         };
@@ -433,7 +494,7 @@ mod tests {
             )
             .unwrap();
             std::fs::write(dir.join("first.cmd"), "@cmd /c other.cmd\r\n").unwrap();
-            let mut c = Command::new("cmd");
+            let mut c = start::program("cmd");
             c.args(["/c", "first.cmd"]);
             c
         } else {
@@ -443,7 +504,7 @@ mod tests {
             )
             .unwrap();
             std::fs::write(dir.join("first.sh"), "sh other.sh; true\n").unwrap();
-            let mut c = Command::new("sh");
+            let mut c = start::program("sh");
             c.arg("first.sh");
             c
         };
@@ -473,7 +534,7 @@ mod tests {
     /// does not end.
     #[test]
     fn git_itself_is_never_waited_for_past_its_time() {
-        let mut git = Command::new("git");
+        let mut git = start::program("git");
         git.args(["-c", "alias.wait=!sleep 20", "wait"])
             .current_dir(std::env::temp_dir());
         let started = std::time::Instant::now();

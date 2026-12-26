@@ -172,8 +172,9 @@ moved out of older tables.
   encoder read the note. The next call on the same bridge waits for that to end.
 - **Recall.** As a prompt, plus the search over what was seen. A deadline of 10 s covers git too.
 - **`crag tidy`.** Folds, packs, has the encoder read what waits, and runs the jobs that are due. A
-  hook or a bridge starts it, detached and at low priority, when enough has gathered. A file lock lets
-  one run at a time, and the system releases the lock when a process dies.
+  hook or a bridge starts it, on its own and at low priority, when enough has gathered. A file lock lets
+  one run at a time, and the system releases the lock when a process dies. On Windows it has a
+  console without a window, which the programs it starts share: with none, each would open a window.
 
 Where a second process cannot be started, the turn-end hook does one bounded piece of the same work.
 

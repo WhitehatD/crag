@@ -255,7 +255,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::start::program("git")
             .args(args)
             .current_dir(dir)
             .output()

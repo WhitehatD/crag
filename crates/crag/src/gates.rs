@@ -1378,7 +1378,7 @@ pub const OPENCODE_SINCE: (u64, u64, u64) = (1, 3, 4);
 /// the PATH or does not say.
 pub fn opencode_version() -> Option<(u64, u64, u64)> {
     let program = crate::harness::program("opencode")?;
-    let mut run = std::process::Command::new(program);
+    let mut run = crag_core::start::program(program);
     let said = run.arg("--version").stdin(std::process::Stdio::null());
     version_in(&String::from_utf8_lossy(&said.output().ok()?.stdout))
 }

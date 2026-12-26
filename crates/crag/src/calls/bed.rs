@@ -45,7 +45,7 @@ pub(crate) fn in_session(session: &str) -> Caller {
 
 /// `git <args>` in `dir`, which must succeed.
 pub(crate) fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = crag_core::start::program("git")
         .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
         .args(args)
         .current_dir(dir)

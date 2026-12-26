@@ -47,6 +47,9 @@ jobs:
               - '.github/e2e/same_bytes.sh'
               - '.github/e2e/counts.py'
               - '.github/e2e/privacy.py'
+              - '.github/e2e/nothing_shows.py'
+              - 'npm/bin/crag.js'
+              - 'clippy.toml'
               - '.github/e2e/opencode.mjs'
               - '.github/e2e/pull_request.py'
               - 'check/**'
@@ -184,6 +187,13 @@ jobs:
         run: |
           cargo build -p crag --locked
           "$(command -v python3 || command -v python)" .github/e2e/privacy.py target/debug/crag
+
+      # crag works while somebody does something else. On Windows a program can open a window,
+      # on the others it can write to the terminal it was started from.
+      - name: Nothing shows
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" .github/e2e/nothing_shows.py target/debug/crag
 
       # What leaves the computer before a yes, after a no, and twice in a day:
       # nothing. The real program, with a server of our own.

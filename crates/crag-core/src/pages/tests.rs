@@ -33,7 +33,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn git_at(dir: &Path, day: &str, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = crate::start::program("git")
         .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
         // A worktree has the bytes of the first checkout, whatever this computer is set to.
         .args(["-c", "core.autocrlf=false"])

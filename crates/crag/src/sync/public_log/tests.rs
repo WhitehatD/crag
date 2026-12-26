@@ -941,12 +941,12 @@ fn a_page_can_be_checked_without_crag() {
     let file = other.dir.join("page.txt");
     let run = |python: &str, text: &str| {
         std::fs::write(&file, text).unwrap();
-        let mut run = std::process::Command::new(python);
+        let mut run = crag_core::start::program(python);
         let run = run.arg("-X").arg("utf8").arg(program).arg(&file).output();
         run.ok()
     };
     let has = |python: &&str| {
-        let mut run = std::process::Command::new(python);
+        let mut run = crag_core::start::program(python);
         let run = run.args(["-c", "import cryptography"]).output();
         run.is_ok_and(|done| done.status.success())
     };

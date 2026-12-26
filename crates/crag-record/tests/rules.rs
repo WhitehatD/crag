@@ -652,6 +652,7 @@ fn unwrap<T>(result: Result<T, Infallible>) -> T {
 // --- The program that checks a core without crag
 
 /// What the program says of each file, or `None` where it cannot run.
+#[expect(clippy::disallowed_methods, reason = "this crate has no `start`")]
 fn program(files: &[Vec<u8>]) -> Option<Vec<String>> {
     static PYTHON: OnceLock<Option<&str>> = OnceLock::new();
     let python = PYTHON.get_or_init(|| {

@@ -133,7 +133,7 @@ impl Bed {
     fn git_in(&self, folder: &Path, day: u32, args: &[&str]) -> String {
         let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
         let plain = ["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"];
-        let out = std::process::Command::new("git")
+        let out = crag_core::start::program("git")
             .args(who.iter().chain(&plain).chain(args))
             .current_dir(folder)
             .env("GIT_AUTHOR_DATE", noon(day))

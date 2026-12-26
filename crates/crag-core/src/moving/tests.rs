@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::io::BufRead;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// What was seen, packed the plainest way that keeps every row.
 pub(super) mod seen {
@@ -364,7 +364,7 @@ fn a_move_that_is_killed_ten_times_still_ends_complete() {
     older_ledger(&db, 60);
     let before = everything(&Connection::open(&db).unwrap());
     for kill in 1..=10 {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut child = crate::start::program(std::env::current_exe().unwrap())
             .args(["--exact", "moving::tests::moves_on_until_it_is_killed"])
             .args(["--ignored", "--nocapture"])
             .env("CRAG_TEST_MOVING", &db)

@@ -34,7 +34,7 @@ fn stands(rules: &Rules, place: impl AsRef<Path>) -> bool {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = crate::start::program("git")
         .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
         .args(args)
         .current_dir(dir)
@@ -51,7 +51,7 @@ fn link(to: &Path, name: &Path) {
     #[cfg(windows)]
     {
         let native = |p: &Path| p.to_string_lossy().replace('/', "\\");
-        let done = std::process::Command::new("cmd")
+        let done = crate::start::program("cmd")
             .args(["/C", "mklink", "/J", &native(name), &native(to)])
             .output()
             .unwrap();
@@ -549,7 +549,7 @@ fn what_git_shows_of_a_folder_inside_a_repository_is_found() {
             }
         };
         let shows = |args: &[&str], from: &str| {
-            let out = std::process::Command::new("git")
+            let out = crate::start::program("git")
                 .args(args)
                 .current_dir(top.join(from))
                 .output()

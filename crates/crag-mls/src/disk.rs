@@ -553,6 +553,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "this crate has no `start`")]
     fn only_the_owner_can_read() {
         let (_temp, path) = dir();
         let dir = Dir::open(&path).unwrap();

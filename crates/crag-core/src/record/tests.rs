@@ -577,13 +577,13 @@ fn program(export: &str) -> Option<(BTreeSet<String>, BTreeMap<String, u32>, Hea
     std::fs::write(&file, export).unwrap();
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crag-record/tests/verify_core.py");
     let run = |python: &str| {
-        let works = std::process::Command::new(python)
+        let works = crate::start::program(python)
             .args(["-c", "import cryptography"])
             .output();
         if !works.is_ok_and(|out| out.status.success()) {
             return None;
         }
-        let out = std::process::Command::new(python)
+        let out = crate::start::program(python)
             .args(["-B", "-X", "utf8"])
             .args([&tests, &file])
             .output();

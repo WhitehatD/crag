@@ -782,7 +782,7 @@ mod tests {
         // In a folder of one's own Windows gives it to nobody else by itself.
         #[cfg(windows)]
         {
-            let mut to_all = std::process::Command::new("icacls");
+            let mut to_all = crag_core::start::program("icacls");
             to_all
                 .arg(record::file_of(&db))
                 .args(["/grant", "*S-1-1-0:R"]);

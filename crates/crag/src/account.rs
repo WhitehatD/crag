@@ -192,13 +192,13 @@ fn post(url: &str, token: Option<&str>, body: &Value, wait: Duration) -> Result<
 
 fn open_browser(url: &str) -> bool {
     let spawned = if cfg!(windows) {
-        std::process::Command::new("cmd")
+        crag_core::start::program("cmd")
             .args(["/C", "start", "", url])
             .spawn()
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
+        crag_core::start::program("open").arg(url).spawn()
     } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
+        crag_core::start::program("xdg-open").arg(url).spawn()
     };
     spawned.is_ok()
 }

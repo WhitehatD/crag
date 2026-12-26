@@ -109,6 +109,9 @@ pub mod paths;
 // Files only this account can read: keys, tokens, new ledgers.
 pub mod private_file;
 
+// Starting another program, so that nothing of it shows.
+pub mod start;
+
 // The local clock, for the minute a hook says it checked.
 pub mod clock;
 

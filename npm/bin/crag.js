@@ -25,6 +25,9 @@ const VERSION = require('../package.json').version;
 const TAG = `v${VERSION}`;
 // A mirror of the releases, laid out as GitHub lays them out.
 const RELEASES = process.env.CRAG_RELEASES || `https://github.com/${REPO}/releases`;
+// An agent's app that has no console starts this too, and Windows would open a window for each
+// program that is started from there.
+const QUIET = { windowsHide: true };
 
 const TARGETS = {
   'win32-x64': 'x86_64-pc-windows-msvc',
@@ -96,7 +99,7 @@ function atLeast(have, want) {
 /** The version of the binary at `bin`, or null when it is missing or will not run. */
 function installedVersion(bin) {
   if (!fs.existsSync(bin)) return null;
-  const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 10000 });
+  const r = spawnSync(bin, ['--version'], { ...QUIET, encoding: 'utf8', timeout: 10000 });
   return r.status === 0 ? parse(r.stdout) : null;
 }
 
@@ -131,9 +134,9 @@ async function download(plat, dest) {
         '-NonInteractive',
         '-Command',
         `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${tmp}' -Force`,
-      ]);
+      ], QUIET);
     } else {
-      execFileSync('tar', ['-xzf', archive, '-C', tmp]);
+      execFileSync('tar', ['-xzf', archive, '-C', tmp], QUIET);
     }
     const extracted = path.join(tmp, `crag-${TAG}-${plat.target}`, plat.bin);
     if (!fs.existsSync(extracted)) die(`the release archive has no ${plat.bin} in it`);
@@ -170,7 +173,7 @@ async function main() {
     }
   }
 
-  const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
+  const r = spawnSync(bin, process.argv.slice(2), { ...QUIET, stdio: 'inherit' });
   if (r.error) die(`could not run ${bin}: ${r.error.message}`);
   process.exit(r.status === null ? 1 : r.status);
 }

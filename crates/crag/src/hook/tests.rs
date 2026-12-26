@@ -17,7 +17,7 @@ fn ledger(dir: &Path) -> (PathBuf, Connection) {
 
 /// `git <args>` in `dir`, which must succeed.
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = crag_core::start::program("git")
         .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
         .args(args)
         .current_dir(dir)

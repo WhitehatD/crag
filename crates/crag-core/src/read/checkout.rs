@@ -208,10 +208,9 @@ pub fn folder_of(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::start::program("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(["-c", "protocol.file.allow=always"])
             .args(args)
@@ -292,7 +291,7 @@ mod tests {
         git(&side, &["commit", "-qam", "side"]);
         std::fs::write(main.join("a.txt"), "main\n").unwrap();
         git(&main, &["commit", "-qam", "main"]);
-        let merge = Command::new("git")
+        let merge = crate::start::program("git")
             .args([
                 "-c",
                 "user.name=t",

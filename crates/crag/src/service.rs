@@ -7,8 +7,9 @@
 //! user unit on Linux. Nothing here needs administrator rights, as nothing of
 //! it did then. A daemon that somebody started another way is not touched.
 
+use crag_core::start;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// The name of the task and of the unit.
 const NAME: &str = "crag";
@@ -103,18 +104,12 @@ fn end_unit(home: &Path, within: bool, run: Run) -> bool {
 }
 
 fn run(program: &str, args: &[&str]) -> bool {
-    let mut command = Command::new(program);
+    let mut command = start::program(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     // Where a hook is started without it, systemd's own place for this user.
     if program == "systemctl" && std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         command.env("XDG_RUNTIME_DIR", format!("/run/user/{}", user()));
@@ -170,7 +165,7 @@ fn running() -> Vec<Daemon> {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn running() -> Vec<Daemon> {
-    let said = Command::new("ps")
+    let said = start::program("ps")
         .args(["-axww", "-o", "pid=", "-o", "command="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -560,7 +555,7 @@ mod tests {
         let program = dir.join("crag-older");
         std::fs::copy("/bin/sh", &program).unwrap();
         std::fs::write(dir.join("daemon"), "read line").unwrap();
-        let mut child = Command::new(&program)
+        let mut child = start::program(&program)
             .args(["daemon", "--db", "/a b/engine.db"])
             .current_dir(&dir)
             .stdin(Stdio::piped())

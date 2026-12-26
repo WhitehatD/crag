@@ -297,18 +297,15 @@ pub fn is_ours(_: &Path) -> bool {
 /// say; without any it prints the list.
 #[cfg(windows)]
 fn icacls(path: &Path, args: &[&str]) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    /// Without it a program that has no console would flash one.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::process::Stdio;
     // By its full path: this runs in whatever folder crag was started in.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let out = Command::new(Path::new(&system).join("System32").join("icacls.exe"))
+    let icacls = Path::new(&system).join("System32").join("icacls.exe");
+    let out = crate::start::program(icacls)
         .arg(path)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
     let done = out.status.success();
@@ -506,10 +503,7 @@ mod tests {
         let dir = folder("list");
         let path = dir.join("a.token");
         assert_eq!(write(&path, "text").unwrap(), Guard::Itself);
-        let out = std::process::Command::new("icacls")
-            .arg(&path)
-            .output()
-            .unwrap();
+        let out = crate::start::program("icacls").arg(&path).output().unwrap();
         let out = String::from_utf8_lossy(&out.stdout).into_owned();
         // One line for each account let in, none of them from the folder.
         let list: Vec<&str> = out.lines().filter(|l| l.contains(":(")).collect();

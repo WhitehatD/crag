@@ -1,0 +1,6 @@
+# Everything crag starts goes through `crag_core::start`: started any other way, a program
+# can open a window on the screen of whoever is at the computer.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "a program started so can open a window", replacement = "crag_core::start::program" },
+    { path = "std::os::windows::process::CommandExt::creation_flags", reason = "it takes the place of what `crag_core::start` set", allow-invalid = true },
+]

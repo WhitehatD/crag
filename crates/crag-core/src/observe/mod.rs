@@ -848,7 +848,7 @@ mod tests {
     fn a_file_read_through_a_worktree_lasts_in_the_main_checkout() {
         let git = |args: &[&str], dir: &std::path::Path| {
             assert!(
-                std::process::Command::new("git")
+                crate::start::program("git")
                     .args(args)
                     .current_dir(dir)
                     .output()

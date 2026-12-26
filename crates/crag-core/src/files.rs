@@ -585,7 +585,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
+        let out = crate::start::program("git")
             .args(["-c", "user.name=crag", "-c", "user.email=crag@test"])
             .args(args)
             .current_dir(dir)

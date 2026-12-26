@@ -490,8 +490,8 @@ pub(crate) fn detached(
     db: &Path,
     told: Option<(Option<&str>, &[u8])>,
 ) -> Result<()> {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new(std::env::current_exe()?);
+    use std::process::Stdio;
+    let mut command = crag_core::start::program(std::env::current_exe()?);
     command
         .args(args)
         .stdin(Stdio::null())
@@ -504,7 +504,7 @@ pub(crate) fn detached(
         command.stdin(Stdio::piped());
         command.envs(at.map(|at| ("CRAG_REPLAY_AT", at)));
     }
-    let mut child = apart(&mut command)?;
+    let mut child = crag_core::start::apart(&mut command)?;
     if let (Some((_, said)), Some(mut input)) = (told, child.stdin.take()) {
         input.write_all(said)?;
     }
@@ -523,47 +523,6 @@ pub(crate) fn detached(
     _: Option<(Option<&str>, &[u8])>,
 ) -> Result<()> {
     Ok(())
-}
-
-/// Start `command` in a process group of its own, so that what ends the caller's
-/// terminal does not end it.
-#[cfg(all(unix, not(test)))]
-fn apart(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0).spawn()
-}
-
-/// Start `command` with no console, out of the harness's job where it is let go,
-/// at the lowest priority. Windows hands a child every handle that is marked to
-/// be inherited, and the pipes a harness gave this process are: the harness waits
-/// until the last of them is closed, so they are unmarked first.
-#[cfg(all(windows, not(test)))]
-fn apart(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
-        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
-    }
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    // Input, output, error.
-    for which in [-10i32, -11, -12] {
-        // SAFETY: a standard handle of this process, or none, which the call
-        // refuses; nothing but a mark on it is changed.
-        unsafe { SetHandleInformation(GetStdHandle(which as u32), HANDLE_FLAG_INHERIT, 0) };
-    }
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | IDLE_PRIORITY_CLASS;
-    match command
-        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
-        .spawn()
-    {
-        Ok(child) => Ok(child),
-        // A job that lets nobody go.
-        Err(_) => command.creation_flags(flags).spawn(),
-    }
 }
 
 /// A little of the same work here and now, where no other process can be
@@ -727,9 +686,6 @@ fn wait_for_turn(db: &Path, most: Duration) -> Result<Turn> {
     }
 }
 
-#[cfg(windows)]
-const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
-
 /// Run this process at the lowest priority there is, so that it takes only what
 /// no other program wants.
 #[cfg(windows)]
@@ -740,7 +696,7 @@ pub(crate) fn idle_priority() {
         fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
     }
     // SAFETY: the pseudo-handle of this process, which is always valid.
-    unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
+    unsafe { SetPriorityClass(GetCurrentProcess(), crag_core::start::IDLE_PRIORITY_CLASS) };
 }
 
 #[cfg(unix)]

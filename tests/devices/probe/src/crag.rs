@@ -99,6 +99,7 @@ impl Crag {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "it is no part of crag")]
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.argv[0]);
         c.args(&self.argv[1..]).args(args);
