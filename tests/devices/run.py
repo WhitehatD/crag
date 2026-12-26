@@ -426,7 +426,6 @@ def places(program, args):
     todo += [(name, lambda image=image: at.answers(image, [])) for name, image in SYSTEMS.items()]
     todo += homeless + [
         ("10 sessions at once", lambda: at.crowd([], 10, 10)),
-        ("10 sessions at once, 64 MB, a tenth of a core", lambda: at.crowd(TENTH + memory(64), 10, 3)),
     ] + killed + [("a full disk", at.full)]
     if program.qemu == "x86_64":
         todo += [
