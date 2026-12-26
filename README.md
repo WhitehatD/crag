@@ -51,8 +51,8 @@ An agent with crag knows about as much as one that searches everything, with 27%
 tokens, 36% cheaper and 35% faster.
 
 Then we gave agents work that went against something a colleague had decided. With crag they
-kept the decision in 20 of 20 runs, without it in 13. All of this was measured on Claude
-Sonnet 5.6 and Opus 5.6, two of the best models there are.
+kept the decision in 20 of 20 runs, without it in 13. The questions went to Claude Sonnet
+5.6, the work to Sonnet 5.6 and Opus 5.6, two of the best models there are.
 
 If you work alone, on one project and in one tool, that tool's own memory is enough, and
 crag saves you nothing. [How we tested, with every number](./bench/elsewhere/README.md)
