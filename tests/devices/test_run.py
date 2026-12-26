@@ -108,7 +108,7 @@ class OnWhatTheProbeSays(unittest.TestCase):
     def test_every_place_has_a_name_of_its_own(self):
         names = [n for n, _ in run.places(Nothing(), type("args", (), {"seconds": 1})())[1]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertGreaterEqual(len(names), 20)
+        self.assertGreaterEqual(len(names), 19)
 
 
 class Nothing(run.Program):

@@ -120,8 +120,9 @@ through crag.sh is not open yet. [Set up the server](./deploy/serve/README.md), 
 
 ## Works with
 
-Claude Code, Codex, GitHub Copilot, Gemini CLI, Kiro, Devin (Windsurf), Qwen Code, Factory
-Droid, OpenCode and Grok Build (formerly Cursor), on Windows, macOS, Linux and FreeBSD.
+crag works with ten tools, on Windows, macOS, Linux and FreeBSD. They are Claude Code, Codex,
+GitHub Copilot, Gemini CLI, Kiro, Devin (Windsurf), Qwen Code, Factory Droid, OpenCode and
+Grok Build (formerly Cursor).
 
 <details>
 <summary>What each tool lets crag do</summary>
