@@ -110,6 +110,24 @@ fn every_row_comes_back_whole_and_in_order_wherever_it_is() {
     assert_eq!(keep(&conn, &empty), 203);
 }
 
+/// A search asks this of a prompt, and the reply to it can be packed already.
+#[test]
+fn what_was_said_after_a_row_is_known_wherever_it_is_kept() {
+    let conn = ledger();
+    let say = |session, kind, text| keep(&conn, &seen("/w", session, kind, text));
+    let answered = say("a", Seen::Message, "what color has the teapot");
+    say("a", Seen::Reply, "Green.");
+    let open = say("b", Seen::Message, "what color has the kettle");
+    say("b", Seen::Tool, "looked at the kettle");
+    let is_followed = |id: i64| {
+        let rows = moment(&conn, id).unwrap();
+        said_after(&conn, rows.iter().find(|r| r.id == id).unwrap()).unwrap()
+    };
+    assert!(is_followed(answered) && !is_followed(open));
+    fold_all(&conn);
+    assert!(is_followed(answered) && !is_followed(open), "packed");
+}
+
 #[test]
 fn few_rows_wait_and_many_are_folded() {
     let conn = ledger();

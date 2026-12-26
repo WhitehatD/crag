@@ -225,6 +225,17 @@ pub fn held(conn: &Connection, question: &str) -> Result<(u64, Vec<u64>)> {
     at_one_moment(conn, |conn| talk::held(conn, question))
 }
 
+/// Whether anything was said in the session of `row` after it, packed or not.
+pub fn said_after(conn: &Connection, row: &Row) -> Result<bool> {
+    let end = Row {
+        id: i64::MAX,
+        folder: row.folder.clone(),
+        session_id: row.session_id.clone(),
+        ..Default::default()
+    };
+    at_one_moment(conn, |conn| rows::said_between(conn, row.id, &end))
+}
+
 /// Row `id`, with the few rows before and after it in its session, in order; or
 /// nothing when there is no such row.
 pub fn moment(conn: &Connection, id: i64) -> Result<Vec<Row>> {

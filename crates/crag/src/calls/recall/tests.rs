@@ -225,7 +225,7 @@ fn lived(bed: &Bed, session: &str, lines: &[(&str, &str)]) {
 }
 
 #[test]
-fn the_question_an_agent_is_answering_is_not_what_it_finds() {
+fn the_question_an_agent_is_answering_comes_after_what_it_finds() {
     let bed = Bed::new("recall-own-question");
     lived(
         &bed,
@@ -234,17 +234,23 @@ fn the_question_an_agent_is_answering_is_not_what_it_finds() {
     );
     lived(&bed, "s2", &[("message", "what color has the teapot")]);
     let ask = json!({ "query": "teapot color", "limit": 1 });
-    let first = bed.recall(ask)["seen"].to_string();
+    let says = |found: &Value, n: usize, what: &str| found["seen"][n].to_string().contains(what);
+    // One more than was asked for, so it is in the place of nothing. A session that ended
+    // before it answered is found by it.
+    let first = bed.recall(ask.clone());
     assert!(
-        first.contains("green") && !first.contains("what color"),
+        says(&first, 0, "green") && says(&first, 1, "what color"),
         "{first}"
     );
     lived(&bed, "s2", &[("reply", "I'll look.")]);
-    let after = bed.recall(json!({ "query": "teapot color" }))["seen"].to_string();
+    let after = bed.recall(ask.clone());
     assert!(
-        after.contains("what color"),
+        says(&after, 0, "what color"),
         "once answered it is the past: {after}"
     );
+    while crag_core::index::seen::fold(&bed.conn, 1).unwrap() {}
+    let packed = bed.recall(ask);
+    assert!(says(&packed, 0, "what color"), "packed too: {packed}");
 }
 
 #[test]

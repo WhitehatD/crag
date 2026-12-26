@@ -88,7 +88,10 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
     };
     let mut seen = or_none("seen", seen::search(conn, &past, most));
     if own {
-        seen.retain(|f| !is_being_answered(conn, &f.row));
+        let (mut open, others): (Vec<Found>, Vec<Found>) = seen
+            .into_iter()
+            .partition(|f| is_being_answered(conn, &f.row));
+        seen = others;
         if !ask.whole {
             if ask.named {
                 let there =
@@ -96,7 +99,11 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
                 seen.sort_by_key(|f| !there(f));
             }
             seen.truncate(ask.seen);
+            open.truncate(1);
         }
+        // After all that can help, and in nobody's place: which session asks is not known
+        // here, and one that ended before it answered is asked about as well.
+        seen.extend(open);
     }
     // Whoever reads these cuts them for itself.
     let past = seen::Ask {
@@ -123,22 +130,21 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
     }
 }
 
-/// Whether `row` is a prompt of the last hour that no reply followed yet. The agent
-/// that searches is answering it, or another one is, so it says nothing of the past.
+/// Whether `row` is a prompt of the last hour that no reply followed yet. Mostly the agent
+/// that searches is answering it, and then it says nothing of the past.
 fn is_being_answered(conn: &Connection, row: &Row) -> bool {
     if row.seen != Seen::Message.as_str() {
         return false;
     }
-    let Some(session) = &row.session_id else {
+    if row.session_id.is_none() {
         return false;
-    };
-    let open = conn.query_row(
-        "SELECT unixepoch(?2) > unixepoch('now') - 3600 AND NOT EXISTS (
-             SELECT 1 FROM observations WHERE session_id = ?1 AND id > ?3 AND seen IN ('message', 'reply'))",
-        rusqlite::params![session, row.seen_at, row.id],
+    }
+    let is_new = conn.query_row(
+        "SELECT unixepoch(?1) > unixepoch('now') - 3600",
+        [&row.seen_at],
         |r| r.get(0),
     );
-    open.unwrap_or(false)
+    is_new.unwrap_or(false) && !seen::said_after(conn, row).unwrap_or(true)
 }
 
 /// The most characters given of the best of what was seen: a whole passage of what
