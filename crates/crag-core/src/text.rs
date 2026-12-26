@@ -43,8 +43,13 @@ const SAID_CHARS: usize = 400;
 /// The most characters of a turn beside the one that was opened.
 const BESIDE_CHARS: usize = 300;
 
-/// From how many asked for on, a recall gives each whole. Its reply says so.
+/// From how many asked for on, a recall gives each whole.
 pub const WHOLE_FROM: usize = 30;
+
+/// What a reply tells an agent to ask for when it needs more. It named [`WHOLE_FROM`]
+/// before: eleven of forty questions were then answered from 45,000 characters each, where
+/// fifteen excerpts are some 5,000.
+const FURTHER: usize = 15;
 
 /// The most characters of the best of what was seen.
 const BEST_CHARS: usize = 610;
@@ -217,7 +222,7 @@ pub fn recall_hits(v: &Value) -> String {
         (false, _) => String::new(),
         (true, true) => "; recall(source_id=-N) opens one".into(),
         (true, false) => {
-            format!("; recall(source_id=-N) opens one, limit={WHOLE_FROM} gives more, all whole")
+            format!("; recall(source_id=-N) opens one, limit={FURTHER} gives more")
         }
     };
     if list(v, "seen").next().is_some() {
@@ -1619,7 +1624,7 @@ mod tests {
         assert_eq!(
             recall_hits(&v),
             format!(
-                "Seen in sessions; recall(source_id=-N) opens one, limit=30 gives more, all whole:\n\
+                "Seen in sessions; recall(source_id=-N) opens one, limit=15 gives more:\n\
                  -7 [{at}] shop, the agent: Here are three. 1. cut 2. glue 3. paint"
             )
         );

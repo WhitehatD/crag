@@ -5,6 +5,7 @@ use anyhow::Result;
 use crag_core::files::disk::{Disk, There};
 use crag_core::files::named;
 use crag_core::index::seen::{self, Found, Row};
+use crag_core::observe::Seen;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -20,6 +21,9 @@ const FILES: usize = 3;
 /// The most words of one file's name in a patch.
 const NAME_WORDS: usize = 6;
 
+/// Out of how many times as many as are wanted those of a named project are taken.
+const NAMED_FROM: usize = 4;
+
 /// What is asked of the past.
 pub(crate) struct Ask<'a> {
     /// The question, with the reply it answers.
@@ -27,6 +31,9 @@ pub(crate) struct Ask<'a> {
     /// The folder and the projects asked from: what was seen there ranks higher.
     pub(crate) folder: Option<&'a str>,
     pub(crate) here: &'a [String],
+    /// Whether the caller named those projects itself: what was seen in them then
+    /// comes before anything else, and the rest fills what is left.
+    pub(crate) named: bool,
     /// The session that what is found is put in front of unasked: what was said in
     /// it is passed over, since its agent has that already.
     pub(crate) but: Option<&'a str>,
@@ -73,7 +80,24 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
             Vec::new()
         })
     };
-    let seen = or_none("seen", seen::search(conn, &past, ask.seen));
+    // An agent's own search is given one more, in the place of its own question.
+    let own = ask.but.is_none() && ask.only.is_none() && ask.seen > 0;
+    let most = match own && ask.named && !ask.whole {
+        true => ask.seen * NAMED_FROM,
+        false => ask.seen + usize::from(own),
+    };
+    let mut seen = or_none("seen", seen::search(conn, &past, most));
+    if own {
+        seen.retain(|f| !is_being_answered(conn, &f.row));
+        if !ask.whole {
+            if ask.named {
+                let there =
+                    |f: &Found| f.row.project.as_ref().is_some_and(|p| ask.here.contains(p));
+                seen.sort_by_key(|f| !there(f));
+            }
+            seen.truncate(ask.seen);
+        }
+    }
     // Whoever reads these cuts them for itself.
     let past = seen::Ask {
         whole: false,
@@ -97,6 +121,24 @@ pub(crate) fn find(conn: &Connection, ask: &Ask) -> Past {
             .collect(),
         said: said.into_iter().map(passage).collect(),
     }
+}
+
+/// Whether `row` is a prompt of the last hour that no reply followed yet. The agent
+/// that searches is answering it, or another one is, so it says nothing of the past.
+fn is_being_answered(conn: &Connection, row: &Row) -> bool {
+    if row.seen != Seen::Message.as_str() {
+        return false;
+    }
+    let Some(session) = &row.session_id else {
+        return false;
+    };
+    let open = conn.query_row(
+        "SELECT unixepoch(?2) > unixepoch('now') - 3600 AND NOT EXISTS (
+             SELECT 1 FROM observations WHERE session_id = ?1 AND id > ?3 AND seen IN ('message', 'reply'))",
+        rusqlite::params![session, row.seen_at, row.id],
+        |r| r.get(0),
+    );
+    open.unwrap_or(false)
 }
 
 /// The most characters given of the best of what was seen: a whole passage of what

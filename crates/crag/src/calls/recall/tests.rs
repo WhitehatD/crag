@@ -225,11 +225,34 @@ fn lived(bed: &Bed, session: &str, lines: &[(&str, &str)]) {
 }
 
 #[test]
+fn the_question_an_agent_is_answering_is_not_what_it_finds() {
+    let bed = Bed::new("recall-own-question");
+    lived(
+        &bed,
+        "s1",
+        &[("message", "is the teapot green"), ("reply", "Green.")],
+    );
+    lived(&bed, "s2", &[("message", "what color has the teapot")]);
+    let ask = json!({ "query": "teapot color", "limit": 1 });
+    let first = bed.recall(ask)["seen"].to_string();
+    assert!(
+        first.contains("green") && !first.contains("what color"),
+        "{first}"
+    );
+    lived(&bed, "s2", &[("reply", "I'll look.")]);
+    let after = bed.recall(json!({ "query": "teapot color" }))["seen"].to_string();
+    assert!(
+        after.contains("what color"),
+        "once answered it is the past: {after}"
+    );
+}
+
+#[test]
 fn a_thing_seen_is_opened_whole_by_the_number_it_is_given_with() {
     let bed = Bed::new("recall-moment");
     let filler = "The walls were measured again and nothing was wrong with them. ".repeat(20);
     let long = format!("{filler}The teapot is painted green, not blue. {filler}The end.");
-    lived(&bed, "s1", &[("message", &long)]);
+    lived(&bed, "s1", &[("message", &long), ("reply", "Yes.")]);
     let found = bed.recall(json!({ "query": "teapot painted" }));
     let text = crag_core::text::recall_hits(&found);
     let line = text.lines().find(|l| l.starts_with('-')).unwrap();

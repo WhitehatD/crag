@@ -183,11 +183,14 @@ fn search(on: Ledger, by: &Caller, ask: &Recall, query: &str, until: Deadline) -
         None if ask.notes_only => 0,
         n => n.unwrap_or(past::PASSAGES).min(past::PASSAGES_MAX),
     };
+    let named = !ask.reports_shown && ask.project.as_deref().is_some_and(|p| !p.trim().is_empty());
     let of_the_past = past::Ask {
         // The query, and the reply it answers.
         asked: ask.with_reply.as_deref().unwrap_or(query),
-        folder: by.folder.as_deref(),
+        // Who names a project asks about that one, and not about where it stands.
+        folder: by.folder.as_deref().filter(|_| !named),
         here,
+        named,
         // A hook puts it in front of a session, which has its own words already.
         but: by.session.as_deref().filter(|_| ask.reports_shown),
         only: None,
@@ -367,6 +370,7 @@ fn within(
         asked: query,
         folder: None,
         here: &[],
+        named: false,
         but: None,
         only: Some(&session),
         seen: ask.limit(),
