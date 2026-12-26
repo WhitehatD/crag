@@ -6,7 +6,8 @@ test published, or what a script here measured.
 
 | Folder | What it asks | Where it stands |
 |---|---|---|
-| [`standard`](./standard) | Can an AI answer questions about long chats from what the memory hands it? Three public tests | Runs of December 1 and 21, 2026 |
+| [`standard`](./standard) | Can an AI answer questions about long chats from what the memory hands it? Three public tests | Runs of December 2026, the newest on crag 1.1.0 |
+| [`elsewhere`](./elsewhere) | Does an agent know what was said in another project, to another tool or by a colleague? And what does it cost? | Runs of December 26, 2026, on crag 1.1.0 |
 | [`ab`](./ab) | After a break, does the agent know where your work stands? Your own sessions, graded blind | December's result is not a fair comparison. It is being run again |
 | [`replay`](./replay) | Does the note the agent needed come back? Your own prompts | Runs of November 2026 |
 | [`stale`](./stale) | Does the agent notice that a fact has changed? A public test | Run of December 1, 2026 |

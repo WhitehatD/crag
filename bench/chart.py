@@ -57,10 +57,15 @@ def load():
         c = t["crag"]
         run, key = c["from"]
         small, small_key = c["with_haiku_from"]
+        middle, middle_key = c["with_sonnet_from"]
         assert c["answered"] in results[run]["answerer"], f"{t['id']}: results.json names another answering model"
-        c.update(id="crag", name="crag", score=results[run][key], with_haiku=results[small][small_key], run="our run", source="./results.json")
+        c.update(id="crag", name="crag", score=results[run][key], with_haiku=results[small][small_key], with_sonnet=results[middle][middle_key], run="our run", source="./results.json")
         t["rows"] = sorted([c] + t["rows"], key=lambda r: -r["score"])  # sorted() keeps crag first among equals
     return published
+
+
+def all_shown(tests, which):
+    return ", ".join(shown(t, t["crag"][which]) for t in tests[:2]) + f" and {shown(tests[2], tests[2]['crag'][which])}"
 
 
 def shown(t, v):
@@ -84,8 +89,9 @@ def picture(tests, theme, font):
     rows = [[next(r for r in t["rows"] if r["id"] == i) for t in tests] for i in ids]
     foot = [
         "Scores are as published. On BEAM, OmniMemEval ran the other four. BEAM counts points, not percent.",
-        f"With the smaller Claude Haiku 5.5 answering, crag gets {', '.join(shown(t, t['crag']['with_haiku']) for t in tests[:2])} and {shown(tests[2], tests[2]['crag']['with_haiku'])}.",
-        "This is not a ranking. Each test has higher published scores, and bench/standard lists those we know.",
+        "crag ran LoCoMo twice and got 96.2% and 95.8%. On BEAM it gets 75.3 with Claude Opus 5.6.",
+        f"With Claude Sonnet 5.5 it gets {all_shown(tests, 'with_sonnet')}, with Claude Haiku 5.5 {all_shown(tests, 'with_haiku')}.",
+        "This is not a ranking. LoCoMo and BEAM have higher published scores, bench/standard lists them.",
     ]
     high = HEAD + ROW * len(rows) + 30 + 20 * len(foot) + PAD - 14
     out = []
@@ -148,14 +154,16 @@ def larger(published):
 
 
 def tables(published):
-    out = ["| Test | Claude Sonnet 5.5 answering | Claude Haiku 5.5 answering | Graded by |", "|---|---:|---:|---|"]
+    out = ["| Test | crag | Answered by | With Claude Sonnet 5.5 | With Claude Haiku 5.5 | Graded by |", "|---|---:|---|---:|---:|---|"]
     for t in published["tests"]:
         c = t["crag"]
-        out.append(f"| {t['name']} | **{shown(t, c['score'])}** | {shown(t, c['with_haiku'])} | {c['graded']} |")
-    out += ["", "BEAM counts points, not percent. The runs with Haiku and Sonnet are of December 2026, on crag's build of December 1.", ""]
+        out.append(f"| {t['name']} | **{shown(t, c['score'])}** | {c['answered']} | {shown(t, c['with_sonnet'])} | {shown(t, c['with_haiku'])} | {c['graded']} |")
+    out += ["", "BEAM counts points, not percent. LongMemEval_S and BEAM 100K are crag 1.1.0, run on December 25, 2026 ([how](./cc/PLAN-1.1.0.md)). "
+            "LoCoMo ran twice, with 96.2% on December 23 and 95.8% on 1.1.0, a difference within chance. On BEAM 100K crag 1.1.0 gets 75.3 with Claude Opus 5.6. "
+            "The runs with Haiku and Sonnet are of December 2026, on crag's build of December 1.", ""]
     out += larger(published)
     out += ["## Beside the scores others publish", "",
-            f"The published scores at or above crag's that we found by {published['looked_at']}, and well known memories below it. "
+            f"The highest published scores we found by {published['looked_at']}, and well known memories below them. "
             "There may be others. The link is where the score stands.", ""]
     for t in published["tests"]:
         out += [f"### {t['name']}", "", f"{t['about'][0].upper()}{t['about'][1:]}.", "",

@@ -132,5 +132,43 @@
   "cost_usd": {
    "openai_judge": 0.14
   }
+ },
+ "longmemeval_s_opus": {
+  "script": "cc/release.py, cc/through_p.py",
+  "questions": 500,
+  "correct": 494,
+  "longmemeval_judge_pct": 98.8,
+  "longmemeval_judge": "LongMemEval's evaluate_qa.py prompts, gpt-4o-2024-08-06",
+  "answerer": "Claude Opus 5.6",
+  "note_writer": "Claude Haiku 5.5",
+  "settings": "crag 1.1.0 (bf63d00), its recall tool's own reply, answered through claude -p on 2026-12-25, each answer graded once (cc/PLAN-1.1.0.md)",
+  "december_23_pct": 98.6
+ },
+ "locomo_opus": {
+  "script": "cc/run.py, cc/official.py",
+  "questions": 1540,
+  "correct": 1482,
+  "pct": 96.2,
+  "judge": "Mem0 paper's J-score, gpt-4o-mini-2024-07-18",
+  "answerer": "Claude Opus 5.6",
+  "note_writer": "Claude Haiku 5.5",
+  "settings": "the texts of the run of 2026-12-21, word for word, answered in Claude Code on 2026-12-23 (cc/results-opus.json)",
+  "crag_1_1_0": {
+   "correct": 1476,
+   "pct": 95.8,
+   "settings": "crag 1.1.0 (bf63d00), its recall tool's own reply, answered through claude -p on 2026-12-25, each answer graded once (cc/PLAN-1.1.0.md)",
+   "difference": "within chance, 48%"
+  }
+ },
+ "beam_100k_opus": {
+  "script": "cc/release.py, cc/through_p.py",
+  "questions": 400,
+  "omnimemeval_judge_score": 78.4,
+  "judge": "OmniMemEval's BEAM prompts, gpt-4o-mini-2024-07-18",
+  "answerer": "Claude Opus 5.5",
+  "note_writer": "Claude Haiku 5.5",
+  "settings": "crag 1.1.0 (bf63d00), its recall tool's own reply, answered through claude -p on 2026-12-25, each answer graded once (cc/PLAN-1.1.0.md)",
+  "december_23_score": 77.4,
+  "with_claude_opus_5_6": 75.3
  }
 }

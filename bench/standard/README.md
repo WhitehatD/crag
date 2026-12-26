@@ -17,13 +17,13 @@ Claude Haiku 5.5 wrote the notes in every run.
 
 <!-- scores, written by bench/chart.py -->
 
-| Test | Claude Sonnet 5.5 answering | Claude Haiku 5.5 answering | Graded by |
-|---|---:|---:|---|
-| LoCoMo | **94.7%** | 91.4% | the Mem0 paper's judge, gpt-4o-mini |
-| LongMemEval_S | **95.4%** | 88.6% | LongMemEval's own judge, gpt-4o |
-| BEAM 100K | **76.5** | 71.5 | OmniMemEval's BEAM judge, gpt-4o-mini |
+| Test | crag | Answered by | With Claude Sonnet 5.5 | With Claude Haiku 5.5 | Graded by |
+|---|---:|---|---:|---:|---|
+| LoCoMo | **96.2%** | Claude Opus 5.6 | 94.7% | 91.4% | the Mem0 paper's judge, gpt-4o-mini |
+| LongMemEval_S | **98.8%** | Claude Opus 5.6 | 95.4% | 88.6% | LongMemEval's own judge, gpt-4o |
+| BEAM 100K | **78.4** | Claude Opus 5.5 | 76.5 | 71.5 | OmniMemEval's BEAM judge, gpt-4o-mini |
 
-BEAM counts points, not percent. The runs with Haiku and Sonnet are of December 2026, on crag's build of December 1.
+BEAM counts points, not percent. LongMemEval_S and BEAM 100K are crag 1.1.0, run on December 25, 2026 ([how](./cc/PLAN-1.1.0.md)). LoCoMo ran twice, with 96.2% on December 23 and 95.8% on 1.1.0, a difference within chance. On BEAM 100K crag 1.1.0 gets 75.3 with Claude Opus 5.6. The runs with Haiku and Sonnet are of December 2026, on crag's build of December 1.
 
 The same texts from crag, word for word, answered by larger models in Claude Code and graded by the same judges (2026-12-23, [how](./cc/README.md)):
 
@@ -35,7 +35,7 @@ The same texts from crag, word for word, answered by larger models in Claude Cod
 
 ## Beside the scores others publish
 
-The published scores at or above crag's that we found by December 23, 2026, and well known memories below it. There may be others. The link is where the score stands.
+The highest published scores we found by December 23, 2026, and well known memories below them. There may be others. The link is where the score stands.
 
 ### LoCoMo
 
@@ -45,13 +45,13 @@ The published scores at or above crag's that we found by December 23, 2026, and 
 |---|---:|---|---|---|
 | Hologres Open Memory (Alibaba Cloud) | 96.8% | not stated | not stated | [self-reported](https://github.com/aliyun/hologres-openmemory-locomo-benchmark) |
 | MeMoon | 96.7% | not stated | not stated | [self-reported](https://harnessrouter.ai/memory/locomo) |
+| **crag** | **96.2%** | Claude Opus 5.6 | the Mem0 paper's judge, gpt-4o-mini | [our run](./results.json) |
 | Omega Memory | 96.2% | not stated | not stated | [self-reported, on another set of 1,986 questions](https://github.com/future-agi/omega) |
 | ByteRover | 96.1% | Gemini 3.1 Pro | Gemini 3 Flash | [self-reported; it names its models only in the command that repeats the run](https://github.com/campfirein/brv-bench) |
 | SAWM Basira | 96.0% | Claude Opus 5.5 | the Mem0 paper's prompt, gpt-4o-mini | [self-reported](https://github.com/SAWM-io/basira-locomo) |
 | ContextStream | 95.7% | Claude Opus 5.5 | gpt-4o-mini, the majority of three gradings | [self-reported](https://contextstream.io/benchmarks) |
 | Mem-infinity-4B | 95.0% | DeepSeek-V4.1-Flash | the Mem0 paper's prompt, gpt-4o-mini | [self-reported](https://arxiv.org/abs/2612.05129) |
 | livemem | 95.0% | Gemini Flash and Claude Haiku 4.5 | gpt-4o-mini | [self-reported](https://todofor.ai/blog/agent-memory-benchmarks-livemem) |
-| **crag** | **94.7%** | Claude Sonnet 5.5 | the Mem0 paper's judge, gpt-4o-mini | [our run](./results.json) |
 | Zep | 94.7% | gpt-5.4 | gpt-5.4 | [self-reported](https://www.getzep.com/research/memory-benchmarks/) |
 | EverOS | 94.7% | gpt-4.1-mini | gpt-4o-mini, the majority of three gradings | [self-reported](https://github.com/EverMind-AI/EverOS/blob/main/benchmarks/locomo.md) |
 | Synap | 93.2% | gpt-5-mini | gpt-5-mini | [self-reported](https://www.maximem.ai/evals) |
@@ -74,6 +74,7 @@ With Claude Haiku 5.5 answering, crag has 91.4%, and 14 of the others in this ta
 
 | Memory | Correct | Answered by | Graded by | Whose run |
 |---|---:|---|---|---|
+| **crag** | **98.8%** | Claude Opus 5.6 | LongMemEval's own judge, gpt-4o | [our run](./results.json) |
 | Omega Memory | 98.6% | Claude Opus 5.5 | GPT-6.2 Sol | [self-reported, in a mode that is off by default](https://github.com/future-agi/omega) |
 | SAWM Basira | 98.4% | Claude Opus 5.5 | LongMemEval's own judge, gpt-4o | [self-reported](https://github.com/SAWM-io/basira-longmemeval) |
 | Recallium | 98.4% | Claude Opus 5.5 | LongMemEval's own judge, gpt-4o | [self-reported](https://recallium.ai/benchmarks) |
@@ -89,7 +90,6 @@ With Claude Haiku 5.5 answering, crag has 91.4%, and 14 of the others in this ta
 | Synap | 95.6% | Gemini 3.8 Flash, about 11K tokens with its 4.9K-token answer prompt | gpt-4o, LongMemEval's prompts | [self-reported](https://www.maximem.ai/evals) |
 | Agent Zero Memory | 95.6% | gpt-5.5 | "the official LLM judge", model not stated | [self-reported](https://arxiv.org/abs/2608.29606) |
 | Chronos | 95.6% | Claude Opus 4.6 | LongMemEval's own judge, gpt-4o | [self-reported](https://arxiv.org/abs/2603.16862) |
-| **crag** | **95.4%** | Claude Sonnet 5.5 | LongMemEval's own judge, gpt-4o | [our run](./results.json) |
 | Mastra | 94.9% | gpt-5-mini | gpt-4o | [self-reported](https://mastra.ai/research/observational-memory) |
 | Hindsight | 94.6% | Gemini 3.1 Pro, 44K tokens | Gemini 2.5 Flash-Lite, its own prompts | [self-reported](https://agentmemorybenchmark.ai/dataset/longmemeval) |
 | Mem0 | 94.4% | not stated | not stated | [self-reported](https://mem0.ai/research) |
@@ -119,8 +119,8 @@ With Claude Haiku 5.5 answering, crag has 88.6%, and 21 of the others in this ta
 | Mastra | 83.3 | Claude Opus 5.5 | Gemini 3 Flash | [self-reported](https://mastra.ai/research/observational-memory-beam) |
 | Graphon | 83.3 | not stated | Gemini 3 Flash | [self-reported](https://graphon.ai/blog/ai-memory-benchmarks-2027) |
 | Cognee | 79.0 | not stated | not stated | [self-reported](https://www.cognee.ai/ai-memory-benchmarks) |
+| **crag** | **78.4** | Claude Opus 5.5 | OmniMemEval's BEAM judge, gpt-4o-mini | [our run](./results.json) |
 | Exabase M-1 | 76.9 | Gemini 3 Flash | Gemini 3 Flash | [self-reported](https://exabase.io/research/exabase-achieves-state-of-the-art-on-beam-benchmark) |
-| **crag** | **76.5** | Claude Sonnet 5.5 | OmniMemEval's BEAM judge, gpt-4o-mini | [our run](./results.json) |
 | Maasv | 76.4 | gpt-4.1-mini | OmniMemEval's BEAM judge, gpt-4o-mini | [run by its maker with OmniMemEval](https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md) |
 | Counterparts | 75.9 | gpt-4.1-mini | OmniMemEval's BEAM judge, gpt-4o-mini | [run by its maker with OmniMemEval](https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md) |
 | AI-Memory-Book | 75.9 | gpt-6.1-terra | OmniMemEval's BEAM judge, gpt-4o-mini | [run by its maker with OmniMemEval](https://github.com/MemTensor/OmniMemEval/blob/main/docs/user_memory/benchmark_results/beam.md) |

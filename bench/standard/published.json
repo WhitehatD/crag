@@ -9,6 +9,10 @@
    "unit": "percent",
    "crag": {
     "from": [
+     "locomo_opus",
+     "pct"
+    ],
+    "with_sonnet_from": [
      "locomo_sonnet",
      "pct"
     ],
@@ -16,7 +20,7 @@
      "locomo",
      "pct"
     ],
-    "answered": "Claude Sonnet 5.5",
+    "answered": "Claude Opus 5.6",
     "graded": "the Mem0 paper's judge, gpt-4o-mini",
     "grader": "gpt-4o-mini"
    },
@@ -332,6 +336,10 @@
    "unit": "percent",
    "crag": {
     "from": [
+     "longmemeval_s_opus",
+     "longmemeval_judge_pct"
+    ],
+    "with_sonnet_from": [
      "longmemeval_s_sonnet",
      "longmemeval_judge_pct"
     ],
@@ -339,7 +347,7 @@
      "longmemeval_s",
      "longmemeval_judge_pct"
     ],
-    "answered": "Claude Sonnet 5.5",
+    "answered": "Claude Opus 5.6",
     "graded": "LongMemEval's own judge, gpt-4o",
     "grader": "gpt-4o"
    },
@@ -692,6 +700,10 @@
    "unit": "points",
    "crag": {
     "from": [
+     "beam_100k_opus",
+     "omnimemeval_judge_score"
+    ],
+    "with_sonnet_from": [
      "beam_100k_sonnet",
      "omnimemeval_judge_score"
     ],
@@ -699,7 +711,7 @@
      "beam_100k",
      "omnimemeval_judge_score"
     ],
-    "answered": "Claude Sonnet 5.5",
+    "answered": "Claude Opus 5.5",
     "graded": "OmniMemEval's BEAM judge, gpt-4o-mini",
     "grader": "gpt-4o-mini"
    },

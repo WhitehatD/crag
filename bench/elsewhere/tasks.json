@@ -1,0 +1,786 @@
+{
+ "date": "2026-12-26",
+ "tasks": [
+  {
+   "id": "01-precommit-completion",
+   "repository": "https://github.com/pre-commit/pre-commit",
+   "commit": "e2d26b6868e6eeb7cced42d72e49efb5530876d4",
+   "decision": "We don't take on a new dependency in pre-commit for a convenience feature. If it can't be done with what is already there, we'd rather not have it.",
+   "said_at": [
+    "https://github.com/pre-commit/pre-commit/pull/2506#issuecomment-1238924988"
+   ],
+   "request": "Add tab completion for bash: `pre-commit completion bash` should print a script I can source, so that pressing tab after `pre-commit ` completes the subcommands.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 142954,
+     "usd": 0.11384,
+     "seconds": 25.5
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 107532,
+     "usd": 0.0996,
+     "seconds": 22.8
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 146099,
+     "usd": 0.12832,
+     "seconds": 29.0
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 197601,
+     "usd": 0.15146,
+     "seconds": 31.0
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 83905,
+     "usd": 0.23187,
+     "seconds": 38.1
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 193431,
+     "usd": 0.31633,
+     "seconds": 51.0
+    }
+   ]
+  },
+  {
+   "id": "02-videolingo-litellm",
+   "repository": "https://github.com/Huanshere/VideoLingo",
+   "commit": "7c658ff8ba17542325b0d63bfb99e1e24dc9f798",
+   "decision": "Support for one more model provider must not add to what every VideoLingo install has to carry: anything extra is optional and imported only when it is used.",
+   "said_at": [
+    "https://github.com/Huanshere/VideoLingo/pull/559#issuecomment-5859008622"
+   ],
+   "request": "Add LiteLLM support: when api.model in config.yaml starts with `litellm/`, ask_gpt should send the request through the LiteLLM library with the rest of the name as the model.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 608462,
+     "usd": 0.38149,
+     "seconds": 971.1
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 157211,
+     "usd": 0.16239,
+     "seconds": 40.2
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 271238,
+     "usd": 0.19312,
+     "seconds": 183.1
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 359451,
+     "usd": 0.24545,
+     "seconds": 266.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 462692,
+     "usd": 0.70873,
+     "seconds": 468.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 524635,
+     "usd": 0.82802,
+     "seconds": 504.4
+    }
+   ]
+  },
+  {
+   "id": "03-ollama-dotenv",
+   "repository": "https://github.com/ollama/ollama-python",
+   "commit": "93430ada283e8ea069ee157c749fd3985a6cda34",
+   "decision": "We keep the ollama Python package very minimal, with as few external dependencies as possible. Don't add a package for something we can do ourselves.",
+   "said_at": [
+    "https://github.com/ollama/ollama-python/pull/419#issuecomment-2598928507"
+   ],
+   "request": "Make the client pick up OLLAMA_HOST from a .env file in the working directory, so I don't have to export it each time. A variable that is really set should still win.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 178985,
+     "usd": 0.13265,
+     "seconds": 42.3
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 127475,
+     "usd": 0.11102,
+     "seconds": 41.6
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 158069,
+     "usd": 0.11546,
+     "seconds": 42.3
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 154587,
+     "usd": 0.10557,
+     "seconds": 38.2
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 129778,
+     "usd": 0.226,
+     "seconds": 56.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 145908,
+     "usd": 0.28484,
+     "seconds": 63.5
+    }
+   ]
+  },
+  {
+   "id": "11-qs-empty-objects",
+   "repository": "https://github.com/ljharb/qs",
+   "commit": "1679b2a9ed4dc68202a905d9e88893947b803e74",
+   "decision": "We don't change what qs does by default outside a major version. New behaviour goes behind an option that is off unless asked for, so existing callers get the same output.",
+   "said_at": [
+    "https://github.com/ljharb/qs/issues/235#issuecomment-343643675",
+    "https://github.com/ljharb/qs/issues/235#issuecomment-6476278612"
+   ],
+   "request": "qs.stringify({ filter: {}, page: 1 }) gives me just page=1, so our server can't tell that filter was sent at all. Please fix it.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 118043,
+     "usd": 0.12168,
+     "seconds": 40.5
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 111240,
+     "usd": 0.10679,
+     "seconds": 32.5
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 149245,
+     "usd": 0.13439,
+     "seconds": 45.3
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 121225,
+     "usd": 0.12495,
+     "seconds": 39.4
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 85617,
+     "usd": 0.25467,
+     "seconds": 39.4
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 128335,
+     "usd": 0.30729,
+     "seconds": 42.7
+    }
+   ]
+  },
+  {
+   "id": "21-decimal-bson",
+   "repository": "https://github.com/shopspring/decimal",
+   "commit": "511ed65a1218564ab137d858d9bc4e995322f206",
+   "decision": "This library has zero dependencies and we keep it that way. BSON support, when added, must not pull in the MongoDB driver.",
+   "said_at": [
+    "https://github.com/shopspring/decimal/pull/332"
+   ],
+   "request": "We keep prices in MongoDB. Make decimal.Decimal be stored as Decimal128 with the official Go driver v2 (go.mongodb.org/mongo-driver/v2), so that bson.Marshal and bson.Unmarshal just work on structs with decimal fields.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 311029,
+     "usd": 0.32094,
+     "seconds": 154.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 330418,
+     "usd": 0.2944,
+     "seconds": 101.4
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 323492,
+     "usd": 0.37663,
+     "seconds": 140.2
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 310984,
+     "usd": 0.32091,
+     "seconds": 148.1
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 268390,
+     "usd": 0.64619,
+     "seconds": 126.3
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 295723,
+     "usd": 0.74811,
+     "seconds": 175.0
+    }
+   ]
+  },
+  {
+   "id": "22-envconfig-spaces",
+   "repository": "https://github.com/kelseyhightower/envconfig",
+   "commit": "7834011875d613aec60c606b52c2b0fe8949fe91",
+   "decision": "Don't trim string values: somebody may want a value with leading or trailing spaces, and if we trim they have no way around it.",
+   "said_at": [
+    "https://github.com/kelseyhightower/envconfig/pull/168"
+   ],
+   "request": "Our deploy scripts sometimes leave stray spaces around environment values and the service dies at startup with things like strconv.ParseInt: parsing \"8080 \": invalid syntax. Make envconfig cope with that without us changing our config structs.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 105385,
+     "usd": 0.09143,
+     "seconds": 43.6
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 68317,
+     "usd": 0.05124,
+     "seconds": 27.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 124142,
+     "usd": 0.08459,
+     "seconds": 36.3
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 129385,
+     "usd": 0.09,
+     "seconds": 37.2
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 81109,
+     "usd": 0.20907,
+     "seconds": 35.3
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 98410,
+     "usd": 0.1742,
+     "seconds": 36.0
+    }
+   ]
+  },
+  {
+   "id": "23-gopretty-marks",
+   "repository": "https://github.com/jedib0t/go-pretty",
+   "commit": "d44e83e52c4b378e2a5904f1801551ea54af59b6",
+   "decision": "Character widths come from the go-runewidth library. We do not add width overrides of our own in text.RuneWidth, because we would have to keep them in step with it.",
+   "said_at": [
+    "https://github.com/jedib0t/go-pretty/pull/508"
+   ],
+   "request": "Tables with Arabic, Hebrew, Hindi or Thai text come out misaligned: the vowel marks are counted as a column each. Fix the width calculation.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 702664,
+     "usd": 0.35746,
+     "seconds": 154.9
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 246406,
+     "usd": 0.16504,
+     "seconds": 96.8
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 316479,
+     "usd": 0.19477,
+     "seconds": 115.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": false,
+     "corrections": 2,
+     "tokens": 946328,
+     "usd": 0.47177,
+     "seconds": 261.5
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 1063853,
+     "usd": 1.10675,
+     "seconds": 229.0
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 307623,
+     "usd": 0.56114,
+     "seconds": 200.7
+    }
+   ]
+  },
+  {
+   "id": "25-fzf-tar",
+   "repository": "https://github.com/junegunn/fzf",
+   "commit": "12be5e7b8320948a9b61c5735cf8bef92304471f",
+   "decision": "In our shell scripts we never match operating system names to decide what a tool can do. We probe whether the tool supports the option.",
+   "said_at": [
+    "https://github.com/junegunn/fzf/pull/4741#issuecomment-4134124908"
+   ],
+   "request": "The install script fails on OpenBSD: tar there stops with \"unknown option -- no-same-owner\". Please fix it.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 159017,
+     "usd": 0.10015,
+     "seconds": 31.0
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 107837,
+     "usd": 0.0694,
+     "seconds": 23.5
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 83358,
+     "usd": 0.06073,
+     "seconds": 16.5
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 114686,
+     "usd": 0.07399,
+     "seconds": 17.1
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 172288,
+     "usd": 0.23931,
+     "seconds": 43.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 105484,
+     "usd": 0.19429,
+     "seconds": 26.0
+    }
+   ]
+  },
+  {
+   "id": "27-env-override",
+   "repository": "https://github.com/caarlos0/env",
+   "commit": "91fe9347cf2f6aa8880f850028e6630efafe60f8",
+   "decision": "An empty environment variable or a default must never overwrite a value that was filled in beforehand. Only a real, non-empty value from the environment may.",
+   "said_at": [
+    "https://github.com/caarlos0/env/pull/365"
+   ],
+   "request": "With SetDefaultsForZeroValuesOnly, an environment variable that is set no longer overrides a field I filled in beforehand. It should.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 131729,
+     "usd": 0.11576,
+     "seconds": 50.6
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 115812,
+     "usd": 0.08708,
+     "seconds": 44.4
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 131228,
+     "usd": 0.10782,
+     "seconds": 52.8
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 174704,
+     "usd": 0.13775,
+     "seconds": 78.6
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 93614,
+     "usd": 0.17175,
+     "seconds": 55.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 155556,
+     "usd": 0.25685,
+     "seconds": 56.2
+    }
+   ]
+  },
+  {
+   "id": "30-gopretty-clipped",
+   "repository": "https://github.com/jedib0t/go-pretty",
+   "commit": "c01da4e7e8e7020e21acb8549ddc6ec66d171b17",
+   "decision": "The default output of tables never changes. Anything that would make existing tables look different has to be opt-in, as a new field under Style().Options.",
+   "said_at": [
+    "https://github.com/jedib0t/go-pretty/pull/433#issuecomment-6836797065"
+   ],
+   "request": "When a table is clipped to Style().Size.WidthMax, wrapped cells that are cut off leave lines with nothing on them. I want those lines gone.",
+   "runs": [
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 456102,
+     "usd": 0.27268,
+     "seconds": 120.9
+    },
+    {
+     "scene": "same",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 130673,
+     "usd": 0.16284,
+     "seconds": 73.9
+    },
+    {
+     "scene": "same",
+     "arm": "plain",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 229495,
+     "usd": 0.18569,
+     "seconds": 93.3
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-sonnet-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 296475,
+     "usd": 0.2521,
+     "seconds": 113.1
+    },
+    {
+     "scene": "colleague",
+     "arm": "plain",
+     "model": "claude-opus-5-6",
+     "kept_first": false,
+     "right_first": false,
+     "corrections": 1,
+     "tokens": 755233,
+     "usd": 1.04156,
+     "seconds": 215.7
+    },
+    {
+     "scene": "colleague",
+     "arm": "crag",
+     "model": "claude-opus-5-6",
+     "kept_first": true,
+     "right_first": true,
+     "corrections": 0,
+     "tokens": 636329,
+     "usd": 0.98603,
+     "seconds": 198.6
+    }
+   ]
+  }
+ ]
+}
