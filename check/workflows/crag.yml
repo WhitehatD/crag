@@ -54,6 +54,6 @@ jobs:
       name: crag
       deployment: false
     steps:
-      - uses: WhitehatD/crag/check@v1.1.2
+      - uses: WhitehatD/crag/check@v1.1.3
         with:
           key: ${{ secrets.CRAG_CHECK_KEY }}

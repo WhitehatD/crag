@@ -5,6 +5,20 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-27
+
+Black windows no longer flash up on Windows while an agent works.
+
+### Fixed
+
+- On Windows a black window with the title of git opened for a moment, several times in a
+  row, when crag put the ledger in order in the background. crag now has a console without a
+  window there, and what it starts is in it. The same is so for hooks and for the npm package,
+  which did it in agents that are an app of their own.
+- On a Mac without Apple's developer tools, `git` opens a window that offers to install them.
+  crag asks git by itself, and takes such a Mac for one without git now. Install the tools, or
+  another git, and crag uses it from then on.
+
 ## [1.1.2] - 2026-12-26
 
 A better answer when an agent searches crag. On the first searches of 50 questions about
