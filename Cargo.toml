@@ -5,7 +5,7 @@ members = ["crates/crag-core", "crates/crag-find", "crates/crag", "crates/progra
 # One product, one binary, one version. The number is crag's, and every crate
 # in the workspace inherits it — there is no independently versioned plane.
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Alexandru Cioc (WhitehatD)"]

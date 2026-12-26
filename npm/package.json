@@ -1,6 +1,6 @@
 {
   "name": "@whitehatd/crag",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Agents write the code. You decide. crag remembers what you decided and tells every AI coding agent you use, so the next one doesn't undo it.",
   "bin": {
     "crag": "bin/crag.js"

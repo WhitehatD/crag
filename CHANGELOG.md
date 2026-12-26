@@ -5,7 +5,7 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.1] - 2026-12-26
+## [1.1.2] - 2026-12-26
 
 A better answer when an agent searches crag. On the first searches of 50 questions about
 another project, the session with today's answer is in the first reply 45 times, up from 42.
@@ -13,11 +13,14 @@ another project, the session with today's answer is in the first reply 45 times,
 ### Fixed
 
 - A search gave back the question the agent was just answering, in the place of something
-  that helps. It is left out until it has been answered.
+  that helps. Until it has been answered it comes last, after everything else.
 - A search that names a project gave matches of other projects between those of that
   project. They come after them now.
 - A reply told agents to ask with `limit=30` when they need more, which returns everything
   whole, some 45,000 characters. It says `limit=15` now, for some 5,000.
+
+There is no 1.1.1 to install. Its tests found that a search missed some prompts that had been
+answered, so it was not published.
 
 ## [1.1.0] - 2026-12-26
 
