@@ -174,8 +174,9 @@ const GIVEN: u8 = 3;
 /// This process writes it down now, unless another one was given it.
 fn is_ours_to_write() -> bool {
     let order = Ordering::SeqCst;
-    let is = KEEPING.load(order);
-    is != GIVEN && KEEPING.compare_exchange(is, WRITES, order, order).is_ok()
+    KEEPING
+        .fetch_update(order, order, |is| (is != GIVEN).then_some(WRITES))
+        .is_ok()
 }
 
 /// This hook cannot write down what it was told, for as long as it may take. Whether that

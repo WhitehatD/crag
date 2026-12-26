@@ -192,6 +192,25 @@ fn what_is_written_down_late_counts_as_given_only_where_it_was_heard() {
     }
 }
 
+/// Only another process that was given the moment takes it away, not a second run that
+/// writes at the same time, as the tests here do.
+#[test]
+fn runs_that_write_at_once_each_write_their_own() {
+    let refused: usize = std::thread::scope(|s| {
+        let one = || {
+            let write = |_: &usize| {
+                let is_ours = is_ours_to_write();
+                KEEPING.store(DONE, Ordering::SeqCst);
+                !is_ours
+            };
+            (0..100_000).filter(write).count()
+        };
+        let all: Vec<_> = (0..4).map(|_| s.spawn(one)).collect();
+        all.into_iter().map(|run| run.join().unwrap()).sum()
+    });
+    assert_eq!(refused, 0);
+}
+
 /// A process that nobody waits for waits for the ledger.
 #[test]
 fn a_late_moment_is_kept_once_the_ledger_can_be_opened() {
