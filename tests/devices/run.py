@@ -393,13 +393,19 @@ def machine(files, words, kernel, work):
         put("TRAILER!!!", 0)
     # As fast as this machine is, where it lets a machine run in it: an emulator inside an
     # emulator takes longer for a prompt than a hook has.
-    argv = ["qemu-system-x86_64", "-accel", "kvm", "-accel", "tcg", "-m", "512", "-smp", "2", "-nographic", "-no-reboot", "-net", "none", "-kernel", kernel, "-initrd", disk,
+    argv = ["-m", "512", "-smp", "2", "-nographic", "-no-reboot", "-net", "none", "-kernel", kernel, "-initrd", disk,
             "-append", "console=ttyS0 quiet loglevel=0 panic=-1 rdinit=/opt/probe -- " + " ".join(words)]
-    try:
-        r = sh(*argv, stdin=subprocess.DEVNULL, timeout=900)
-    except subprocess.TimeoutExpired as e:
-        raise Failed(f"the machine was not done after 900 s: {(e.stdout or b'')[-300:]}") from None
-    return r.stdout.replace("\r", "") + r.stderr
+    for how in (["-accel", "kvm", "-accel", "tcg"], ["-accel", "tcg"]):
+        try:
+            r = sh("qemu-system-x86_64", *how, *argv, stdin=subprocess.DEVNULL, timeout=900)
+        except subprocess.TimeoutExpired as e:
+            raise Failed(f"the machine was not done after 900 s: {(e.stdout or b'')[-300:]}") from None
+        out = r.stdout.replace("\r", "") + r.stderr
+        # Where this machine is a virtual one itself, the kernel in the inner one sometimes ends
+        # while it starts. Then the probe has not said a word, and crag was never run.
+        if '{"' in out:
+            break
+    return out
 
 
 def places(program, args):
