@@ -195,6 +195,9 @@ def in_a_terminal(crag):
 
 if __name__ == "__main__":
     program = str(Path(sys.argv[1]).resolve())
+    if os.name == "nt" and not program.endswith(".exe"):
+        # Windows starts it without, and copies nothing by half a name.
+        program += ".exe"
     on_windows(program) if os.name == "nt" else in_a_terminal(program)
     print(f"\n{len(failed)} failed" if failed else "\nall well")
     sys.exit(bool(failed))

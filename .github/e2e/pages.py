@@ -91,10 +91,13 @@ def killed(crag, _):
     # Which hooks started runs by themselves meanwhile does not matter: one is at it at a time.
     calm.run("index", "--db", str(calm.db))
     rng, read, slowest, went = random.Random(7), {}, 0.0, []
+    # How long a run may last. A slow computer has read nothing by then, so each gets a little longer
+    # until the first page is read.
+    most = 1.0
     for n in range(40):
         p = subprocess.Popen([crag, "tidy", "--db", str(c.db)], env=c.env, cwd=c.home,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(rng.uniform(0.0, 1.0))
+        time.sleep(rng.uniform(0.0, most))
         began = time.monotonic()
         c.typed(f"k{n}", "app", asks(rng.choice(sorted(PAGES))))
         slowest = max(slowest, time.monotonic() - began)
@@ -104,6 +107,7 @@ def killed(crag, _):
             if read.setdefault(text, entry) != entry:
                 check("what was read once stays", False, text)
         went.append(len(read))
+        most *= 1.0 if read else 1.15
     check("it goes on where it was killed", any(0 < n < len(PAGES) for n in went), went)
     code, said = c.run("index", "--db", str(c.db))
     check("and the rest after it", code == 0, said)
