@@ -56,12 +56,15 @@ their computer, so one they did not sign is noticed while it can still be stoppe
 A version that comes out every day does not hold them all up: the one that waited goes in, and the
 newer one waits.
 
+The look is the first thing `crag tidy` does, before it opens the ledger. A release that fails at its
+work has to be able to ask for the next one.
+
 ## How it goes in
 
 The old program fetches, checks, and starts the new one. The new one does everything else, because a
 mistake in the old one cannot be put right any more.
 
-1. It saves a note in a ledger made for that, and finds it again.
+1. It saves a note in a ledger made for that, finds it again, and answers a prompt as an agent's hook.
 2. If the real ledger has to change for it, it copies it, changes the copy, looks whether every note
    is there, and takes that back. The copy stays for two weeks. `crag forget` erases it.
 3. It takes the old one's place in one step, and the old one keeps a name beside it. On Windows that

@@ -422,6 +422,15 @@ def staying(new, old, releases):
     check("nor in a pause", not releases.asked, releases.asked)
     m.run("resume")
     check("on again, it looks", m.looks() and releases.asked)
+    # A crag that cannot do its work asks for the next one all the same.
+    m.a_day_passes()
+    was = m.state().get("looked_at")
+    with closing(sqlite3.connect(m.own / "engine.db", timeout=60, isolation_level=None)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        m.run("tidy")
+        looked = m.until(lambda: m.state().get("looked_at") != was)
+        db.execute("ROLLBACK")
+    check("also while the ledger is not to be had", looked, m.state())
     # A computer that installed one version by its number, from a mirror.
     m = Machine("pinned", old, releases)
     del m.env["CRAG_RELEASES"]

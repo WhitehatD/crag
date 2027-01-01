@@ -5,7 +5,7 @@
 //! is started twice:
 //!
 //! 1. [`try_out`] touches nothing that is in use. It saves and finds a note in a ledger
-//!    made for that, reads the real one, and if that has to be brought up to date, copies
+//!    made for that, answers a prompt as an agent's hook, reads the real one, and if that has to be brought up to date, copies
 //!    it and does so with the copy.
 //! 2. [`take_over`] puts it in place, and puts the old one back if it then does not run.
 //!
@@ -35,9 +35,11 @@ pub fn try_out(here: &Here) -> Result<()> {
     let folder = kept::folder(&here.crag_home).join(format!("try-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder)?;
-    let tried = saves_and_finds(&folder);
+    let tried = saves_and_finds(&folder)
+        .context("it does not save and find a note here")
+        .and_then(|()| answers_a_prompt(&folder).context("its hook does not answer here"));
     let _ = std::fs::remove_dir_all(&folder);
-    tried.context("it does not save and find a note here")?;
+    tried?;
     if here.db.exists() {
         with_the_ledger(here).context("it cannot go on with the ledger here")?;
     }
@@ -53,6 +55,31 @@ fn saves_and_finds(folder: &Path) -> Result<()> {
         machine: None,
     };
     crate::mcp::try_itself(&db, install, folder)
+}
+
+/// The hook of an agent, as the agent starts it, on that ledger and in a home of its own. All
+/// that crag does by itself begins with one, the look for a newer crag too.
+///
+/// In a test this program is the tests: there `.github/e2e/update.py` sees to it.
+#[cfg_attr(test, allow(unreachable_code, unused_variables))]
+fn answers_a_prompt(folder: &Path) -> Result<()> {
+    #[cfg(test)]
+    return Ok(());
+    let db = folder.join("engine.db");
+    // A run in the background was just now: none is started here that would outlive this.
+    std::fs::write(folder.join("engine.db-tidy"), "")?;
+    let mut hook = crag_core::start::program(std::env::current_exe()?);
+    hook.args(["hook", "prompt", "--harness", "claude-code", "--db"]);
+    hook.arg(&db).current_dir(folder);
+    hook.env("HOME", folder).env("USERPROFILE", folder);
+    let asks = serde_json::json!({
+        "session_id": "try", "cwd": folder, "prompt": "which colour has the kettle",
+    });
+    let most = Duration::from_secs(60);
+    let said = super::run(&mut hook, asks.to_string().as_bytes(), most)?;
+    // A hook that fails says so, and still lets the agent go on.
+    ensure!(!said.contains("hook failed"), "{}", said.trim());
+    Ok(())
 }
 
 fn with_the_ledger(here: &Here) -> Result<()> {

@@ -1,9 +1,10 @@
 //! `crag update`: crag keeps itself up to date.
 //!
 //! No process of crag stays alive, so none waits for a release. `crag tidy`, which a
-//! session starts in the background at most once an hour, starts [`by_itself`] once a day
-//! ([`start_if_due`]), a process of its own that looks, and ends. Nobody waits for it, and
-//! nothing it meets is said anywhere but in `crag status`.
+//! session starts in the background at least once an hour, starts [`by_itself`] once a day
+//! ([`start_if_due`]), a process of its own that looks, and ends. It does so before it does
+//! anything else, also with a ledger it cannot open. Nobody waits for it, and nothing it meets
+//! is said anywhere but in `crag status`.
 //!
 //! - **What it may replace**: a program that `tools/build/build.sh` made, where the
 //!   installers put it, `bin` in crag's own folder ([`Here::not_ours`]). One built from
@@ -256,15 +257,23 @@ fn trust() -> Trust {
 /// Runs a program to its end and gives what it printed. One that fails, or takes longer than
 /// `most`, is an error, with its own last words where it has any.
 fn run_program(program: &Path, args: &[&str], most: Duration) -> Result<String> {
-    use std::io::Read;
-    let what = || format!("{} {}", slash(program), args.join(" "));
-    let mut child = crag_core::start::program(program)
-        .args(args)
-        .stdin(Stdio::null())
+    run(crag_core::start::program(program).args(args), b"", most)
+}
+
+/// [`run_program`], with something on its input.
+fn run(program: &mut std::process::Command, input: &[u8], most: Duration) -> Result<String> {
+    use std::io::{Read, Write};
+    let args: Vec<_> = program.get_args().map(|a| a.to_string_lossy()).collect();
+    let name = format!("{} {}", slash(program.get_program()), args.join(" "));
+    let what = || name.clone();
+    let mut child = program
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("{} does not start", what()))?;
+    // It is short, and one that does not read it is found out by what it answers.
+    let _ = child.stdin.take().map(|mut to| to.write_all(input));
     // Read as it comes: a pipe that is full holds up whoever writes to it.
     let (send, all) = std::sync::mpsc::channel();
     let read = |from: Option<Box<dyn Read + Send>>, is_error: bool| {
@@ -317,7 +326,7 @@ fn one_line(text: &str) -> String {
     all.chars().take(400).collect()
 }
 
-/// Asked once an hour at most, in the background: starts [`by_itself`] when a look is due. The
+/// Asked about once an hour, in the background: starts [`by_itself`] when a look is due. The
 /// first one is due a day after crag was first used here, so a container that is thrown away
 /// never looks, and nothing is asked on the day somebody installs crag.
 pub(crate) fn start_if_due(here: &Here) -> Result<()> {
