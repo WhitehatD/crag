@@ -163,8 +163,12 @@ fn sound(agent: &str, got: &Got) {
             e.seen.session_id.as_deref().is_some_and(|s| !s.is_empty()),
             "{e:?}"
         );
+        // Where an agent wrote no time it is that of its file, which was made just now.
+        let tomorrow = crate::store::stamp::iso(
+            crate::store::stamp::now() + std::time::Duration::from_secs(86_400),
+        );
         assert!(
-            ("2024-09-01".."2027-01-01").contains(&e.at.as_str()),
+            ("2024-09-01"..tomorrow.as_str()).contains(&e.at.as_str()),
             "{agent}: a time no agent wrote: {}",
             e.at
         );
