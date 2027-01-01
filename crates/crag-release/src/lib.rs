@@ -2,19 +2,17 @@
 //!
 //! Every agent on a computer runs crag, so whoever can hand crag a program can
 //! hand it to all of them. A release is therefore taken only when two of three
-//! have signed it, each of which can be lost or stolen alone:
+//! have signed it, so that one that is lost or stolen decides nothing:
 //!
 //! - [`Lock::Workflow`]: GitHub built it. The release workflow of crag's own
 //!   repository signed it, at the tag of this very version, and the signature
 //!   is in Sigstore's public log ([`workflow`]).
 //! - [`Lock::Owner`]: the key of crag's owner, which is on no server
 //!   ([`owner`]).
-//! - [`Lock::Spare`]: a second key of theirs, kept apart from the first and from
-//!   any computer, for the day one of the other two is gone.
+//! - [`Lock::Spare`]: a second key of theirs, for the day one of the other two is gone.
 //!
-//! Who gets into the GitHub account has one lock, and so has who steals the
-//! owner's computer with its key. When Sigstore changes its keys, or GitHub is
-//! not to be had, the owner's two keys open a release without them.
+//! Who gets into the GitHub account, or into a server, has one lock at the most. When Sigstore
+//! changes its keys, or GitHub is not to be had, the owner's two keys open a release without them.
 //!
 //! What is signed is one small file, `update.json` ([`Release`]), which names
 //! every program by its SHA-256. It is read only after it was checked.

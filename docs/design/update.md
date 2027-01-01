@@ -14,16 +14,15 @@ Two of three have to sign a release.
 | Lock | What it is | What it takes to get it |
 |---|---|---|
 | The release workflow | GitHub says which workflow runs, Sigstore gives it a certificate for ten minutes, and the signature is in a public log | The right to push a tag to crag's repository |
-| The owner's key | An SSH key with a passphrase, or one in a chip that wants a finger or a PIN | The owner's computer and what opens the key |
-| The spare key | The same, kept away from any computer | The place it is kept in |
+| The owner's key | An SSH key on the owner's computer, and on no server | That computer |
+| The spare key | Another one, for the day one of the first two is gone | That computer as well |
 
-Each one alone is worth nothing, and each one can be lost.
-
-- Somebody has the GitHub account: they can build and publish whatever they like, and install.sh
-  would give it to new people. No crag that is out there takes it.
-- Somebody has the owner's computer, with the key open: they can sign, and GitHub has not built it.
-  A computer that is signed in to GitHub and has the key open as well is two locks. That is why the
-  key wants a person each time, and why a release waits a day.
+- Somebody has the GitHub account, or a server of crag: they can build and publish whatever they
+  like, and install.sh would give it to new people. No crag that is out there takes it.
+- Somebody controls the owner's computer: they have both keys. The day a release waits, and the mail
+  about each that is let out, are what is left then. `tools/release/keys.py` can also make a key with
+  a passphrase, or one in a chip that wants a finger, and the spare one is worth more in another
+  place. Both can be changed with any later release.
 - The owner's key is gone: the workflow and the spare key let out a release with a new one.
 - Sigstore changes its keys, or its log stands still: the two keys do without.
 

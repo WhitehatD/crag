@@ -15,8 +15,8 @@ more**: run the install line again, or `npx @whitehatd/crag@latest init`.
 - Once a day, while you work, crag looks for a newer release, in a process of its own that no
   prompt and no hook waits for. Offline it says nothing and tries again later.
 - It takes a release only when two of three signed it: the workflow on GitHub that built it, the
-  owner's key, and a spare one. It checks that itself. No one of them is enough, so neither a
-  stolen GitHub account nor a stolen computer can put a program into your agents.
+  owner's key, and a spare one. It checks that itself. No one of them is enough, so a
+  stolen GitHub account cannot put a program into your agents.
 - A release goes in a day after your crag first saw it. Until then it can be taken back.
 - The new one tries itself on your computer first, and takes the old one's place in one step,
   also while agents are using it. If your memory has to change, a copy from before is kept for two

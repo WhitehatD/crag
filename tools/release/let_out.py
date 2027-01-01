@@ -17,8 +17,8 @@ Before anything is signed this looks at what would be signed:
   3. the crag of the release before, which is what people have, takes this one, goes to it in a
      home made for that, and finds a note it had saved
 
-Then it asks. Run it in a terminal of your own: ssh-keygen asks for the passphrase there, or the
-computer for your finger. Use the release yourself for a while before you let it out.
+Then it asks for the version, and signs. Only the owner decides that a release goes out. Use it
+yourself for a while before you let it out.
 
 It needs gh, signed in, and ssh-keygen. With two keys and --without-github the release goes out on
 your word alone: for the day Sigstore or GitHub's own signature is not to be had.

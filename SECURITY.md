@@ -276,12 +276,13 @@ crag takes a release by itself only when **two of these three** signed it.
 1. **The release workflow on GitHub.** The signature proves that `release.yml` of this
    repository built it, from the public code at the tag of that very version, on a machine
    of GitHub. It is in Sigstore's public log, where anybody can see it.
-2. **The key of crag's owner.** It is on no server, and it wants a passphrase, or a finger
-   or a PIN, for each signature.
-3. **The owner's spare key**, which is kept away from any computer.
+2. **The key of crag's owner.** It is on the owner's computer, and on no server.
+3. **The owner's spare key**, for the day the first one or GitHub's signature is not to be
+   had. It is on that computer too.
 
-Somebody who gets into the GitHub account has one of them, and so has somebody who steals
-the owner's computer. crag checks the signatures itself, without a network, against what is
+Somebody who gets into the GitHub account, or into a server of crag, has one of them at the
+most. Whoever controls the owner's computer has both keys, so that computer is what this
+rests on. crag checks the signatures itself, without a network, against what is
 in the program you have. They are on one file that names every program by its SHA-256, so a
 mirror cannot change anything either.
 

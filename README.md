@@ -198,8 +198,8 @@ you or your computer. [Everything that can leave](./SECURITY.md)
 
 **Who decides what the next version is?**
 Not GitHub alone, and not one key alone. Two of three have to sign a release before your crag
-takes it: the workflow that built it in public, the owner's key, and a spare one that is kept
-offline. It
+takes it: the workflow that built it in public, the owner's key and a spare key. Somebody who
+gets into the GitHub account has one of them, and that is not enough. A release
 then waits a day, tries itself on your computer, and only then takes the old one's place.
 `crag update back` undoes it, `crag update off` ends it. [How that
 works](./docs/design/update.md)

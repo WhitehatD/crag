@@ -5,12 +5,13 @@
     python3 tools/release/keys.py spare <where to keep it>
     python3 tools/release/keys.py owner <where> --device     in Windows Hello or a security key
 
-Run it in a terminal of your own: it asks for a passphrase, which no agent should see. The public
-half goes into crates/crag-release/trust, and every crag built from then on believes it.
+It asks for a passphrase, in a terminal. With --no-passphrase there is none, and then the key is
+worth as much as the computer it is on. The public half goes into crates/crag-release/trust, and
+every crag built from then on believes it.
 
   - owner: signs every release (tools/release/let_out.py). It can stay on the computer you work on.
-  - spare: for the day the first one or GitHub is gone. Keep it on a stick or on paper, away from
-    any computer. Whoever has both can put a program on every computer that has crag.
+  - spare: for the day the first one or GitHub's signature is gone. It is worth the more the
+    further it is from the first. Whoever has both can put a program on every computer that has crag.
 
 With --device the key never leaves the chip: each signature wants your finger, face or PIN, and the
 file that is left is no use to anybody else.
@@ -34,7 +35,7 @@ def ssh_keygen(device=False):
     return own if device and os.path.exists(own) else "ssh-keygen"
 
 
-def make(which, where, device, trust=TRUST, more=()):
+def make(which, where, device, trust=TRUST, more=(), bare=False):
     where = os.path.abspath(os.path.expanduser(where))
     if os.path.exists(where):
         sys.exit(f"{where} is there already, and is left alone")
@@ -46,9 +47,11 @@ def make(which, where, device, trust=TRUST, more=()):
             print(f"{public} holds a key already. The new one takes its place, and crags that are out\n"
                   f"there go on believing the old one until they have a release that is signed by it.")
     kind = ["-t", "ecdsa-sk", "-O", "verify-required"] if device else ["-t", "ed25519", "-a", "200"]
+    if bare:
+        more = (*more, "-N", "")
     os.makedirs(os.path.dirname(where), exist_ok=True)
     subprocess.run([ssh_keygen(device), *kind, "-C", f"crag releases, {which}", "-f", where, *more], check=True)
-    if not device and opens_without(where):
+    if not device and not bare and opens_without(where):
         for file in (where, where + ".pub"):
             os.remove(file)
         sys.exit("a key without a passphrase is anybody's who gets the file. It was removed: run this again")
@@ -70,8 +73,9 @@ def main():
     p.add_argument("which", choices=("owner", "spare"))
     p.add_argument("where", help="the file to keep the key in, outside the repository")
     p.add_argument("--device", action="store_true", help="in Windows Hello or a security key")
+    p.add_argument("--no-passphrase", action="store_true", help="whoever has the file can sign")
     a = p.parse_args()
-    make(a.which, a.where, a.device)
+    make(a.which, a.where, a.device, bare=a.no_passphrase)
 
 
 if __name__ == "__main__":
