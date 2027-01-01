@@ -164,20 +164,22 @@ class Machine:
             time.sleep(0.2)
         return done
 
+    def goes_on_until(self, what):
+        """The same while a session goes on. A run in the background that is at something else has
+        to end first, and then the next prompt starts another one."""
+        def once():
+            os.utime(self.own / "engine.db-tidy", (0, 0))
+            self.prompt()
+            time.sleep(0.5)
+            return what()
+
+        return self.until(once)
+
     def looks(self):
         """A session has the background look, and it is waited for."""
         self.a_day_passes()
         was = self.state()
-
-        def has_looked():
-            # A run in the background that is at something else has to end first. A session goes
-            # on meanwhile, and its next prompt starts another one.
-            os.utime(self.own / "engine.db-tidy", (0, 0))
-            self.prompt()
-            time.sleep(0.5)
-            return self.state().get("looked_at") not in (None, was.get("looked_at"))
-
-        looked = self.until(has_looked)
+        looked = self.goes_on_until(lambda: self.state().get("looked_at") not in (None, was.get("looked_at")))
         # It holds this for as long as it is at work.
         return looked and self.until(lambda: free(self.own / "update" / "looking"))
 
@@ -250,8 +252,7 @@ def a_day(new, old, releases):
     ok, said = session.save("lamp number", "When the lamp is asked about: its number is 4711.")
     check("a note is saved", ok, said)
     releases.put(NEW, new)
-    m.prompt()
-    check("the first use begins the day", m.until(lambda: m.state().get("looked_at")), m.state())
+    check("the first use begins the day", m.goes_on_until(lambda: m.state().get("looked_at")), m.state())
     time.sleep(1)
     check("and asks nobody", not releases.asked, releases.asked)
 
@@ -443,14 +444,13 @@ def staying(new, old, releases):
 def offline(new, old, releases):
     m = Machine("offline", old, releases)
     m.env["CRAG_RELEASES"] = "http://127.0.0.1:9"
-    m.prompt()
-    m.until(lambda: m.state().get("looked_at"))
+    m.goes_on_until(lambda: m.state().get("looked_at"))
     m.a_day_passes()
     began = time.monotonic()
     code, said = m.prompt()
     took = time.monotonic() - began
     check("a prompt says nothing of it, and does not wait", code == 0 and "update" not in said and took < 10, (took, said))
-    check("status does", m.until(lambda: m.state().get("said")) and "cannot be reached" in m.run("status")[1], m.state())
+    check("status does", m.goes_on_until(lambda: m.state().get("said")) and "cannot be reached" in m.run("status")[1], m.state())
     code, said = m.run("update")
     check("and so does crag update", code != 0 and "cannot be reached" in said, said)
 
