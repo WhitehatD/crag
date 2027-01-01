@@ -82,8 +82,9 @@ Every note is signed on the computer it was written on, so a changed word shows.
 the projects they share. The notes are encrypted before they leave the computer, and the
 server that passes them on can't read them.
 
-**On your computer.** Everything is one file. crag needs no account, works offline, runs
-nothing in the background and calls no AI service, so there is no second bill. It blacks out
+**On your computer.** Everything is one file. crag needs no account, works offline, leaves
+nothing running and calls no AI service, so there is no second bill. It keeps itself up to
+date. It blacks out
 the passwords and keys it recognizes. You can keep it out of a folder, pause it and erase
 what it kept.
 
@@ -192,7 +193,16 @@ once you make the check required on GitHub.
 **What leaves my computer?**
 Nothing crag keeps, unless you share it. Your agent sends what it reads to its AI company, as
 it does today. crag asks once whether it may send counts of how it runs, and they never hold
-your words. [Everything that can leave](./SECURITY.md)
+your words. Once a day it asks GitHub whether there is a newer crag, and says nothing about
+you or your computer. [Everything that can leave](./SECURITY.md)
+
+**Who decides what the next version is?**
+Not GitHub alone, and not one key alone. Two of three have to sign a release before your crag
+takes it: the workflow that built it in public, the owner's key, and a spare one that is kept
+offline. It
+then waits a day, tries itself on your computer, and only then takes the old one's place.
+`crag update back` undoes it, `crag update off` ends it. [How that
+works](./docs/design/update.md)
 
 ## When you need a command
 
@@ -203,6 +213,7 @@ your words. [Everything that can leave](./SECURITY.md)
 | have crag record nothing for two hours | `crag pause 2h` |
 | keep crag out of a folder | `crag keep-out add <folder>` |
 | erase the last session | `crag forget last` |
+| get the newest crag now, or stay on this one | `crag update`, `crag update off` |
 | take crag out of every agent, and keep your notes | `crag uninstall` |
 
 If you installed with npm, write `npx @whitehatd/crag` where it says `crag`.

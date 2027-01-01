@@ -18,7 +18,8 @@ the fix and the public notice come out is agreed with you.
 ## Supported versions
 
 Only the newest release. A fix comes out as a new release, and older ones do not
-get it.
+get it. From 1.2.0 on, crag brings itself to the newest one. An older one has to be
+installed once by hand.
 
 ## Who crag keeps out
 
@@ -256,14 +257,67 @@ except its own admin token, which it writes beside its data when you give it non
   connected to. It goes again with each usage report, and only then. `crag logout`
   ends it.
 - **The notes of a core you share go out sealed**, as the part before this one says.
+- **Once a day crag asks whether there is a newer one.** It fetches one small file from
+  `github.com`, or from the mirror it was installed from. The request says "crag" and
+  nothing else: no version, no system, no number of this computer. GitHub sees your
+  address, as with every request, and shows everybody how often a file was fetched. The
+  first request goes out a day after you begin to use crag. None goes out on a build
+  machine, in a pause, or with `DO_NOT_TRACK`, and `crag update off` ends them. The next
+  part says what is done with the answer.
 
 What your agent sends to its AI company is between you and that company. The notes
 crag hands to the agent are part of it.
 
+## How crag updates itself
+
+Whoever could put a program in the place of crag would be inside every agent you use. So
+crag takes a release by itself only when **two of these three** signed it.
+
+1. **The release workflow on GitHub.** The signature proves that `release.yml` of this
+   repository built it, from the public code at the tag of that very version, on a machine
+   of GitHub. It is in Sigstore's public log, where anybody can see it.
+2. **The key of crag's owner.** It is on no server, and it wants a passphrase, or a finger
+   or a PIN, for each signature.
+3. **The owner's spare key**, which is kept away from any computer.
+
+Somebody who gets into the GitHub account has one of them, and so has somebody who steals
+the owner's computer. crag checks the signatures itself, without a network, against what is
+in the program you have. They are on one file that names every program by its SHA-256, so a
+mirror cannot change anything either.
+
+Then it is careful with your computer.
+
+- A release goes in a day after your crag first saw it signed. If something turns out to be
+  wrong with it in that day, its signature is taken away, and your crag leaves it.
+- The new one first tries itself here: it saves a note in a memory made for that and finds it,
+  and looks whether it can go on with yours. If your memory has to change for it, crag
+  copies it first and tries the change on the copy. That copy is as readable as the memory
+  itself. It is deleted after two weeks, and by `crag forget`.
+- It takes the old one's place in one step. Agents that are open go on with the old one. If
+  the new one does not run there, the old one is put back.
+- It never goes to an older version, and never turns on something that sends or records
+  more than before.
+- It writes its own lines in your agents anew where they changed. What you took out stays out,
+  and a hook you did not trust in Codex is not trusted by an update.
+
+`crag status` says what happened, `crag update back` puts the version before back, and
+`crag update off` stays on the one you have. A crag you built yourself, one that another
+program manages, and the image of `crag serve` are never replaced.
+
+What this does not do:
+
+- It cannot know that it is being kept from hearing of a newer version. It then stays as it
+  is.
+- A release that is bad and was signed is taken, like any other. That is what the day is for.
+- A program that runs under your account can replace crag as it can everything else of yours.
+
+[The design](./docs/design/update.md) has the reasons.
+
 ## What crag does on your computer
 
 - **Nothing listens.** crag opens no port and leaves no process running. A hook opens
-  the memory file as you, answers and ends. Only `crag serve` listens, and only when you
+  the memory file as you, answers and ends. What it starts in the background, to put things in
+  order or to look for a newer crag, ends by itself. Only `crag serve` listens, and only when you
   start it.
 - **It runs nothing it reads.** crag never executes a command from a note or from
   a session. It opens the files of your project only to see whether they changed,
@@ -313,9 +367,10 @@ crag hands to the agent are part of it.
 
 `install.sh`, `install.ps1` and the npm package compare what they downloaded with
 the checksum in the same release. That catches a damaged download. It does not
-catch a release that somebody else made.
+catch a release that somebody else made. Updates are checked for that by crag itself, as the
+part about them says. The first install is not.
 
-To check that too, every archive of a release has a Sigstore signature and a GitHub
+To check it, every archive of a release has a Sigstore signature and a GitHub
 attestation. They prove that `.github/workflows/release.yml` of this repository
 built it.
 
@@ -329,6 +384,15 @@ cosign verify-blob --bundle <file>.sigstore.json \
   <file>
 ```
 
+What the owner signed is `update.json`, and its signature is `update.json.sig`. With the
+public keys in [`crates/crag-release/trust`](./crates/crag-release/trust), `ssh-keygen`
+checks it.
+
+```sh
+(echo "crag $(cat owner.pub)"; echo "crag $(cat spare.pub)") > crag.keys
+ssh-keygen -Y verify -f crag.keys -I crag -n update@crag.sh -s update.json.sig < update.json
+```
+
 ## What counts as a problem of crag
 
 These do.
@@ -337,7 +401,7 @@ These do.
 - what `crag init` writes into the settings of an agent, with the plugin for
   OpenCode (`crates/crag/src/opencode/crag.js`)
 - the format of the signed record
-- the installers and the npm package
+- the installers, the npm package, and how crag updates itself
 - the workflows that build a release and the server's image
 
 These do not.

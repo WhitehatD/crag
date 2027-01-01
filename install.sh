@@ -4,11 +4,13 @@
 #   curl -fsSL https://raw.githubusercontent.com/WhitehatD/crag/master/install.sh | sh
 #
 # Env:
-#   CRAG_VERSION   pin a tag (default: the latest release)
+#   CRAG_VERSION   pin a tag (default: the latest release). crag stays on it then,
+#                  until `crag update on`; else it keeps itself up to date
 #   CRAG_HOME      install root (default: ~/.crag; binary lands in $CRAG_HOME/bin)
 #   CRAG_NO_INIT   set to install the binary only, without running `crag init`
 #   CRAG_RELEASES  where releases are fetched from, for a mirror laid out as
-#                  GitHub lays them out (default: this repository's releases)
+#                  GitHub lays them out (default: this repository's releases).
+#                  crag looks for updates there too
 #
 # POSIX sh, not bash, and only what a bare system has: this runs on whatever a
 # stranger's machine is, from a server to a phone.
@@ -143,6 +145,9 @@ mv -f "$BIN_DIR/crag.new" "$BIN_DIR/crag"
 version="$("$BIN_DIR/crag" --version)" || die "$BIN_DIR/crag does not run on this machine"
 say "installed $BIN_DIR/crag"
 printf '\n%s\n\n' "$version"
+# It keeps what this script was told, a version or a mirror, for `crag update`. One from before
+# there were updates does not know the word.
+"$BIN_DIR/crag" update --installed >/dev/null 2>&1 || :
 
 # On PATH for every new shell: one line in each profile this user has. The one
 # their own shell reads is made when it is missing, as in a new home folder.

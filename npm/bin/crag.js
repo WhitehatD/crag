@@ -9,7 +9,7 @@
 // default, and a download at first run needs nothing from npm.
 //
 // A binary already at ~/.crag/bin that is this version or newer is used as
-// it is. An older one is replaced; a running MCP bridge keeps the old file open,
+// it is: crag keeps itself up to date there (`crag update`). An older one is replaced; a running MCP bridge keeps the old file open,
 // so it is renamed aside rather than overwritten.
 
 const http = require('http');
@@ -152,6 +152,8 @@ async function download(plat, dest) {
     fs.copyFileSync(extracted, dest);
     fs.chmodSync(dest, 0o755);
     say(`installed ${dest}\n`);
+    // It keeps the mirror it came from, for its updates.
+    spawnSync(dest, ['update', '--installed'], { ...QUIET, stdio: 'ignore', timeout: 30000 });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

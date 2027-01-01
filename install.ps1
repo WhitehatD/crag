@@ -9,7 +9,8 @@
     plainly rather than resolving to an asset URL that 404s.
 
 .PARAMETER Version
-    Pin a release tag. Defaults to the latest release.
+    Pin a release tag. Defaults to the latest release. crag stays on a pinned one
+    until `crag update on`; else it keeps itself up to date.
 
 .PARAMETER CragHome
     Install root. Defaults to $env:USERPROFILE\.crag; binary lands in
@@ -29,6 +30,7 @@ $ProgressPreference = 'SilentlyContinue'
 # way it does for install.sh, and CRAG_RELEASES names a mirror laid out as
 # GitHub lays its releases out.
 if (-not $Version -and $env:CRAG_VERSION) { $Version = $env:CRAG_VERSION }
+$Pinned   = $Version
 $Repo     = 'WhitehatD/crag'
 $Releases = if ($env:CRAG_RELEASES) { $env:CRAG_RELEASES } else { "https://github.com/$Repo/releases" }
 $BinDir   = "$CragHome\bin"
@@ -103,6 +105,13 @@ try {
     if ($LASTEXITCODE -ne 0) { Die "$dest does not run on this machine" }
     Say "installed $dest"
     Write-Host "`n$says`n"
+    # It keeps what this script was told, a version or a mirror, for `crag update`. One from
+    # before there were updates does not know the word, and that is no failure.
+    $before = $env:CRAG_VERSION
+    try {
+        $env:CRAG_VERSION = $Pinned
+        & $dest update --installed *> $null
+    } catch { } finally { $env:CRAG_VERSION = $before }
 
     # On PATH for every new terminal (user scope, no administrator needed).
     $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')

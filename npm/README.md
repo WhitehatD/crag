@@ -64,10 +64,11 @@ it for a while, and `crag forget last` erases the last session.
 
 The first run downloads crag for your computer from
 [GitHub](https://github.com/WhitehatD/crag/releases), checks its SHA-256 and puts it in
-`~/.crag/bin`.
+`~/.crag/bin`. From then on crag keeps itself up to date there, and this package runs whatever
+version is the newest. `crag update off` ends that.
 
 crag runs on Windows, macOS and Linux, on Intel, AMD and ARM processors, and on FreeBSD.
-Nothing runs in the background, and there is nothing else to download.
+Nothing stays running in the background, and there is nothing else to download.
 
 You can also install it without npm. Then `crag` works by its name in a new terminal.
 

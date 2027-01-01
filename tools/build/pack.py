@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """What a release offers for download, made from the programs that were built.
 
-    python3 tools/build/pack.py v1.1.0 made dist     every archive, and checksums.txt
+    python3 tools/build/pack.py v1.1.0 made dist     every archive, checksums.txt and update.json
     python3 tools/build/pack.py --size made          only how large every program is
     python3 tools/build/pack.py --sum <target> made  the SHA-256 of one program
     python3 tools/build/pack.py --built <json> made  whether each has the SHA-256 it had when it was made
 
 `made` holds a folder a target with the program in it (`made/x86_64-unknown-linux-musl/crag`). All
 of TARGETS has to be there: a release never leaves one out by accident. The same programs and the
-same tag give the same bytes with the same Python.
+same tag give the same bytes with the same Python and the same zstd.
 
-Python's own library only.
+A crag that keeps itself up to date reads update.json, which names every program alone, packed with
+zstd (crates/crag-release). The archives are for people and for the installers.
+
+Python's own library, and the program zstd.
 """
 
 import argparse
@@ -19,6 +22,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -42,6 +46,10 @@ ALSO = {"x86_64-unknown-linux-musl": "x86_64-unknown-linux-gnu"}
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WITH_IT = ("README.md", "LICENSE", "NOTICE")
+# The oldest crag that takes this release by itself. It is raised only for a release that changes
+# something a person has to decide, and that release says so in the changelog: whoever has an older
+# one is told to install it by hand.
+FROM = "1.2.0"
 # The same for every file of every release: 1 January 2026.
 WHEN = 1767225600
 
@@ -93,6 +101,25 @@ def pack(tag, target, made, out):
     return done
 
 
+def alone(tag, target, made, out):
+    """The program of one target by itself: its line in update.json."""
+    path = os.path.join(made, target, program(target))
+    with open(path, "rb") as f:
+        data = f.read()
+    # One thread: with more, where the pieces meet depends on the machine.
+    packed = subprocess.run(["zstd", "-19", "-T1", "-q", "-c", path], check=True, stdout=subprocess.PIPE).stdout
+    name = f"crag-{tag}-{target}.zst"
+    with open(os.path.join(out, name), "wb") as f:
+        f.write(packed)
+    return {
+        "file": name,
+        "size": len(packed),
+        "sha256": hashlib.sha256(packed).hexdigest(),
+        "program_size": len(data),
+        "program_sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
 def sum_of(made, target):
     with open(os.path.join(made, target, program(target)), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -142,6 +169,9 @@ def main():
     done = [d for t in there for d in pack(tag, t, made, out)]
     with open(os.path.join(out, "checksums.txt"), "w", encoding="ascii", newline="\n") as f:
         f.writelines(f"{digest}  {name}\n" for name, digest in done)
+    said = {"format": 1, "version": tag.removeprefix("v"), "from": FROM, "programs": {t: alone(tag, t, made, out) for t in there}}
+    with open(os.path.join(out, "update.json"), "w", encoding="ascii", newline="\n") as f:
+        f.write(json.dumps(said, indent=1) + "\n")
     print("\n".join(name for name, _ in done))
 
 

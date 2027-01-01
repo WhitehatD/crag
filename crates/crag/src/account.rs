@@ -123,7 +123,7 @@ fn machine() -> Value {
         "name": machine_name(),
         "os": os(),
         "arch": std::env::consts::ARCH,
-        "crag_version": env!("CARGO_PKG_VERSION"),
+        "crag_version": crate::update::version(),
     })
 }
 

@@ -76,11 +76,18 @@ Linux-*-windows-msvc)
     ;;
 esac
 
+# What a test builds a program with is never in one of these.
+unset CRAG_TEST_KEYS CRAG_TEST_VERSION CRAG_RELEASE_TARGET
+
 rustup target add "$target" >&2
 case "$what" in
 # One program for everybody, with the server in it: a company runs what everybody
-# else does.
-crag) $build --release --locked -p crag --target "$target" >&2 ;;
+# else does. It knows what it was built for, and so keeps itself up to date (`crag update`)
+# where an installer put it.
+crag)
+    export CRAG_RELEASE_TARGET="$target"
+    $build --release --locked -p crag --target "$target" >&2
+    ;;
 small)
     $build --release --locked -p crag --no-default-features --target "$target" >&2
     what=crag

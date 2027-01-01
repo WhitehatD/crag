@@ -48,6 +48,8 @@ jobs:
               - '.github/e2e/counts.py'
               - '.github/e2e/privacy.py'
               - '.github/e2e/nothing_shows.py'
+              - '.github/e2e/update.py'
+              - 'tools/release/**'
               - 'npm/bin/crag.js'
               - 'clippy.toml'
               - '.github/e2e/opencode.mjs'
@@ -195,6 +197,14 @@ jobs:
         run: |
           "$(command -v python3 || command -v python)" .github/e2e/nothing_shows.py target/debug/crag
 
+      # crag replaces itself while agents use it, and puts the one before back: two real
+      # programs, for keys of their own, with a release served on this machine. Nothing of it
+      # reaches GitHub.
+      - name: crag keeps itself up to date
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" .github/e2e/update.py
+
       # What leaves the computer before a yes, after a no, and twice in a day:
       # nothing. The real program, with a server of our own.
       - name: Usage counts
@@ -242,7 +252,7 @@ jobs:
           node --check npm/bin/crag.js
           cd npm && npm pack --dry-run
       - name: Python scripts (compile)
-        run: python3 -m py_compile .github/e2e/check.py tools/build/pack.py tests/ship/*.py tests/devices/*.py
+        run: python3 -m py_compile .github/e2e/check.py tools/build/pack.py tools/release/*.py tests/ship/*.py tests/devices/*.py
       - name: The device tests catch a crag that loses notes
         run: python3 tests/devices/test_run.py
       - name: The probe (format, clippy)

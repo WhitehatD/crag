@@ -626,7 +626,7 @@ fn initialize() -> Value {
     json!({
         "protocolVersion": "2024-11-05",
         "capabilities": { "tools": {} },
-        "serverInfo": { "name": "crag", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "crag", "version": crate::update::version() },
         "instructions": INSTRUCTIONS,
     })
 }

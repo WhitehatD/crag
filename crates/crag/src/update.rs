@@ -457,8 +457,38 @@ pub(crate) fn command(args: &[String], here: &Here) -> Result<()> {
         ["--try"] => take_over::try_out(here),
         ["--take-over", from] => take_over::take_over(here, from),
         ["--installed"] => installed(here, std::env::var("CRAG_VERSION").ok().as_deref()),
+        ["--signed", folder] => signed(here, Path::new(folder)),
         _ => bail!("crag update does not know {:?}\n\n{USAGE}", words.join(" ")),
     }
+}
+
+/// Which locks of the release in a folder are open to this crag: what the workflow that makes
+/// one, and the owner who lets it out, look at first.
+fn signed(here: &Here, folder: &Path) -> Result<()> {
+    let text = std::fs::read(folder.join("update.json"))?;
+    let (workflow, keys) = (
+        std::fs::read(folder.join("update.json.sigstore.json")).ok(),
+        std::fs::read(folder.join("update.json.sig")).ok(),
+    );
+    let signed = Signatures {
+        workflow: workflow.as_deref(),
+        keys: keys.as_deref(),
+    };
+    let said = crag_release::open(&text, signed, &here.trust);
+    let (open, shut) = match &said {
+        Ok(opened) => (&opened.locks[..], &[][..]),
+        Err(crag_release::Refused::Locked { open, shut }) => (&open[..], &shut[..]),
+        Err(why) => bail!("{why}"),
+    };
+    for lock in open {
+        println!("open: {lock}");
+    }
+    for (lock, why) in shut {
+        println!("shut: {lock}: {why}");
+    }
+    let opened = said?;
+    println!("crag {} is taken", opened.release.version);
+    Ok(())
 }
 
 /// Somebody asks, and waits.

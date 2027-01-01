@@ -160,7 +160,7 @@ fn os() -> &'static str {
 fn reporter(install: &str, unreached: i64) -> usage::Reporter<'_> {
     usage::Reporter {
         install,
-        crag: env!("CARGO_PKG_VERSION"),
+        crag: crate::update::version(),
         os: os(),
         unreached,
     }

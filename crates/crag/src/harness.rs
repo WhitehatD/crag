@@ -2061,7 +2061,7 @@ pub fn catalog() -> Value {
             }))
         })
         .collect();
-    json!({ "version": env!("CARGO_PKG_VERSION"), "products": products, "agents": agents })
+    json!({ "version": crate::update::version(), "products": products, "agents": agents })
 }
 
 /// How many tools crag works in, why some are more than one row of `crag

@@ -154,6 +154,18 @@ installs that on ten fresh machines and uses it as an agent does. Only when all 
 pass does it become the latest release and go to npm. The image of `crag serve` comes from
 `serve-image.yml`, which you can start by hand.
 
+Then anybody can install it, and no crag that is out there takes it yet. That is the last step, and
+only the owner can do it, in a terminal of their own.
+
+4. Use the release for a while. Then let it out:
+   `python3 tools/release/let_out.py vX.Y.Z --key <the owner's key>`. It checks that GitHub built
+   it, has the crag of the release before go to it, and asks for the key. Each crag takes it a
+   day after it sees it.
+
+`--take-back` in the place of `--key` stops it. A release that something in it makes a person's
+decision raises `FROM` in `tools/build/pack.py`, and those that are older than that are told to
+install it by hand. The two keys are made with `tools/release/keys.py`, once.
+
 ## Security
 
 Please do not open a public issue for a security problem. Write to support@crag.sh.

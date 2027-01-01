@@ -3,8 +3,12 @@ name: Release
 # Ships crag to GitHub Releases and npm. A binary is a deliberate artifact, so
 # this runs on a tag a person pushed, not on every push.
 #
-# Trigger: `git tag v1.0.0-alpha.1 && git push origin v1.0.0-alpha.1` (or workflow_dispatch
-# with an explicit tag, for a re-run).
+# Trigger: `git tag v1.0.0-alpha.1 && git push origin v1.0.0-alpha.1`. A re-run is started at the
+# tag too: `gh workflow run release.yml --ref v1.2.0 -f tag=v1.2.0`. GitHub's word for what it built
+# names the ref it was started at, and a crag that updates itself takes none but the tag's.
+#
+# What this makes can be installed as soon as it is done. Crags that are out there take it by
+# themselves only once the owner of crag has signed it too: `tools/release/let_out.py`.
 #
 # programs.yml builds every target and tries each program where it has to run.
 # What passed is packed by tools/build/pack.py, which holds the list of targets
@@ -108,6 +112,8 @@ jobs:
           subject-path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.zst
+            dist/update.json
 
       # Keyless Sigstore signatures, one .sigstore.json bundle per asset:
       # `cosign verify-blob --bundle <asset>.sigstore.json
@@ -123,6 +129,21 @@ jobs:
           for f in *.zip *.tar.gz checksums.txt; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
           done
+          # What a crag reads before it updates itself, in the form crates/crag-release checks.
+          cosign sign-blob --yes --new-bundle-format --bundle update.json.sigstore.json update.json >/dev/null
+
+      # By the program that was just made: its keys are the ones the next release is checked with.
+      - name: Check that a crag will take it once the owner has signed it
+        run: |
+          set -euo pipefail
+          chmod +x made/x86_64-unknown-linux-musl/crag
+          said="$(made/x86_64-unknown-linux-musl/crag update --signed dist || true)"
+          echo "$said"
+          grep -qx "open: GitHub's release workflow" <<< "$said"
+          if grep -q "knows no such key" <<< "$said"; then
+            echo "::error::a key is missing in crates/crag-release/trust: no crag could ever be updated from this one"
+            exit 1
+          fi
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -135,6 +156,8 @@ jobs:
           files: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.zst
+            dist/update.json
             dist/checksums.txt
             dist/*.sigstore.json
           fail_on_unmatched_files: true

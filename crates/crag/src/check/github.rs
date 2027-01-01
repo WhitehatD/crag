@@ -1330,7 +1330,7 @@ mod tests {
     /// People copy these files, and nothing else tells them that one is out of date.
     #[test]
     fn what_people_copy_fits_the_program() {
-        let version = env!("CARGO_PKG_VERSION");
+        let version = crate::update::version();
         let uses = format!("uses: WhitehatD/crag/check@v{version}\n");
         assert_eq!(WORKFLOW.matches(&uses).count(), 1);
         assert_eq!(

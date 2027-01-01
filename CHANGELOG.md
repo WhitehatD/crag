@@ -5,6 +5,35 @@ All notable changes to crag are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+crag keeps itself up to date. **Everybody on 1.1.3 or an older one has to update by hand once
+more**: run the install line again, or `npx @whitehatd/crag@latest init`.
+
+### Added
+
+- Once a day, while you work, crag looks for a newer release, in a process of its own that no
+  prompt and no hook waits for. Offline it says nothing and tries again later.
+- It takes a release only when two of three signed it: the workflow on GitHub that built it, the
+  owner's key, and a spare one. It checks that itself. No one of them is enough, so neither a
+  stolen GitHub account nor a stolen computer can put a program into your agents.
+- A release goes in a day after your crag first saw it. Until then it can be taken back.
+- The new one tries itself on your computer first, and takes the old one's place in one step,
+  also while agents are using it. If your memory has to change, a copy from before is kept for two
+  weeks. If the new one does not run, the old one is put back.
+- `crag update` does it now, `check` only looks, `back` puts the version before back, and `off`
+  stays on this one. `CRAG_NO_UPDATE=1` turns it off as well, and so does `DO_NOT_TRACK` unless
+  you ran `crag update on`. On build machines it is off.
+- Installed with `CRAG_VERSION`, crag stays on that version. Installed from a mirror
+  (`CRAG_RELEASES`), it looks for updates there.
+- `crag status` has a line about updates, and `crag init` says that they are on.
+- A release has every program alone as well, packed with zstd, and `update.json`, which names them.
+
+### Fixed
+
+- On Linux a session that was open while crag was replaced could no longer start its work in the
+  background.
+
 ## [1.1.3] - 2026-12-27
 
 Black windows no longer flash up on Windows while an agent works.
