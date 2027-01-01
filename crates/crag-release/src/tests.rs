@@ -16,6 +16,19 @@ fn the_signature_of_a_real_release_holds() {
     assert_eq!(built.commit, "e5a4f907e6ae6e913cfef2023cb34feaf6c7cd89");
 }
 
+/// GitHub signed this one too, for a workflow of this very repository, with the command and in
+/// the form a release is signed in. It was another workflow, on a branch.
+#[test]
+fn another_workflow_of_the_same_repository_is_refused() {
+    let text = include_bytes!("../tests/another-workflow/update.json");
+    let bundle = include_bytes!("../tests/another-workflow/update.json.sigstore.json");
+    assert_eq!(check(text, bundle, &Trusted::crag()), Err(Error::Workflow));
+    // Nothing else is wrong with it.
+    let there = "https://github.com/WhitehatD/crag/.github/workflows/try-sign.yml";
+    let there = Trusted::at(there, "@refs/heads/");
+    assert_eq!(check(text, bundle, &there).unwrap().tag, "try/sign");
+}
+
 #[test]
 fn nothing_of_a_real_signature_can_be_changed() {
     let real: Value = serde_json::from_slice(REAL_BUNDLE).unwrap();

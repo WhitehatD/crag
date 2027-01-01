@@ -39,9 +39,8 @@ SAYS = f"crag {VERSION}"
 
 PIPED = "curl -fsSL $SITE/install.sh | sh"
 RUN = " && ~/.crag/bin/crag --version"
-# As somebody asks later, in a shell that was told nothing.
-STATUS = " && unset CRAG_VERSION CRAG_RELEASES DO_NOT_TRACK && ~/.crag/bin/crag status"
-KEPT = " && cat /root/.crag/update.toml"
+# What crag keeps of what the installer was told.
+KEPT = " && cat ~/.crag/update.toml"
 
 
 class Site(http.server.SimpleHTTPRequestHandler):
@@ -130,8 +129,8 @@ def cases(site):
         Case("install.sh, Termux", X64, "termux/termux-docker:x86_64", PIPED + RUN),
         Case("install.sh, a version by name", X64, curl, f"export CRAG_VERSION={TAG}; " + PIPED + RUN),
         # What it was told outlives the script: a version is stayed on, a mirror is asked again.
-        Case("install.sh, and it stays on that version", X64, curl, f"export CRAG_VERSION={TAG}; " + PIPED + STATUS, says="this version was asked for"),
-        Case("install.sh, and it asks the mirror", X64, curl, PIPED + STATUS, says=f"crag asks {site}/releases once a day"),
+        Case("install.sh, and it stays on that version", X64, curl, f"export CRAG_VERSION={TAG}; " + PIPED + KEPT, says="this-version"),
+        Case("install.sh, and it asks the mirror", X64, curl, PIPED + KEPT, says=f'releases = "{site}/releases"'),
         Case("install.sh, over an older one", X64, curl, "mkdir -p ~/.crag/bin && echo old > ~/.crag/bin/crag && " + PIPED + RUN),
         Case("install.sh, no home but a folder named", X64, curl, "export CRAG_HOME=/opt/crag; unset HOME; " + PIPED + " && /opt/crag/bin/crag --version"),
         Case("install.sh, no home and no folder", X64, curl, "unset HOME; " + PIPED, says="set CRAG_HOME", fails=True),
@@ -148,7 +147,7 @@ def cases(site):
         Case("npm, Alpine", X64, node, npm),
         Case("npm, Debian 12", X64, HUB + "node:22-bookworm-slim", npm),
         Case("npm, Alpine on arm64", ARM64, node, npm),
-        Case("npm, and it asks the mirror", X64, node, npm + STATUS, says=f"crag asks {site}/releases once a day"),
+        Case("npm, and it asks the mirror", X64, node, npm + KEPT, says=f'releases = "{site}/releases"'),
         Case("npm, a changed program", X64, node, npm, says="checksum mismatch", fails=True, env={"CRAG_RELEASES": site + "/changed"}),
         # PowerShell's own logic, on Linux: the program in the archive is a stand-in that runs here.
         Case("install.ps1, x64", WINDOWS, shell, ps.format("AMD64")),

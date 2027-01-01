@@ -43,8 +43,9 @@ pub struct Trusted {
     authority: p384::VerifyingKey,
     /// The log's key as DER, and as a key.
     log: (Vec<u8>, p256::VerifyingKey),
-    /// The workflow, up to the `@` before the tag.
+    /// The workflow, and what stands between it and the tag.
     workflow: String,
+    at: &'static str,
     repository: String,
     owner: String,
 }
@@ -58,8 +59,19 @@ impl Trusted {
             authority: p384::VerifyingKey::from_sec1(&authority).expect("it is a P-384 key"),
             log: (log.clone(), point_of(Der(&log)).expect("it is a P-256 key")),
             workflow: "https://github.com/WhitehatD/crag/.github/workflows/release.yml".into(),
+            at: "@refs/tags/",
             repository: "1197860288".into(),
             owner: "70808336".into(),
+        }
+    }
+
+    /// The same for another workflow, started at something else.
+    #[cfg(test)]
+    pub(crate) fn at(workflow: &str, at: &'static str) -> Trusted {
+        Trusted {
+            workflow: workflow.into(),
+            at,
+            ..Trusted::crag()
         }
     }
 
@@ -294,7 +306,7 @@ impl<'a> Subject<'a> {
         let names = Der(self.extension(SUBJECT_ALT_NAME)?).only(der::SEQUENCE)?;
         let name = std::str::from_utf8(Der(names).only(URI)?).ok()?;
         let at = name.strip_prefix(&trusted.workflow)?;
-        let tag = at.strip_prefix("@refs/tags/")?;
+        let tag = at.strip_prefix(trusted.at)?;
         let usage = Der(self.extension(EXTENDED_KEY_USAGE)?).only(der::SEQUENCE)?;
         let is_it = Der(usage).only(der::OID)? == CODE_SIGNING
             && self.says(ISSUER)? == "https://token.actions.githubusercontent.com"
