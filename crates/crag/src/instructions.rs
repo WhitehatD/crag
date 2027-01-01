@@ -208,6 +208,14 @@ pub fn install(h: Harness, home: &Path) -> Result<Option<(PathBuf, bool)>> {
     Ok(Some((path, changed || listed)))
 }
 
+/// Whether `h` finds crag's block where crag writes it for that one.
+pub fn is_in(h: Harness, home: &Path) -> bool {
+    let files = path_for(h, home).into_iter().chain(also_in(h, home));
+    files
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .any(|text| span(&text).is_some())
+}
+
 /// Take the block out of `h`'s instruction file. `Ok(true)` when it was there.
 pub fn uninstall(h: Harness, home: &Path) -> Result<bool> {
     let Some(path) = path_for(h, home) else {

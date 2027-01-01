@@ -80,6 +80,32 @@ pub fn run(
     Ok(())
 }
 
+/// Saves a note and finds it again, as an agent does, in the new ledger `db` in a `folder`
+/// made for it: what a crag shows before it takes the place of another one. The rules of the
+/// person who is here are about their own folders, and do not hold in that one.
+pub(crate) fn try_itself(db: &Path, install: Install, folder: &Path) -> Result<()> {
+    let mut bridge = Bridge::new(db, Arc::new(install), Some(folder.join("roots")));
+    bridge.crag_home = folder.to_path_buf();
+    let mut call = |name: &str, args: Value| -> Result<String> {
+        let call = json!({ "params": { "name": name, "arguments": args } });
+        let said = bridge.guarded_call(&call);
+        let text = said["content"][0]["text"].as_str().unwrap_or_default();
+        anyhow::ensure!(said["isError"] != true, "{name}: {text}");
+        Ok(text.to_string())
+    };
+    let note = json!({
+        "story": "When the kettle is asked about: it is blue, and holds 2 litres.",
+        "headline": "The kettle is blue", "subject": "kettle.colour", "project": "kitchen",
+    });
+    call("save", note)?;
+    let found = call(
+        "recall",
+        json!({ "query": "which colour has the kettle", "project": "kitchen" }),
+    )?;
+    anyhow::ensure!(found.contains("kettle is blue"), "recall: {found}");
+    Ok(())
+}
+
 /// Answers messages until there are no more.
 fn talk(lines: &Receiver<Vec<u8>>, out: &mut impl Write, bridge: &mut Bridge) -> Result<()> {
     let mut say = |message: &Value| -> Result<()> {

@@ -1304,8 +1304,21 @@ pub fn captures(crag_home: &Path) -> PathBuf {
         .unwrap_or_else(|| crag_home.join("captures"))
 }
 
+/// How the name of a copy of the ledger begins that an update makes before it changes it, in
+/// the folder `update` of crag's own.
+pub const COPY_BEFORE: &str = "ledger-before-";
+
+/// Those copies, with what SQLite left beside them.
+pub fn copies_before(crag_home: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(crag_home.join("update"));
+    let all = all.into_iter().flatten().flatten();
+    all.filter(|f| f.file_name().to_string_lossy().starts_with(COPY_BEFORE))
+        .map(|f| f.path())
+        .collect()
+}
+
 /// Erases what crag keeps beside the ledger that can hold something of a session: payloads
-/// it could not read; the log of a daemon of an earlier version, which had the beginning of
+/// it could not read; a copy of the ledger from before an update; the log of a daemon of an earlier version, which had the beginning of
 /// every prompt; and the copy of an agent's database that an import left which was killed.
 /// None of them says whose it is, so all of it goes.
 fn clean_beside(crag_home: &Path) -> std::result::Result<(), String> {
@@ -1329,6 +1342,9 @@ fn clean_beside(crag_home: &Path) -> std::result::Result<(), String> {
                 }
             }
         }
+    }
+    for copy in copies_before(crag_home) {
+        done(&copy, std::fs::remove_file(&copy));
     }
     let log = crag_home.join("logs").join("daemon.log");
     // A daemon that is still there goes on writing to the same file.

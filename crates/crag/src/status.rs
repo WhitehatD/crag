@@ -25,12 +25,17 @@ pub fn run(here: &Here, install: &Install) -> Result<i32> {
 fn render(here: &Here, install: &Install) -> String {
     let db = here.db.as_path();
     let mut out = String::new();
-    out.push_str(&format!("crag {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("crag {}\n", crate::update::version()));
     out.push_str(&format!("ledger    {}\n", crag_core::paths::slash(db)));
     let folder = std::env::current_dir().unwrap_or_default();
     let rules = |broken| {
         let left_alone = crate::keep_cmd::status(&here.crag_home(), &folder, broken);
-        format!("{left_alone}counts    {}\n", crate::telemetry::line(here))
+        let updates = crate::update::Here::new(here.home.clone(), here.crag_home(), db.into());
+        let updates = under("updates", &crate::update::lines(&updates));
+        format!(
+            "{left_alone}counts    {}\n{updates}",
+            crate::telemetry::line(here)
+        )
     };
     if !db.exists() {
         out.push_str("          not there yet: the first session makes it\n");

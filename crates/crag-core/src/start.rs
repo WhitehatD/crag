@@ -25,6 +25,24 @@ pub fn program(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Where this program is, for starting it again. One that was replaced while it runs is said
+/// by Linux to be a file that is gone, `crag (deleted)`: what is there now has its name.
+pub fn this_program() -> io::Result<std::path::PathBuf> {
+    let path = std::env::current_exe()?;
+    Ok(as_it_is_called(path))
+}
+
+fn as_it_is_called(path: std::path::PathBuf) -> std::path::PathBuf {
+    let gone = path
+        .to_str()
+        .and_then(|p| p.strip_suffix(" (deleted)"))
+        .filter(|_| cfg!(target_os = "linux") || cfg!(target_os = "android"));
+    match gone {
+        Some(name) if !path.exists() => name.into(),
+        _ => path,
+    }
+}
+
 /// Start `command` in a process group of its own, so that what ends the caller's
 /// terminal does not end it.
 #[cfg(unix)]
@@ -94,6 +112,23 @@ mod windows {
             // refuses; nothing but a mark on it is changed.
             unsafe { SetHandleInformation(GetStdHandle(which as u32), HANDLE_FLAG_INHERIT, 0) };
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_was_replaced_is_started_by_its_name() {
+        let gone = |p: &str| as_it_is_called(p.into()).to_string_lossy().into_owned();
+        assert_eq!(gone("/no/such/crag (deleted)"), "/no/such/crag");
+        assert_eq!(gone("/no/such/crag"), "/no/such/crag");
+        // Somebody can call a file so.
+        let odd = std::env::temp_dir().join(format!("crag-{} (deleted)", std::process::id()));
+        std::fs::write(&odd, "").unwrap();
+        assert_eq!(as_it_is_called(odd.clone()), odd);
+        std::fs::remove_file(odd).unwrap();
     }
 }
 

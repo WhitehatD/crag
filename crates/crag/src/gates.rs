@@ -285,6 +285,16 @@ fn codex(home: &Path) -> Vec<Finding> {
     out
 }
 
+/// Whether Codex runs every hook of crag's that is not turned off, because a person trusts
+/// them as they are.
+pub fn codex_trusts_crag(home: &Path) -> bool {
+    let found = check(Harness::Codex.name(), home, &[]);
+    let is = |code: &str| found.iter().any(|f| f.code == code);
+    !["hook_missing", "hook_untrusted", "hook_changed"]
+        .into_iter()
+        .any(is)
+}
+
 const CODEX_CONFIG: &str = ".codex/config.toml";
 
 /// Every hook of a hooks.json, with where it stands.

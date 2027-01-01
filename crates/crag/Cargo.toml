@@ -46,6 +46,8 @@ crag-record = { path = "../crag-record" }
 # A device's side of the team's keys, of signing in and of the public list.
 crag-mls = { path = "../crag-mls" }
 crag-principal = { path = "../crag-principal" }
+# What a release has to show before `crag update` runs it.
+crag-release = { path = "../crag-release" }
 crag-tlog = { path = "../crag-tlog" }
 # For a server alone.
 crag-audit = { path = "../crag-audit", optional = true }
@@ -69,6 +71,8 @@ serde.workspace = true
 toml.workspace = true
 time.workspace = true
 toml_edit.workspace = true
+# A release packs the program that `crag update` fetches with it.
+zstd.workspace = true
 
 # The tests have the server whatever is built: sync is tried against it.
 [dev-dependencies]

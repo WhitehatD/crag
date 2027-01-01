@@ -49,6 +49,7 @@ pub(crate) const JOBS: &[Job] = &[
     ("the shared cores", sync_cores),
     ("copies an import left", left_copies),
     ("reports", reports),
+    ("a newer crag", newer),
     // Each of these can take a whole run, so what is quickly done comes before them.
     ("reading what the notes mean", read_meant),
     ("the pages of the projects", pages),
@@ -181,6 +182,15 @@ fn reports(w: &Work) -> Result<bool> {
         let here = crate::telemetry::Here::of(w.home.to_path_buf(), w.db.to_path_buf());
         crate::telemetry::send_due(&here, stamp::now_micros());
     }
+    Ok(false)
+}
+
+/// Has a process of its own look whether there is a newer crag, once a day
+/// ([`crate::update`]).
+fn newer(w: &Work) -> Result<bool> {
+    let (home, db) = (w.home.to_path_buf(), w.db.to_path_buf());
+    let crag_home = home.join(".crag");
+    crate::update::start_if_due(&crate::update::Here::new(home, crag_home, db))?;
     Ok(false)
 }
 
@@ -491,7 +501,7 @@ pub(crate) fn detached(
     told: Option<(Option<&str>, &[u8])>,
 ) -> Result<()> {
     use std::process::Stdio;
-    let mut command = crag_core::start::program(std::env::current_exe()?);
+    let mut command = crag_core::start::program(crag_core::start::this_program()?);
     command
         .args(args)
         .stdin(Stdio::null())

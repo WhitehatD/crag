@@ -570,6 +570,7 @@ dependencies = [
  "crag-mls",
  "crag-principal",
  "crag-record",
+ "crag-release",
  "crag-tlog",
  "futures-util",
  "http-body-util",
@@ -588,6 +589,7 @@ dependencies = [
  "toml_edit",
  "tower",
  "ureq",
+ "zstd",
 ]
 
 [[package]]

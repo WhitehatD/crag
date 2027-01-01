@@ -38,6 +38,7 @@ mod status;
 mod sync;
 mod telemetry;
 mod tidy;
+mod update;
 mod warm;
 // What only a server reads of it is not used in a program without one.
 #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
@@ -127,6 +128,10 @@ USAGE:
                                             Usage counts, sent once a day at most
                                             and only after a yes. status prints
                                             your answer and the next report, whole
+    crag update    [check | on | off | back]
+                                            The newest crag. It comes by itself, once a
+                                            day at most; `off` ends that, `back` puts
+                                            the version before this one back
     crag --version                          The version of this binary
 
 Everything else goes through the agent: save and recall are its two tools,
@@ -204,6 +209,7 @@ fn run(args: &[String]) -> Result<i32> {
                 "forget" => forget_cmd::USAGE,
                 "pause" | "resume" => keep_cmd::PAUSE_USAGE,
                 "telemetry" => telemetry::USAGE,
+                "update" => update::USAGE,
                 _ => USAGE,
             }
         );
@@ -322,6 +328,10 @@ fn run(args: &[String]) -> Result<i32> {
             let here = telemetry::Here::new(db_of(args));
             telemetry::command(&strip_flag(&args[1..], "--db"), &here)
         }
+        Some("update") => {
+            let here = update::Here::new(home_dir(), crag_home(), default_db());
+            update::command(&args[1..], &here)
+        }
         Some("core") => {
             let db = db_of(args);
             if args
@@ -422,7 +432,7 @@ fn run(args: &[String]) -> Result<i32> {
             return status::run(&here, &install(&here.db));
         }
         Some("-V") | Some("--version") | Some("version") => {
-            println!("crag {}", env!("CARGO_PKG_VERSION"));
+            println!("crag {}", update::version());
             Ok(())
         }
         Some("-h") | Some("--help") | None => {
@@ -686,7 +696,7 @@ fn remember_db(path: &Path, db: &Path) -> Result<()> {
 /// binary is on the PATH of whatever process the harness spawns — which is not
 /// this shell, and on a checkout that was never installed is nothing at all.
 pub(crate) fn own_exe() -> Result<String> {
-    let exe = std::env::current_exe()?;
+    let exe = crag_core::start::this_program()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let s = crag_core::identity::strip_verbatim(&exe.to_string_lossy()).to_string();
     if s.contains('%') {
@@ -945,6 +955,9 @@ fn init(argv: &[String]) -> Result<()> {
             telemetry::line(&here)
         ),
     }
+
+    let updates = update::Here::new(home.clone(), crag_home(), here.db.clone());
+    println!("updates     {}", update::line(&updates));
 
     if attached.is_empty() {
         println!(
