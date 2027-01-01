@@ -296,17 +296,22 @@ fn a_release_that_asks_something_or_is_for_others_waits_for_a_person() {
 }
 
 #[test]
-fn one_that_did_not_get_in_is_left_and_the_next_one_is_not() {
+fn one_that_did_not_get_in_three_times_is_left_and_the_next_one_is_not() {
     let bed = Bed::new("failed");
     let here = bed.here("1.2.0");
     bed.release("1.2.1", &bed.both(), |_| {});
-    let state = State {
+    let failed = |times| State {
         failed: Some(Failed {
             version: "1.2.1".into(),
             why: "it does not start".into(),
+            times,
         }),
         ..waits("1.2.1")
     };
+    for times in [1, 2] {
+        assert_eq!(found(&here, &failed(times)), (some("1.2.1"), None, None));
+    }
+    let state = failed(3);
     assert_eq!(found(&here, &state), (None, None, None));
     bed.release("1.2.2", &bed.both(), |_| {});
     assert_eq!(found(&here, &state), (None, some("1.2.2"), None));
@@ -567,11 +572,35 @@ fn the_daily_look_waits_a_day_and_says_only_to_status_what_went_wrong() {
     by_itself(&here).unwrap();
     let state = State::load(&here.crag_home);
     assert_eq!(state.failed.as_ref().unwrap().version, "1.2.1");
-    assert!(lines(&here)[1].starts_with("!! crag 1.2.1 did not go in: "));
+    assert_eq!(state.waits.as_deref(), Some("1.2.1"));
+    let said = lines(&here);
+    assert!(
+        said[1].starts_with("!! crag 1.2.1 did not go in: "),
+        "{said:?}"
+    );
+    assert!(
+        said[1].ends_with(". crag tries again tomorrow") && said.len() == 2,
+        "{said:?}"
+    );
     assert_eq!(std::fs::read(here.place()).unwrap(), b"the crag that runs");
     let bin = here.place();
     let left = std::fs::read_dir(bin.parent().unwrap()).unwrap().count();
     assert_eq!(left, 1, "nothing is left beside it");
+    // Three days in all, and then it is left to a person.
+    let program = |asked: Vec<String>| asked.iter().filter(|a| a.contains(".zst ")).count();
+    bed.asked();
+    for day in 2..=4 {
+        let state = State {
+            looked_at: due.looked_at.clone(),
+            tried_at: due.looked_at.clone(),
+            ..State::load(&here.crag_home)
+        };
+        state.save(&here.crag_home).unwrap();
+        by_itself(&here).unwrap();
+        assert_eq!(program(bed.asked()), usize::from(day <= 3), "day {day}");
+    }
+    let said = lines(&here);
+    assert!(said[1].ends_with(". `crag update` tries again"), "{said:?}");
 }
 
 #[test]

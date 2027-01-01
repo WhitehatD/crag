@@ -69,11 +69,24 @@ pub struct Updated {
     pub at: String,
 }
 
-/// A release that did not get in. It is not tried again by itself.
+/// A release that did not get in. It can be the network that broke off, or a disk without
+/// room, so it is tried again a day later, and [`TRIES`] times in all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failed {
     pub version: String,
     pub why: String,
+    #[serde(default)]
+    pub times: u32,
+}
+
+/// How often a release is tried by itself. After that it waits for a person, or is passed over
+/// for the next one.
+pub const TRIES: u32 = 3;
+
+impl Failed {
+    pub fn is_given_up(&self) -> bool {
+        self.times >= TRIES
+    }
 }
 
 /// What became of it so far. The program before this one and the one after it read it

@@ -158,6 +158,12 @@ def serve(folder, tag):
         def translate_path(self, path):
             return os.path.join(folder, os.path.basename(path))
 
+        def copyfile(self, source, outputfile):
+            try:
+                super().copyfile(source, outputfile)
+            except OSError:
+                pass  # It has heard enough.
+
         def log_message(self, *_):
             pass
 

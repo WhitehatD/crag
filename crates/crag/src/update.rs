@@ -237,6 +237,14 @@ impl Here {
     }
 }
 
+// A program somebody is given never believes the keys of a test, whatever the machine that
+// builds it has in its environment.
+const _: () = assert!(
+    cfg!(debug_assertions)
+        || (option_env!("CRAG_TEST_KEYS").is_none() && option_env!("CRAG_TEST_VERSION").is_none()),
+    "CRAG_TEST_KEYS and CRAG_TEST_VERSION are for a test's own build"
+);
+
 /// Whom this program believes: the keys in it, or those of the test it was built for.
 fn trust() -> Trust {
     match option_env!("CRAG_TEST_KEYS").and_then(|keys| keys.split_once(',')) {
@@ -360,10 +368,15 @@ fn by_itself(here: &Here) -> Result<()> {
     };
     if let Err(why) = here.install(&opened, &|_| {}) {
         let mut state = State::load(&here.crag_home);
+        let version = opened.release.version.to_string();
+        let before = state.failed.filter(|f| f.version == version);
         state.failed = Some(Failed {
-            version: opened.release.version.to_string(),
+            times: before.map_or(0, |f| f.times) + 1,
             why: format!("{why:#}"),
+            version: version.clone(),
         });
+        // A newer one that is out as well comes before it.
+        state.waits = state.waits.or(Some(version));
         state.save(&here.crag_home)?;
     }
     Ok(())
@@ -384,7 +397,8 @@ struct Found {
 fn look(here: &Here, state: &State) -> Result<Found> {
     let mut found = Found::default();
     let newest = here.newest()?;
-    let failed = state.failed.as_ref().map(|f| f.version.as_str());
+    let failed = state.failed.as_ref().filter(|f| f.is_given_up());
+    let failed = failed.map(|f| f.version.as_str());
     let may_come = |v: &Version| *v > here.version && failed != Some(v.to_string().as_str());
     // If it was taken back since, it is not there, or not signed any more.
     let waited = state.waits.as_deref().and_then(Version::parse);
@@ -617,13 +631,20 @@ pub(crate) fn lines(here: &Here) -> Vec<String> {
         all.push(format!("{} since {day}, {} before that", u.to, u.from));
     }
     let is_newer = |v: &String| Version::parse(v).is_some_and(|v| v > here.version);
-    if let Some(v) = state.waits.filter(is_newer) {
+    let failed = state.failed.filter(|f| is_newer(&f.version));
+    let has_failed = |v: &String| failed.as_ref().is_some_and(|f| f.version == *v);
+    if let Some(v) = state.waits.filter(|v| is_newer(v) && !has_failed(v)) {
         all.push(format!(
             "crag {v} is out. It goes in tomorrow, or now with `crag update`"
         ));
     }
-    if let Some(f) = state.failed.filter(|f| is_newer(&f.version)) {
-        all.push(format!("!! crag {} did not go in: {}", f.version, f.why));
+    if let Some(f) = failed {
+        let next = match f.is_given_up() {
+            true => "`crag update` tries again",
+            false => "crag tries again tomorrow",
+        };
+        let Failed { version, why, .. } = f;
+        all.push(format!("!! crag {version} did not go in: {why}. {next}"));
     }
     all.extend(state.said);
     all

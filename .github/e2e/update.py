@@ -49,8 +49,9 @@ WAITS = 180
 
 
 def frame(data):
-    """A zstd file with `data` in it as it is: packed by nobody, and as good as any other."""
-    out = bytearray(b"\x28\xb5\x2f\xfd\xa0" + len(data).to_bytes(4, "little"))
+    """A zstd file with `data` in it as it is: packed by nobody, and as good as any other. It asks
+    for 8 MB of memory to unpack, as `zstd -19` does."""
+    out = bytearray(b"\x28\xb5\x2f\xfd\x80\x68" + len(data).to_bytes(4, "little"))
     for at in range(0, max(len(data), 1), 1 << 17):
         block = data[at:at + (1 << 17)]
         is_last = at + (1 << 17) >= len(data)
@@ -341,10 +342,12 @@ def not_this_one(new, old, releases):
         check(f"{what}: by itself too", m.looks() and m.looks() and m.version() == OLD and not m.beside(), m.state())
         says = m.run("status")[1]
         check(f"{what}: status says so", f"crag {version}" in says and "not" in says and why in says, says)
+        fetched = lambda since: len([a for a in releases.asked[since:] if a.endswith(".zst")])
+        for _ in range(2):
+            m.looks()
         asked = len(releases.asked)
         m.looks()
-        fetched = [a for a in releases.asked[asked:] if a.endswith(".zst")]
-        check(f"{what}: it is not fetched again and again", not fetched, fetched)
+        check(f"{what}: after three days it is not fetched any more", fetched(asked) == 0, releases.asked[asked:])
     releases.files.clear()
     releases.put(NEW, new)
     m.looks()
@@ -558,6 +561,9 @@ def built(version, keys, folder):
     where = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug" / f"crag{END}"
     to = folder / f"crag-{version}{END}"
     shutil.copy2(where, to)
+    if sys.platform == "linux" and shutil.which("strip"):
+        # What a debugger wants is nine tenths of it there.
+        subprocess.run(["strip", str(to)], check=True)
     return to
 
 
