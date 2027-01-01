@@ -330,6 +330,8 @@ fn one_line(text: &str) -> String {
 /// first one is due a day after crag was first used here, so a container that is thrown away
 /// never looks, and nothing is asked on the day somebody installs crag.
 pub(crate) fn start_if_due(here: &Here) -> Result<()> {
+    // Also where updates are off: `crag update back` turns them off, and leaves a copy.
+    take_over::tidy(&here.crag_home);
     if here.off().is_some() {
         return Ok(());
     }
@@ -357,7 +359,6 @@ fn by_itself(here: &Here) -> Result<()> {
     if !state.is_due() {
         return Ok(());
     }
-    take_over::tidy(&here.crag_home);
     state.tried_at = Some(stamp::utcnow_iso());
     state.save(&here.crag_home)?;
     let found = match look(here, &state) {

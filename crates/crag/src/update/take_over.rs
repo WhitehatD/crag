@@ -160,7 +160,7 @@ pub fn copy_of_before(crag_home: &Path) -> Option<PathBuf> {
     all.find(|c| c.extension().is_some_and(|x| x == "db"))
 }
 
-/// What the daily look does beside looking.
+/// Erases what was kept long enough.
 pub fn tidy(crag_home: &Path) {
     forget_copies(crag_home, KEPT);
 }

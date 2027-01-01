@@ -563,13 +563,17 @@ def the_owner(new, old, releases):
 PARTS = {"owner": the_owner, "day": a_day, "not": not_this_one, "ledger": older_ledger, "stays": staying, "offline": offline, "cut": cut_off}
 
 
+def made_at():
+    """Where cargo puts crag."""
+    return Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug" / f"crag{END}"
+
+
 def built(version, keys, folder):
     """crag as a release makes it, but for the keys and the version."""
     env = os.environ | {"CRAG_TEST_VERSION": version, "CRAG_TEST_KEYS": keys, "CRAG_RELEASE_TARGET": TARGET}
     subprocess.run(["cargo", "build", "-q", "-p", "crag", "--locked"], cwd=ROOT, env=env, check=True)
-    where = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug" / f"crag{END}"
     to = folder / f"crag-{version}{END}"
-    shutil.copy2(where, to)
+    shutil.copy2(made_at(), to)
     if sys.platform == "linux" and shutil.which("strip"):
         # What a debugger wants is nine tenths of it there.
         subprocess.run(["strip", str(to)], check=True)
@@ -581,7 +585,16 @@ def main():
     for k in ("owner", "spare", "other"):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", k, "-f", str(keys / k)], check=True, **FLAGS)
     public = ",".join((keys / f"{k}.pub").read_text().strip() for k in ("owner", "spare"))
-    old, new = built(OLD, public, keys), built(NEW, public, keys)
+    # Whoever built crag before this finds that one again, and not one that believes other keys.
+    before = keys / "before"
+    if made_at().exists():
+        shutil.copy2(made_at(), before)
+    try:
+        old, new = built(OLD, public, keys), built(NEW, public, keys)
+    finally:
+        made_at().unlink(missing_ok=True)
+        if before.exists():
+            shutil.copy2(before, made_at())
     watch = None
     if os.name == "nt":
         from nothing_shows import Windows

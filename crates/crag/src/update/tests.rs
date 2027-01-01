@@ -536,10 +536,23 @@ fn the_first_look_is_a_day_after_the_first_use_and_then_one_a_day() {
     // A clock that was ahead does not put it off for years.
     let ahead = stamp::iso(stamp::now() + Duration::from_secs(1 << 30));
     assert!(at(Some(ahead), None).is_due());
-    // Off: nothing is written, and nothing started.
+    // Off: nothing is written, and nothing started. A copy of the ledger goes in its time.
     let other = Bed::new("due-off").here("1.2.0");
     command(&["off".into()], &other).unwrap();
+    let copy = other
+        .crag_home
+        .join("update")
+        .join("ledger-before-1.2.0.db");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "every note").unwrap();
     start_if_due(&other).unwrap();
+    assert!(copy.exists());
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(15 * 24 * 3600);
+    let file = std::fs::File::options().append(true).open(&copy).unwrap();
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    start_if_due(&other).unwrap();
+    assert!(!copy.exists());
     assert_eq!(State::load(&other.crag_home), State::default());
 }
 
