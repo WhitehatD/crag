@@ -1,0 +1,21 @@
+[package]
+name = "crag-release"
+description = "What a release of crag has to show before an installed crag puts it in its own place. Bytes in, an answer out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Hashes and signatures come from the AWS-LC FIPS module instead of ring.
+fips = ["crag-crypto/fips", "crag-tlog/fips"]
+
+[dependencies]
+crag-crypto = { path = "../crag-crypto" }
+crag-tlog = { path = "../crag-tlog" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

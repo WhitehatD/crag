@@ -1,0 +1,10 @@
+22ef03180fbc3d26e00a6afdf6b91e0fe8dfbbd149a8c7cf5edba18a864d5ab3  crag-v1.1.3-x86_64-unknown-linux-musl.tar.gz
+5f748c3499a59fd13a4c3d73575f17ce28faf308a3ff281f577d0a574ffa345d  crag-v1.1.3-x86_64-unknown-linux-gnu.tar.gz
+4c53c4867fcdc0366732d42cc1833887731f64a5dfc1be7ce8227a0671feeed3  crag-v1.1.3-aarch64-unknown-linux-musl.tar.gz
+7212c555c557bd78d0cf6f6d309b0376faef159be72a5cc607485e1f4cd09cf2  crag-v1.1.3-armv7-unknown-linux-musleabihf.tar.gz
+7e1c9b396d9285fe61954f55606fef2f859b8cead1d27330422d6f63a597dbf5  crag-v1.1.3-riscv64gc-unknown-linux-musl.tar.gz
+25b26aba229e3672ce4d51d1103bce4d27d5fe02e7e919b52b686c48be87044a  crag-v1.1.3-x86_64-pc-windows-msvc.zip
+8d567c1561237e4a4efa61dc2015ef84f8d35d467a315d4f6ee0efa4bcfae951  crag-v1.1.3-aarch64-pc-windows-msvc.zip
+29ea0d3a07fc3c1b8f2c1c14a1deb550b7a037fe516b4b05447498f4351eeec5  crag-v1.1.3-x86_64-apple-darwin.tar.gz
+367d4bc492ffa9afbfe617a4268afd3cfb72c648583651e27e48575a45904f7a  crag-v1.1.3-aarch64-apple-darwin.tar.gz
+822b47a9ee1a7654cd8abd968c90f47a915ceecce9dc15ff536953c6e9261d44  crag-v1.1.3-x86_64-unknown-freebsd.tar.gz
